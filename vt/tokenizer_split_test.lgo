@@ -1,0 +1,209 @@
+package vt_test
+
+import (
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/vt"
+)
+
+func TestChunkingPreservesEveryCallback(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x6167656e74, 0x7674))
+	grammar := []string{
+		"가나다", "\U0001f603", "\xe2\x82", "\xed\xa0", "\x80", "\x9b", "\xc2\x9b", "\x1b", "\x1b[",
+		"\x1b[38:2::9:0:123m", "\x1b[?25h", "\x1b[7?1m", "\x1b[1:2H", "\x1b[!12", "\x1b(0",
+		"\x1bP$qm\x1b\\", "\x1bP1:2q", "\x1bP+q", "\x1b]2;메시지\a", "\x1b]52;c;", "\x1bX",
+		"\x1b_abc\x9b", "\x1b^abc\x1b\\", "\x1b\\", "\x18", "\x1a", "\x07", "\x00", "\x9c", "\xc3\x9c",
+		"\x1b[" + strings.Repeat("1;", 25) + "m", "\x1b]2;" + strings.Repeat("a", 2049) + "\a",
+	}
+	for trial := range 300 {
+		input := []byte(strings.Repeat("a", 4092 + trial%9) + "한\U0001f601")
+		if trial < 9 {
+			checkPrintable(t, input, randomChunks(t, rng, input))
+		}
+		for range 32 {
+			input = append(input, grammar[rng.IntN(len(grammar))]...)
+		}
+		input = append(input, rescue...)
+		checkRescue(t, randomChunks(t, rng, input))
+	}
+}
+
+func randomChunks(t *testing.T, rng *rand.Rand, input []byte) recording {
+	t.Helper()
+	var scanner vt.Tokenizer
+	var split recording
+	for rest := input; len(rest) != 0; {
+		n := min(1+rng.IntN(31), len(rest))
+		scanner.Feed(rest[:n], &split)
+		scanner.Feed(nil, &split)
+		rest = rest[n:]
+	}
+	scanner.Finish(&split)
+	if !slices.Equal(split, tokenize(input)) {
+		t.Fatalf("partition changed actions for %q", input)
+	}
+	return split
+}
+
+const rescue = "\x18Z\a!"
+
+func checkRescue(t *testing.T, stream recording) {
+	t.Helper()
+	want := recording{
+		{kind: "execute", arg: 0x18}, {kind: "text", data: "Z"}, bell, {kind: "text", data: "!"},
+	}
+	if len(stream) < len(want) || !slices.Equal(stream[len(stream)-len(want):], want) {
+		t.Fatal("lost CAN, text or BEL after a mixed stream")
+	}
+}
+
+func printable(input []byte) bool {
+	if !utf8.Valid(input) {
+		return false
+	}
+	for _, r := range string(input) {
+		if r < ' ' || r >= 0x80 && r < 0xa0 {
+			return false
+		}
+	}
+	return true
+}
+
+func checkPrintable(t *testing.T, input []byte, stream recording) {
+	t.Helper()
+	for _, item := range stream {
+		checkText(t, item.data)
+		if item.kind != "text" || len(item.data) > len(input) || item.data != string(input[:len(item.data)]) {
+			t.Fatalf("changed printable input in %q", item.data)
+		}
+		input = input[len(item.data):]
+	}
+	if len(input) != 0 {
+		t.Fatalf("lost %d printable bytes", len(input))
+	}
+}
+
+func FuzzBoundedSplitInvariant(f *testing.F) {
+	for _, input := range []string{
+		"", "ascii 한글", "\xe2\x82\x1b[m", "\xe0\x80\x80\xc2\x80", "\x1b[1:2:3;4m", "\x1b[?1;2$p",
+		"\x1bP+q\xc3\x9c\x1b\\", "\x1b]2;\xc3\x9c\x07", "\x1b_abc\x9b31m", "\x1b^\x18\x1bX\x9c",
+		strings.Repeat("p", 4095) + "원", "\x1b]2;" + strings.Repeat("X", 2050) + "\x07",
+		"\x1bP$qabcd\x1b\\", "\x1b^Gabc", "\x1b_25a1;abc", "\x1b_Gabc",
+	} {
+		f.Add([]byte(input))
+	}
+	f.Fuzz(func(t *testing.T, input []byte) {
+		plain := printable(input)
+		if !plain {
+			input = append(input[:len(input):len(input)], rescue...)
+		}
+		var scanner vt.Tokenizer
+		var split recording
+		for i := range input {
+			scanner.Feed(input[i:i+1], &split)
+		}
+		scanner.Finish(&split)
+		if !slices.Equal(split, tokenize(input)) {
+			t.Fatal("byte-wise feed changed callback boundaries or contents")
+		}
+		if plain {
+			checkPrintable(t, input, split)
+			return
+		}
+		checkRescue(t, split)
+		checkPayloads(t, split)
+	})
+}
+
+func checkPayloads(t *testing.T, stream recording) {
+	var bounds streamBounds
+	for _, item := range stream {
+		bounds.check(t, item)
+	}
+}
+
+type streamBounds struct {
+	kind   vt.StringKind
+	prefix [5]byte
+	puts   int
+	limit  int
+}
+
+func (b *streamBounds) check(t *testing.T, item token) {
+	t.Helper()
+	switch item.kind {
+	case "text":
+		checkText(t, item.data)
+	case "osc":
+		checkOSC(t, item.data)
+	case "csi", "escape":
+		checkSequence(t, item)
+	case "hook":
+		checkSequence(t, item)
+		b.limit = 1 << 20
+		if item.private == 0 && item.data == "$" && item.arg == 'q' {
+			b.limit = 3
+		}
+	case "start":
+		b.kind = vt.StringKind(item.arg)
+		b.limit = 1 << 20
+	case "put", "dcs":
+		b.put(t, item)
+	case "unhook", "end":
+		if item.arg == byte(vt.Overflow) && b.puts != b.limit {
+			t.Fatalf("premature overflow after %d of %d bytes", b.puts, b.limit)
+		}
+		*b = streamBounds{}
+	}
+}
+
+func checkText(t *testing.T, data string) {
+	t.Helper()
+	if len(data) == 0 || len(data) > 4096 || !utf8.ValidString(data) {
+		t.Fatal("empty, oversized or invalid UTF-8 run")
+	}
+}
+
+func (b *streamBounds) put(t *testing.T, item token) {
+	t.Helper()
+	if b.limit == 0 && item.kind == "dcs" {
+		b.limit = 1 << 20
+	}
+	if b.kind == vt.APC && b.puts < len(b.prefix) {
+		b.prefix[b.puts] = item.arg
+		switch string(b.prefix[:b.puts+1]) {
+		case "G":
+			b.limit = (65 << 20) + 1
+		case "25a1;":
+			b.limit = (1 << 20) + 5
+		}
+	}
+	b.puts++
+	if b.puts > b.limit {
+		t.Fatalf("%s payload exceeded %d bytes", item.kind, b.limit)
+	}
+}
+
+func checkSequence(t *testing.T, item token) {
+	t.Helper()
+	if len(item.data) > 4 || strings.Count(item.params, ";") >= 24 || item.colons >> 24 != 0 {
+		t.Fatalf("unbounded command: %+v", item)
+	}
+}
+
+func checkOSC(t *testing.T, data string) {
+	t.Helper()
+	command, payload, _ := strings.Cut(data, ";")
+	limit := 2048
+	switch command {
+	case "52", "66", "72", "99", "5522", "7501":
+		limit = 8 << 20
+	}
+	if len(command) > 4 || len(payload) > limit {
+		t.Fatalf("OSC %q carried %d bytes", command, len(payload))
+	}
+}

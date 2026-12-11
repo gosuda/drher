@@ -1,0 +1,187 @@
+package vt_test
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+type meter struct {
+	runs, printed, controls, escapes, csi int
+	osc, hooks, starts, puts             int
+	lastEnd                              vt.Terminator
+}
+
+func (m *meter) PrintBorrowed(text const []byte) {
+	m.runs++
+	m.printed += len(text)
+}
+
+func (m *meter) Execute(c byte) {
+	m.controls++
+}
+
+func (m *meter) EscapeBorrowed(intermediates const []byte, final byte) {
+	m.escapes++
+}
+
+func (m *meter) CSI(seq vt.BorrowedSequence) {
+	m.csi++
+}
+
+func (m *meter) OSCBorrowed(command const []byte, end vt.Terminator) {
+	m.osc += len(command)
+}
+
+func (m *meter) DCSHook(seq vt.BorrowedSequence) {
+	m.hooks++
+}
+
+func (m *meter) DCSPut(c byte) {
+	m.puts++
+}
+
+func (m *meter) DCSUnhook(end vt.Terminator) {
+	m.lastEnd = end
+}
+
+func (m *meter) StringStart(kind vt.StringKind) {
+	m.starts++
+}
+
+func (m *meter) StringPut(c byte) {
+	m.puts++
+}
+
+func (m *meter) StringEnd(end vt.Terminator) {
+	m.lastEnd = end
+}
+
+type limitCase struct {
+	intro    string
+	bytes    int
+	wantPuts int
+	wantOSC  int
+}
+
+func TestStringLimitsDiscardRemainderAndRecover(t *testing.T) {
+	block := bytes.Repeat([]byte{'a'}, 1<<16)
+	for _, tc := range []limitCase{
+		{"\x1bP+q", 1 << 20, 1 << 20, 0},
+		{"\x1bP$q", 3, 3, 0},
+		{"\x1b^G", (1 << 20) - 1, 1 << 20, 0},
+		{"\x1bXG", (1 << 20) - 1, 1 << 20, 0},
+		{"\x1b_25a1?", (1 << 20) - 5, 1 << 20, 0},
+		{"\x1b_25a1;", 1 << 20, (1 << 20) + 5, 0},
+		{"\x1b]52;c;", (8 << 20) - 2, 0, (8 << 20) + 3},
+	} {
+		var scanner vt.Tokenizer
+		for extra := range 2 {
+			var got meter
+			scanner.Feed([]byte(tc.intro), &got)
+			for range tc.bytes / len(block) {
+				scanner.Feed(block, &got)
+			}
+			scanner.Feed(block[:tc.bytes%len(block)+extra], &got)
+			scanner.Feed([]byte("\x1b\\z"), &got)
+			scanner.Finish(&got)
+			if got.printed != 1 || got.escapes != 1 {
+				t.Fatalf("%q +%d did not recover: %+v", tc.intro, extra, got)
+			}
+			checkLimit(t, got, extra, tc)
+		}
+	}
+}
+
+func checkLimit(t *testing.T, got meter, extra int, tc limitCase) {
+	t.Helper()
+	if tc.wantOSC != 0 {
+		if got.osc != (1-extra)*tc.wantOSC {
+			t.Fatalf("OSC +%d delivered %d bytes", extra, got.osc)
+		}
+		return
+	}
+	wantEnd := []vt.Terminator{vt.ST, vt.Overflow}[extra]
+	if got.puts != tc.wantPuts || got.lastEnd != wantEnd {
+		t.Fatalf("%q +%d: got %+v, want end %d", tc.intro, extra, got, wantEnd)
+	}
+}
+
+func TestCombiningMarkFloodKeepsBoundedRuns(t *testing.T) {
+	for _, count := range []int{32, 2049} {
+		input := append([]byte("a"), bytes.Repeat([]byte("\u0301"), count)...)
+		input = append(input, 'Z')
+		for size := 1; size <= len(input); size++ {
+			var scanner vt.Tokenizer
+			var got recording
+			for i := 0; i < len(input); i += size {
+				scanner.Feed(input[i:min(i+size, len(input))], &got)
+			}
+			scanner.Finish(&got)
+			checkPrintable(t, input, got)
+		}
+	}
+
+	var scanner vt.Tokenizer
+	var got meter
+	block := bytes.Repeat([]byte("\u0301"), 32768)
+	scanner.Feed([]byte("a"), &got)
+	feeds := 0
+	allocs := testing.AllocsPerRun(16, func() {
+		scanner.Feed(block, &got)
+		feeds++
+	})
+	if allocs != 0 || got.printed < feeds*len(block)-4096 {
+		t.Fatalf("mark flood: %.2f allocs/feed, %d of %d bytes streamed", allocs, got.printed, feeds*len(block))
+	}
+	scanner.Feed([]byte("Z"), &got)
+	scanner.Finish(&got)
+	if got.printed != feeds*len(block)+2 {
+		t.Fatalf("mark flood lost text: %+v", got)
+	}
+}
+
+func TestFeedAllocatesNothingInSteadyState(t *testing.T) {
+	pattern := []byte("한\x1b[1;2H\x1b]2;ok\a\x1bP+qA\x1b\\\x1b_Gx\x1b\\\n")
+	mixed := bytes.Repeat(append(pattern, bytes.Repeat([]byte{'x'}, 64-len(pattern))...), 1024)
+	for _, input := range [][]byte{bytes.Repeat([]byte{'a'}, 1<<16), mixed} {
+		var scanner vt.Tokenizer
+		var got meter
+		allocs := testing.AllocsPerRun(20, func() {
+			got = meter{}
+			scanner.Feed(input, &got)
+			scanner.Finish(&got)
+		})
+		t.Logf("64 KiB, CSI=%d, text runs=%d: %.2f allocs/feed", got.csi, got.runs, allocs)
+		if allocs != 0 {
+			t.Fatalf("%.2f allocations/feed", allocs)
+		}
+		if input[0] == 'a' && (got.printed != len(input) || got.runs != len(input)/vt.MaxTextBytes) {
+			t.Fatalf("ASCII did not arrive as full runs: %+v", got)
+		}
+		if input[0] != 'a' && (got.csi != 1024 || got.hooks != 1024 || got.starts != 1024) {
+			t.Fatalf("dropped mixed commands: %+v", got)
+		}
+	}
+}
+
+func BenchmarkFeed(b *testing.B) {
+	for _, tc := range []struct{ name, pattern string }{
+		{"ASCII", "abcdefghijklmnop"},
+		{"Korean", "안녕하세요"},
+		{"CSI", "\x1b[31m\x1b[2;3H\x1b[0m"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			input := bytes.Repeat([]byte(tc.pattern), (1<<16)/len(tc.pattern))
+			var scanner vt.Tokenizer
+			var got meter
+			b.SetBytes(int64(len(input)))
+			b.ReportAllocs()
+			for b.Loop() {
+				scanner.Feed(input, &got)
+				scanner.Finish(&got)
+			}
+		})
+	}
+}

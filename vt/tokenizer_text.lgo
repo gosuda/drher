@@ -1,0 +1,137 @@
+package vt
+
+import (
+	"encoding/binary"
+	"unicode/utf8"
+)
+
+type textRun struct {
+	data    [MaxTextBytes]byte
+	prefix  [utf8.UTFMax]byte
+	used    int
+	pending int
+}
+
+func (t *textRun) consume(input []byte, sink TokenSink) int {
+	if t.pending != 0 {
+		if n := t.complete(input, sink); n != 0 {
+			return n
+		}
+	}
+	n := textPrefix(input[:min(len(input), MaxTextBytes-t.used)])
+	if n == 0 {
+		return t.complete(input, sink)
+	}
+	if n == MaxTextBytes {
+		sink.PrintBorrowed(input[:n])
+		return n
+	}
+	t.used += copy(t.data[t.used:], input[:n])
+	if t.used == MaxTextBytes {
+		sink.PrintBorrowed(t.data[:])
+		t.used = 0
+	}
+	return n
+}
+
+func textPrefix(input []byte) int {
+	i := 0
+	const spaces = 0x2020202020202020
+	const highBits = 0x8080808080808080
+	for len(input)-i >= 16 {
+		block := input[i : i+16]
+		a := binary.LittleEndian.Uint64(block)
+		b := binary.LittleEndian.Uint64(block[8:])
+		if (a | b | (a - spaces) | (b - spaces)) & highBits != 0 {
+			break
+		}
+		i += 16
+	}
+	for len(input)-i >= utf8.UTFMax {
+		width := printableWidth(input[i : i+utf8.UTFMax])
+		if width == 0 {
+			return i
+		}
+		i += width
+	}
+	for i < len(input) && input[i] >= ' ' && input[i] < utf8.RuneSelf {
+		i++
+	}
+	return i
+}
+
+type textLead struct {
+	width, low, high byte
+}
+
+var textLeads = buildTextLeads()
+
+func buildTextLeads() [256]textLead {
+	var leads [256]textLead
+	for i := ' '; i < utf8.RuneSelf; i++ {
+		leads[i] = textLead{1, 0, 0xff}
+	}
+	for i := 0xc2; i <= 0xdf; i++ {
+		leads[i] = textLead{2, 0x80, 0xbf}
+	}
+	for i := 0xe0; i <= 0xef; i++ {
+		leads[i] = textLead{3, 0x80, 0xbf}
+	}
+	for i := 0xf0; i <= 0xf4; i++ {
+		leads[i] = textLead{4, 0x80, 0xbf}
+	}
+	leads[0xc2].low = 0xa0
+	leads[0xe0].low = 0xa0
+	leads[0xed].high = 0x9f
+	leads[0xf0].low = 0x90
+	leads[0xf4].high = 0x8f
+	return leads
+}
+
+func printableWidth(s []byte) int {
+	lead := textLeads[s[0]]
+	if s[1] < lead.low || s[1] > lead.high {
+		return 0
+	}
+	if lead.width >= 3 && utf8.RuneStart(s[2]) {
+		return 0
+	}
+	if lead.width == 4 && utf8.RuneStart(s[3]) {
+		return 0
+	}
+	return int(lead.width)
+}
+
+func (t *textRun) complete(input []byte, sink TokenSink) int {
+	for i, c := range input {
+		t.prefix[t.pending] = c
+		t.pending++
+		if !utf8.FullRune(t.prefix[:t.pending]) {
+			continue
+		}
+		r, width := utf8.DecodeRune(t.prefix[:t.pending])
+		consumed := i + 1
+		if width == 1 && t.pending > 1 {
+			consumed--
+		}
+		t.pending = 0
+		if r >= 0xa0 {
+			t.appendRune(r, sink)
+		}
+		return consumed
+	}
+	return len(input)
+}
+
+func (t *textRun) appendRune(r rune, sink TokenSink) {
+	width := utf8.RuneLen(r)
+	if t.used+width > MaxTextBytes {
+		sink.PrintBorrowed(t.data[:t.used])
+		t.used = 0
+	}
+	t.used += utf8.EncodeRune(t.data[t.used:], r)
+	if t.used == MaxTextBytes {
+		sink.PrintBorrowed(t.data[:])
+		t.used = 0
+	}
+}

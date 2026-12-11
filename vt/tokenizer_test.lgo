@@ -1,0 +1,197 @@
+package vt_test
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+type token struct {
+	kind    string
+	data    string
+	params  string
+	colons  uint32
+	private byte
+	arg     byte
+}
+
+type recording []token
+
+func (r *recording) PrintBorrowed(text const []byte) {
+	*r = append(*r, token{kind: "text", data: string(text)})
+}
+
+func (r *recording) Execute(c byte) {
+	*r = append(*r, token{kind: "execute", arg: c})
+}
+
+func (r *recording) EscapeBorrowed(intermediates const []byte, final byte) {
+	*r = append(*r, token{kind: "escape", data: string(intermediates), arg: final})
+}
+
+func (r *recording) sequence(kind string, seq vt.BorrowedSequence) {
+	var params []byte
+	for i, value := range seq.Params {
+		if i != 0 {
+			params = append(params, ';')
+		}
+		params = strconv.AppendUint(params, uint64(value), 10)
+	}
+	*r = append(*r, token{
+		kind: kind, data: string(seq.Intermediates), arg: seq.Final,
+		private: seq.Private, params: string(params), colons: seq.ColonAfter,
+	})
+}
+
+func (r *recording) CSI(seq vt.BorrowedSequence) {
+	r.sequence("csi", seq)
+}
+
+func (r *recording) OSCBorrowed(command const []byte, end vt.Terminator) {
+	*r = append(*r, token{kind: "osc", data: string(command), arg: byte(end)})
+}
+
+func (r *recording) DCSHook(seq vt.BorrowedSequence) {
+	r.sequence("hook", seq)
+}
+
+func (r *recording) DCSPut(c byte) {
+	*r = append(*r, token{kind: "dcs", arg: c})
+}
+
+func (r *recording) DCSUnhook(end vt.Terminator) {
+	*r = append(*r, token{kind: "unhook", arg: byte(end)})
+}
+
+func (r *recording) StringStart(kind vt.StringKind) {
+	*r = append(*r, token{kind: "start", arg: byte(kind)})
+}
+
+func (r *recording) StringPut(c byte) {
+	*r = append(*r, token{kind: "put", arg: c})
+}
+
+func (r *recording) StringEnd(end vt.Terminator) {
+	*r = append(*r, token{kind: "end", arg: byte(end)})
+}
+
+func tokenize(input []byte) recording {
+	var scanner vt.Tokenizer
+	var got recording
+	scanner.Feed(input, &got)
+	scanner.Finish(&got)
+	return got
+}
+
+var (
+	bell      = token{kind: "execute", arg: 7}
+	escSlash  = token{kind: "escape", arg: '\\'}
+	unhook    = token{kind: "unhook", arg: byte(vt.ST)}
+	apc       = token{kind: "start", arg: byte(vt.APC)}
+	stringEnd = token{kind: "end", arg: byte(vt.ST)}
+	cancelled = token{kind: "end", arg: byte(vt.Aborted)}
+)
+
+func TestHostileInputResumesAtTheNextCommand(t *testing.T) {
+	cases := []struct {
+		input string
+		want  recording
+	}{
+		{"\x9b31m", recording{{kind: "text", data: "\ufffd31m"}}},
+		{"\xc2\x9b31m", recording{{kind: "text", data: "31m"}}},
+		{"\xe2\x82\x1b[m", recording{{kind: "text", data: "\ufffd"}, {kind: "csi", arg: 'm'}}},
+		{"\x1b[" + strings.Repeat("1;", 24) + "1m", nil},
+		{"\x1b[999999H", recording{{kind: "csi", params: "65535", arg: 'H'}}},
+		{"\x1b[ !\"#$p", recording{{kind: "csi", data: " !\"#", arg: 'p'}}},
+		{"\x1b[:31m", nil},
+		{"\x1b[1:2H", nil},
+		{"\x1b[1\a;2H", recording{bell, {kind: "csi", params: "1;2", arg: 'H'}}},
+		{"\x1b]2;hi\x18X", recording{{kind: "execute", arg: 24}, {kind: "text", data: "X"}}},
+		{"\x1bP+q\xc3\x9c\x1b\\", recording{{kind: "hook", data: "+", arg: 'q'}, {kind: "dcs", arg: 0xc3}, {kind: "dcs", arg: 0x9c}, unhook, escSlash}},
+		{"\x1b]2;\xc3\x9c\a", recording{{kind: "osc", data: "2;Ü", arg: byte(vt.BEL)}}},
+		{"\x1b]2;" + strings.Repeat("a", 2049) + "\a", nil},
+		{"\x1b_abc\x9b31m", recording{apc, {kind: "put", arg: 'a'}, {kind: "put", arg: 'b'}, {kind: "put", arg: 'c'}, cancelled, {kind: "csi", params: "31", arg: 'm'}}},
+		{"\x1b[?58:2::240;1m", recording{{kind: "csi", private: '?', arg: 'm', params: "58;2;0;240;1", colons: 7}}},
+		{"\x1b[>1;2 !\"#p", recording{{kind: "csi", private: '>', params: "1;2", data: " !\"", arg: 'p'}}},
+		{"\x1b[" + strings.Repeat("1;", 23) + "1m", recording{{kind: "csi", params: strings.Repeat("1;", 23) + "1", arg: 'm'}}},
+		{"\x1bP" + strings.Repeat("1;", 24) + "pA\x1b\\", recording{{kind: "dcs", arg: 'A'}, unhook, escSlash}},
+		{"\x1b[" + strings.Repeat("9", 256) + "m", recording{{kind: "csi", params: "65535", arg: 'm'}}},
+		{"\x1b]2;" + strings.Repeat("b", 2048) + "\x1b\\", recording{{kind: "osc", data: "2;" + strings.Repeat("b", 2048), arg: byte(vt.ST)}, escSlash}},
+		{"\x1b]52;c;" + strings.Repeat("eHh4", 513) + "\a", recording{{kind: "osc", data: "52;c;" + strings.Repeat("eHh4", 513), arg: byte(vt.BEL)}}},
+		{"\x1b]1234;unknown\a", nil},
+		{"\x1bP$qabcD\x1b\\", recording{{kind: "hook", data: "$", arg: 'q'}, {kind: "dcs", arg: 'a'}, {kind: "dcs", arg: 'b'}, {kind: "dcs", arg: 'c'}, {kind: "unhook", arg: byte(vt.Overflow)}, escSlash}},
+	}
+	for _, tc := range cases {
+		got := tokenize([]byte(tc.input + "\x1b[6n"))
+		want := append(tc.want, token{kind: "csi", arg: 'n', params: "6"})
+		if !slices.Equal(got, want) {
+			t.Fatalf("after %q: got %+v, want %+v", tc.input, got, want)
+		}
+	}
+}
+
+func TestUTF8MaximalSubpartsAndFlush(t *testing.T) {
+	var scanner vt.Tokenizer
+	var got recording
+	scanner.Feed([]byte("한\xe0\x80\x80\xed\xa0\x80\xf4\x90\x80\x80\xf0\x9f"), &got)
+	scanner.FlushText(&got)
+	first := token{kind: "text", data: "한" + strings.Repeat("\ufffd", 10)}
+	if !slices.Equal(got, recording{first}) {
+		t.Fatalf("overlong, surrogate and out-of-range prefixes: %+v", got)
+	}
+	scanner.Feed([]byte("\x98\x80\xf0\x90\x80\xe2\x82"), &got)
+	scanner.Finish(&got)
+	if !slices.Equal(got, recording{first, {kind: "text", data: "\U0001f600\ufffd\ufffd"}}) {
+		t.Fatalf("incomplete maximal subparts: %+v", got)
+	}
+}
+
+func TestFinalDigitCountWrapsOnlyForDCS(t *testing.T) {
+	for _, tc := range []struct {
+		count int
+		want  string
+	}{{255, "1"}, {256, ""}, {257, "1"}} {
+		digits := strings.Repeat("0", tc.count-1) + "1"
+		input := "\x1bP" + digits + "q\x1b\\\x1b[" + digits + "m"
+		want := recording{
+			{kind: "hook", params: tc.want, arg: 'q'}, unhook, escSlash,
+			{kind: "csi", params: "1", arg: 'm'},
+		}
+		if got := tokenize([]byte(input)); !slices.Equal(got, want) {
+			t.Fatalf("%d digits: got %+v, want %+v", tc.count, got, want)
+		}
+	}
+}
+
+func TestOSCBorrowedPreservesRawFrames(t *testing.T) {
+	for _, raw := range []string{"2", "8;abc", "52;x", "104", "2;", "8;;https://example.org", "52;c;?"} {
+		got := tokenize([]byte("\x1b]" + raw + "\a"))
+		want := recording{{kind: "osc", data: raw, arg: byte(vt.BEL)}}
+		if !slices.Equal(got, want) {
+			t.Fatalf("raw OSC %q: got %+v", raw, got)
+		}
+	}
+}
+
+func TestCopiedViewsSurviveBufferReuse(t *testing.T) {
+	input := []byte("x\x1b(0\x1b)B\x1b[1!m\x1b[2 m\x1bP3+q\x1b\\\x1bP4$q\x1b\\\x1b]2;first\a\x1b]2;other\ay")
+	got := tokenize(input)
+	clear(input)
+	want := recording{
+		{kind: "text", data: "x"},
+		{kind: "escape", data: "(", arg: '0'}, {kind: "escape", data: ")", arg: 'B'},
+		{kind: "csi", params: "1", data: "!", arg: 'm'},
+		{kind: "csi", params: "2", data: " ", arg: 'm'},
+		{kind: "hook", params: "3", data: "+", arg: 'q'}, unhook, escSlash,
+		{kind: "hook", params: "4", data: "$", arg: 'q'}, unhook, escSlash,
+		{kind: "osc", data: "2;first", arg: byte(vt.BEL)},
+		{kind: "osc", data: "2;other", arg: byte(vt.BEL)},
+		{kind: "text", data: "y"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("retained callback data: got %+v, want %+v", got, want)
+	}
+}

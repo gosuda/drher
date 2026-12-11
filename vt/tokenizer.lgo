@@ -1,0 +1,226 @@
+package vt
+
+const (
+	MaxParams         = 24
+	MaxParamValue     = 65535
+	MaxIntermediates  = 4
+	MaxTextBytes      = 4096
+	MaxOSCBytes       = 2048
+	MaxLargeOSCBytes  = 8 << 20
+	MaxDCSBytes       = 1 << 20
+	MaxStringBytes    = 1 << 20
+	MaxKittyBytes     = 65 << 20
+	maxDECRQSSBytes   = 3
+)
+
+type Terminator byte
+
+const (
+	Aborted Terminator = iota
+	ST
+	BEL
+	Overflow
+)
+
+type StringKind byte
+
+const (
+	SOS StringKind = 'X'
+	PM  StringKind = '^'
+	APC StringKind = '_'
+)
+
+type BorrowedSequence struct {
+	Params        const []uint16
+	Intermediates const []byte
+	ColonAfter    uint32
+	Private       byte
+	Final         byte
+}
+
+type TokenSink interface {
+	PrintBorrowed(text const []byte)
+	Execute(control byte)
+	EscapeBorrowed(intermediates const []byte, final byte)
+	CSI(sequence BorrowedSequence)
+	OSCBorrowed(raw const []byte, end Terminator)
+	DCSHook(sequence BorrowedSequence)
+	DCSPut(c byte)
+	DCSUnhook(end Terminator)
+	StringStart(kind StringKind)
+	StringPut(c byte)
+	StringEnd(end Terminator)
+}
+
+type Tokenizer struct {
+	state      parserState
+	sequence   command
+	stream     controlString
+	osc        oscCommand
+	text       textRun
+}
+
+type command struct {
+	params        [MaxParams]uint16
+	intermediates [MaxIntermediates]byte
+	value         uint32
+	colonAfter    uint32
+	nparams       uint8
+	ninter        uint8
+	private       byte
+	digits        uint8
+}
+
+func (p *Tokenizer) Feed(input []byte, sink TokenSink) {
+	for i := 0; i < len(input); {
+		c := input[i]
+		move := transitions[p.state][c]
+		if move.leave {
+			p.leave(c, sink)
+		}
+		p.state = move.next
+		n := 1
+		if move.op == startCommand {
+			p.sequence = command{}
+		} else if move.op == parameter {
+			p.sequence.parameter(c, 1)
+		} else if move.op == dispatchCSI {
+			p.sequence.dispatchCSI(c, sink)
+		} else {
+			n = p.act(move.op, input[i:], sink)
+		}
+		i += n
+	}
+}
+
+func (p *Tokenizer) act(op operation, input []byte, sink TokenSink) int {
+	c := input[0]
+	switch op {
+	case printText:
+		return p.text.consume(input, sink)
+	case startStream:
+		p.enterStream(c, sink)
+	case execute:
+		sink.Execute(c)
+	case collect:
+		p.sequence.collect(c)
+	case dcsParameter:
+		p.sequence.parameter(c, p.sequence.digits+1)
+	case dispatchEscape:
+		sink.EscapeBorrowed(p.sequence.intermediates[:p.sequence.ninter], c)
+	case oscPut:
+		return p.osc.consume(input)
+	case payload:
+		p.stream.put(c, sink)
+	case ignore:
+	}
+	return 1
+}
+
+func (p *Tokenizer) FlushText(sink TokenSink) {
+	if p.text.used != 0 {
+		sink.PrintBorrowed(p.text.data[:p.text.used])
+		p.text.used = 0
+	}
+}
+
+func (p *Tokenizer) Finish(sink TokenSink) {
+	p.leave(0x18, sink)
+	p.state = ground
+}
+
+func (p *Tokenizer) enterStream(c byte, sink TokenSink) {
+	switch p.state {
+	case dcsPassthrough:
+		p.stream = controlString{remaining: MaxDCSBytes}
+		p.hook(c, sink)
+	case oscString:
+		p.osc = oscCommand{bytes: p.osc.bytes[:0]}
+	case sosPmApc:
+		kind := StringKind(c)
+		if c >= 0x80 {
+			kind -= 0x40
+		}
+		p.stream = controlString{kind: kind, remaining: MaxStringBytes}
+		sink.StringStart(kind)
+	}
+}
+
+func (p *Tokenizer) leave(c byte, sink TokenSink) {
+	switch p.state {
+	case ground:
+		if p.text.pending != 0 {
+			p.text.appendRune('\ufffd', sink)
+			p.text.pending = 0
+		}
+		p.FlushText(sink)
+	case oscString:
+		p.osc.end(c, sink)
+	case dcsPassthrough:
+		sink.DCSUnhook(p.stream.end(c))
+	case sosPmApc:
+		sink.StringEnd(p.stream.end(c))
+	}
+}
+
+func (cmd *command) collect(c byte) {
+	if c >= '<' {
+		cmd.private = c
+		return
+	}
+	limit := uint8(MaxIntermediates)
+	if cmd.private != 0 {
+		limit--
+	}
+	if cmd.ninter < limit {
+		cmd.intermediates[cmd.ninter] = c
+		cmd.ninter++
+	}
+}
+
+func (cmd *command) parameter(c, digits byte) {
+	if cmd.nparams == MaxParams {
+		return
+	}
+	if c >= '0' && c <= '9' {
+		cmd.value = min(MaxParamValue, 10*cmd.value + uint32(c-'0'))
+		cmd.digits = digits
+		return
+	}
+	if c == ':' {
+		cmd.colonAfter |= 1 << cmd.nparams
+	}
+	cmd.params[cmd.nparams] = uint16(cmd.value)
+	cmd.nparams++
+	cmd.value = 0
+	cmd.digits = 0
+}
+
+func (cmd *command) borrow(final byte) BorrowedSequence {
+	n := cmd.nparams
+	if cmd.digits != 0 {
+		cmd.params[n] = uint16(cmd.value)
+		n++
+	}
+	return BorrowedSequence{
+		Private: cmd.private, Final: final, ColonAfter: cmd.colonAfter,
+		Params: cmd.params[:n], Intermediates: cmd.intermediates[:cmd.ninter],
+	}
+}
+
+func (cmd *command) dispatchCSI(final byte, sink TokenSink) {
+	if cmd.nparams != MaxParams && (final == 'm' || cmd.colonAfter == 0) {
+		sink.CSI(cmd.borrow(final))
+	}
+}
+
+func (p *Tokenizer) hook(final byte, sink TokenSink) {
+	if p.sequence.nparams == MaxParams {
+		return
+	}
+	seq := p.sequence.borrow(final)
+	if final == 'q' && seq.Private == 0 && string(seq.Intermediates) == "$" {
+		p.stream.remaining = maxDECRQSSBytes
+	}
+	sink.DCSHook(seq)
+}

@@ -1,0 +1,36 @@
+// Package vt tokenizes a terminal byte stream into synchronous TokenSink calls.
+//
+// A borrowed view is valid only during its callback. This applies to all
+// PrintBorrowed, EscapeBorrowed and OSCBorrowed bytes and to both slices in
+// every CSI and DCSHook BorrowedSequence. To keep data, copy the elements
+// or convert bytes to an owned string before the callback returns.
+//
+// PrintBorrowed delivers complete UTF-8 scalars in runs of at most
+// MaxTextBytes (4096) bytes. Invalid maximal subparts become U+FFFD.
+// FlushText preserves an unfinished scalar. Finish replaces it and ends
+// the stream. A run or Feed boundary is not a grapheme boundary. The
+// tokenizer does not collect clusters. The terminal must track clusters
+// across calls under its active modes. It must retain at most 64 UTF-8
+// bytes per cluster, dropping the first scalar that does not fit and
+// all remaining scalars up to the next cluster boundary.
+//
+// OSCBorrowed delivers raw OSC data bytes, including the selector and
+// separators, not a parsed command. C0 controls other than BEL, ESC,
+// CAN and SUB are ignored. The tokenizer uses the selector only to bound
+// storage. The terminal must validate the command grammar before acting.
+// It must reject "2", "8;abc" and "52;x" but allow bare "104".
+// A selector has at most four bytes. Unknown or longer selectors,
+// cancelled frames and overlong frames are discarded. The limit after
+// the first semicolon is 2048 bytes, or 8 MiB
+// for selectors 52, 66, 72, 99, 5522 and 7501.
+//
+// Parameter values saturate at 65535. A 24th separator suppresses CSI or
+// DCSHook dispatch. Only four intermediate bytes, including any private
+// marker, are retained. DCS omits the final parameter when its digit count
+// is zero modulo 256. CSI retains a final parameter of any nonzero length.
+//
+// DCS, SOS, PM and APC stream at most 1 MiB each. DECRQSS ($q) allows
+// three bytes. APC allows 65 MiB after G or 1 MiB after 25a1;. Prefix
+// bytes are delivered too. Excess bytes are discarded until the stream
+// ends, and the end callback reports Overflow.
+package vt

@@ -1,0 +1,212 @@
+package vt_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+type oracleRow struct {
+	prefix string
+	stay   string
+	cells  string
+}
+
+var byteClasses = []struct{ name, intervals string }{
+	{"C0", "\x00\x06\x08\x17\x19\x19\x1c\x1f"}, {"BEL", "\a\a"}, {"CAN/SUB", "\x18\x18\x1a\x1a"}, {"ESC", "\x1b\x1b"},
+	{"intermediate", " /"}, {"digit", "09"}, {"colon", "::"}, {"semicolon", ";;"},
+	{"private", "<?"}, {"final", "@O" + "QQ" + "RW" + "YY" + "ZZ" + "\\\\" + "`~"}, {"DEL", "\x7f\x7f"},
+	{"C1", "\x80\x8f\x91\x97\x99\x9a"}, {"DCS", "\x90\x90"}, {"CSI", "\x9b\x9b"}, {"ST", "\x9c\x9c"},
+	{"OSC", "\x9d\x9d"}, {"SOS/PM/APC", "\x98\x98\x9e\x9f"}, {"high", "\xa0\xff"}, {"P", "PP"},
+	{"[", "[["}, {"]", "]]"}, {"X/^/_", "XX^^__"},
+}
+
+func TestTransitionsByStateAndByteClass(t *testing.T) {
+	rows := []oracleRow{
+		{"", "ground", "exec exec exec esc text text text text text text text bad bad bad bad bad bad bad text text text text"},
+		{"\x1b", "esc", "control control exec esc collect final final final final final stay exec dcs csi ground osc start stay dcs csi osc start"},
+		{"\x1b!", "esc!", "control control exec esc collect final final final final final stay exec dcs csi ground osc start stay final final final final"},
+		{"\x1b[", "csi", "control control exec esc collect param skip param private final stay exec dcs csi ground osc start stay final final final final"},
+		{"\x1b[1", "csi1", "control control exec esc collect param param param skip final stay exec dcs csi ground osc start stay final final final final"},
+		{"\x1b[!", "csi!", "control control exec esc collect skip skip skip skip final stay exec dcs csi ground osc start stay final final final final"},
+		{"\x1b[:", "skip", "control control exec esc stay stay stay stay stay ground stay exec dcs csi ground osc start stay ground ground ground ground"},
+		{"\x1bP", "dcs", "stay stay exec esc collect param drop param private final stay exec dcs csi ground osc start stay final final final final"},
+		{"\x1bP1", "dcs1", "stay stay exec esc collect param drop param drop final stay exec dcs csi ground osc start stay final final final final"},
+		{"\x1bP!", "dcs!", "stay stay exec esc collect drop drop drop drop final stay exec dcs csi ground osc start stay final final final final"},
+		{"\x1bPp", "pass", "dput dput exec esc dput dput dput dput dput dput stay dput dput dput dput dput dput dput dput dput dput dput"},
+		{"\x1bP:", "drop", "stay stay exec esc stay stay stay stay stay stay stay stay stay stay stay stay stay stay stay stay stay stay"},
+		{"\x1b]2;", "title", "stay ground exec esc oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput oscput"},
+		{"\x1b_", "string", "put put exec esc put put put put put put put exec dcs csi ground osc stay stay put put put put"},
+	}
+	for _, row := range rows {
+		cells := strings.Fields(row.cells)
+		for col, class := range byteClasses {
+			checkIntervals(t, row, cells[col], class)
+		}
+	}
+}
+
+func TestPrivateMarkersCannotFollowAnEmptyParameter(t *testing.T) {
+	for _, prefix := range []string{"\x1b[;", "\x1bP;"} {
+		for _, marker := range []string{"<", "=", ">", "?"} {
+			input := prefix + marker + "25h\x1b\\\a"
+			got := tokenize([]byte(input))
+			if !slices.Equal(got, recording{escSlash, bell}) {
+				t.Fatalf("accepted private marker after separator in %q: %+v", input, got)
+			}
+		}
+	}
+}
+
+func checkIntervals(t *testing.T, row oracleRow, cell string, class struct{ name, intervals string }) {
+	t.Helper()
+	intervals := class.intervals
+	for i := 0; i < len(intervals); i += 2 {
+		for value := int(intervals[i]); value <= int(intervals[i+1]); value++ {
+			c := byte(value)
+			probe := append([]byte(row.prefix), c, 'm', '\a', '\x1b', '\\')
+			got := tokenize(probe)
+			want := row.probe(c, cell)
+			if !slices.Equal(got, want) {
+				t.Fatalf("state %q byte %#x (%s/%s): got %+v; want %+v", row.prefix, c, cell, class.name, got, want)
+			}
+		}
+	}
+}
+
+func (row oracleRow) probe(c byte, cell string) recording {
+	hookP := token{kind: "hook", arg: 'p'}
+	var out recording
+	switch row.stay + "/" + cell {
+	case "pass/exec":
+		out = recording{hookP, {kind: "unhook", arg: byte(vt.Aborted)}}
+	case "pass/esc":
+		out = recording{hookP, unhook}
+	case "pass/dput", "pass/stay":
+		out = recording{hookP}
+	case "string/ground", "string/esc":
+		out = recording{apc, stringEnd}
+	case "string/put", "string/stay":
+		out = recording{apc}
+	case "string/exec", "string/dcs", "string/csi", "string/osc":
+		out = recording{apc, cancelled}
+	case "title/ground":
+		out = recording{{kind: "osc", data: "2;", arg: byte(vt.BEL)}}
+	case "title/esc":
+		out = recording{{kind: "osc", data: "2;", arg: byte(vt.ST)}}
+	}
+	return append(out, row.follow(c, cell)...)
+}
+
+func (row oracleRow) follow(c byte, cell string) recording {
+	var out recording
+	switch cell {
+	case "exec":
+		out = append(out, token{kind: "execute", arg: c})
+		cell = "ground"
+	case "control":
+		out = append(out, token{kind: "execute", arg: c})
+		cell = row.stay
+	case "stay":
+		cell = row.stay
+	case "dput":
+		out = append(out, token{kind: "dcs", arg: c})
+		cell = "pass"
+	case "put":
+		out = append(out, token{kind: "put", arg: c})
+		cell = "string"
+	case "start":
+		kind := map[byte]vt.StringKind{'_': vt.APC, 0x9f: vt.APC, 'X': vt.SOS, 0x98: vt.SOS, '^': vt.PM, 0x9e: vt.PM}
+		out = append(out, token{kind: "start", arg: byte(kind[c] ?? 0)})
+		cell = "string"
+	}
+	return append(out, row.tail(c, cell)...)
+}
+
+func (row oracleRow) tail(c byte, cell string) recording {
+	switch cell {
+	case "ground":
+		return recording{{kind: "text", data: "m"}, bell, escSlash}
+	case "bad":
+		return recording{{kind: "text", data: "\ufffdm"}, bell, escSlash}
+	case "text":
+		return recording{{kind: "text", data: string(c) + "m"}, bell, escSlash}
+	case "skip":
+		return recording{bell, escSlash}
+	case "osc", "drop":
+		return recording{escSlash}
+	case "title", "oscput":
+		return titleTail(c, cell)
+	case "pass":
+		return recording{{kind: "dcs", arg: 'm'}, {kind: "dcs", arg: 7}, unhook, escSlash}
+	case "string":
+		return recording{{kind: "put", arg: 'm'}, {kind: "put", arg: 7}, stringEnd, escSlash}
+	}
+	return row.command(c, cell)
+}
+
+func titleTail(c byte, cell string) recording {
+	data := "2;m"
+	if cell == "oscput" {
+		data = string([]byte{'2', ';', c, 'm'})
+	}
+	return recording{{kind: "osc", data: data, arg: byte(vt.BEL)}, escSlash}
+}
+
+func (row oracleRow) header(cell string) token {
+	base := cell
+	switch cell {
+	case "collect", "private", "param", "final":
+		base = row.stay
+	}
+	kinds := map[string]string{"esc": "escape", "csi": "csi", "dcs": "hook"}
+	cmd := token{kind: kinds[base[:3]] ?? "", arg: 'm'}
+	if strings.HasSuffix(base, "!") {
+		cmd.data = "!"
+	}
+	if strings.HasSuffix(base, "1") {
+		cmd.params = "1"
+	}
+	return cmd
+}
+
+func (row oracleRow) command(c byte, cell string) recording {
+	cmd := row.header(cell)
+	switch cell {
+	case "collect":
+		cmd.data += string(c)
+	case "private":
+		cmd.private = c
+	case "param":
+		cmd = oracleParam(cmd, c)
+	case "final":
+		cmd.arg = c
+	}
+	var out = recording{cmd}
+	if cell == "final" && cmd.kind != "hook" {
+		out = append(out, token{kind: "text", data: "m"})
+	}
+	if cmd.kind != "hook" {
+		return append(out, bell, escSlash)
+	}
+	if cell == "final" {
+		out = append(out, token{kind: "dcs", arg: 'm'})
+	}
+	return append(out, token{kind: "dcs", arg: 7}, unhook, escSlash)
+}
+
+func oracleParam(cmd token, c byte) token {
+	switch c {
+	case ':':
+		cmd.colons = 1
+	case ';':
+		if cmd.params == "" {
+			cmd.params = "0"
+		}
+	default:
+		cmd.params += string(c)
+	}
+	return cmd
+}

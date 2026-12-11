@@ -1,0 +1,137 @@
+package vt
+
+type parserState uint8
+
+const (
+	ground parserState = iota
+	escape
+	escapeIntermediate
+	csiEntry
+	csiParam
+	csiIntermediate
+	csiIgnore
+	dcsEntry
+	dcsParam
+	dcsIntermediate
+	dcsPassthrough
+	dcsIgnore
+	oscString
+	sosPmApc
+	stateCount
+)
+
+type operation uint8
+
+const (
+	ignore operation = iota
+	execute
+	collect
+	parameter
+	dispatchEscape
+	dispatchCSI
+	oscPut
+	payload
+	printText
+	startCommand
+	startStream
+	dcsParameter
+)
+
+type transition struct {
+	next  parserState
+	op    operation
+	leave bool
+}
+
+type row [256]transition
+
+var transitions = buildTransitions()
+
+func (r *row) span(first, last byte, next parserState, op operation) {
+	for i := int(first); i <= int(last); i++ {
+		r[i] = transition{next: next, op: op}
+	}
+}
+
+func buildTransitions() [stateCount]row {
+	var table [stateCount]row
+	for s := range stateCount {
+		r := &table[s]
+		r.span(0, 0xff, s, ignore)
+		if s <= csiIgnore {
+			r.span(0, 0x1f, s, execute)
+		}
+		r.span(0x80, 0x9f, ground, execute)
+		r[0x90] = transition{next: dcsEntry}
+		r[0x98] = transition{next: sosPmApc}
+		r[0x9b] = transition{next: csiEntry}
+		r[0x9c] = transition{next: ground}
+		r[0x9d] = transition{next: oscString}
+		r[0x9e] = transition{next: sosPmApc}
+		r[0x9f] = transition{next: sosPmApc}
+	}
+	for _, s := range []parserState{escape, escapeIntermediate} {
+		table[s].span(' ', '/', escapeIntermediate, collect)
+		table[s].span('0', '~', ground, dispatchEscape)
+	}
+	table[escape]['P'] = transition{next: dcsEntry}
+	table[escape]['['] = transition{next: csiEntry}
+	table[escape][']'] = transition{next: oscString}
+	for _, c := range []byte{'X', '^', '_'} {
+		table[escape][c] = transition{next: sosPmApc}
+	}
+	setCommandRows(&table)
+	table[dcsPassthrough].span(0, 0xff, dcsPassthrough, payload)
+	table[dcsPassthrough][0x7f] = transition{next: dcsPassthrough}
+	table[dcsIgnore].span(0x80, 0xff, dcsIgnore, ignore)
+	table[oscString].span(' ', 0xff, oscString, oscPut)
+	table[oscString]['\a'] = transition{next: ground}
+	table[sosPmApc].span(0, 0x7f, sosPmApc, payload)
+	table[ground].span(' ', 0xff, ground, printText)
+	for i := range stateCount {
+		table[i][0x18] = transition{next: ground, op: execute}
+		table[i][0x1a] = transition{next: ground, op: execute}
+		table[i][0x1b] = transition{next: escape}
+		table[i].setBoundaries(i)
+	}
+	return table
+}
+
+func (r *row) setBoundaries(from parserState) {
+	entry := [stateCount]operation{
+		escape: startCommand, csiEntry: startCommand, dcsEntry: startCommand,
+		dcsPassthrough: startStream, oscString: startStream, sosPmApc: startStream,
+	}
+	for c, move := range r {
+		changed := move.next != from
+		if changed && entry[move.next] != ignore {
+			r[c].op = entry[move.next]
+		}
+		r[c].leave = changed && entry[from] == startStream || from == ground && c < ' '
+	}
+}
+
+func setCommandRows(table *[stateCount]row) {
+	for _, s := range []parserState{csiEntry, csiParam, csiIntermediate} {
+		table[s].span(' ', '/', csiIntermediate, collect)
+		table[s].span('0', '?', csiIgnore, ignore)
+		table[s].span('@', '~', ground, dispatchCSI)
+	}
+	table[csiIgnore].span('@', '~', ground, ignore)
+	for _, s := range []parserState{dcsEntry, dcsParam, dcsIntermediate} {
+		table[s].span(' ', '/', dcsIntermediate, collect)
+		table[s].span('0', '?', dcsIgnore, ignore)
+		table[s].span('@', '~', dcsPassthrough, ignore)
+	}
+	for _, s := range []parserState{csiEntry, csiParam} {
+		table[s].span('0', '9', csiParam, parameter)
+		table[s][';'] = transition{next: csiParam, op: parameter}
+	}
+	for _, s := range []parserState{dcsEntry, dcsParam} {
+		table[s].span('0', '9', dcsParam, dcsParameter)
+		table[s][';'] = transition{next: dcsParam, op: dcsParameter}
+	}
+	table[csiParam][':'] = transition{next: csiParam, op: parameter}
+	table[csiEntry].span('<', '?', csiParam, collect)
+	table[dcsEntry].span('<', '?', dcsParam, collect)
+}
