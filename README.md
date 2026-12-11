@@ -26,7 +26,7 @@ A commit from a program that does not carry your shell environment needs the pat
 Run one test on Linux:
 
 ```bash
-logos test -count=1 -run TestLinuxPTYLifecycle ./pty
+"$LOGOS_ROOT/bin/logos" test -count=1 -run TestLinuxPTYLifecycle ./pty
 ```
 
 ### Reference trees
