@@ -1,0 +1,640 @@
+//go:build linux
+
+package pty
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func warmPoller() error {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer r.Close()?
+	defer w.Close()?
+	return nil
+}
+
+func snapshotFDs() (map[string]string, error) {
+	entries := os.ReadDir("/proc/self/fd")?
+	fds := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		target, err := os.Readlink($"/proc/self/fd/{name}")
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		fds[name] = target
+	}
+	return fds, nil
+}
+
+func writeAll(s *Session, text string) error {
+	data := []byte(text)
+	for len(data) > 0 {
+		n := s.Write(data)?
+		data = data[n:]
+	}
+	return nil
+}
+
+func readUntil(s *Session, want string, timeout time.Duration) error {
+	s.SetReadDeadline(time.Now().Add(timeout))?
+	var buf bytes.Buffer
+	chunk := make([]byte, 4096)
+	for !strings.Contains(buf.String(), want) {
+		n, err := s.Read(chunk)
+		if err != nil {
+			return fmt.Errorf("readUntil(%q) after %q: %w", want, buf.String(), err)
+		}
+		buf.Write(chunk[:n])
+	}
+	return nil
+}
+
+func checkMasterFD(t *testing.T, sess *Session) {
+	t.Helper()
+	fds, err := snapshotFDs()
+	if err != nil {
+		t.Fatalf("snapshotFDs while child alive: %v", err)
+	}
+	hasMaster := false
+	for name, target := range fds {
+		if target == sess.SlavePath() {
+			t.Fatalf("open descriptors contain slave path %q while child alive: %v", sess.SlavePath(), fds)
+		}
+		fd, err := strconv.Atoi(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		number, err := unix.IoctlGetUint32(fd, unix.TIOCGPTN)
+		if err == nil && $"/dev/pts/{number}" == sess.SlavePath() {
+			hasMaster = true
+		}
+	}
+	if !hasMaster {
+		t.Fatalf("no master for %q in open descriptors: %v", sess.SlavePath(), fds)
+	}
+}
+
+func checkChildSessionAndOpenFDs(t *testing.T, sess *Session) {
+	t.Helper()
+	if !strings.HasPrefix(sess.SlavePath(), "/dev/pts/") {
+		t.Fatalf("SlavePath() = %q, want prefix %q", sess.SlavePath(), "/dev/pts/")
+	}
+	childSID, err := unix.Getsid(sess.Pid())
+	if err != nil {
+		t.Fatalf("Getsid(%d): %v", sess.Pid(), err)
+	}
+	if childSID != sess.Pid() {
+		t.Fatalf("Getsid(%d) = %d, want %d (child is session leader)", sess.Pid(), childSID, sess.Pid())
+	}
+	selfSID, err := unix.Getsid(0)
+	if err != nil {
+		t.Fatalf("Getsid(0): %v", err)
+	}
+	if childSID == selfSID {
+		t.Fatalf("child session %d equals test session %d, want distinct sessions", childSID, selfSID)
+	}
+	checkMasterFD(t, sess)
+	if err := writeAll(sess, ": </dev/tty && printf 'ctty-%s\\n' ok\n"); err != nil {
+		t.Fatalf("write ctty command: %v", err)
+	}
+	if err := readUntil(sess, "ctty-ok", 5*time.Second); err != nil {
+		t.Fatalf("readUntil(ctty-ok): %v", err)
+	}
+}
+
+func startChild(t *testing.T, name string, args []string) (*Session, error) {
+	t.Helper()
+	env := []string{
+		$"PATH={os.Getenv("PATH")}",
+		"TERM=dumb",
+		"PS1=",
+	}
+	sess := Start(name, args, env)?
+	t.Cleanup(func() {
+		if err := sess.Close(); err != nil {
+			t.Errorf("cleanup Close: %v", err)
+		}
+	})
+	return sess, nil
+}
+
+func runShellSession(t *testing.T) int {
+	t.Helper()
+	sess, err := startChild(t, "/bin/sh", nil)
+	if err != nil {
+		t.Fatalf("Start(/bin/sh): %v", err)
+	}
+	if err := writeAll(sess, "printf 'drher-%s\\n' ready\n"); err != nil {
+		t.Fatalf("write ready command: %v", err)
+	}
+	if err := readUntil(sess, "drher-ready", 5*time.Second); err != nil {
+		t.Fatalf("readUntil(drher-ready): %v", err)
+	}
+	checkChildSessionAndOpenFDs(t, sess)
+	if err := sess.Resize(100, 30); err != nil {
+		t.Fatalf("Resize(100, 30): %v", err)
+	}
+	if err := writeAll(sess, "stty size\n"); err != nil {
+		t.Fatalf("write stty size: %v", err)
+	}
+	if err := readUntil(sess, "30 100\r\n", 5*time.Second); err != nil {
+		t.Fatalf("readUntil(30 100): %v", err)
+	}
+	if err := writeAll(sess, "exit 7\n"); err != nil {
+		t.Fatalf("write exit 7: %v", err)
+	}
+	code, err := sess.Wait()
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if code != 7 {
+		t.Fatalf("exit status = %d, want 7", code)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	return sess.Pid()
+}
+
+func checkReaped(pid int) error {
+	var status unix.WaitStatus
+	var usage unix.Rusage
+	for {
+		got, err := unix.Wait4(pid, &status, unix.WNOHANG, &usage)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.ECHILD) {
+			return nil
+		}
+		return errors.Join(fmt.Errorf("child %d not reaped: Wait4 returned %d, want ECHILD", pid, got), err)
+	}
+}
+
+func TestLinuxPTYLifecycle(t *testing.T) {
+	if err := warmPoller(); err != nil {
+		t.Fatalf("warmPoller: %v", err)
+	}
+	beforeFDs, err := snapshotFDs()
+	if err != nil {
+		t.Fatalf("snapshotFDs before: %v", err)
+	}
+
+	pid := runShellSession(t)
+
+	if err := checkReaped(pid); err != nil {
+		t.Fatal(err)
+	}
+
+	afterFDs, err := snapshotFDs()
+	if err != nil {
+		t.Fatalf("snapshotFDs after: %v", err)
+	}
+	if !maps.Equal(beforeFDs, afterFDs) {
+		t.Fatalf("open descriptors changed:\nbefore: %v\nafter:  %v", beforeFDs, afterFDs)
+	}
+}
+
+func TestTypedErrors(t *testing.T) {
+	sess, err := startChild(t, "/bin/sh", nil)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	resizeErr := sess.Resize(0, 30)
+	if _, ok := errors.AsType[*InvalidSizeError](resizeErr); !ok {
+		t.Fatalf("Resize(0, 30) error = %T (%v), want *InvalidSizeError", resizeErr, resizeErr)
+	}
+	if err := writeAll(sess, "exit 0\n"); err != nil {
+		t.Fatalf("write exit 0: %v", err)
+	}
+	if _, err := sess.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closedErr := sess.Resize(80, 24)
+	if _, ok := errors.AsType[*ClosedError](closedErr); !ok {
+		t.Fatalf("Resize after Close error = %T (%v), want *ClosedError", closedErr, closedErr)
+	}
+}
+
+func TestStartFailureClosesFDs(t *testing.T) {
+	if err := warmPoller(); err != nil {
+		t.Fatalf("warmPoller: %v", err)
+	}
+	beforeFDs, err := snapshotFDs()
+	if err != nil {
+		t.Fatalf("snapshotFDs before: %v", err)
+	}
+	_, err = startChild(t, "/nonexistent-drher-pty-cmd", nil)
+	if err == nil {
+		t.Fatalf("Start(/nonexistent-drher-pty-cmd) error = nil, want *OpError with Op == \"start\"")
+	}
+	opErr, ok := errors.AsType[*OpError](err)
+	if !ok {
+		t.Fatalf("Start(/nonexistent-drher-pty-cmd) error = %T (%v), want *OpError", err, err)
+	}
+	if opErr.Op != "start" {
+		t.Fatalf("Start(/nonexistent-drher-pty-cmd) error Op = %q, want %q (%v)", opErr.Op, "start", err)
+	}
+	afterFDs, err := snapshotFDs()
+	if err != nil {
+		t.Fatalf("snapshotFDs after: %v", err)
+	}
+	if !maps.Equal(beforeFDs, afterFDs) {
+		t.Fatalf("open descriptors changed after failed Start:\nbefore: %v\nafter:  %v", beforeFDs, afterFDs)
+	}
+}
+
+func startSleeper(t *testing.T) *Session {
+	t.Helper()
+	sess, err := startChild(t, "/bin/sh", []string{"-c", "trap '' HUP; printf 'ready\\n'; exec sleep 600"})
+	if err != nil {
+		t.Fatalf("Start sleeper: %v", err)
+	}
+	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
+		t.Fatalf("wait for HUP trap: %v", err)
+	}
+	return sess
+}
+
+func killedStatus(code int, err error) error {
+	signal, ok := errors.AsType[*SignalError](err)
+	if !ok || code != -1 {
+		return errors.Join(fmt.Errorf("Wait code %d, want -1 and *SignalError", code), err)
+	}
+	exit, ok := errors.AsType[*exec.ExitError](signal)
+	if !ok || signal.Pid != exit.Pid() || exit.Sys().(syscall.WaitStatus).Signal() != unix.SIGKILL {
+		return fmt.Errorf("want SIGKILL for the waited child, got %w", signal)
+	}
+	return nil
+}
+
+func closeWithin(ctx context.Context, sess *Session) error {
+	child := os.FindProcess(sess.Pid())?
+	defer child.Release()?
+	done := make(chan error, 1)
+	go group (ctx) {
+		go { done <- sess.Close() }
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			child.Kill()?
+			return errors.New("Close did not return within 5s")
+		}
+	}
+	return nil
+}
+
+func TestCloseAllowsHangupTrapToExit(t *testing.T) {
+	script := "trap 'sleep 0.01; exit 7' HUP; printf 'ready\\n'; while :; do read line; done"
+	sess, err := startChild(t, "/bin/sh", []string{"-c", script})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
+		t.Fatalf("wait for HUP trap: %v", err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, err := sess.Wait()
+	if err != nil {
+		t.Fatalf("want normal exit from HUP trap, got %v", err)
+	}
+	if code != 7 {
+		t.Fatalf("exit status = %d, want 7 from HUP trap", code)
+	}
+}
+
+func TestCloseReapsHangupResistantChild(t *testing.T) {
+	sess := startSleeper(t)
+	if err := closeWithin(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkReaped(sess.Pid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := killedStatus(sess.Wait()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func processStart(t *testing.T, pid int) string {
+	t.Helper()
+	data, err := os.ReadFile($"/proc/{pid}/stat")
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(string(data[bytes.LastIndexByte(data, ')')+1:]))
+	if len(fields) < 20 {
+		t.Fatalf("incomplete stat for pid %d: %q", pid, data)
+	}
+	if fields[0] == "Z" || fields[0] == "X" {
+		return ""
+	}
+	return fields[19]
+}
+
+func startGroup(t *testing.T, wantClose error) (*Session, int, string, *os.File) {
+	t.Helper()
+	path := t.TempDir() + "/release"
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := gate.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	script := `trap '' HUP; exec 3<"$1"; (read stop <&3 && : >"$1.done") & printf '%s\n' "$!"; read quit; exit 19`
+	sess, err := Start("/bin/sh", []string{"-c", script, "sh", path}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sess.Close(); !errors.Is(err, wantClose) {
+			t.Errorf("cleanup Close = %v, want %v", err, wantClose)
+		}
+	})
+	if err := sess.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(sess).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := unix.Getpgid(pid)
+	if err != nil || group != sess.Pid() {
+		t.Fatalf("grandchild %d group = (%d, %v), want %d", pid, group, err, sess.Pid())
+	}
+	born := processStart(t, pid)
+	if born == "" {
+		t.Fatalf("grandchild %d not alive", pid)
+	}
+	if err := writeAll(sess, "exit\n"); err != nil {
+		t.Fatal(err)
+	}
+	return sess, pid, born, gate
+}
+
+func TestCloseKillsGroupAfterLeaderExits(t *testing.T) {
+	sess, pid, born, _ := startGroup(t, nil)
+	var info unix.Siginfo
+	var usage unix.Rusage
+	for {
+		err := unix.Waitid(unix.P_PID, sess.Pid(), &info, unix.WEXITED|unix.WNOWAIT, &usage)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	if processStart(t, pid) != born {
+		t.Fatalf("grandchild %d exited before Close", pid)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for processStart(t, pid) == born {
+		if time.Now().After(deadline) {
+			t.Fatalf("grandchild %d survived group shutdown", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	code, err := sess.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 19 {
+		t.Fatalf("leader exit = %d, want 19", code)
+	}
+}
+
+func TestCloseAfterExternalReap(t *testing.T) {
+	sess, pid, born, gate := startGroup(t, unix.ECHILD)
+	var status unix.WaitStatus
+	var usage unix.Rusage
+	for {
+		_, err := unix.Wait4(sess.Pid(), &status, 0, &usage)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	if status.ExitStatus() != 19 || processStart(t, pid) != born {
+		t.Fatalf("leader status %v, expected exit 19 with a live grandchild", status)
+	}
+	closeErr := sess.Close()
+	reaped, ok := errors.AsType[*ReapedError](closeErr)
+	if !ok || reaped.Pid != sess.Pid() || !errors.Is(closeErr, unix.ECHILD) {
+		t.Fatalf("Close = %v, want *ReapedError for %d", closeErr, sess.Pid())
+	}
+	if err := sess.Close(); err != closeErr {
+		t.Fatalf("second Close = %v, want same error as first Close", err)
+	}
+	if _, err := sess.Wait(); !errors.Is(err, unix.ECHILD) {
+		t.Fatalf("Wait = %v, want ECHILD", err)
+	}
+	checkGroupResponsive(t, gate, sess.Pid())
+}
+
+func checkGroupResponsive(t *testing.T, gate *os.File, group int) {
+	t.Helper()
+	if _, err := gate.WriteString("continue\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := os.Stat(gate.Name() + ".done")
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			t.Fatalf("group %d did not respond after external reap: %v", group, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func closeAndCheckReaped(sess *Session) error {
+	sess.Close()?
+	return checkReaped(sess.Pid())
+}
+
+func raceCloseAndWait(ctx context.Context, sess *Session) error {
+	go group (ctx) {
+		for range 6 {
+			go { killedStatus(sess.Wait())? }
+			go { closeAndCheckReaped(sess)? }
+		}
+	}
+	return nil
+}
+
+func TestConcurrentCloseAndWait(t *testing.T) {
+	if err := warmPoller(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := snapshotFDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := startSleeper(t)
+	if err := raceCloseAndWait(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeAndCheckReaped(sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := killedStatus(sess.Wait()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := snapshotFDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(before, after) {
+		t.Fatalf("open descriptors changed:\nbefore: %v\nafter:  %v", before, after)
+	}
+}
+
+func checkExpiredRead(ctx context.Context, sess *Session) error {
+	result := make(chan error, 1)
+	go group (ctx) {
+		go {
+			var buf [1]byte
+			_, err := sess.Read(buf[:])
+			result <- err
+		}
+		select {
+		case err := <-result:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				return errors.Join(errors.New("expired Read did not return os.ErrDeadlineExceeded"), err)
+			}
+		case <-time.After(5 * time.Second):
+			sess.Close()?
+			return errors.New("Read blocked despite an expired deadline")
+		}
+	}
+	return nil
+}
+
+func TestReadDeadlineExpiresAndClears(t *testing.T) {
+	script := "stty -echo; printf 'ready\\n'; read request; printf 'answer\\n'"
+	sess, err := startChild(t, "/bin/sh", []string{"-c", script})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkExpiredRead(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAll(sess, "go\n"); err != nil {
+		t.Fatal(err)
+	}
+	const want = "answer\r\n"
+	var buf [len(want)]byte
+	if _, err := io.ReadFull(sess, buf[:]); err != nil {
+		t.Fatalf("Read after clearing deadline: %v", err)
+	}
+	if string(buf[:]) != want {
+		t.Fatalf("Read after clearing deadline = %q, want %q", buf[:], want)
+	}
+}
+
+func interruptRead(ctx context.Context, sess *Session) error {
+	sess.SetReadDeadline(time.Time{})?
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go group (ctx) {
+		go {
+			var buf [1]byte
+			close(started)
+			_, err := sess.Read(buf[:])
+			result <- err
+		}
+		<-started
+		select {
+		case err := <-result:
+			return errors.Join(errors.New("Read did not block"), err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		sess.Close()?
+		select {
+		case err := <-result:
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if closed, ok := errors.AsType[*ClosedError](err); !ok || closed.Op != "read" || !errors.Is(err, os.ErrClosed) {
+				return errors.Join(errors.New("interrupted Read did not return *ClosedError wrapping os.ErrClosed or EOF"), err)
+			}
+		case <-time.After(5 * time.Second):
+			return errors.New("Read still blocked 5s after Close")
+		}
+	}
+	return nil
+}
+
+func TestCloseInterruptsBlockedRead(t *testing.T) {
+	sess := startSleeper(t)
+	if err := interruptRead(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if _, err := sess.Read(buf[:]); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Read after Close = %v, want os.ErrClosed", err)
+	}
+	if _, err := sess.Write(buf[:]); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Write after Close = %v, want os.ErrClosed", err)
+	}
+}

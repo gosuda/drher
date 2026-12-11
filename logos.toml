@@ -1,0 +1,13 @@
+[build]
+cgo = "forbid"
+
+[capabilities]
+transitive_exec_allowlist = ["golang.org/x/sys/unix"]
+transitive_net_allowlist = ["golang.org/x/sys/unix"]
+
+[lints]
+perf = "deny"
+style = "deny"
+suspicious = "deny"
+portability = "deny"
+pedantic = "deny"
