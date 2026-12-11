@@ -17,6 +17,7 @@ import (
 const module = "github.com/gosuda/drher"
 
 var (
+	errGoSource  = errors.New("Go source is not allowed: use .lgo")
 	errUnlisted  = errors.New("unlisted package: add it to the import list")
 	errForbidden = errors.New("forbidden import")
 )
@@ -28,20 +29,29 @@ func checkImports(root string) error {
 			return err
 		}
 		if entry.IsDir() {
-			switch entry.Name() {
-			case "oracle", "testdata", "model", "docs", "tools":
-				return fs.SkipDir
-			}
-			if name != "." && strings.HasPrefix(entry.Name(), ".") {
-				return fs.SkipDir
-			}
-			return nil
+			return visitDirectory(name)
 		}
-		if !strings.HasSuffix(name, ".lgo") {
-			return nil
+		switch path.Ext(name) {
+		case ".go":
+			return &fs.PathError{Op: "check", Path: name, Err: errGoSource}
+		case ".lgo":
+			return checkFile(tree, name)
 		}
-		return checkFile(tree, name)
+		return nil
 	})
+}
+
+func visitDirectory(name string) error {
+	switch name {
+	case ".":
+		return nil
+	case "oracle", "model", "docs", "tools":
+		return fs.SkipDir
+	}
+	if strings.HasPrefix(name, ".") || path.Base(name) == "testdata" {
+		return fs.SkipDir
+	}
+	return nil
 }
 
 type importRule struct {
@@ -51,7 +61,7 @@ type importRule struct {
 }
 
 func (rule importRule) allows(target string) bool {
-	if target == "net/http" {
+	if target == "net/http" || strings.HasPrefix(target, "net/http/") {
 		return false
 	}
 	dep, local := strings.CutPrefix(target, module + "/")
@@ -113,6 +123,19 @@ func TestModuleImports(t *testing.T) {
 	}
 }
 
+func sourceTree(t *testing.T, name, source string) string {
+	t.Helper()
+	root := t.TempDir()
+	file := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func TestDirectImports(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -130,6 +153,18 @@ import _ "github.com/gosuda/drher/pty"`, errForbidden},
 import "github.com/gosuda/drher/screen"
 func draw() error { paint()?; return nil }`, nil},
 		{"unlisted", "screen/extra/new.lgo", "package extra", errUnlisted},
+		{"goConstrained", "screen/edge_windows.go",
+			`package screen; import _ "github.com/gosuda/drher/pty"`, errGoSource},
+		{"goTest", "screen/empty_test.go", "package screen", errGoSource},
+		{"nestedTools", "runtime/tools/x.lgo", "package tools", errUnlisted},
+		{"nestedDocs", "vt/docs/x.lgo", `package docs; import "net/http"`, errUnlisted},
+		{"nestedHidden", "screen/.extra/x.lgo", "package extra", errUnlisted},
+		{"nestedOracle", "screen/oracle/x.lgo", "package oracle", errUnlisted},
+		{"nestedModel", "vt/model/x.lgo", "package model", errUnlisted},
+		{"nestedTestdata", "runtime/testdata/x.go", "package fixture", nil},
+		{"httpChildProduct", "wire/read.lgo", `package wire; import "net/http/httptest"`, errForbidden},
+		{"httpChildTest", "wire/read_test.lgo", `package wire_test; import "net/http/httptest"`, errForbidden},
+		{"httpOtherChild", "wire/read.lgo", `package wire; import _ "net/http/pprof"`, errForbidden},
 		{"httpProduct", "wire/read.lgo", `package wire; import _ "net/http"`, errForbidden},
 		{"httpTest", "wire/read_test.lgo", `package wire_test; import h "net\x2fhttp"`, errForbidden},
 		{"testDependency", "screen/grid_test.lgo",
@@ -146,16 +181,12 @@ func draw() error { paint()?; return nil }`, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			file := filepath.Join(root, tc.file)
-			if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(file, []byte(tc.source), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := checkImports(root); !errors.Is(err, tc.want) {
+			err := checkImports(sourceTree(t, tc.file, tc.source))
+			if !errors.Is(err, tc.want) {
 				t.Fatalf("%s: got %v, want %v", tc.file, err, tc.want)
+			}
+			if err != nil && !strings.Contains(err.Error(), tc.file) {
+				t.Fatalf("diagnostic for %s omits its path: %v", tc.file, err)
 			}
 		})
 	}
