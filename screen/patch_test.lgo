@@ -1,0 +1,173 @@
+package screen_test
+
+import (
+	"errors"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func blank(t testing.TB, size screen.Size) screen.State {
+	t.Helper()
+	s, err := screen.New(size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func apply(t testing.TB, base screen.State, patch screen.Patch) screen.State {
+	t.Helper()
+	s, err := screen.Apply(base, patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestImmutableAcrossEditsAndBorrowedSpans(t *testing.T) {
+	base := blank(t, screen.Size{Columns: 4, Rows: 2})
+	cells := []screen.Cell{{Cluster: "한", Width: screen.WideHead}, {Width: screen.WideTail}}
+	edit := base.Edit()
+	edit.Spans = []screen.Span{{Row: 0, Cells: cells, Wrapped: true}}
+	first := apply(t, base, edit)
+	cells[0].Cluster = "語"
+	edit.Spans[0].Wrapped = false
+	if first.Row(0)[0].Cluster != "한" || !first.Wrapped(0) {
+		t.Fatal("published state retained caller-owned storage")
+	}
+	if base.Row(0)[0] != (screen.Cell{}) || base.Wrapped(0) {
+		t.Fatal("editing the first row changed the old picture")
+	}
+	next := first.Edit()
+	next.Spans = []screen.Span{{Row: 1, Cells: cells}}
+	second := apply(t, first, next)
+	if first.Row(1)[0] != (screen.Cell{}) || second.Row(1)[0].Cluster != "語" {
+		t.Fatal("second edit corrupted a shared row")
+	}
+	if &first.Row(0)[0] != &second.Row(0)[0] {
+		t.Fatal("unchanged row was copied")
+	}
+}
+
+func TestBudgetEndpoints(t *testing.T) {
+	size := screen.Size{Columns: 1024, Rows: 512}
+	base := blank(t, size)
+	edit := base.Edit()
+	edit.Title = strings.Repeat("é", 4096/2)
+	cluster := "a" + strings.Repeat("\u0301", (64-4)/2) + "\u20dd"
+	edit.Spans = []screen.Span{{Row: size.Rows-1, Column: size.Columns-1, Cells: []screen.Cell{{Cluster: cluster}}}}
+	last := apply(t, base, edit)
+	if last.Row(size.Rows-1)[size.Columns-1].Cluster != cluster || last.Metadata().Title != edit.Title {
+		t.Fatal("a value at the inclusive limit was truncated")
+	}
+	for _, invalid := range []screen.Size{{}, {Columns: -1, Rows: 1}, {Columns: 1, Rows: 0},
+		{Columns: 1025, Rows: 1}, {Columns: 1, Rows: 513}} {
+		if _, err := screen.New(invalid); !errors.Is(err, screen.ErrSize) {
+			t.Fatalf("New(%v): got %v, want size error", invalid, err)
+		}
+	}
+}
+
+func TestInvalidPatchIsAtomic(t *testing.T) {
+	base := blank(t, screen.Size{Columns: 3, Rows: 3})
+	start := base.Edit()
+	start.Spans = []screen.Span{{Row: 1, Cells: []screen.Cell{{Cluster: "語", Width: screen.WideHead}, {Width: screen.WideTail}}}}
+	before := apply(t, base, start)
+	base = apply(t, base, start)
+	first := screen.Span{Cells: []screen.Cell{{Cluster: "x"}}, Wrapped: true}
+	for _, attack := range invalidPatches(base.Edit()) {
+		patch := attack.patch
+		patch.Spans = append([]screen.Span{first}, patch.Spans...)
+		checkRejection := func(returned screen.State, err error) {
+			if !errors.Is(err, attack.reason) {
+				t.Errorf("%s: got %v, want %v", attack.name, err, attack.reason)
+			}
+			if !screen.Equal(before, returned) {
+				t.Fatalf("%s: rejection returned a modified picture", attack.name)
+			}
+			if !screen.Equal(before, base) {
+				t.Fatalf("%s: invalid edit leaked to the base", attack.name)
+			}
+		}
+		checkRejection(screen.Apply(base, patch))
+	}
+}
+
+type rejection struct {
+	name   string
+	patch  screen.Patch
+	reason screen.Error
+}
+
+func invalidPatches(p screen.Patch) []rejection {
+	bad := []rejection{
+		{"wrong base", screen.Patch{Base: screen.Size{Columns: 3, Rows: 2}, ..p}, screen.ErrBase},
+		{"column budget", screen.Patch{Size: screen.Size{Columns: 1025, Rows: 1}, ..p}, screen.ErrSize},
+		{"row budget", screen.Patch{Size: screen.Size{Columns: 1, Rows: 513}, ..p}, screen.ErrSize},
+		{"partial resize", screen.Patch{Size: screen.Size{Columns: 3, Rows: 1}, ..p}, screen.ErrResize},
+		{"missing resized row", screen.Patch{Size: screen.Size{Columns: 4, Rows: 3}, ..p}, screen.ErrResize},
+		{"move on resize", screen.Patch{Size: screen.Size{Columns: 1, Rows: 1}, Moves: []screen.Move{{Count: 1}}, ..p}, screen.ErrResize},
+		{"excess moves", screen.Patch{Moves: make([]screen.Move, 4), ..p}, screen.ErrMove},
+		{"excess spans", screen.Patch{Spans: make([]screen.Span, 3), ..p}, screen.ErrSpan},
+	}
+	for _, move := range []screen.Move{{From: -1, Count: 1}, {To: -1, Count: 1}, {From: 2, Count: 2},
+		{To: 2, Count: 2}, {}, {Count: -1}, {From: 1, To: 1, Count: math.MaxInt}} {
+		bad = append(bad, rejection{"move range", screen.Patch{Moves: []screen.Move{move}, ..p}, screen.ErrMove})
+	}
+	overlap := []screen.Move{{From: 1, Count: 2}, {To: 1, Count: 1}}
+	bad = append(bad, rejection{"overlapping moves", screen.Patch{Moves: overlap, ..p}, screen.ErrMove})
+	write := []screen.Cell{{Cluster: "a"}}
+	for _, span := range []screen.Span{{Row: -1}, {Row: 3}, {Row: 1, Column: -1}, {Row: 1, Column: math.MaxInt, Cells: write},
+		{Row: 2, Column: 2, Cells: make([]screen.Cell, 2)}, {Row: 0, Column: 1, Cells: write}} {
+		bad = append(bad, rejection{"span range or duplicate", screen.Patch{Spans: []screen.Span{span}, ..p}, screen.ErrSpan})
+	}
+	bad = append(bad, invalidMetadata(p)...)
+	return append(bad, invalidCells(p)...)
+}
+
+func invalidMetadata(p screen.Patch) []rejection {
+	var bad []rejection
+	for _, cursor := range []screen.Cursor{{Column: -1}, {Row: -1}, {Column: 3}, {Row: 3}, {Shape: 255}} {
+		p.Cursor = cursor
+		bad = append(bad, rejection{"cursor outside picture", p, screen.ErrCursor})
+	}
+	p.Cursor = screen.Cursor{}
+	for _, modes := range []screen.Modes{{MouseReporting: 255}, {MouseEncoding: 255}} {
+		p.Modes = modes
+		bad = append(bad, rejection{"unknown mouse mode", p, screen.ErrModes})
+	}
+	p.Modes = screen.Modes{}
+	for _, title := range []string{strings.Repeat("é", 4096/2) + "x", "\xff"} {
+		p.Title = title
+		bad = append(bad, rejection{"title outside UTF-8 budget", p, screen.ErrTitle})
+	}
+	return bad
+}
+
+func invalidCells(p screen.Patch) []rejection {
+	var bad []rejection
+	for _, span := range []screen.Span{
+		{Row: 2, Column: 2, Cells: []screen.Cell{{Cluster: "한", Width: screen.WideHead}}},
+		{Row: 2, Cells: []screen.Cell{{Width: screen.WideTail}}},
+		{Row: 1, Cells: []screen.Cell{{Width: screen.WideHead}}},
+		{Row: 1, Column: 1, Cells: []screen.Cell{{Cluster: "x"}}},
+		{Row: 1, Cells: []screen.Cell{{}}},
+		{Row: 1, Column: 1, Cells: []screen.Cell{{Cluster: "x", Width: screen.WideTail}}},
+		{Row: 2, Cells: []screen.Cell{{Width: 255}}},
+	} {
+		bad = append(bad, rejection{"wide pairing", screen.Patch{Spans: []screen.Span{span}, ..p}, screen.ErrWidth})
+	}
+	for _, cluster := range []string{"\xff", "a" + strings.Repeat("\u0301", 64/2)} {
+		p.Spans = []screen.Span{{Row: 2, Cells: []screen.Cell{{Cluster: cluster}}}}
+		bad = append(bad, rejection{"cluster outside UTF-8 budget", p, screen.ErrCluster})
+	}
+	for _, style := range []screen.Style{{Underline: 255}, {Foreground: screen.Color{Kind: 255}},
+		{Background: screen.Color{Green: 2}}, {UnderlineColor: screen.Color{Kind: screen.Palette, Blue: 1}}} {
+		p.Spans = []screen.Span{{Row: 2, Cells: []screen.Cell{{Style: style}}}}
+		bad = append(bad, rejection{"unknown style or color", p, screen.ErrStyle})
+	}
+	return bad
+}

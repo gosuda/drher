@@ -1,0 +1,55 @@
+package screen
+
+import "testing"
+
+func TestFingerprintCollisionCannotHideChangedCells(t *testing.T) {
+	left := freeze([]Cell{{Cluster: "x"}}, true)
+	right := freeze([]Cell{{Cluster: "y"}}, true)
+	right.fingerprint = left.fingerprint
+	if Equal(State{rows: []row{left}}, State{rows: []row{right}}) {
+		t.Error("unequal cells with the same fingerprint compared equal")
+	}
+	other := freeze([]Cell{{Cluster: "z"}}, false)
+	for _, base := range []State{{rows: []row{left, other}}, {rows: []row{other, left}}} {
+		target := State{rows: []row{right, other}}
+		got, err := Apply(base, Diff(base, target))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Row(0)[0].Cluster != "y" || !got.Wrapped(0) {
+			t.Fatal("a colliding base row hid a changed cell")
+		}
+	}
+}
+
+func TestMoveSearchComparesLinearlyManyRows(t *testing.T) {
+	const height = 512
+	distinct := make([]row, height)
+	for y := range distinct {
+		distinct[y] = freeze([]Cell{{Cluster: string(rune(0x400 + y))}}, false)
+	}
+	scrolled := append([]row(nil), distinct[1:]...)
+	scrolled = append(scrolled, freeze([]Cell{{Cluster: "!"}}, false))
+	checkSearchBound(t, distinct, scrolled)
+	common := make([]row, height)
+	for y := range common {
+		common[y] = distinct[0]
+	}
+	checkSearchBound(t, common, common)
+	collision := distinct[1]
+	collision.fingerprint = common[0].fingerprint
+	for y := range scrolled {
+		scrolled[y] = collision
+	}
+	checkSearchBound(t, common, scrolled)
+}
+
+func checkSearchBound(t *testing.T, base, target []row) {
+	t.Helper()
+	var patch Patch
+	comparisons := patch.compareRows(base, target)
+	t.Logf("%d row comparisons for %d destinations", comparisons, len(target))
+	if comparisons > 2*len(target) {
+		t.Fatalf("move search compared %d rows for %d destinations", comparisons, len(target))
+	}
+}

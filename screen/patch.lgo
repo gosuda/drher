@@ -1,0 +1,134 @@
+package screen
+
+type Move struct {
+	From  int
+	To    int
+	Count int
+}
+
+type Span struct {
+	Row     int
+	Column  int
+	Cells   const []Cell
+	Wrapped bool
+}
+
+type Patch struct {
+	Base Size
+	Size Size
+	Metadata
+	Moves []Move
+	Spans []Span
+}
+
+func (p Patch) CellCount() int {
+	n := 0
+	for _, span := range p.Spans {
+		n += len(span.Cells)
+	}
+	return n
+}
+
+func (p Patch) validate() error {
+	p.Size.validate()?
+	p.Metadata.validate(p.Size)?
+	if p.Base != p.Size && (len(p.Moves) != 0 || len(p.Spans) != p.Size.Rows) {
+		return ErrResize
+	}
+	if len(p.Moves) > p.Size.Rows {
+		return ErrMove
+	}
+	if len(p.Spans) > p.Size.Rows {
+		return ErrSpan
+	}
+	return nil
+}
+
+func (m Move) fits(rows int) bool {
+	return m.Count > 0 && m.From >= 0 && m.To >= 0 && max(m.From, m.To) <= rows-m.Count
+}
+
+func (p Patch) moveRows(base, next []row) error {
+	var moved [MaxRows]bool
+	for _, m := range p.Moves {
+		if !m.fits(p.Size.Rows) {
+			return ErrMove
+		}
+		for i := range m.Count {
+			y := m.To + i
+			if moved[y] {
+				return ErrMove
+			}
+			moved[y] = true
+			next[y] = base[m.From+i]
+		}
+	}
+	return nil
+}
+
+func (p Patch) writeRows(next []row) error {
+	var written [MaxRows]bool
+	for _, span := range p.Spans {
+		y := span.Row
+		if uint(y) >= uint(p.Size.Rows) || written[y] {
+			return ErrSpan
+		}
+		if uint(span.Column) >= uint(p.Size.Columns) || len(span.Cells) > p.Size.Columns-span.Column {
+			return ErrSpan
+		}
+		if p.Size != p.Base && len(span.Cells) != p.Size.Columns {
+			return ErrResize
+		}
+		written[y] = true
+		replacement := span.replace(next[y], p.Size.Columns)?
+		next[y] = replacement
+	}
+	return nil
+}
+
+func (s Span) replace(previous row, columns int) (row, error) {
+	if len(s.Cells) == 0 {
+		previous.wrapped = s.Wrapped
+		return previous, nil
+	}
+	cells := make([]Cell, columns)
+	if len(s.Cells) < columns {
+		copy(cells, previous.cells)
+	}
+	copy(cells[s.Column:], s.Cells)
+	needTail := false
+	for _, cell := range cells {
+		if needTail != (cell.Width == WideTail) {
+			return row{}, ErrWidth
+		}
+		cell.validate()?
+		needTail = cell.Width == WideHead
+	}
+	if needTail {
+		return row{}, ErrWidth
+	}
+	return freeze(cells, s.Wrapped), nil
+}
+
+func Apply(a State, p Patch) (State, error) {
+	if p.Base != a.Size() {
+		return a, ErrBase
+	}
+	if err := p.validate(); err != nil {
+		return a, err
+	}
+	if len(p.Moves) == 0 && len(p.Spans) == 0 {
+		return State{rows: a.rows, meta: p.Metadata}, nil
+	}
+	grid := make([]row, p.Size.Rows)
+	if p.Base == p.Size {
+		copy(grid, a.grid())
+	}
+	if err := p.moveRows(a.grid(), grid); err != nil {
+		return a, err
+	}
+	if err := p.writeRows(grid); err != nil {
+		return a, err
+	}
+	return State{rows: grid, meta: p.Metadata}, nil
+}

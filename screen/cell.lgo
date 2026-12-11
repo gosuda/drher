@@ -1,0 +1,208 @@
+package screen
+
+import "unicode/utf8"
+
+const (
+	MaxColumns      = 1024
+	MaxRows         = 512
+	MaxClusterBytes = 64
+	MaxTitleBytes   = 4096
+)
+
+type Error string
+
+const (
+	ErrSize    Error = "screen: size out of bounds"
+	ErrCluster Error = "screen: invalid or oversized UTF-8 cluster"
+	ErrTitle   Error = "screen: invalid or oversized UTF-8 title"
+	ErrCursor  Error = "screen: invalid cursor"
+	ErrModes   Error = "screen: invalid mouse mode"
+	ErrWidth   Error = "screen: invalid cell width or wide pair"
+	ErrStyle   Error = "screen: invalid cell style"
+	ErrBase    Error = "screen: base size mismatch"
+	ErrResize  Error = "screen: resize needs a complete grid"
+	ErrMove    Error = "screen: invalid row move"
+	ErrSpan    Error = "screen: invalid row span"
+)
+
+func (e Error) Error() string {
+	return string(e)
+}
+
+type Width uint8
+
+const (
+	Narrow Width = iota
+	WideHead
+	WideTail
+)
+
+type Attributes uint8
+
+const (
+	Bold Attributes = 1 << iota
+	Faint
+	Italic
+	Blink
+	Inverse
+	Invisible
+	Strikethrough
+	Overline
+)
+
+type Underline uint8
+
+const (
+	NoUnderline Underline = iota
+	SingleUnderline
+	DoubleUnderline
+	CurlyUnderline
+	DottedUnderline
+	DashedUnderline
+)
+
+type ColorKind uint8
+
+const (
+	Default ColorKind = iota
+	Palette
+	RGB
+)
+
+type Color struct {
+	Kind       ColorKind
+	RedOrIndex uint8
+	Green      uint8
+	Blue       uint8
+}
+
+type Style struct {
+	Foreground     Color
+	Background     Color
+	UnderlineColor Color
+	Attributes     Attributes
+	Underline      Underline
+}
+
+type Cell struct {
+	Cluster   string
+	Style     Style
+	Width     Width
+	Hyperlink bool
+}
+
+func (c Color) valid() bool {
+	switch c.Kind {
+	case Default:
+		return c == (Color{})
+	case Palette:
+		return c.Green == 0 && c.Blue == 0
+	case RGB:
+		return true
+	}
+	return false
+}
+
+func (s Style) valid() bool {
+	return s.Underline <= DashedUnderline && s.Foreground.valid() && s.Background.valid() && s.UnderlineColor.valid()
+}
+
+func (c Cell) validate() error {
+	if len(c.Cluster) > MaxClusterBytes || !utf8.ValidString(c.Cluster) {
+		return ErrCluster
+	}
+	if !c.Style.valid() {
+		return ErrStyle
+	}
+	switch c.Width {
+	case Narrow:
+		return nil
+	case WideHead:
+		if c.Cluster != "" {
+			return nil
+		}
+	case WideTail:
+		if c.Cluster == "" {
+			return nil
+		}
+	}
+	return ErrWidth
+}
+
+type Size struct {
+	Columns int
+	Rows    int
+}
+
+func (s Size) validate() error {
+	if s.Columns < 1 || s.Columns > MaxColumns || s.Rows < 1 || s.Rows > MaxRows {
+		return ErrSize
+	}
+	return nil
+}
+
+type CursorShape uint8
+
+const (
+	CursorBlock CursorShape = iota
+	CursorBar
+	CursorUnderline
+	CursorHollow
+)
+
+type Cursor struct {
+	Column  int
+	Row     int
+	Shape   CursorShape
+	Visible bool
+}
+
+type MouseReporting uint8
+
+const (
+	MouseOff MouseReporting = iota
+	MouseX10
+	MouseNormal
+	MouseButtonMotion
+	MouseAnyMotion
+)
+
+type MouseEncoding uint8
+
+const (
+	EncodingX10 MouseEncoding = iota
+	EncodingUTF8
+	EncodingSGR
+	EncodingURXVT
+	EncodingSGRPixels
+)
+
+type Modes struct {
+	ApplicationCursorKeys bool
+	ApplicationKeypad     bool
+	BracketedPaste        bool
+	FocusReporting        bool
+	AlternateScreen       bool
+	MouseReporting        MouseReporting
+	MouseEncoding         MouseEncoding
+}
+
+type Metadata struct {
+	Title  string
+	Cursor Cursor
+	Modes  Modes
+}
+
+func (m Metadata) validate(size Size) error {
+	if len(m.Title) > MaxTitleBytes || !utf8.ValidString(m.Title) {
+		return ErrTitle
+	}
+	c := m.Cursor
+	if uint(c.Column) >= uint(size.Columns) || uint(c.Row) >= uint(size.Rows) || c.Shape > CursorHollow {
+		return ErrCursor
+	}
+	if m.Modes.MouseReporting > MouseAnyMotion || m.Modes.MouseEncoding > EncodingSGRPixels {
+		return ErrModes
+	}
+	return nil
+}
