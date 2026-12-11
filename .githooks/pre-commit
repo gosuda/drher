@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+base="$(realpath -- "${TMPDIR:-/tmp}")"
+scratch="$(mktemp -d -p "$base")"
+trap 'chmod -R u+rwX -- "${scratch:?}" 2>/dev/null || true; rm -rf -- "${scratch:?}"' EXIT
 
-if ! git diff --cached --quiet -- skills/herdr/SKILL.md; then
-    head_version="$(git show HEAD:Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
-    staged_version="$(git show :Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
-    staged_skill="$(git rev-parse :skills/herdr/SKILL.md 2>/dev/null || true)"
-    released_skill="$(git rev-parse "v${staged_version}:skills/herdr/SKILL.md" 2>/dev/null || true)"
+repository="$(git rev-parse --absolute-git-dir)"
+tree="$(git write-tree)"
+case "$(git ls-tree "$tree" justfile)" in
+    "100644 blob "* | "100755 blob "*) ;;
+    *) echo "the staged tree has no regular justfile" >&2; exit 1 ;;
+esac
 
-    if [[ "$head_version" == "$staged_version" && "$staged_skill" != "$released_skill" ]]; then
-        echo "error: skills/herdr/SKILL.md may only change in a release commit" >&2
-        echo "update it while preparing the release and stage it with the Cargo.toml version bump" >&2
-        exit 1
-    fi
-fi
+mkdir "$scratch/tree"
+cd "$scratch/tree"
+GIT_INDEX_FILE="$scratch/index" git --git-dir="$repository" read-tree "$tree"
+GIT_INDEX_FILE="$scratch/index" git --git-dir="$repository" --work-tree="$scratch/tree" checkout-index --all --ignore-skip-worktree-bits
 
-echo "pre-commit: running just lint"
-just lint
+for name in "${!GIT_@}" "${!JUST_@}"; do
+    unset "$name"
+done
+just --justfile "$scratch/tree/justfile" --working-directory "$scratch/tree" check

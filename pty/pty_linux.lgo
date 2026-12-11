@@ -1,0 +1,326 @@
+//go:build linux
+
+package pty
+
+import (
+	"cmp"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const hangupGrace = 100 * time.Millisecond
+
+type OpError struct {
+	Op   string
+	Path string
+	Err  error
+}
+
+func (e *OpError) Error() string {
+	if e.Path != "" {
+		return $"pty {e.Op} {e.Path}: {e.Err}"
+	}
+	return $"pty {e.Op}: {e.Err}"
+}
+
+func (e *OpError) Unwrap() error {
+	return e.Err
+}
+
+type InvalidSizeError struct {
+	Cols uint16
+	Rows uint16
+}
+
+func (e *InvalidSizeError) Error() string {
+	return $"pty invalid size: {e.Cols}x{e.Rows}"
+}
+
+type ClosedError struct {
+	Op  string
+	Err error
+}
+
+func (e *ClosedError) Error() string {
+	return $"pty {e.Op}: already closed"
+}
+
+func (e *ClosedError) Unwrap() error {
+	return e.Err
+}
+
+type SignalError struct {
+	Pid int
+	Err error
+}
+
+func (e *SignalError) Error() string {
+	return $"pty child {e.Pid} terminated abnormally: {e.Err}"
+}
+
+func (e *SignalError) Unwrap() error {
+	return e.Err
+}
+
+type ReapedError struct {
+	Pid int
+}
+
+func (e *ReapedError) Error() string {
+	return $"pty child {e.Pid} was reaped outside the session"
+}
+
+func (e *ReapedError) Unwrap() error {
+	return unix.ECHILD
+}
+
+type Session struct {
+	master     *os.File
+	slavePath  string
+	cmd        *exec.Cmd
+	pid        int
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
+	killOnce   sync.Once
+	observeErr error
+	groupErr   error
+	waitOnce   sync.Once
+	waitCode   int
+	waitErr    error
+}
+
+func wrapOp(op string, path string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &OpError{Op: op, Path: path, Err: err}
+}
+
+func openPTY(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NOCTTY, 0)
+	wrapOp("open", path, err)?
+	return f, nil
+}
+
+func controlFD(f *os.File, op string, fn func(fd int) error) error {
+	raw, err := f.SyscallConn()
+	wrapOp(op, f.Name(), err)?
+	var opErr error
+	ctrlErr := raw.Control(func(fd uintptr) {
+		opErr = fn(int(fd))
+	})
+	wrapOp(op, f.Name(), ctrlErr)?
+	wrapOp(op, f.Name(), opErr)?
+	return nil
+}
+
+func unlockAndName(master *os.File) (string, error) {
+	controlFD(master, "unlock", func(fd int) error {
+		return unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0)
+	})?
+	var ptn uint32
+	controlFD(master, "ptsname", func(fd int) error {
+		n, err := unix.IoctlGetUint32(fd, unix.TIOCGPTN)
+		if err != nil {
+			return err
+		}
+		ptn = n
+		return nil
+	})?
+	return $"/dev/pts/{ptn}", nil
+}
+
+func Start(name string, args []string, env []string) (*Session, error) {
+	sess, slave := launch(name, args, env)?
+	errdefer sess.Close()?
+	closeErr := slave.Close()
+	wrapOp("close", slave.Name(), closeErr)?
+	return sess, nil
+}
+
+func launch(name string, args []string, env []string) (*Session, *os.File, error) {
+	master := openPTY("/dev/ptmx")?
+	errdefer master.Close()?
+	wrapOp("set-read-deadline", master.Name(), master.SetReadDeadline(time.Time{}))?
+
+	slavePath := unlockAndName(master)?
+	slave := openPTY(slavePath)?
+	errdefer slave.Close()?
+
+	cmd := exec.Command(name, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid:  true,
+		Setctty: true,
+		Ctty:    0,
+	}
+	wrapOp("start", name, cmd.Start())?
+
+	return &Session{
+		master:    master,
+		slavePath: slavePath,
+		cmd:       cmd,
+		pid:       cmd.Process.Pid,
+	}, slave, nil
+}
+
+func (s *Session) Pid() int {
+	return s.pid
+}
+
+func (s *Session) SlavePath() string {
+	return s.slavePath
+}
+
+func (s *Session) Resize(cols uint16, rows uint16) error {
+	if cols == 0 || rows == 0 {
+		return &InvalidSizeError{Cols: cols, Rows: rows}
+	}
+	if s.closed.Load() {
+		return &ClosedError{Op: "resize", Err: os.ErrClosed}
+	}
+	ws := &unix.Winsize{Row: rows, Col: cols}
+	controlFD(s.master, "resize", func(fd int) error {
+		return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, ws)
+	})?
+	return nil
+}
+
+func (s *Session) SetReadDeadline(t time.Time) error {
+	if s.closed.Load() {
+		return &ClosedError{Op: "set-read-deadline", Err: os.ErrClosed}
+	}
+	wrapOp("set-read-deadline", "/dev/ptmx", s.master.SetReadDeadline(t))?
+	return nil
+}
+
+func (s *Session) Read(p []byte) (int, error) {
+	if s.closed.Load() {
+		return 0, &ClosedError{Op: "read", Err: os.ErrClosed}
+	}
+	n, err := s.master.Read(p)
+	if n > 0 {
+		return n, nil
+	}
+	if err == nil {
+		return n, nil
+	}
+	if errors.Is(err, unix.EIO) {
+		return 0, io.EOF
+	}
+	if errors.Is(err, os.ErrClosed) {
+		return 0, &ClosedError{Op: "read", Err: err}
+	}
+	return 0, &OpError{Op: "read", Path: "/dev/ptmx", Err: err}
+}
+
+func (s *Session) Write(p []byte) (int, error) {
+	if s.closed.Load() {
+		return 0, &ClosedError{Op: "write", Err: os.ErrClosed}
+	}
+	n, err := s.master.Write(p)
+	if err == nil {
+		return n, nil
+	}
+	if errors.Is(err, os.ErrClosed) {
+		return n, &ClosedError{Op: "write", Err: err}
+	}
+	return n, &OpError{Op: "write", Path: "/dev/ptmx", Err: err}
+}
+
+func (s *Session) killGroup(observation error) {
+	s.killOnce.Do(func() {
+		if errors.Is(observation, unix.ECHILD) {
+			return
+		}
+		if observation != nil {
+			s.observeErr = errors.Join(observation, s.cmd.Process.Kill())
+			return
+		}
+		err := unix.Kill(-s.pid, unix.SIGKILL)
+		if !errors.Is(err, unix.ESRCH) {
+			s.groupErr = wrapOp("kill", s.cmd.Path, err)
+		}
+	})
+}
+
+func (s *Session) observeExit(options int) error {
+	var info unix.Siginfo
+	var usage unix.Rusage
+	for {
+		err := unix.Waitid(unix.P_PID, s.pid, &info, unix.WEXITED|unix.WNOWAIT|options, &usage)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func (s *Session) Wait() (int, error) {
+	s.waitOnce.Do(func() {
+		observation := s.observeExit(0)
+		s.killGroup(observation)
+		err := observation
+		if !errors.Is(observation, unix.ECHILD) {
+			err = s.cmd.Wait()
+		}
+		if errors.Is(err, unix.ECHILD) {
+			s.waitCode = -1
+			s.waitErr = errors.Join(&ReapedError{Pid: s.pid}, s.cmd.Process.Release())
+			return
+		}
+		if cause := cmp.Or(s.observeErr, observation); cause != nil {
+			s.waitCode = -1
+			s.waitErr = &OpError{Op: "waitid", Path: s.cmd.Path, Err: errors.Join(cause, err)}
+			return
+		}
+		if err == nil {
+			s.waitCode = 0
+			return
+		}
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			s.waitCode = exitErr.ExitCode()
+			if !exitErr.Exited() {
+				s.waitErr = &SignalError{Pid: s.pid, Err: err}
+			}
+			return
+		}
+		s.waitCode = -1
+		s.waitErr = &OpError{Op: "wait", Path: s.cmd.Path, Err: err}
+	})
+	return s.waitCode, s.waitErr
+}
+
+func (s *Session) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		closeErr := wrapOp("close", s.master.Name(), s.master.Close())
+		finished := make(chan struct{})
+		timer := time.AfterFunc(hangupGrace, func() {
+			defer close(finished)
+			s.killGroup(s.observeExit(unix.WNOHANG))
+		})
+		_, waitErr := s.Wait()
+		if !timer.Stop() {
+			<-finished
+		}
+		if _, signaled := errors.AsType[*SignalError](waitErr); signaled {
+			waitErr = nil
+		}
+		s.closeErr = errors.Join(closeErr, s.groupErr, waitErr)
+	})
+	return s.closeErr
+}

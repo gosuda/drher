@@ -1,0 +1,4 @@
+[project]
+strictness = "strict"
+fail_on = "info"
+extend_exclude = ["oracle/**"]
