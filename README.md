@@ -9,16 +9,19 @@ drher is being rebuilt from first principles in [LoGOs](https://github.com/gosud
 
 ## Development
 
-Development needs Linux today, because the only package is the Linux pseudo-terminal. It needs the LoGOs toolchain `go1.27.5`, [just](https://github.com/casey/just), and [sloplint](https://github.com/gosuda/sloplint) on `PATH`. The race detector also needs a C compiler or `zig`.
+Development needs Linux today, because the only package is the Linux pseudo-terminal. It needs a [LoGOs](https://github.com/gosuda/LoGOs) checkout at `go1.27.5` that holds both drivers: `bin/logos`, which Go builds (`cd src && ./make.bash`), and `bin/bootstrap/logos`, which LoGOs builds (`./bin/logos build -O=3 -o ./bin/bootstrap/logos cmd/go`). Set `LOGOS_ROOT` to that checkout. It also needs [just](https://github.com/casey/just) and [sloplint](https://github.com/gosuda/sloplint) on `PATH`. The race detector also needs a C compiler or `zig`.
 
 ```bash
 git clone https://github.com/gosuda/drher
 cd drher
+export LOGOS_ROOT=/path/to/LoGOs
 just install-hooks
 just check
 ```
 
-`just check` runs the lints, the build, the tests with the race detector, and sloplint. The pre-commit hook runs the same gate on the staged tree.
+A commit from a program that does not carry your shell environment needs the path in the repository: `git config drher.logosRoot /path/to/LoGOs`. The hook reads it when `LOGOS_ROOT` is not set.
+
+`just check` runs the lints, the build, and the tests with the race detector under each of the two drivers, then sloplint. It stops when a driver is missing or when both are the same file. The pre-commit hook runs the same gate on the staged tree.
 
 Run one test on Linux:
 
