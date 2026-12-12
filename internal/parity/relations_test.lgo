@@ -1,0 +1,187 @@
+package parity
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func linked(first, second string, next uint32) Dump {
+	d := sample()
+	d.History = []Row{sampleScreen().Rows[0], sampleScreen().Rows[0]}
+	d.History[0].Cells[0].Hyperlink = first
+	d.History[1].Cells[0].Hyperlink = second
+	d.Rows[0].Cells[0].Hyperlink = first
+	d.Link, d.NextLinkID = second, next
+	return d
+}
+
+func TestImplicitLinkBijection(t *testing.T) {
+	want := linked("i2:62", "i9:62", 10)
+	renamed := linked("i9:62", "i2:62", 3)
+	reuse := linked("i10:62", "i9:62", 10)
+	if diff := Compare(want, renamed); diff != "" {
+		t.Fatalf("per-screen permutation with fresh next IDs: %s", diff)
+	}
+	if diff := Compare(reuse, linked("i3:62", "i2:62", 3)); diff != "" {
+		t.Fatalf("both next IDs reuse the first group: %s", diff)
+	}
+	split := linked("i9:62", "i2:62", 3)
+	split.Rows[0].Cells[0].Hyperlink = "i2:62"
+	pending := linked("i9:62", "i2:62", 3)
+	pending.Link, pending.NextLinkID = "i9:62", 10
+	for _, tc := range []struct {
+		got Dump
+		field string
+	}{
+		{split, "row 0 col 0 Hyperlink"}, {pending, "screen Link"}, {reuse, "screen NextLinkID"},
+		{linked("i2:62", "i2:62", 3), "history row 1 col 0 Hyperlink"},
+		{linked("i9:63", "i2:62", 3), "history row 0 col 0 Hyperlink"},
+		{linked("e09:62", "i2:62", 3), "history row 0 col 0 Hyperlink"},
+	} {
+		for _, diff := range []string{Compare(want, tc.got), Compare(tc.got, want)} {
+			if !strings.HasPrefix(diff, tc.field+":") {
+				t.Errorf("expected %s conflict, got %q", tc.field, diff)
+			}
+		}
+	}
+}
+
+func TestRetainedHistory(t *testing.T) {
+	_, row, _ := strings.Cut(screenBody, "history 0\n")
+	history := "history 1\n" + strings.Replace(row, "U+D55C", "U+AC15", 1)
+	got, err := Parse(strings.ReplaceAll(records, "history 0\n", history))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sample()
+	want.History, want.Other.History = sampleScreen().Rows, sampleScreen().Rows
+	want.History[0].Cells[0].Text, want.Other.History[0].Cells[0].Text = "강\u0301", "강\u0301"
+	if diff := Compare(want, got); diff != "" {
+		t.Fatal(diff)
+	}
+	want.Other.History[0].Cells[0].Text = "한\u0301"
+	if diff := Compare(want, got); !strings.HasPrefix(diff, "other history row 0 col 0 Text:") {
+		t.Errorf("lost a historical character on the second screen: %q", diff)
+	}
+	want.History = nil
+	if diff := Compare(want, got); diff != "history rows: want 0, got 1" {
+		t.Errorf("lost the historical row count: %q", diff)
+	}
+	for _, at := range []int{strings.Index(records, "history 0"), strings.LastIndex(records, "history 0")} {
+		_, err := Parse(records[:at] + "history 524288" + records[at+len("history 0"):])
+		failure, ok := errors.AsType[*ParseError](err)
+		if !ok || failure.Line != 1+strings.Count(records[:at], "\n") || !errors.Is(err, errGridLimit) {
+			t.Errorf("history plus visible rows exceed 1,048,576 cells: %v", err)
+		}
+	}
+}
+
+func TestPairedWidths(t *testing.T) {
+	const cell = " - - - --------u0 - 0 output 0\n"
+	const header = "row 0 wrap=1 cont=0 none\n"
+	const edge = header + "c 0 - narrow" + cell + "c 1 - spacer_head" + cell
+	_, row, _ := strings.Cut(screenBody, "history 0\n")
+	for _, at := range []int{strings.Index(records, "history 0"), strings.LastIndex(records, "history 0")} {
+		before, after := records[:at], records[at+len("history 0\n")+len(row):]
+		checkLayout(t, before+"history 0\n", edge, after)
+		checkLayout(t, before+"history 1\n", edge, row+after)
+	}
+}
+
+func checkLayout(t *testing.T, before, edge, after string) {
+	t.Helper()
+	if _, err := Parse(before + edge + after); err != nil {
+		t.Fatalf("valid spacer head on a wrapped edge: %v", err)
+	}
+	for _, attack := range [][2]string{
+		{"- spacer_head", "U+4E00 wide"}, {"- narrow", "- spacer_tail"}, {"- narrow", "- spacer_head"},
+		{"- narrow", "U+4E00 wide"}, {"- spacer_head", "- spacer_tail"}, {"wrap=1", "wrap=0"},
+		{"- spacer_head", "U+0041 spacer_head"},
+	} {
+		bad := strings.Replace(edge, attack[0], attack[1], 1)
+		_, err := Parse(before + bad + after)
+		failure, ok := errors.AsType[*ParseError](err)
+		if !ok || failure.Line <= strings.Count(before, "\n") || failure.Line > strings.Count(before+bad, "\n") {
+			t.Errorf("accepted or misplaced invalid width %q -> %q: %v", attack[0], attack[1], err)
+		}
+	}
+}
+
+func TestHyperlinkPayloadLimits(t *testing.T) {
+	for _, token := range []string{"e61:62", "i2:62"} {
+		prefix, suffix, _ := strings.Cut(records, token)
+		for _, allowed := range []string{"i2:" + strings.Repeat("61", 2046), "e6162:" + strings.Repeat("61", 2041)} {
+			if _, err := Parse(prefix + allowed + suffix); err != nil {
+				t.Fatalf("%s: %s payload at limit: %v", token, allowed[:2], err)
+			}
+			_, err := Parse(prefix + allowed + "61" + suffix)
+			failure, ok := errors.AsType[*ParseError](err)
+			if !ok || failure.Line != 1+strings.Count(prefix, "\n") {
+				t.Errorf("%s: %s payload one byte over limit: %v", token, allowed[:2], err)
+			}
+		}
+		if _, err := Parse(prefix + "e:62" + suffix); err == nil {
+			t.Errorf("%s: accepted empty explicit ID", token)
+		}
+	}
+	if _, err := Parse(strings.Replace(records, "link 3 e61:62", "link 0 i4294967295:62", 1)); err != nil {
+		t.Fatalf("wrapped implicit ID followed by zero: %v", err)
+	}
+}
+
+func TestModeRelationships(t *testing.T) {
+	for _, attack := range [][2]string{
+		{"a4 d7 d25", "a4 d3 d7 d25 d40"}, {"d25 d47", "d25"},
+		{"d47 d1000 d1006", "d47 d1006"}, {"d1000 d1006", "d1000"},
+		{"input normal", "input any"}, {"normal sgr", "normal utf8"},
+	} {
+		_, err := Parse(strings.Replace(records, attack[0], attack[1], 1))
+		if _, ok := errors.AsType[*ParseError](err); !ok {
+			t.Errorf("accepted inconsistent mode state %q -> %q", attack[0], attack[1])
+		}
+	}
+	for _, valid := range [][2]string{
+		{"saved-modes d25", "saved-modes d3 d25"}, {"normal sgr", "none x10"},
+		{"d47 d1000 d1006", "d1000 d1006 d1049"},
+	} {
+		if _, err := Parse(strings.Replace(records, valid[0], valid[1], 1)); err != nil {
+			t.Errorf("valid modes %q: %v", valid[1], err)
+		}
+	}
+}
+
+func TestMarginMode(t *testing.T) {
+	const tail = "c 1 - spacer_tail - - - --------u0 - 0 output 0\n"
+	const extra = "c 2 - narrow - - - --------u0 - 0 output 0\n"
+	narrow := strings.NewReplacer("dim 2", "dim 3", "tabs 01", "tabs 010", tail, tail+extra).Replace(records)
+	_, err := Parse(narrow)
+	failure, ok := errors.AsType[*ParseError](err)
+	if !ok || failure.Line != 12 {
+		t.Errorf("accepted horizontal margin outside DECLRMM or blamed wrong record: %v", err)
+	}
+	if _, err := Parse(strings.Replace(narrow, "d47", "d47 d69", 1)); err != nil {
+		t.Fatalf("legal two-column horizontal margin on a three-column grid: %v", err)
+	}
+}
+
+func TestCellMetadata(t *testing.T) {
+	const row = "row 0 wrap=0 cont=0 none\nc 0 - narrow - p2 - --------u0 - 0 output 2\nc 1 - narrow - - - --------u0 - 0 output 0\n"
+	_, old, _ := strings.Cut(screenBody, "history 0\n")
+	plain := strings.NewReplacer(old, row, "prompt 1 input 1 line", "prompt 0 output 0 none").Replace(records)
+	if _, err := Parse(plain); err != nil {
+		t.Fatal(err)
+	}
+	for _, attack := range [][2]string{
+		{"cont=0 none", "cont=0 prompt"}, {"output 0", "input 0"},
+		{"- p2", "p1 p2"}, {"p2 -", "p2 p3"}, {"p2 - --------u0", "p2 - B-------u0"},
+		{"- 0 output 2", "i1:61 0 output 2"}, {"- 0 output 2", "- 1 output 2"},
+	} {
+		prefix, suffix, _ := strings.Cut(plain, attack[0])
+		_, err := Parse(prefix + attack[1] + suffix)
+		failure, ok := errors.AsType[*ParseError](err)
+		if !ok || failure.Line != strings.Count(prefix, "\n")+1 {
+			t.Errorf("accepted or misplaced inconsistent metadata %q: %v", attack[1], err)
+		}
+	}
+}

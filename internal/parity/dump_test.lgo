@@ -1,0 +1,176 @@
+package parity
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+const cursorRecords = "cursor 0 1 bar 1 0\nprotection iso\npen p1 - - B-------u0\n"
+
+const screenBody = "kitty 17 2 0 0 0 0 0 1\nprompt 1 input 1 line\ncharset ascii utf8 british dec_special G0 G1 G2\n" +
+	"saved 0 0 0 1 1\npen - - - --------u0\ncharset utf8 utf8 utf8 utf8 G0 G2 -\n" +
+	"history 0\nrow 0 wrap=1 cont=0 prompt\nc 0 U+D55C,U+0301 wide p255 #00ff01 p2 BIFKRHSOu5 i2:62 1 prompt 1\n" +
+	"c 1 - spacer_tail - - - --------u0 - 0 output 0\n"
+
+const records = "v5\ndim 2 1\nscreen alternate\ntitle 6162\ndirectory 2f\ncontinuation 1b5b\n" +
+	"modes a4 d7 d25 d47 d1000 d1006\nsaved-modes d25\ndefault-modes d7\ninput normal sgr 1 false pointer 1\n" +
+	"core main 65 last 0 block 1\nmargins 0 0 0 1\ntabs 01\ncolors - #000000 -\npalette 1:#ffaa00\n" +
+	cursorRecords + "link 3 e61:62\n" + screenBody + "other primary\n" + cursorRecords + "link 3 -\n" + screenBody + "reply 0 1b5b306e\nreply 1 1b5b313b3252\n"
+
+func TestParseRejectsMalformedRecords(t *testing.T) {
+	attacks := [][2]string{
+		{"v5", "v4"}, {"v5", "v5 "}, {"dim 2 1", "dim 0 1"}, {"dim 2 1", "dim 2"},
+		{"dim 2 1", "dim 65535 65535"}, {"dim 2", "dim +2"}, {"dim 2", "dim 65536"},
+		{"screen alternate", "screen main"}, {"other primary", "other alternate"}, {"other primary", "other -"},
+		{"cursor 0 1", "cursor 1 1"}, {"cursor 0 1", "cursor 0 2"}, {"bar 1", "bar 2"}, {"bar", "dot"},
+		{"bar 1 0", "bar 1 2"}, {"bar 1 0", "bar 1"}, {"input normal", "input unknown"},
+		{"sgr 1", "utf16 1"}, {"sgr 1", "sgr 2"}, {"sgr 1", "sgr"}, {"false pointer", "yes pointer"},
+		{"pointer", "arrow"}, {"pointer 1", "pointer 2"}, {"block 1", "block 2"}, {"last 0", "never 0"},
+		{"title 6162", "title 6g"}, {"title 6162", "title A0"}, {"title 6162", "title 616"},
+		{"modes a4", "mode a4"}, {"a4", "x4"}, {"a4", "a0"}, {"d7", "d32768"},
+		{"d7", "d7 d7"}, {"d7 d25", "d25 d7"}, {"d7 d25", "d7  d25"}, {"saved-modes", "defaults"},
+		{"margins 0 0 0 1", "margins 0 0 1 0"}, {"tabs 01", "tabs 011"}, {"tabs 01", "tabs 02"},
+		{"colors -", "colors p1"}, {"1:#ffaa00", "256:#ffaa00"}, {"1:#ffaa00", "1:#ffaa00 1:#ffcc00"},
+		{"protection iso", "protection none"}, {"pen p1", "pen p256"}, {"e61:62", "e6:62"}, {"e61:62", "e61:6g"},
+		{"kitty 17", "kitty 32"}, {"kitty 17 2", "kitty 17"}, {"kitty 17 2", "kitty 17 2 3"}, {"0 1\nprompt", "0 32\nprompt"},
+		{"prompt 1 input", "prompt 1 cmd"}, {"1 line", "1 word"}, {"G0 G1 G2", "G0 G1 G4"}, {"ascii", "utf16"},
+		{"saved 0 0 0 1 1", "saved 0 0 0 1 2"}, {"saved 0", "saved 65536"}, {"other primary\ncursor", "other primary\npen"},
+		{"row 0", "row 1"}, {"wrap=1", "wrap=2"}, {"cont=0", "next=0"}, {"cont=0 prompt", "cont=0 foo"},
+		{"c 1", "c 0"}, {"c 1", "cell 1"}, {"- spacer_tail", "- space"}, {"i2:62", "i-1:62"},
+		{"U+D55C", "U+D800"}, {"U+D55C", "U+110000"}, {"U+D55C", "U+d55c"},
+		{"U+D55C", "U+041"}, {"U+0301", ""}, {"U+0301", "0301"},
+		{"p255", "p256"}, {"#00ff01", "#ABCDEF"}, {"p2 ", "#0123 "},
+		{"BIFK", "IBFK"}, {"u5", "u6"}, {"u0 - 0", "u0 2 0"}, {"u0 - 0", "u0 - 0 extra"},
+		{"u0 - 0", "u0 - 2"}, {"u0 - 0", "u0 -"}, {"1b5b313b3252", "1b5b313b325z"},
+		{"reply 0", "reply 1"}, {"reply 1", "reply 0"}, {"reply 1", "noise 1"},
+		{"1b5b306e", "-"}, {"1b5b306e", "1b5"}, {"1b5b313b3252\n", "1b5b313b3252"},
+		{"1b5b313b3252\n", "1b5b313b3252\n\n"}, {"\nc 1 - spacer_tail - - - --------u0 - 0 output 0", ""},
+	}
+	for _, attack := range attacks {
+		input := strings.Replace(records, attack[0], attack[1], 1)
+		checkFailure := func(d Dump, err error) {
+			failure, ok := errors.AsType[*ParseError](err)
+			if !ok || failure.Line < 1 || errors.Unwrap(failure) == nil {
+				t.Errorf("replacing %q with %q: want a located parse error, got %v", attack[0], attack[1], err)
+			}
+			if Compare(Dump{}, d) != "" || d.Rows != nil || d.Other.Rows != nil || d.Modes != nil || d.SavedModes != nil || d.DefaultModes != nil || d.Replies != nil {
+				t.Errorf("replacing %q with %q leaked a partial dump: %+v", attack[0], attack[1], d)
+			}
+		}
+		checkFailure(Parse(input))
+	}
+}
+
+func TestOversizedGridFailsBeforeReadingCells(t *testing.T) {
+	for _, size := range []string{"4096 4096", "1024 1025", "65535 65535"} {
+		_, err := Parse("v5\ndim " + size + "\n")
+		failure, ok := errors.AsType[*ParseError](err)
+		if !ok || failure.Line != 2 || !errors.Is(err, errGridLimit) {
+			t.Errorf("size %s: expected a grid limit error at the dimensions, got %v", size, err)
+		}
+	}
+}
+
+func sampleScreen() Screen {
+	return Screen{
+		Cursor: Cursor{Col: 1, Visible: true, Shape: "bar", PendingWrap: true},
+		Registers: Registers{
+			Protection: "iso", Pen: Pen{"p1", "-", "-", "B-------u0"}, NextLinkID: 3, Link: "e61:62",
+			Kitty: [8]uint8{17, 2, 0, 0, 0, 0, 0, 1}, Prompt: Prompt{Seen: true, Content: "input", ClearEOL: true, Click: "line"},
+			Charset: Charset{[4]string{"ascii", "utf8", "british", "dec_special"}, "G0", "G1", "G2"},
+			Saved: SavedCursor{
+				Present: true, Protected: true, Origin: true, Pen: Pen{"-", "-", "-", "--------u0"},
+				Charset: Charset{[4]string{"utf8", "utf8", "utf8", "utf8"}, "G0", "G2", "-"},
+			},
+		},
+		Rows: []Row{{Wrap: true, Prompt: "prompt", Cells: []Cell{
+			{Text: "한\u0301", Width: "wide", Foreground: "p255", Background: "#00ff01", UnderlineColor: "p2", Flags: "BIFKRHSOu5", Hyperlink: "i2:62", Protected: true, Content: "prompt", ContentTag: "codepoint_grapheme"},
+			{Width: "spacer_tail", Foreground: "-", Background: "-", UnderlineColor: "-", Flags: "--------u0", Content: "output", ContentTag: "codepoint"},
+		}}},
+	}
+}
+
+func sample() Dump {
+	other := sampleScreen()
+	other.Link = ""
+	return Dump{
+		Cols: 2, Buffer: "alternate", Modes: []string{"a4", "d7", "d25", "d47", "d1000", "d1006"}, SavedModes: []string{"d25"}, DefaultModes: []string{"d7"},
+		Core: Core{
+			Title: "ab", Directory: "/", Continuation: "\x1b[", Display: "main", Previous: 'A', Redraw: "last",
+			DefaultShape: "block", DefaultBlink: "1", Margins: Margins{Right: 1}, Tabs: "01",
+			Colors: Colors{"-", "#000000", "-"}, Palette: "1:#ffaa00",
+		},
+		Input: InputState{MouseEvent: "normal", MouseFormat: "sgr", ModifyOtherKeys2: true, ShiftCapture: "false", MouseShape: "pointer", Focused: true},
+		Screen: sampleScreen(), Other: other, Replies: []string{"\x1b[0n", "\x1b[1;2R"},
+	}
+}
+
+func TestIndependentDumpsCompareEqual(t *testing.T) {
+	got, err := Parse(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := Compare(sample(), got); diff != "" {
+		t.Fatal(diff)
+	}
+}
+
+func TestCompareLocatesIsolatedChanges(t *testing.T) {
+	changes := []struct {
+		field, want, got string
+		change func(*Dump)
+	}{
+		{"cols", "2", "3", func(d *Dump) { d.Cols++ }},
+		{"rows", "1", "0", func(d *Dump) { d.Rows = nil }},
+		{"buffer", "alternate", "primary", func(d *Dump) { d.Buffer = "primary" }},
+		{"cursor Col", "1", "0", func(d *Dump) { d.Cursor.Col = 0 }},
+		{"cursor PendingWrap", "true", "false", func(d *Dump) { d.Cursor.PendingWrap = false }},
+		{"cursor Protected", "false", "true", func(d *Dump) { d.Cursor.Protected = true }},
+		{"core Title", "ab", "cd", func(d *Dump) { d.Title = "cd" }},
+		{"core Continuation", "[", "]", func(d *Dump) { d.Continuation = "\x1b]" }},
+		{"core Palette", "ffaa00", "ffffff", func(d *Dump) { d.Palette = "1:#ffffff" }},
+		{"mode 1", "d7", "d8", func(d *Dump) { d.Modes[1] = "d8" }},
+		{"saved mode 0", "d25", "d7", func(d *Dump) { d.SavedModes[0] = "d7" }},
+		{"default mode 0", "d7", "d25", func(d *Dump) { d.DefaultModes[0] = "d25" }},
+		{"input MouseEvent", "normal", "button", func(d *Dump) { d.Input.MouseEvent = "button" }},
+		{"input MouseFormat", "sgr", "utf8", func(d *Dump) { d.Input.MouseFormat = "utf8" }},
+		{"input ModifyOtherKeys2", "true", "false", func(d *Dump) { d.Input.ModifyOtherKeys2 = false }},
+		{"screen Protection", "iso", "dec", func(d *Dump) { d.Protection = "dec" }},
+		{"screen Kitty", "0x2", "0xf", func(d *Dump) { d.Kitty[1] = 15 }},
+		{"screen Saved", "G2", "G3", func(d *Dump) { d.Saved.Charset.GR = "G3" }},
+		{"other screen Kitty", "0x1}", "0xf}", func(d *Dump) { d.Other.Kitty[7] = 15 }},
+		{"other cursor PendingWrap", "true", "false", func(d *Dump) { d.Other.Cursor.PendingWrap = false }},
+		{"other row 0 col 0 Text", "한", "강", func(d *Dump) { d.Other.Rows[0].Cells[0].Text = "강" }},
+		{"row 0 wrap", "true", "false", func(d *Dump) { d.Rows[0].Wrap = false }},
+		{"row 0 continuation", "false", "true", func(d *Dump) { d.Rows[0].Continuation = true }},
+		{"row 0 col 0 Text", "한", "강", func(d *Dump) { d.Rows[0].Cells[0].Text = "강" }},
+		{"row 0 col 0 ContentTag", "codepoint_grapheme", "codepoint", func(d *Dump) { d.Rows[0].Cells[0].ContentTag = "codepoint" }},
+		{"row 0 col 0 Foreground", "p255", "p1", func(d *Dump) { d.Rows[0].Cells[0].Foreground = "p1" }},
+		{"row 0 col 0 Flags", "BIFKRHSOu5", "B-------u0", func(d *Dump) { d.Rows[0].Cells[0].Flags = "B-------u0" }},
+		{"row 0 col 0 Hyperlink", "i2:62", "i2:63", func(d *Dump) { d.Rows[0].Cells[0].Hyperlink = "i2:63" }},
+		{"row 0 col 0 Protected", "true", "false", func(d *Dump) { d.Rows[0].Cells[0].Protected = false }},
+		{"row 0 col 1 Width", "spacer_tail", "narrow", func(d *Dump) { d.Rows[0].Cells[1].Width = "narrow" }},
+		{"reply 1", "1;2R", "1;1R", func(d *Dump) { d.Replies[1] = "\x1b[1;1R" }},
+		{"reply 0", "0n", "1;2R", func(d *Dump) { d.Replies[0], d.Replies[1] = d.Replies[1], d.Replies[0] }},
+	}
+	for _, c := range changes {
+		changed := sample()
+		c.change(&changed)
+		diff := Compare(sample(), changed)
+		label, values, _ := strings.Cut(diff, ": want ")
+		want, got, ok := strings.Cut(values, ", got ")
+		if !ok || label != c.field || !strings.Contains(want, c.want) || !strings.Contains(got, c.got) {
+			t.Errorf("%s: want %q before %q in %q", c.field, c.want, c.got, diff)
+		}
+	}
+}
+
+func TestCompareReportsFirstDifference(t *testing.T) {
+	got := sample()
+	got.Rows[0].Cells[0].Text = "X"
+	got.Rows[0].Cells[1].Width = "narrow"
+	if diff := Compare(sample(), got); !strings.HasPrefix(diff, "row 0 col 0 Text:") {
+		t.Errorf("expected first changed cell before the tail, got %q", diff)
+	}
+}

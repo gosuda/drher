@@ -1,0 +1,153 @@
+package parity
+
+import (
+	"errors"
+	"strings"
+)
+
+func (p *parser) registers(d *Dump, rows int, name string) (Registers, error) {
+	mode := p.fields("protection", 1)?
+	switch mode[0] {
+	case "off", "iso", "dec":
+	default:
+		return Registers{}, errors.New("invalid protection mode")
+	}
+	r := Registers{Protection: mode[0]}
+	r.Pen = p.pen()?
+	link := p.fields("link", 2)?
+	next := decimal(link[0], 32)?
+	r.NextLinkID = uint32(next)
+	r.Link = hyperlink(link[1], r.NextLinkID)?
+	if d.Buffer != name && r.Link != "" {
+		return Registers{}, errors.New("inactive screen has a pending hyperlink")
+	}
+	stack := p.fields("kitty", len(r.Kitty))?
+	for i := range r.Kitty {
+		flags := decimal(stack[i], 5)?
+		r.Kitty[i] = uint8(flags)
+	}
+	r.Prompt = p.prompt()?
+	r.Charset = p.charset()?
+	r.Saved = p.saved(d.Cols, rows)?
+	return r, nil
+}
+
+func (p *parser) saved(cols, rows int) (SavedCursor, error) {
+	if strings.HasPrefix(p.rest, "saved -\n") {
+		p.record("saved")?
+		return SavedCursor{}, nil
+	}
+	parts := p.fields("saved", 5)?
+	s := SavedCursor{Present: true}
+	s.Row, s.Col = position(parts[:2], cols, rows)?
+	s.PendingWrap = bit(parts[2])?
+	s.Protected = bit(parts[3])?
+	s.Origin = bit(parts[4])?
+	s.Pen = p.pen()?
+	s.Charset = p.charset()?
+	return s, nil
+}
+
+func (p *parser) charset() (Charset, error) {
+	parts := p.fields("charset", 7)?
+	var c Charset
+	for i := range c.Sets {
+		switch parts[i] {
+		case "utf8", "ascii", "british", "dec_special":
+			c.Sets[i] = parts[i]
+		default:
+			return Charset{}, errors.New("invalid character set")
+		}
+	}
+	for _, slot := range parts[4:6] {
+		if len(slot) != 2 || slot[0] != 'G' || slot[1] < '0' || slot[1] > '3' {
+			return Charset{}, errors.New("invalid charset slot")
+		}
+	}
+	switch parts[6] {
+	case "-", "G2", "G3":
+		c.GL, c.GR, c.SingleShift = parts[4], parts[5], parts[6]
+	default:
+		return Charset{}, errors.New("invalid single shift")
+	}
+	return c, nil
+}
+
+func (p *parser) prompt() (Prompt, error) {
+	parts := p.fields("prompt", 4)?
+	seen := bit(parts[0])?
+	checkContent(parts[1])?
+	clearEOL := bit(parts[2])?
+	if !seen && (parts[1] != "output" || parts[3] != "none") {
+		return Prompt{}, errors.New("unseen prompt has content or click handler")
+	}
+	if clearEOL && parts[1] != "input" {
+		return Prompt{}, errors.New("end-of-line clearing outside input")
+	}
+	switch parts[3] {
+	case "none", "absolute", "relative", "line", "multiple", "conservative_vertical", "smart_vertical":
+		return Prompt{Seen: seen, Content: parts[1], ClearEOL: clearEOL, Click: parts[3]}, nil
+	}
+	return Prompt{}, errors.New("invalid prompt click mode")
+}
+
+func checkContent(name string) error {
+	switch name {
+	case "output", "input", "prompt":
+		return nil
+	}
+	return errors.New("invalid semantic content")
+}
+
+func (p *parser) pen() (Pen, error) {
+	parts := p.fields("pen", 4)?
+	checkPen(parts[:4])?
+	return Pen{Foreground: parts[0], Background: parts[1], UnderlineColor: parts[2], Flags: parts[3]}, nil
+}
+
+func checkPen(parts []string) error {
+	for _, color := range parts[:3] {
+		checkColor(color)?
+	}
+	if !validFlags(parts[3]) {
+		return errors.New("invalid style attributes")
+	}
+	return nil
+}
+
+func hyperlink(token string, next uint32?) (string, error) {
+	if token == "-" {
+		return "", nil
+	}
+	id, uri, _ := strings.Cut(token, ":")
+	if len(id) < 2 || uri == "" || len(uri) > 2*2046 || !lowerHex(uri) {
+		return "", errors.New("invalid hyperlink target")
+	}
+	switch id[0] {
+	case 'i':
+		n := decimal(id[1:], 32)?
+		if next != nil && uint32(n)+1 != next {
+			return "", errors.New("pending hyperlink disagrees with next ID")
+		}
+	case 'e':
+		if len(id)-1+len(uri) > 2*2043 || !lowerHex(id[1:]) {
+			return "", errors.New("invalid explicit hyperlink ID")
+		}
+	default:
+		return "", errors.New("invalid hyperlink kind")
+	}
+	return token, nil
+}
+
+func lowerHex(text string) bool {
+	if len(text)%2 != 0 {
+		return false
+	}
+	for i := range len(text) {
+		c := text[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}

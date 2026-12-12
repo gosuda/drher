@@ -1,0 +1,38 @@
+package parity
+
+import (
+	"context"
+	"errors"
+	"testing"
+)
+
+func TestCaptureDrainsPastLimit(t *testing.T) {
+	for _, chunks := range [][4]string{{"ab", "c\x00d", "ef", "gh"}, {"a", "bc", "\x00def", "gh"}} {
+		checkDrain(t, chunks)
+	}
+}
+
+func checkDrain(t *testing.T, chunks [4]string) {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	out := capture{remaining: 5, cancel: cancel, overflow: errDumpLimit}
+	for i, chunk := range chunks {
+		n, err := out.Write([]byte(chunk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != len(chunk) {
+			t.Fatalf("short drain at chunk %d: %d of %d", i, n, len(chunk))
+		}
+		if i < 2 && ctx.Err() != nil {
+			t.Fatalf("cancelled within budget at chunk %d", i)
+		}
+		if i >= 2 && !errors.Is(context.Cause(ctx), errDumpLimit) {
+			t.Fatalf("overflow at chunk %d: %v", i, context.Cause(ctx))
+		}
+	}
+	if got := out.data.String(); got != "abc\x00d" {
+		t.Fatalf("retained %q instead of the five-byte prefix", got)
+	}
+}

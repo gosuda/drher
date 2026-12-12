@@ -1,0 +1,103 @@
+//go:build parity
+
+package parity
+
+import (
+	"bytes"
+	"errors"
+	"os/exec"
+	"slices"
+	"testing"
+)
+
+func protectionCases() []liveCase {
+	const iso = "\x1bVX\x1bW"
+	const dec = "\x1b[1\"qX\x1b[0\"q"
+	return []liveCase{
+		{"iso-pen", "\x1bV", false, func(d Dump) bool {
+			return d.Cursor.Protected && d.Protection == "iso" && !d.Rows[0].Cells[0].Protected
+		}},
+		{"dec-pen", "\x1b[1\"q", false, func(d Dump) bool {
+			return d.Cursor.Protected && d.Protection == "dec" && !d.Rows[0].Cells[0].Protected
+		}},
+		{"iso-retained", iso, false, func(d Dump) bool {
+			return !d.Cursor.Protected && d.Protection == "iso" && d.Rows[0].Cells[0].Protected
+		}},
+		{"dec-retained", dec, false, func(d Dump) bool {
+			return !d.Cursor.Protected && d.Protection == "dec" && d.Rows[0].Cells[0].Protected
+		}},
+		{"iso-erase", iso + "\x1b[2K", false, func(d Dump) bool {
+			return d.Rows[0].Cells[0].Text == "X" && d.Rows[0].Cells[0].Protected
+		}},
+		{"dec-erase", dec + "\x1b[2K", false, func(d Dump) bool {
+			return d.Rows[0].Cells[0].Text == "" && !d.Rows[0].Cells[0].Protected
+		}},
+	}
+}
+
+func continuationCases() []liveCase {
+	return []liveCase{
+		{"save-pen", "\x1b[?6h\x1b[5 q\x1b[31m\x1bV\x1b(0\x1bN\x1b7\x1bW\x1b(B\x1b[0m", false, func(d Dump) bool {
+			s := d.Saved
+			return s.Present && s.Protected && s.Origin && s.Pen.Foreground == "p1" && d.Pen.Foreground == "-" &&
+				s.Charset.Sets[0] == "dec_special" && s.Charset.SingleShift == "G2" && d.Charset.Sets[0] == "ascii" &&
+				!d.CursorDefault && d.DefaultShape == "block" && d.Cursor.Shape == "bar" && d.Cursor.Blinking
+		}},
+		{"save-mode", "\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?1004h\x1b[?2004h", true, func(d Dump) bool {
+			return slices.Contains(d.Modes, "d7") && !slices.Contains(d.SavedModes, "d7") && slices.Contains(d.DefaultModes, "d7") &&
+				slices.Contains(d.DefaultModes, "d2027") && slices.Contains(d.Modes, "d1004") && slices.Contains(d.Modes, "d2004")
+		}},
+		{"margins-tabs", "\x1b[?69h\x1b[2;3s\x1b[2;3r\x1b[3g\x1b[2G\x1bH", false, func(d Dump) bool {
+			return d.Margins == (Margins{Top: 1, Bottom: 2, Left: 1, Right: 2}) && d.Tabs == "0100"
+		}},
+		{"color-state", "\x1b]10;#112233\x07\x1b]11;#123456\x07\x1b]12;#aabbcc\x07\x1b]4;1;#fafafa\x07\x1b]4;0;#030201\x07", false, func(d Dump) bool {
+			return d.Colors == (Colors{"#112233", "#123456", "#aabbcc"}) && d.Palette == "0:#030201 1:#fafafa"
+		}},
+		{"semantic", "\x1b]133;A;cl=m;redraw=0\x07X\x1b]133;B\x07Y", false, func(d Dump) bool {
+			return d.Prompt.Seen && d.Prompt.Click == "multiple" && d.Prompt.Content == "input" && d.Redraw == "false" &&
+				d.Rows[0].Prompt == "prompt" && d.Rows[0].Cells[0].Content == "prompt" && d.Rows[0].Cells[1].Content == "input"
+		}},
+		{"pending-link", "\x1b]8;id=ab;xyz\x07\x1b[1;31m", false, func(d Dump) bool {
+			return d.Link == "e6162:78797a" && d.Pen == (Pen{"p1", "-", "-", "B-------u0"}) && d.Rows[0].Cells[0].Hyperlink == ""
+		}},
+		{"previous-status", "X\x1b[2K\x1b[1$}Y", false, func(d Dump) bool {
+			return d.Previous == 'X' && d.Display == "status_line" && d.Rows[0].Cells[0].Text == ""
+		}},
+		{"mouse-controls", "\x1b]22;pointer\x1b\\\x1b[>1s", false, func(d Dump) bool {
+			return d.Input.MouseShape == "pointer" && d.Input.ShiftCapture == "true" && d.Input.Focused
+		}},
+		{"partial-csi", "\x1b]7;file:///tmp\x07A\x1b[31", false, func(d Dump) bool {
+			return d.Continuation == "\x1b[31" && d.Directory == "file:///tmp" && d.Pen.Foreground == "-"
+		}},
+		{"partial-utf8", "A\xed\x95", false, func(d Dump) bool {
+			return d.Continuation == "\xed\x95" && d.Cursor.Col == 1
+		}},
+	}
+}
+
+func TestProbeRejectsReplyOverflow(t *testing.T) {
+	const limit = 8 << 20
+	const indexSavings = 10 + 100 + 1000 + 10000 + 100000
+	const width = len("reply 100000 1b5b313b3152\n")
+	const count = (limit + indexSavings) / width + 1
+	const query = "\x1b[6n"
+	input := bytes.Repeat([]byte(query), count)
+	copy(input, "\x1b[5n\x1b[5n\x1b[5n\x1b[5n")
+	opts := Options{Cols: 4, Rows: 3}
+	near, err := Run(t.Context(), input[:len(input)-len(query)], opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(near.Replies) != count-1 || near.Replies[count-2] != "\x1b[1;1R" {
+		t.Fatalf("expected all %d replies below the limit, got %d", count-1, len(near.Replies))
+	}
+	_, err = Run(t.Context(), input, opts)
+	failure, ok := errors.AsType[*ProbeError](err)
+	if !ok || failure.Stderr != "ghostty-probe: ReplyLimitExceeded" {
+		t.Fatalf("expected child to reject the final reply, got %v", err)
+	}
+	exit, ok := errors.AsType[*exec.ExitError](err)
+	if !ok || exit.ExitCode() != 1 {
+		t.Fatalf("expected probe exit 1, got %v", err)
+	}
+}

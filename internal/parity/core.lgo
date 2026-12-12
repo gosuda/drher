@@ -1,0 +1,142 @@
+package parity
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+func (p *parser) inputState(modes []string) (InputState, error) {
+	parts := p.fields("input", 6)?
+	events := [4][2]string{{"x10", "d9"}, {"normal", "d1000"}, {"button", "d1002"}, {"any", "d1003"}}
+	formats := [4][2]string{{"utf8", "d1005"}, {"sgr", "d1006"}, {"urxvt", "d1015"}, {"sgr_pixels", "d1016"}}
+	if !validSelector(parts[0], "none", modes, events) {
+		return InputState{}, errors.New("mouse event disagrees with modes")
+	}
+	if !validSelector(parts[1], "x10", modes, formats) {
+		return InputState{}, errors.New("mouse format disagrees with modes")
+	}
+	modify := bit(parts[2])?
+	switch parts[3] {
+	case "null", "false", "true":
+	default:
+		return InputState{}, errors.New("invalid shift capture")
+	}
+	mouseShape(parts[4])?
+	focused := bit(parts[5])?
+	return InputState{
+		MouseEvent: parts[0], MouseFormat: parts[1], ModifyOtherKeys2: modify,
+		ShiftCapture: parts[3], MouseShape: parts[4], Focused: focused,
+	}, nil
+}
+
+func validSelector(value, reset string, modes []string, choices [4][2]string) bool {
+	for _, choice := range choices {
+		enabled := slices.Contains(modes, choice[1])
+		if value == choice[0] {
+			return enabled
+		}
+		if value == reset && !enabled {
+			return true
+		}
+	}
+	return false
+}
+
+func mouseShape(name string) error {
+	switch name {
+	case "default", "context_menu", "help", "pointer", "progress", "wait", "cell", "crosshair",
+		"text", "vertical_text", "alias", "copy", "move", "no_drop", "not_allowed", "grab", "grabbing",
+		"all_scroll", "col_resize", "row_resize", "n_resize", "e_resize", "s_resize", "w_resize", "ne_resize",
+		"nw_resize", "se_resize", "sw_resize", "ew_resize", "ns_resize", "nesw_resize", "nwse_resize", "zoom_in", "zoom_out":
+		return nil
+	}
+	return errors.New("invalid mouse shape")
+}
+
+func shape(name string) error {
+	switch name {
+	case "bar", "block", "underline", "block_hollow":
+		return nil
+	}
+	return errors.New("invalid cursor shape")
+}
+
+func (p *parser) core(c *Core, cols, rows int, modes []string) error {
+	parts := p.fields("core", 6)?
+	if parts[0] != "main" && parts[0] != "status_line" {
+		return errors.New("invalid target display")
+	}
+	c.Display = parts[0]
+	previous := decimal(parts[1], 21)?
+	if !utf8.ValidRune(rune(previous)) {
+		return errors.New("invalid previous code point")
+	}
+	c.Previous = rune(previous)
+	switch parts[2] {
+	case "true", "false", "last":
+		c.Redraw = parts[2]
+	default:
+		return errors.New("invalid shell redraw mode")
+	}
+	c.CursorDefault = bit(parts[3])?
+	shape(parts[4])?
+	c.DefaultShape = parts[4]
+	if parts[5] != "-" {
+		bit(parts[5])?
+	}
+	c.DefaultBlink = parts[5]
+	c.Margins = p.margins(cols, rows, modes)?
+	tabs := p.fields("tabs", 1)?
+	if len(tabs[0]) != cols || strings.Trim(tabs[0], "01") != "" {
+		return errors.New("invalid tab stops")
+	}
+	c.Tabs = tabs[0]
+	colors := p.fields("colors", 3)?
+	for _, value := range colors[:3] {
+		if value != "-" {
+			checkRGB(value)?
+		}
+	}
+	c.Colors = Colors{Foreground: colors[0], Background: colors[1], Cursor: colors[2]}
+	c.Palette = p.palette()?
+	return nil
+}
+
+func (p *parser) margins(cols, rows int, modes []string) (Margins, error) {
+	parts := p.fields("margins", 4)?
+	top := decimal(parts[0], 16)?
+	bottom := decimal(parts[1], 16)?
+	left := decimal(parts[2], 16)?
+	right := decimal(parts[3], 16)?
+	if !validSpan(top, bottom, rows) || !validSpan(left, right, cols) {
+		return Margins{}, errors.New("invalid scrolling region")
+	}
+	if (left != 0 || right != cols-1) && !slices.Contains(modes, "d69") {
+		return Margins{}, errors.New("horizontal margins require DECLRMM")
+	}
+	return Margins{Top: top, Bottom: bottom, Left: left, Right: right}, nil
+}
+
+func validSpan(start, end, extent int) bool {
+	return end < extent && (start < end || extent == 1 && start == 0)
+}
+
+func (p *parser) palette() (string, error) {
+	body := p.record("palette")?
+	if body == "" {
+		return "", nil
+	}
+	last := -1
+	for entry := range strings.SplitSeq(body, " ") {
+		key, color, _ := strings.Cut(entry, ":")
+		i := decimal(key, 8)?
+		if i <= last {
+			return "", errors.New("duplicate or unordered palette entry")
+		}
+		checkRGB(color)?
+		last = i
+	}
+	return body, nil
+}

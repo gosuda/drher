@@ -1,0 +1,70 @@
+// Package parity compares a terminal snapshot and its ordered replies with a
+// live Ghostty probe. A v5 snapshot also distinguishes states that act alike
+// now but respond differently to the next input. Coordinates start at zero.
+// Screen is active. Other.Rows is nil when no alternate screen exists.
+// Both screens use the same dimensions. After each saved cursor, history N
+// introduces N retained rows, oldest first, then the visible rows. Each
+// block starts at row zero. The two blocks together hold at most 1,048,576
+// cells per screen. Kitty slot zero is the top, followed by the seven slots
+// that successive pops can expose.
+//
+// Compare assigns implicit OSC 8 IDs by first appearance on each screen:
+// history in row-major order, then visible rows, the pending link, and the
+// next ID. The mapping must be one-to-one. Targets, explicit IDs, grouping,
+// and reuse of an existing ID must agree. Raw implicit numbers need not.
+// Diagnostics number groups from one; group zero means a fresh next ID.
+//
+// The live corpus excludes implicit links that cross a Ghostty page split.
+// For example, on Linux amd64 at 80x450, send ESC[?7l ESC[?40h, optionally
+// ESC[?3h, then ESC[?3l ESC]8;;x BEL ESC[450;1HX (no separating spaces).
+// The extra resize changes the ID of X. Insert A just after BEL and A
+// and X share a link only without that resize. Compare preserves this
+// split, but page boundaries themselves are not terminal semantics.
+//
+// State inventory for the pinned ghostty-vt stream:
+//
+//	State                                      v5 field or exclusion
+//	Grid dimensions and active selector        Cols, len(Rows), Buffer
+//	Primary and allocated alternate screens    Screen and Other, including all fields below
+//	Retained history and visible cells         History then Rows; both carry Cells, Wrap, Continuation
+//	Cell.content_tag (wire to ContentTag)      0 codepoint, 1 codepoint_grapheme, 2 bg_color_palette, 3 bg_color_rgb
+//	Codepoint, cluster or background payload   Cell.Text (all scalars) or Cell.Background
+//	Cell.wide, protected, semantic_content      Width (narrow, wide, spacer_head, spacer_tail), Protected, Content
+//	Cell.hyperlink and style_id                Hyperlink is empty iff absent; the page style ID resolves to SGR below
+//	Style colors and their tags                 Foreground, Background, UnderlineColor: -, p0..p255, or #rrggbb
+//	Style switches and underline                Flags: bold, italic, faint, blink, inverse, invisible, strike, overline, u0..u5
+//	Row.semantic_prompt                         Row.Prompt, including continuation prompts
+//	Row.cells and Cell.style_id numbers          Out: page-local addresses and indices; their values are resolved above.
+//	Row.grapheme, styled, hyperlink, blank      Out: conservative scan hints; cells carry the actual content.
+//	Row.kitty_virtual_placeholder               Out: image placements are disabled; the actual scalar stays in Text.
+//	Row.dirty                                   Out: a renderer invalidation flag, not terminal content.
+//	Cell, row, style, color and flag padding     Out: reserved bits have no observable meaning.
+//	OSC 8 identity and target                  Cell.Hyperlink, Screen.Link and NextLinkID, modulo the mapping above
+//	Cursor, next print and erase behavior      Cursor, PendingWrap, Protected, Protection, Pen
+//	Cursor shape, visibility and blink         Cursor.Shape, Visible, Blinking
+//	DECSC registers on each screen             Saved: position, pen, protection, wrap, origin, charset
+//	G0-G3 designations, GL/GR and single shift Charset and Saved.Charset
+//	Kitty keyboard ring on each screen         Kitty[8] in pop order, including disabled slots
+//	OSC 133 prompt and click handling          Prompt, Row.Prompt, Cell.Content, Core.Redraw
+//	ANSI and DEC modes, including origin,      Modes, SavedModes, DefaultModes (DEC 6, 7, 1004,
+//	  autowrap, focus reports and paste          2004 and 2027 include the reset defaults)
+//	Effective mouse selectors and shape        Input.MouseEvent, MouseFormat, ShiftCapture, MouseShape
+//	modifyOtherKeys and window focus           Input.ModifyOtherKeys2, Input.Focused
+//	Scroll region and left/right margins       Margins: top, bottom, left, right, inclusive
+//	Horizontal tab stops                       Tabs, one bit per column
+//	Cursor default, blink and style source     Core.DefaultShape, DefaultBlink, CursorDefault
+//	REP and status-display target              Core.Previous, Core.Display
+//	OSC title and working directory            Title, Directory
+//	OSC dynamic colors and palette             Colors; Palette overrides of Ghostty's built-in palette
+//	Palette and OSC 8 encoding                  Sparse index:#rrggbb pairs; e<hex-id>:<hex-uri> or i<decimal-id>:<hex-uri>
+//	Unfinished UTF-8 and control sequences     Continuation, the stream's replay suffix
+//	PTY output                                 Replies in callback order
+//	Title stack                                Out: stream_terminal.zig ignores title_push and title_pop.
+//	XTCHECKSUM and checksum defaults           Out: the handler disables both mutation and reporting.
+//	Pixel sizes, visibility and password input Out: no window, pixel resize or termios events in the probe.
+//	Resize-pull policy                         Out: fixed by the probe. ED 22 can retain history even at zero scrollback.
+//	Kitty images and glyph glossary            Out: the probe disables both build features.
+//	Clipboard grants and drag transactions     Out: external desktop protocols, not VT core input.
+//	Selection, hover, dirty and search flags   Out: renderer and host bookkeeping, not VT state.
+//	Page breaks, pins, offsets and refcounts   Out: Ghostty storage. See the OSC 8 artifact above.
+package parity
