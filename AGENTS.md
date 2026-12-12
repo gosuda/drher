@@ -7,6 +7,8 @@ drher is a runtime and terminal for coding agents. All product code is LoGOs (`.
 - Build, lint, and test only with `logos`. Plain `go` does not compile `.lgo` files. [John Carmack]
 - Set `LOGOS_ROOT` to a LoGOs checkout before you run `just check` or commit. The gate runs under the driver that Go built and under the driver that LoGOs built. [Richard Feynman]
 - The pre-commit hook checks the staged tree, not the working tree. Stage a fix before you commit it. [Tony Hoare]
+- Run `just model` when you change `docs/protocol.md` or a file under `model/`. [Tony Hoare]
+- Run `just parity` when you change `vt`, `screen`, `internal/parity`, or `tools/ghostty-probe`. [Richard Feynman]
 
 ## Rules
 
