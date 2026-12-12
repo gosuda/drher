@@ -1,0 +1,250 @@
+//go:build parity
+
+package parity
+
+import (
+	"slices"
+	"testing"
+)
+
+type liveCase struct {
+	name, input string
+	grapheme bool
+	check func(Dump) bool
+}
+
+const joined = "\U0001f468\u200d\U0001f469"
+
+const alternate = "\x1b[>2u\x1b[?1049h\x1b[>17uABCD"
+
+func corpus() []liveCase {
+	cases := []liveCase{
+		{"print", "A", false, func(d Dump) bool {
+			plain := Cell{Text: "A", Content: "output", ContentTag: "codepoint", Width: "narrow", Foreground: "-", Background: "-", UnderlineColor: "-", Flags: "--------u0"}
+			return d.Rows[0].Cells[0] == plain && d.Cursor.Row == 0 && d.Cursor.Col == 1
+		}},
+		{"position", "\x1b[2;3H", false, func(d Dump) bool {
+			return d.Cursor.Row == 1 && d.Cursor.Col == 2
+		}},
+		{"deccolm-132", "\x1b[?40h\x1b[?3h", false, func(d Dump) bool {
+			return d.Cols == 132 && len(d.Rows) == 3 && len(d.Rows[0].Cells) == 132
+		}},
+		{"deccolm-80", "\x1b[?40h\x1b[?3h\x1b[?3l", false, func(d Dump) bool {
+			return d.Cols == 80 && len(d.Rows) == 3 && len(d.Rows[0].Cells) == 80
+		}},
+		{"bold-red", "\x1b[1;31mX", false, func(d Dump) bool {
+			c := d.Rows[0].Cells[0]
+			return c.Text == "X" && c.Foreground == "p1" && c.Flags == "B-------u0"
+		}},
+		{"wide", "한", false, func(d Dump) bool {
+			cells := d.Rows[0].Cells
+			return cells[0].Text == "한" && cells[0].Width == "wide" && cells[1].Width == "spacer_tail"
+		}},
+		{"cluster", "e\u0301", true, func(d Dump) bool {
+			return d.Rows[0].Cells[0].Text == "e\u0301" && d.Rows[0].Cells[1].Text == "" && d.Cursor.Col == 1
+		}},
+		{"joined-on", joined, true, func(d Dump) bool {
+			return d.Rows[0].Cells[0].Text == joined && d.Rows[0].Cells[2].Text == "" && d.Cursor.Col == 2
+		}},
+		{"joined-off", joined, false, func(d Dump) bool {
+			return d.Rows[0].Cells[0].Text == "\U0001f468\u200d" && d.Rows[0].Cells[2].Text == "\U0001f469" && d.Cursor.Col == 3
+		}},
+		{"ordered-replies", "\x1b[6nX\x1b[6n", false, func(d Dump) bool {
+			return slices.Equal(d.Replies, []string{"\x1b[1;1R", "\x1b[1;2R"})
+		}},
+		{"pending-wrap", "ABCD", false, func(d Dump) bool {
+			return d.Cursor.PendingWrap && d.Cursor.Col == 3 && !d.Rows[0].Wrap
+		}},
+		{"cancel-wrap", "ABCD\x1b[1;4H", false, func(d Dump) bool {
+			return !d.Cursor.PendingWrap && d.Cursor.Col == 3 && !d.Rows[0].Wrap
+		}},
+		{"wrap", "ABCDE", false, func(d Dump) bool {
+			return d.Rows[0].Wrap && d.Rows[1].Continuation && d.Rows[1].Cells[0].Text == "E"
+		}},
+		{"alternate", alternate, false, func(d Dump) bool {
+			return d.Buffer == "alternate" && d.Kitty == [8]uint8{17} && d.Cursor.PendingWrap &&
+				d.Other.Kitty == [8]uint8{2} && !d.Other.Cursor.PendingWrap && d.Rows[0].Cells[3].Text == "D"
+		}},
+		{"return-primary", alternate + "\x1b[?1049l", false, func(d Dump) bool {
+			return d.Buffer == "primary" && d.Kitty == [8]uint8{2} && !d.Cursor.PendingWrap &&
+				d.Other.Kitty == [8]uint8{17} && d.Other.Cursor.PendingWrap && d.Other.Rows[0].Cells[3].Text == "D"
+		}},
+		{"title", "\x1b]2;title\x07", false, func(d Dump) bool {
+			return d.Title == "title"
+		}},
+	}
+	return slices.Concat(cases, inputCases(), continuationCases(), protectionCases(), attributeCases(), reflowCases(), historyCases())
+}
+
+func reflowCases() []liveCase {
+	const styled = "\x1b[?69h\x1b[1;3s\x1b[41m\x1b[1;3H한"
+	const erased = styled + "\x1b[1;3H\x1b[X\x1b[2;3H"
+	const resize = "\x1b[?47h\x1b[?40h\x1b[?3h"
+	return []liveCase{
+		{"132-without-mode", "\x1b[?40h\x1b[?3h\x1b[?40l\x1b[?3h", false, func(d Dump) bool {
+			return d.Cols == 132 && !slices.Contains(d.Modes, "d3")
+		}},
+		{"saved-132", "\x1b[?40h\x1b[?3h\x1b[?3s\x1b[?3l", false, func(d Dump) bool {
+			return d.Cols == 80 && slices.Contains(d.SavedModes, "d3")
+		}},
+		{"continuation-without-wrap", "ABCDe\x1b[2;1H\x1b[1J", false, func(d Dump) bool {
+			return !d.Rows[0].Wrap && d.Rows[1].Continuation
+		}},
+		{"wrap-without-continuation", "ABCDe\x1b[2K\x1b[22J\x1b[2J", false, func(d Dump) bool {
+			return len(d.History) == 1 && d.History[0].Wrap && !d.Rows[0].Continuation
+		}},
+		{"styled-zero", styled, false, func(d Dump) bool {
+			c := d.Rows[0].Cells[2]
+			return c.ContentTag == "codepoint" && c.Background == "p1" && c.Text == "" && c.Width == "narrow"
+		}},
+		{"erased-zero", erased, false, func(d Dump) bool {
+			c := d.Rows[0].Cells[2]
+			return c.ContentTag == "bg_color_palette" && c.Background == "p1" && c.Text == "" && c.Width == "narrow"
+		}},
+		{"reflow-styled", styled + resize, false, func(d Dump) bool {
+			return d.Buffer == "alternate" && d.Cols == 132 && d.Other.Rows[0].Cells[2].Background == "-"
+		}},
+		{"reflow-erased", erased + resize, false, func(d Dump) bool {
+			c := d.Other.Rows[0].Cells[2]
+			return d.Buffer == "alternate" && d.Cols == 132 && c.Background == "p1" && c.ContentTag == "bg_color_palette"
+		}},
+	}
+}
+
+func historyCases() []liveCase {
+	const clear = "e\x1b[2K\x1b[22J"
+	const alt = "\x1b[?47h"
+	const resize = alt + "\x1b[?40h\x1b[?3h"
+	var cases []liveCase
+	for _, word := range []string{"ABCD", "WXYZ"} {
+		matches := func(row Row) bool {
+			for i := range len(word) {
+				if row.Cells[i].Text != word[i:i+1] {
+					return false
+				}
+			}
+			return true
+		}
+		cases = append(cases,
+			liveCase{"history-" + word, word + clear, false, func(d Dump) bool {
+				return len(d.History) == 1 && d.History[0].Wrap && matches(d.History[0]) &&
+					d.Rows[0].Continuation && d.Rows[0].Cells[0].Text == ""
+			}},
+			liveCase{"other-history-" + word, word + clear + alt, false, func(d Dump) bool {
+				return len(d.History) == 0 && len(d.Other.History) == 1 && matches(d.Other.History[0])
+			}},
+			liveCase{"reflow-history-" + word, word + clear + resize, false, func(d Dump) bool {
+				return d.Buffer == "alternate" && d.Cols == 132 && len(d.Other.History) == 0 && matches(d.Other.Rows[0])
+			}},
+		)
+	}
+	return cases
+}
+
+func attributeCases() []liveCase {
+	cases := []liveCase{
+		{"erased-background", "\x1b[48;2;12;34;56m\x1b[2K", false, func(d Dump) bool {
+			blank := d.Rows[0].Cells[3]
+			return blank.Text == "" && blank.Background == "#0c2238" && blank.ContentTag == "bg_color_rgb"
+		}},
+		{"link-underline", "\x1b]8;;https://example.org\x1b\\\x1b[4:3;58:5:2mL", true, func(d Dump) bool {
+			c := d.Rows[0].Cells[0]
+			return c.Hyperlink == "i0:68747470733a2f2f6578616d706c652e6f7267" && d.Link == c.Hyperlink &&
+				d.NextLinkID == 1 && c.UnderlineColor == "p2" && c.Flags == "--------u3"
+		}},
+		{"next-id-reused", "\x1b[?1049h\x1b]8;;x\x07A\x1b[?1049l\x1b[?47h", false, func(d Dump) bool {
+			return d.NextLinkID == 0 && d.Rows[0].Cells[0].Hyperlink == "i0:78" && d.Link == ""
+		}},
+		{"copied-protection", "\x1bV\x1b[?47hX", false, func(d Dump) bool {
+			return d.Protection == "off" && d.Cursor.Protected && d.Rows[0].Cells[0].Protected
+		}},
+		{"protected", "\x1b[1\"qX\x1b[0\"qX", false, func(d Dump) bool {
+			cells := d.Rows[0].Cells
+			return cells[0].Text == "X" && cells[0].Protected && cells[1].Text == "X" && !cells[1].Protected
+		}},
+		{"selective-erase", "\x1b[1\"qX\x1b[0\"qX\x1b[?2K", false, func(d Dump) bool {
+			cells := d.Rows[0].Cells
+			return cells[0].Text == "X" && cells[0].Protected && cells[1].Text == ""
+		}},
+	}
+	for _, attr := range []struct{ name, sgr, flags string }{
+		{"italic", "3", "-I------u0"},
+		{"faint", "2", "--F-----u0"},
+		{"blink", "5", "---K----u0"},
+		{"inverse", "7", "----R---u0"},
+		{"invisible", "8", "-----H--u0"},
+		{"strike", "9", "------S-u0"},
+		{"overline", "53", "-------Ou0"},
+	} {
+		cases = append(cases, liveCase{attr.name, "\x1b[" + attr.sgr + "mX", false, func(d Dump) bool {
+			return d.Rows[0].Cells[0].Flags == attr.flags
+		}})
+	}
+	return cases
+}
+
+func inputCases() []liveCase {
+	return []liveCase{
+		{"mouse-reset", "\x1b[?1000h\x1b[?1003l\x1b[?1005h\x1b[?1006l", false, func(d Dump) bool {
+			return d.Input.MouseEvent == "none" && d.Input.MouseFormat == "x10" && slices.Contains(d.Modes, "d1000") && slices.Contains(d.Modes, "d1005")
+		}},
+		{"mixed-screen-reset", "\x1b[?47h\x1b[?1047h\x1b[?1049l", false, func(d Dump) bool {
+			return d.Buffer == "primary" && slices.Contains(d.Modes, "d47") && slices.Contains(d.Modes, "d1047")
+		}},
+		{"old-wrap-limit", "\x1b[?69h\x1b[1;3sABC\x1b[?69l", false, func(d Dump) bool {
+			return d.Cursor.PendingWrap && d.Cursor.Col == 2 && d.Margins.Right == 3
+		}},
+		{"mouse-any", "\x1b[?1000h\x1b[?1003h", false, func(d Dump) bool {
+			return d.Input.MouseEvent == "any" && slices.Contains(d.Modes, "d1000") && slices.Contains(d.Modes, "d1003")
+		}},
+		{"mouse-normal", "\x1b[?1003h\x1b[?1000h", false, func(d Dump) bool {
+			return d.Input.MouseEvent == "normal" && slices.Contains(d.Modes, "d1000") && slices.Contains(d.Modes, "d1003")
+		}},
+		{"format-sgr", "\x1b[?1005h\x1b[?1006h", false, func(d Dump) bool {
+			return d.Input.MouseFormat == "sgr" && slices.Contains(d.Modes, "d1005") && slices.Contains(d.Modes, "d1006")
+		}},
+		{"format-utf8", "\x1b[?1006h\x1b[?1005h", false, func(d Dump) bool {
+			return d.Input.MouseFormat == "utf8" && slices.Contains(d.Modes, "d1005") && slices.Contains(d.Modes, "d1006")
+		}},
+		{"modify-default", "\x1b[?4m", false, func(d Dump) bool {
+			return !d.Input.ModifyOtherKeys2 && slices.Equal(d.Replies, []string{"\x1b[>4;1m"})
+		}},
+		{"modify-numeric", "\x1b[>4;2m\x1b[?4m", false, func(d Dump) bool {
+			return d.Input.ModifyOtherKeys2 && slices.Equal(d.Replies, []string{"\x1b[>4;2m"})
+		}},
+		{"kitty-restorable", "\x1b[>2u\x1b[>17u", false, func(d Dump) bool {
+			return d.Kitty == [8]uint8{17, 2}
+		}},
+		{"kitty-pop-two", "\x1b[>2u\x1b[>17u\x1b[<u\x1b[?u", false, func(d Dump) bool {
+			return d.Kitty == [8]uint8{2} && slices.Equal(d.Replies, []string{"\x1b[?2u"})
+		}},
+		{"kitty-ring", "\x1b[>1u\x1b[>2u\x1b[>3u\x1b[>4u\x1b[>5u\x1b[>6u\x1b[>7u\x1b[>8u\x1b[>9u", false, func(d Dump) bool {
+			return d.Kitty == [8]uint8{9, 8, 7, 6, 5, 4, 3, 2}
+		}},
+		{"kitty-push", "\x1b[>1u\x1b[>17u", false, func(d Dump) bool {
+			return d.Kitty == [8]uint8{17, 1}
+		}},
+		{"kitty-pop", "\x1b[>1u\x1b[>17u\x1b[<u\x1b[?u", false, func(d Dump) bool {
+			return d.Kitty == [8]uint8{1} && slices.Equal(d.Replies, []string{"\x1b[?1u"})
+		}},
+	}
+}
+
+func TestGhostty(t *testing.T) {
+	cases := corpus()
+	if len(cases) == 0 {
+		t.Fatal("empty Ghostty parity corpus")
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			options := Options{Cols: 4, Rows: 3, Grapheme: tc.grapheme}
+			d, err := Run(t.Context(), []byte(tc.input), options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(d.Modes, "d2027") != tc.grapheme || !tc.check(d) {
+				t.Fatalf("input %q with %+v: %+v", tc.input, options, d)
+			}
+		})
+	}
+}

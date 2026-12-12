@@ -1,0 +1,98 @@
+package parity
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestCursorBoundsOnBothScreens(t *testing.T) {
+	for _, kind := range []string{"cursor 0 1", "saved 0 0"} {
+		label, _, _ := strings.Cut(kind, " ")
+		for _, at := range []int{strings.Index(records, kind), strings.LastIndex(records, kind)} {
+			prefix := records[:at] + label + " "
+			suffix := records[at+len(kind):]
+			if _, err := Parse(prefix + "0 1" + suffix); err != nil {
+				t.Fatalf("last column of 2x1 grid: %v", err)
+			}
+			line := strings.Count(prefix, "\n") + 1
+			for _, outside := range []string{"1 0", "0 2"} {
+				_, err := Parse(prefix + outside + suffix)
+				checkCursorError(t, line, outside, err)
+			}
+		}
+	}
+}
+
+func checkCursorError(t *testing.T, line int, position string, err error) {
+	t.Helper()
+	failure, ok := errors.AsType[*ParseError](err)
+	if !ok || failure.Line != line {
+		t.Errorf("position %s outside 2x1 grid: expected error at line %d, got %v", position, line, err)
+	}
+}
+
+func TestFieldBounds(t *testing.T) {
+	for _, attack := range [][2]string{
+		{"dim 2 1", "dim 2 0"}, {"dim 2 1", "dim 2 65536"}, {"screen alternate", "screen missing"},
+		{"other primary", "other hidden"}, {"modes a4", "modes a7"}, {"d7 d25", "d2 d25"},
+		{"saved-modes d25", "saved-modes d24"}, {"default-modes d7", "default-modes d9010"},
+		{"core main", "core other"}, {"main 65", "main 55296"}, {"main 65", "main 1114112"},
+		{"last 0 block", "last 2 block"}, {"last 0 block", "last 0 circle"},
+		{"margins 0 0 0 1", "margins 1 1 0 1"}, {"margins 0 0 0 1", "margins 0 1 0 1"},
+		{"margins 0 0 0 1", "margins 0 0 0 2"}, {"margins 0 0 0 1", "margins 0 0 1 1"},
+		{"palette 1:#ffaa00", "palette 1:p1"}, {"colors - #000000", "colors - #1000000"},
+		{"link 3", "link 4294967296"}, {"i2:62", "i4294967296:62"}, {"e61:62", "z61:62"},
+		{"link 3 -", "link 3 i2:62"}, {"link 3 e61:62", "link 3 i1:62"},
+		{"prompt 1 input", "prompt 0 input"}, {"prompt 1 input 1", "prompt 1 output 1"},
+		{"prompt 1 input 1", "prompt 0 output 0"}, {"history 0", "history 00"},
+		{"prompt 1 input", "prompt 2 input"}, {"input 1 line", "input 2 line"},
+		{"G0 G1 G2", "G4 G1 G2"}, {"G0 G1 G2", "G0 G4 G2"}, {"G0 G1 G2", "G0 G1 G1"},
+		{"saved 0 0 0 1 1", "saved 0 0 2 1 1"}, {"saved 0 0 0 1 1", "saved 0 0 0 2 1"},
+		{"cont=0", "cont=2"}, {"c 1 -", "c 2 -"}, {"U+D55C", "U+0000"},
+		{"1 prompt 1", "1 prompt 4"}, {"1 prompt 1", "1 prompt 0"}, {"1 prompt 1", "1 prompt 3"},
+		{"0 output 0", "0 output 1"}, {"0 output 0", "0 output 2"}, {"0 output 0", "0 header 0"},
+		{"reply 1", "reply 01"}, {"reply 1", "reply 18446744073709551616"},
+	} {
+		prefix, suffix, found := strings.Cut(records, attack[0])
+		if !found {
+			t.Fatalf("missing operand %q", attack[0])
+		}
+		_, err := Parse(prefix + attack[1] + suffix)
+		failure, ok := errors.AsType[*ParseError](err)
+		line := strings.Count(prefix, "\n") + 1
+		if !ok || failure.Line != line {
+			t.Errorf("%q: expected rejection at line %d, got %v", attack[1], line, err)
+		}
+	}
+}
+
+func TestBoundedPayloads(t *testing.T) {
+	for _, tc := range []struct {
+		field, start, token string
+		limit int
+	}{
+		{"title 6162", "title ", "61", 1024}, {"directory 2f", "directory ", "2f", 4096},
+		{"continuation 1b5b", "continuation ", "1b", 1 << 20}, {"U+D55C,U+0301", "U+D55C", ",U+0301", 64},
+	} {
+		full := tc.start + strings.Repeat(tc.token, tc.limit)
+		if _, err := Parse(strings.Replace(records, tc.field, full, 1)); err != nil {
+			t.Fatalf("%s rejected at the limit: %v", tc.field, err)
+		}
+		_, err := Parse(strings.Replace(records, tc.field, full+tc.token, 1))
+		if _, ok := errors.AsType[*ParseError](err); !ok {
+			t.Errorf("expected %s rejection at %d + 1: %v", tc.field, tc.limit, err)
+		}
+	}
+}
+
+func TestReplyRecordsIncludeFramingInBudget(t *testing.T) {
+	prefix, _, _ := strings.Cut(records, "reply 0 ")
+	const header = "reply 0 "
+	const payload = (8<<20 - len(header)) / 2
+	_, err := Parse(prefix + header + strings.Repeat("61", payload) + "\n")
+	failure, ok := errors.AsType[*ParseError](err)
+	if !ok || failure.Line != strings.Count(prefix, "\n")+1 {
+		t.Fatalf("expected rejection for one byte over the encoded reply budget, got %v", err)
+	}
+}

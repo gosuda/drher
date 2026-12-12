@@ -23,6 +23,8 @@ A commit from a program that does not carry your shell environment needs the pat
 
 `just check` runs the lints, the build, and the tests with the race detector under each of the two drivers, then sloplint. It stops when a driver is missing or when both are the same file. The pre-commit hook runs the same gate on the staged tree.
 
+Two more checks run on demand. `just model` checks the protocol model under `model/` with TLC; it needs Java and the `tlc` command. `just parity` builds the probe under `tools/ghostty-probe` with zig 0.17.x, starting at 0.17.1 and checks a corpus of terminal behavior against the live Ghostty reference tree; it needs `oracle/ghostty` at its pinned commit, and it keeps its caches outside the repository.
+
 Run one test on Linux:
 
 ```bash

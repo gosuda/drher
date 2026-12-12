@@ -1,0 +1,84 @@
+package parity
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxDumpBytes = 96 << 20
+const maxDiagnosticBytes = 16 << 10
+
+var errDumpLimit = errors.New("probe dump exceeds byte limit")
+var errDiagnosticLimit = errors.New("probe diagnostics exceed byte limit")
+
+type Options struct {
+	Cols, Rows uint16
+	Grapheme   bool
+}
+
+type ProbeError struct {
+	Stderr string
+	Err    error
+}
+
+func (e *ProbeError) Error() string {
+	if e.Stderr == "" {
+		return $"Ghostty probe: {e.Err}"
+	}
+	return $"Ghostty probe: {e.Err}: {e.Stderr}"
+}
+
+func (e *ProbeError) Unwrap() error {
+	return e.Err
+}
+
+type capture struct {
+	data      strings.Builder
+	remaining int
+	cancel    context.CancelCauseFunc
+	overflow  error
+}
+
+func (c *capture) Write(p []byte) (int, error) {
+	n := min(len(p), c.remaining)
+	c.data.Write(p[:n])?
+	c.remaining -= n
+	if n < len(p) {
+		c.cancel(c.overflow)
+	}
+	return len(p), nil
+}
+
+func Run(ctx context.Context, input []byte, options Options) (Dump, error) {
+	path := os.Getenv("DRHER_GHOSTTY_PROBE")
+	if path == "" {
+		return Dump{}, &ProbeError{Err: errors.New("DRHER_GHOSTTY_PROBE is unset; run just parity")}
+	}
+	flag := "--grapheme=off"
+	if options.Grapheme {
+		flag = "--grapheme=on"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	cols, rows := int(options.Cols), int(options.Rows)
+	cmd := exec.CommandContext(ctx, path, strconv.Itoa(cols), strconv.Itoa(rows), flag)
+	cmd.WaitDelay = time.Second
+	stdout := capture{remaining: maxDumpBytes, cancel: stop, overflow: errDumpLimit}
+	stderr := capture{remaining: maxDiagnosticBytes, cancel: stop, overflow: errDiagnosticLimit}
+	cmd.Stdin = bytes.NewReader(input)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil || ctx.Err() != nil {
+		return Dump{}, &ProbeError{Stderr: strings.TrimSpace(stderr.data.String()), Err: errors.Join(err, context.Cause(ctx))}
+	}
+	return Parse(stdout.data.String())
+}
