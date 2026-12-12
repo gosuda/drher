@@ -1,0 +1,93 @@
+package screen
+
+import (
+	"hash/maphash"
+	"slices"
+)
+
+type row struct {
+	cells       []Cell
+	fingerprint uint64
+	wrapped     bool
+}
+
+var rowSeed = maphash.MakeSeed()
+
+func freeze(cells []Cell, wrapped bool) row {
+	var h maphash.Hash
+	h.SetSeed(rowSeed)
+	for _, cell := range cells {
+		maphash.WriteComparable(&h, cell)
+	}
+	return row{cells: cells, fingerprint: h.Sum64(), wrapped: wrapped}
+}
+
+func (r row) matches(other row) bool {
+	if r.wrapped != other.wrapped || r.fingerprint != other.fingerprint {
+		return false
+	}
+	return &r.cells[0] == &other.cells[0] || slices.Equal(r.cells, other.cells)
+}
+
+type State struct {
+	rows []row
+	meta Metadata
+}
+
+var unitGrid = blankGrid(Size{Columns: 1, Rows: 1})
+
+func blankGrid(size Size) []row {
+	blank := freeze(make([]Cell, size.Columns), false)
+	grid := make([]row, size.Rows)
+	for y := range grid {
+		grid[y] = blank
+	}
+	return grid
+}
+
+func New(size Size) (State, error) {
+	size.validate()?
+	return State{rows: blankGrid(size)}, nil
+}
+
+func (s State) grid() []row {
+	if len(s.rows) == 0 {
+		return unitGrid
+	}
+	return s.rows
+}
+
+func (s State) Size() Size {
+	grid := s.grid()
+	return Size{Columns: len(grid[0].cells), Rows: len(grid)}
+}
+
+func (s State) Metadata() Metadata {
+	return s.meta
+}
+
+func (s State) Row(y int) const []Cell {
+	return s.grid()[y].cells
+}
+
+func (s State) Wrapped(y int) bool {
+	return s.grid()[y].wrapped
+}
+
+func (s State) Edit() Patch {
+	size := s.Size()
+	return Patch{Base: size, Size: size, Metadata: s.meta}
+}
+
+func Equal(a, b State) bool {
+	if a.Size() != b.Size() || a.meta != b.meta {
+		return false
+	}
+	other := b.grid()
+	for y, r := range a.grid() {
+		if !r.matches(other[y]) {
+			return false
+		}
+	}
+	return true
+}

@@ -1,0 +1,394 @@
+package parity
+
+import (
+	"encoding/hex"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+const maxCells = 1 << 20
+
+var errGridLimit = errors.New("final grid exceeds cell limit")
+
+type ParseError struct {
+	Line int
+	Err  error
+}
+
+func (e *ParseError) Error() string {
+	return $"Ghostty dump line {e.Line}: {e.Err}"
+}
+
+func (e *ParseError) Unwrap() error {
+	return e.Err
+}
+
+type parser struct {
+	rest string
+	line int
+	text strings.Builder
+}
+
+func Parse(input string) (Dump, error) {
+	p := parser{rest: input}
+	dump, err := p.dump()
+	if err != nil {
+		return Dump{}, &ParseError{Line: p.line, Err: err}
+	}
+	return dump, nil
+}
+
+func (p *parser) record(kind string) (string, error) {
+	p.line++
+	line, rest, complete := strings.Cut(p.rest, "\n")
+	if !complete {
+		return "", errors.New($"missing or unterminated {kind} record")
+	}
+	p.rest = rest
+	label, body, _ := strings.Cut(line, " ")
+	if label != kind || strings.HasSuffix(line, " ") {
+		return "", errors.New($"expected {kind} record")
+	}
+	return body, nil
+}
+
+func (p *parser) fields(kind string, count int) ([11]string, error) {
+	var fields [11]string
+	body := p.record(kind)?
+	for i := range count {
+		fields[i], body, _ = strings.Cut(body, " ")
+		if fields[i] == "" {
+			return fields, errors.New($"missing {kind} field")
+		}
+	}
+	if body != "" {
+		return fields, errors.New($"extra {kind} field")
+	}
+	return fields, nil
+}
+
+func (p *parser) dump() (Dump, error) {
+	p.fields("v5", 0)?
+	dim := p.fields("dim", 2)?
+	cols := decimal(dim[0], 16)?
+	rows := decimal(dim[1], 16)?
+	if rows != 0 && cols > maxCells/rows {
+		return Dump{}, errGridLimit
+	}
+	if rows == 0 || cols == 0 {
+		return Dump{}, errors.New("empty grid")
+	}
+	screen := p.fields("screen", 1)?
+	if screen[0] != "primary" && screen[0] != "alternate" {
+		return Dump{}, errors.New("invalid screen")
+	}
+	d := Dump{Cols: cols, Buffer: screen[0]}
+	d.Title = p.bytes("title", 1024)?
+	d.Directory = p.bytes("directory", 4096)?
+	d.Continuation = p.bytes("continuation", 1<<20)?
+	d.Modes = p.modes("modes")?
+	if slices.Contains(d.Modes, "d3") && cols != 132 {
+		return Dump{}, errors.New("DECCOLM requires 132 columns")
+	}
+	if d.Buffer == "alternate" && !slices.Contains(d.Modes, "d47") && !slices.Contains(d.Modes, "d1047") && !slices.Contains(d.Modes, "d1049") {
+		return Dump{}, errors.New("alternate screen has no active selector")
+	}
+	d.SavedModes = p.modes("saved-modes")?
+	d.DefaultModes = p.modes("default-modes")?
+	d.Input = p.inputState(d.Modes)?
+	p.core(&d.Core, cols, rows, d.Modes)?
+	d.Screen = p.screen(&d, rows, d.Buffer)?
+	other := p.fields("other", 1)?
+	switch other[0] {
+	case "-":
+		if d.Buffer != "primary" {
+			return Dump{}, errors.New("missing primary screen")
+		}
+	case "primary", "alternate":
+		if other[0] == d.Buffer {
+			return Dump{}, errors.New("duplicate screen")
+		}
+		d.Other = p.screen(&d, rows, other[0])?
+	default:
+		return Dump{}, errors.New("invalid other screen")
+	}
+	d.Replies = p.replies()?
+	return d, nil
+}
+
+func (p *parser) replies() ([]string, error) {
+	if len(p.rest) > 8<<20 {
+		p.line++
+		return nil, errors.New("reply records exceed byte limit")
+	}
+	var replies []string
+	for p.rest != "" {
+		parts := p.fields("reply", 2)?
+		index(parts[0], len(replies))?
+		data := unhex(parts[1])?
+		replies = append(replies, data)
+	}
+	return replies, nil
+}
+
+func (p *parser) bytes(kind string, limit int) (string, error) {
+	parts := p.fields(kind, 1)?
+	if parts[0] == "-" {
+		return "", nil
+	}
+	if len(parts[0]) > 2*limit {
+		return "", errors.New($"oversized {kind} record")
+	}
+	return unhex(parts[0])
+}
+
+func position(fields []string, cols, rows int) (int, int, error) {
+	y := decimal(fields[0], 16)?
+	x := decimal(fields[1], 16)?
+	if y >= rows || x >= cols {
+		return 0, 0, errors.New("cursor outside grid")
+	}
+	return y, x, nil
+}
+
+func (p *parser) screen(d *Dump, rows int, name string) (Screen, error) {
+	cols, modes := d.Cols, d.Modes
+	parts := p.fields("cursor", 5)?
+	y, x := position(parts[:2], cols, rows)?
+	shape(parts[2])?
+	pending := bit(parts[3])?
+	protected := bit(parts[4])?
+	s := Screen{Cursor: Cursor{
+		Row: y, Col: x, Shape: parts[2], PendingWrap: pending, Protected: protected,
+		Visible: slices.Contains(modes, "d25"), Blinking: slices.Contains(modes, "d12"),
+	}}
+	s.Registers = p.registers(d, rows, name)?
+	count := p.fields("history", 1)?
+	history := decimal(count[0], strconv.IntSize-1)?
+	if history > maxCells/cols-rows {
+		return Screen{}, errGridLimit
+	}
+	total := rows + history
+	const minCellBytes = len("c 0 - wide - - - --------u0 - 0 input 0\n")
+	if cols > len(p.rest)/total/minCellBytes {
+		return Screen{}, errors.New("impossible grid dimensions")
+	}
+	grid := make([]Row, total)
+	s.History, s.Rows = grid[:history:history], grid[history:]
+	cells := make([]Cell, cols*total)
+	p.text.Grow(len(cells))
+	for _, block := range [2][]Row{s.History, s.Rows} {
+		for y := range block {
+			block[y] = p.row(y, cells[:cols:cols], s.Prompt.Seen)?
+			cells = cells[cols:]
+		}
+	}
+	return s, nil
+}
+
+var modeOrder = [...]string{
+	"a2", "a4", "a12", "a20",
+	"d1", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d12", "d25", "d40", "d45", "d47", "d66", "d67", "d69",
+	"d1000", "d1002", "d1003", "d1004", "d1005", "d1006", "d1007", "d1015", "d1016", "d1035", "d1036",
+	"d1039", "d1045", "d1047", "d1048", "d1049", "d2004", "d2026", "d2027", "d2031", "d2033", "d2048", "d5522", "d9001",
+}
+
+func (p *parser) modes(kind string) ([]string, error) {
+	body := p.record(kind)?
+	if body == "" {
+		return nil, nil
+	}
+	var modes []string
+	remaining := modeOrder[:]
+	for mode := range strings.SplitSeq(body, " ") {
+		i := slices.Index(remaining, mode)
+		if i < 0 {
+			return nil, errors.New("unknown, duplicate or unordered mode")
+		}
+		remaining = remaining[i+1:]
+		modes = append(modes, mode)
+	}
+	return modes, nil
+}
+
+func (p *parser) row(y int, cells []Cell, seen bool) (Row, error) {
+	parts := p.fields("row", 4)?
+	index(parts[0], y)?
+	wrap, hasWrap := strings.CutPrefix(parts[1], "wrap=")
+	cont, hasCont := strings.CutPrefix(parts[2], "cont=")
+	if !hasWrap || !hasCont {
+		return Row{}, errors.New("invalid row flags")
+	}
+	switch parts[3] {
+	case "none", "prompt", "prompt_continuation":
+	default:
+		return Row{}, errors.New("invalid prompt row")
+	}
+	if !seen && parts[3] != "none" {
+		return Row{}, errors.New("prompt row without prompt state")
+	}
+	row := Row{Cells: cells, Prompt: parts[3]}
+	row.Wrap = bit(wrap)?
+	row.Continuation = bit(cont)?
+	for x := range cells {
+		cells[x] = p.cell(x)?
+		if !seen && cells[x].Content != "output" {
+			return Row{}, errors.New("semantic cell without prompt state")
+		}
+		checkWidth(&row, x)?
+	}
+	return row, nil
+}
+
+func checkWidth(row *Row, x int) error {
+	c := &row.Cells[x]
+	tail := x != 0 && row.Cells[x-1].Width == "wide"
+	if tail != (c.Width == "spacer_tail") {
+		return errors.New("unpaired wide cell or spacer tail")
+	}
+	last := x == len(row.Cells)-1
+	switch c.Width {
+	case "narrow":
+		return nil
+	case "wide":
+		if last || c.Text == "" {
+			return errors.New("wide cell missing text or room for tail")
+		}
+	case "spacer_head", "spacer_tail":
+		if c.Text != "" || c.ContentTag != "codepoint" {
+			return errors.New("nonempty spacer")
+		}
+		if c.Width == "spacer_head" && (!last || !row.Wrap) {
+			return errors.New("spacer head outside wrapped edge")
+		}
+	default:
+		return errors.New("invalid cell width")
+	}
+	return nil
+}
+
+func (p *parser) cell(x int) (Cell, error) {
+	parts := p.fields("c", 11)?
+	index(parts[0], x)?
+	text := p.cluster(parts[1])?
+	checkPen(parts[3:7])?
+	link := hyperlink(parts[7], nil)?
+	protected := bit(parts[8])?
+	checkContent(parts[9])?
+	tag := contentTag(parts[:])?
+	return Cell{
+		Text: text, Width: parts[2], Foreground: parts[3], Background: parts[4],
+		UnderlineColor: parts[5], Flags: parts[6], Hyperlink: link, Protected: protected, Content: parts[9], ContentTag: tag,
+	}, nil
+}
+
+func backgroundOnly(parts []string) bool {
+	return parts[2] == "narrow" && parts[3] == "-" && parts[5] == "-" &&
+		parts[6] == "--------u0" && parts[7] == "-" && parts[8] == "0" && parts[9] == "output"
+}
+
+func contentTag(parts []string) (string, error) {
+	if (parts[10] == "2" || parts[10] == "3") && !backgroundOnly(parts) {
+		return "", errors.New("invalid attributes on background-only blank")
+	}
+	cluster, background := parts[1], parts[4]
+	switch {
+	case parts[10] == "0" && !strings.Contains(cluster, ","):
+		return "codepoint", nil
+	case parts[10] == "1" && strings.Contains(cluster, ","):
+		return "codepoint_grapheme", nil
+	case parts[10] == "2" && cluster == "-" && background[0] == 'p':
+		return "bg_color_palette", nil
+	case parts[10] == "3" && cluster == "-" && background[0] == '#':
+		return "bg_color_rgb", nil
+	}
+	return "", errors.New("invalid cell content tag or payload")
+}
+
+func (p *parser) cluster(field string) (string, error) {
+	if field == "-" {
+		return "", nil
+	}
+	if strings.Count(field, ",") > 64 {
+		return "", errors.New("too many grapheme suffixes")
+	}
+	start := p.text.Len()
+	for cp := range strings.SplitSeq(field, ",") {
+		digits, ok := strings.CutPrefix(cp, "U+")
+		if !ok || len(digits) < 4 || (len(digits) > 4 && digits[0] == '0') || strings.ContainsAny(digits, "abcdef") {
+			return "", errors.New("invalid code point syntax")
+		}
+		value := strconv.ParseUint(digits, 16, 21)?
+		if value == 0 || !utf8.ValidRune(rune(value)) {
+			return "", errors.New("invalid code point")
+		}
+		p.text.WriteRune(rune(value))?
+	}
+	return p.text.String()[start:], nil
+}
+
+func validFlags(s string) bool {
+	const flags = "BIFKRHSO"
+	if len(s) != 10 || s[8] != 'u' || s[9] < '0' || s[9] > '5' {
+		return false
+	}
+	for i := range len(flags) {
+		if s[i] != '-' && s[i] != flags[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func checkColor(s string) error {
+	if s == "-" {
+		return nil
+	}
+	if s[0] == 'p' {
+		decimal(s[1:], 8)?
+		return nil
+	}
+	return checkRGB(s)
+}
+
+func checkRGB(s string) error {
+	if len(s) != 7 || s[0] != '#' || strings.ContainsAny(s, "ABCDEF") {
+		return errors.New("invalid color")
+	}
+	strconv.ParseUint(s[1:], 16, 24)?
+	return nil
+}
+
+func bit(s string) (bool, error) {
+	if s != "0" && s != "1" {
+		return false, errors.New("expected 0 or 1")
+	}
+	return s == "1", nil
+}
+
+func decimal(s string, bits int) (int, error) {
+	if len(s) > 1 && s[0] == '0' {
+		return 0, errors.New("leading zero")
+	}
+	n := strconv.ParseUint(s, 10, bits)?
+	return int(n), nil
+}
+
+func index(s string, want int) error {
+	got := decimal(s, strconv.IntSize-1)?
+	if got != want {
+		return errors.New($"expected index {want}, got {got}")
+	}
+	return nil
+}
+
+func unhex(s string) (string, error) {
+	if strings.ContainsAny(s, "ABCDEF") {
+		return "", errors.New("expected lowercase hex")
+	}
+	data := hex.DecodeString(s)?
+	return string(data), nil
+}

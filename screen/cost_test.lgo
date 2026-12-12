@@ -1,0 +1,76 @@
+package screen_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+type workload struct {
+	name string
+	next screen.State
+	cells int
+	changedRows int
+}
+
+func workloads(t testing.TB) (screen.State, []workload) {
+	size := screen.Size{Columns: 200, Rows: 60}
+	base := filled(size).state(t)
+	edit := base.Edit()
+	edit.Spans = []screen.Span{{Row: 30, Column: 100, Cells: []screen.Cell{{Cluster: "a"}}}}
+	one := apply(t, base, edit)
+	edit.Spans = []screen.Span{{Row: 59, Cells: make([]screen.Cell, size.Columns)}}
+	edit.Moves = []screen.Move{{From: 1, Count: 59}}
+	scrolled := apply(t, base, edit)
+	full := blank(t, size)
+	return base, []workload{
+		{"OneCell", one, 1, 1},
+		{"Scroll", scrolled, size.Columns, 1},
+		{"FullScreen", full, size.Columns * size.Rows, size.Rows},
+	}
+}
+
+func TestApplyAllocatesPerChangedRowNotPerCell(t *testing.T) {
+	base, cases := workloads(t)
+	for _, w := range cases {
+		patch := screen.Diff(base, w.next)
+		if patch.CellCount() != w.cells {
+			t.Fatalf("%s: carried %d cells, want %d", w.name, patch.CellCount(), w.cells)
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			if _, err := screen.Apply(base, patch); err != nil {
+				t.Fatal(err)
+			}
+		})
+		t.Logf("%s: %.0f allocations per Apply", w.name, allocs)
+		if allocs > float64(w.changedRows+2) {
+			t.Errorf("%s: %.0f allocations for %d changed rows", w.name, allocs, w.changedRows)
+		}
+	}
+}
+
+func BenchmarkDiffApply200x60(b *testing.B) {
+	base, cases := workloads(b)
+	for _, w := range cases {
+		b.Run(w.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := screen.Apply(base, screen.Diff(base, w.next)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkDiffScroll1024x512(b *testing.B) {
+	base := filled(screen.Size{Columns: 1024, Rows: 512}).state(b)
+	edit := base.Edit()
+	edit.Moves = []screen.Move{{From: 1, Count: 511}}
+	edit.Spans = []screen.Span{{Row: 511, Cells: make([]screen.Cell, 1024)}}
+	next := apply(b, base, edit)
+	b.ReportAllocs()
+	for b.Loop() {
+		screen.Diff(base, next)
+	}
+}

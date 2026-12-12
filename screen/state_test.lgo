@@ -1,0 +1,204 @@
+package screen_test
+
+import (
+	"math/rand/v2"
+	"strconv"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+type picture struct {
+	size  screen.Size
+	meta  screen.Metadata
+	rows  [][]screen.Cell
+	wraps []bool
+}
+
+func empty(size screen.Size) picture {
+	rows := make([][]screen.Cell, size.Rows)
+	for y := range rows {
+		rows[y] = make([]screen.Cell, size.Columns)
+	}
+	return picture{size: size, rows: rows, wraps: make([]bool, size.Rows)}
+}
+
+func (p picture) state(t testing.TB) screen.State {
+	base := blank(t, p.size)
+	edit := base.Edit()
+	edit.Metadata = p.meta
+	for y, cells := range p.rows {
+		edit.Spans = append(edit.Spans, screen.Span{Row: y, Cells: cells, Wrapped: p.wraps[y]})
+	}
+	return apply(t, base, edit)
+}
+
+func (p picture) check(t *testing.T, got screen.State) {
+	t.Helper()
+	if got.Size() != p.size || got.Metadata() != p.meta {
+		t.Fatalf("got %v %v; want %v %v", got.Size(), got.Metadata(), p.size, p.meta)
+	}
+	for y, cells := range p.rows {
+		if got.Wrapped(y) != p.wraps[y] {
+			t.Fatalf("row %d: wrap changed", y)
+		}
+		for x, want := range cells {
+			if got.Row(y)[x] != want {
+				t.Fatalf("cell (%d,%d): got %v; want %v", x, y, got.Row(y)[x], want)
+			}
+		}
+	}
+}
+
+func (p *picture) scroll(delta int) {
+	last := len(p.rows) - 1
+	start, end, fresh := 1, 0, last
+	if delta < 0 {
+		start, end, fresh = 0, 1, 0
+	}
+	copy(p.rows[end:], p.rows[start:])
+	copy(p.wraps[end:], p.wraps[start:])
+	p.rows[fresh] = make([]screen.Cell, p.size.Columns)
+	p.wraps[fresh] = false
+}
+
+func (p *picture) change(r *rand.Rand) {
+	y := r.IntN(p.size.Rows)
+	x := 2 * r.IntN(p.size.Columns/2)
+	switch r.IntN(10) {
+	case 0:
+		p.rows[y][x] = screen.Cell{Cluster: "한", Width: screen.WideHead, Style: randomStyle(r), Hyperlink: true}
+		p.rows[y][x+1] = screen.Cell{Width: screen.WideTail}
+	case 1:
+		p.rows[y][x] = screen.Cell{Cluster: "e\u0301", Style: randomStyle(r)}
+		p.rows[y][x+1] = screen.Cell{Cluster: "x"}
+	case 2:
+		p.scroll(1)
+	case 3:
+		p.scroll(-1)
+	case 4:
+		clear(p.rows[y])
+	case 5:
+		*p = empty(screen.Size{Columns: 2 + r.IntN(30), Rows: 1 + r.IntN(16)})
+	case 6:
+		p.meta.Cursor = screen.Cursor{Column: x, Row: y, Shape: screen.CursorShape(r.IntN(3)), Visible: r.IntN(2) == 1}
+	case 7:
+		p.meta.Modes = screen.Modes{ApplicationCursorKeys: true, ApplicationKeypad: true, AlternateScreen: !p.meta.Modes.AlternateScreen,
+			BracketedPaste: true, FocusReporting: true, MouseReporting: screen.MouseReporting(r.IntN(5)), MouseEncoding: screen.MouseEncoding(r.IntN(5))}
+	case 8:
+		p.meta.Title = "제목 " + strconv.Itoa(r.Int())
+	case 9:
+		p.wraps[y] = !p.wraps[y]
+	}
+}
+
+func randomStyle(r *rand.Rand) screen.Style {
+	return screen.Style{
+		Foreground: screen.Color{Kind: screen.RGB, RedOrIndex: uint8(r.Uint32()), Green: 127, Blue: 255},
+		Background: screen.Color{Kind: screen.Palette, RedOrIndex: uint8(r.Uint32())},
+		UnderlineColor: screen.Color{Kind: screen.Palette, RedOrIndex: 2},
+		Attributes: screen.Attributes(r.Uint32()), Underline: screen.Underline(r.IntN(6)),
+	}
+}
+
+func TestApplyDiffAcrossSkippedRevisions(t *testing.T) {
+	r := rand.New(rand.NewPCG(313, 827))
+	p := empty(screen.Size{Columns: 12, Rows: 5})
+	previous := p.state(t)
+	var replica screen.State
+	for step := range 1200 {
+		p.change(r)
+		target := p.state(t)
+		for _, base := range []screen.State{previous, replica} {
+			got := apply(t, base, screen.Diff(base, target))
+			p.check(t, got)
+			if !screen.Equal(got, target) {
+				t.Fatalf("step %d: replica differs from target", step)
+			}
+		}
+		previous = target
+		if r.IntN(5) == 0 {
+			replica = apply(t, replica, screen.Diff(replica, target))
+		}
+	}
+}
+
+func TestEqualDistinguishesEveryPictureComponent(t *testing.T) {
+	p := empty(screen.Size{Columns: 2, Rows: 2})
+	base := p.state(t)
+	for _, change := range []func(*picture){
+		func(q *picture) { q.meta.Title = "a" },
+		func(q *picture) { q.meta.Cursor.Visible = true },
+		func(q *picture) { q.meta.Modes.FocusReporting = true },
+		func(q *picture) { q.wraps[1] = true },
+		func(q *picture) { q.rows[1][1].Cluster = "X" },
+		func(q *picture) { q.rows[1][1].Hyperlink = true },
+		func(q *picture) { q.rows[1][1].Style.Attributes = screen.Bold },
+		func(q *picture) { *q = empty(screen.Size{Columns: 1, Rows: 2}) },
+	} {
+		q := empty(p.size)
+		change(&q)
+		other := q.state(t)
+		if screen.Equal(base, other) || screen.Equal(other, base) {
+			t.Fatalf("equality lost component: %v", q)
+		}
+	}
+}
+
+func filled(size screen.Size) picture {
+	p := empty(size)
+	for y, row := range p.rows {
+		label := string(rune('!' + y))
+		for x := range row {
+			row[x] = screen.Cell{Cluster: label}
+		}
+		p.wraps[y] = y%2 == 1
+	}
+	return p
+}
+
+func TestScrollMovesAllButOneRow(t *testing.T) {
+	for _, delta := range []int{1, -1} {
+		p := filled(screen.Size{Columns: 200, Rows: 60})
+		base := p.state(t)
+		p.scroll(delta)
+		patch := screen.Diff(base, p.state(t))
+		if patch.CellCount() != p.size.Columns || len(patch.Moves) != 1 || len(patch.Spans) != 1 {
+			t.Fatalf("scroll %d carried %d cells, %d moves, %d spans", delta, patch.CellCount(), len(patch.Moves), len(patch.Spans))
+		}
+		if patch.Moves[0].Count != p.size.Rows-1 {
+			t.Fatalf("scroll %d moved only %d rows", delta, patch.Moves[0].Count)
+		}
+		p.check(t, apply(t, base, patch))
+	}
+}
+
+func TestMoveSourcesAlwaysReadFromBase(t *testing.T) {
+	p := filled(screen.Size{Columns: 4, Rows: 5})
+	base := p.state(t)
+	p.rows[1], p.rows[4] = p.rows[4], p.rows[1]
+	p.wraps[1], p.wraps[4] = p.wraps[4], p.wraps[1]
+	patch := screen.Diff(base, p.state(t))
+	if patch.CellCount() != 0 || len(patch.Moves) != 2 {
+		t.Fatal("an exchange of two rows must not retransmit their cells")
+	}
+	p.check(t, apply(t, base, patch))
+	p.rows[1][2] = screen.Cell{Cluster: "β"}
+	p.wraps[4] = false
+	patch.Spans = []screen.Span{{Row: 1, Column: 2, Cells: p.rows[1][2:3]}, {Row: 4}}
+	p.check(t, apply(t, base, patch))
+}
+
+func TestTailOnlyEditPreservesWidePair(t *testing.T) {
+	p := empty(screen.Size{Columns: 3, Rows: 1})
+	p.rows[0][1] = screen.Cell{Cluster: "한", Width: screen.WideHead}
+	p.rows[0][2] = screen.Cell{Width: screen.WideTail}
+	base := p.state(t)
+	p.rows[0][2].Style = screen.Style{Attributes: screen.Inverse, Underline: screen.CurlyUnderline}
+	p.rows[0][2].Hyperlink = true
+	patch := screen.Diff(base, p.state(t))
+	if len(patch.Spans) != 1 || patch.Spans[0].Column != 2 || patch.CellCount() != 1 {
+		t.Fatal("tail-only style change did not produce a one-cell tail span")
+	}
+	p.check(t, apply(t, base, patch))
+}

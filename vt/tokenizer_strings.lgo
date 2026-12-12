@@ -1,0 +1,125 @@
+package vt
+
+const (
+	maxOSCHeader = 5
+	glyphHeader  = "25a1;"
+)
+
+type oscCommand struct {
+	bytes []byte
+	limit int
+}
+
+func oscLimit(command []byte) int {
+	switch string(command) {
+	case "52", "66", "72", "99", "5522", "7501":
+		return MaxLargeOSCBytes
+	case "0", "1", "2", "4", "5", "7", "8", "9",
+		"10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "21", "22",
+		"104", "105", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119",
+		"133", "777", "1337", "3008":
+		return MaxOSCBytes
+	}
+	return 0
+}
+
+func (osc *oscCommand) consume(input []byte) int {
+	if osc.limit == 0 {
+		osc.header(input[0])
+		return 1
+	}
+	n := 1
+	for n < len(input) && input[n] >= ' ' {
+		n++
+	}
+	if n > osc.limit-len(osc.bytes) {
+		osc.limit = -1
+		return n
+	}
+	if len(osc.bytes)+n > cap(osc.bytes) {
+		size := min(MaxLargeOSCBytes+maxOSCHeader, max(len(osc.bytes)+n, 2*cap(osc.bytes)))
+		buf := make([]byte, len(osc.bytes), size)
+		copy(buf, osc.bytes)
+		osc.bytes = buf
+	}
+	osc.bytes = append(osc.bytes, input[:n]...)
+	return n
+}
+
+func (osc *oscCommand) header(c byte) {
+	if c == ';' {
+		limit := oscLimit(osc.bytes)
+		if limit == 0 {
+			osc.limit = -1
+			return
+		}
+		osc.limit = len(osc.bytes) + 1 + limit
+	} else if len(osc.bytes) == maxOSCHeader-1 {
+		osc.limit = -1
+		return
+	}
+	if cap(osc.bytes) == 0 {
+		osc.bytes = make([]byte, 0, MaxOSCBytes+maxOSCHeader)
+	}
+	osc.bytes = append(osc.bytes, c)
+}
+
+func (osc *oscCommand) end(c byte, sink TokenSink) {
+	if c != 0x1b && c != '\a' {
+		return
+	}
+	if osc.limit < 0 || osc.limit == 0 && oscLimit(osc.bytes) == 0 {
+		return
+	}
+	end := ST
+	if c == '\a' {
+		end = BEL
+	}
+	sink.OSCBorrowed(osc.bytes, end)
+}
+
+type controlString struct {
+	remaining int
+	kind      StringKind
+	matched   int
+}
+
+func (s *controlString) put(c byte, sink TokenSink) {
+	if s.remaining <= 0 {
+		s.remaining = -1
+		return
+	}
+	if s.kind == 0 {
+		sink.DCSPut(c)
+	} else {
+		if s.kind == APC && s.matched < len(glyphHeader) {
+			s.identify(c)
+		}
+		sink.StringPut(c)
+	}
+	s.remaining--
+}
+
+func (s *controlString) identify(c byte) {
+	if s.matched == 0 && c == 'G' {
+		s.remaining = MaxKittyBytes + 1
+	}
+	if glyphHeader[s.matched] != c {
+		s.matched = len(glyphHeader)
+		return
+	}
+	s.matched++
+	if s.matched == len(glyphHeader) {
+		s.remaining = MaxStringBytes + 1
+	}
+}
+
+func (s *controlString) end(c byte) Terminator {
+	if s.remaining < 0 {
+		return Overflow
+	}
+	if c == 0x1b || c == 0x9c {
+		return ST
+	}
+	return Aborted
+}

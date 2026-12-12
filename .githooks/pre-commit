@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+root="${LOGOS_ROOT:-$(git config --get drher.logosRoot || true)}"
+[ -z "$root" ] || root="$(realpath -- "$root")"
+export LOGOS_ROOT="$root"
+
 base="$(realpath -- "${TMPDIR:-/tmp}")"
 scratch="$(mktemp -d -p "$base")"
 trap 'chmod -R u+rwX -- "${scratch:?}" 2>/dev/null || true; rm -rf -- "${scratch:?}"' EXIT

@@ -1,0 +1,84 @@
+package screen
+
+func Diff(a, b State) Patch {
+	patch := b.Edit()
+	patch.Base = a.Size()
+	if patch.Base != patch.Size {
+		patch.Spans = make([]Span, patch.Size.Rows)
+		for y, r := range b.grid() {
+			patch.Spans[y] = Span{Row: y, Cells: r.cells, Wrapped: r.wrapped}
+		}
+		return patch
+	}
+	patch.compareRows(a.grid(), b.grid())
+	return patch
+}
+
+type rowKey struct {
+	fingerprint uint64
+	wrapped     bool
+}
+
+type rowSearch struct {
+	sources     map[rowKey]int
+	comparisons int
+}
+
+func (s *rowSearch) matches(a, b row) bool {
+	s.comparisons++
+	return a.matches(b)
+}
+
+func (s *rowSearch) source(base []row, target row) int {
+	if s.sources == nil {
+		s.sources = make(map[rowKey]int, len(base))
+		for y, r := range base {
+			s.sources[rowKey{r.fingerprint, r.wrapped}] = y
+		}
+	}
+	from, found := s.sources[rowKey{target.fingerprint, target.wrapped}]
+	if found && s.matches(target, base[from]) {
+		return from
+	}
+	return -1
+}
+
+func (p *Patch) compareRows(base, target []row) int {
+	var search rowSearch
+	for y, r := range target {
+		if search.matches(r, base[y]) {
+			continue
+		}
+		if from := search.source(base, r); from >= 0 {
+			p.move(from, y)
+			continue
+		}
+		p.Spans = append(p.Spans, r.changedSpan(y, base[y]))
+	}
+	return search.comparisons
+}
+
+func (p *Patch) move(from, to int) {
+	if n := len(p.Moves); n != 0 {
+		last := &p.Moves[n-1]
+		if last.From+last.Count == from && last.To+last.Count == to {
+			last.Count++
+			return
+		}
+	}
+	p.Moves = append(p.Moves, Move{From: from, To: to, Count: 1})
+}
+
+func (r row) changedSpan(y int, base row) Span {
+	start, end := 0, len(r.cells)
+	for start < end && base.cells[start] == r.cells[start] {
+		start++
+	}
+	if start == end {
+		return Span{Row: y, Wrapped: r.wrapped}
+	}
+	for base.cells[end-1] == r.cells[end-1] {
+		end--
+	}
+	return Span{Row: y, Column: start, Cells: r.cells[start:end:end], Wrapped: r.wrapped}
+}

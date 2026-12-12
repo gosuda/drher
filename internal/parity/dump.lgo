@@ -1,0 +1,282 @@
+package parity
+
+import (
+	"comptime"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type Dump struct {
+	Cols   int
+	Buffer string
+	Core
+	Modes        []string
+	SavedModes   []string
+	DefaultModes []string
+	Input        InputState
+	Screen
+	Other   Screen
+	Replies []string
+}
+
+type Core struct {
+	Title, Directory, Continuation string
+	Display                        string
+	Previous                       rune
+	Redraw                         string
+	CursorDefault                  bool
+	DefaultShape, DefaultBlink     string
+	Margins                        Margins
+	Tabs                           string
+	Colors                         Colors
+	Palette                        string
+}
+
+type Margins struct {
+	Top, Bottom, Left, Right int
+}
+
+type Colors struct {
+	Foreground, Background, Cursor string
+}
+
+type InputState struct {
+	MouseEvent, MouseFormat  string
+	ModifyOtherKeys2         bool
+	ShiftCapture, MouseShape string
+	Focused                  bool
+}
+
+type Screen struct {
+	Cursor Cursor
+	Registers
+	History, Rows []Row
+}
+
+type Cursor struct {
+	Row, Col    int
+	Visible     bool
+	Shape       string
+	Blinking    bool
+	PendingWrap bool
+	Protected   bool
+}
+
+type Registers struct {
+	Protection string
+	Pen        Pen
+	NextLinkID uint32
+	Link       string
+	Kitty      [8]uint8
+	Prompt     Prompt
+	Charset    Charset
+	Saved      SavedCursor
+}
+
+type Pen struct {
+	Foreground, Background, UnderlineColor, Flags string
+}
+
+type Charset struct {
+	Sets                [4]string
+	GL, GR, SingleShift string
+}
+
+type SavedCursor struct {
+	Present                        bool
+	Row, Col                       int
+	PendingWrap, Protected, Origin bool
+	Pen                            Pen
+	Charset                        Charset
+}
+
+type Prompt struct {
+	Seen     bool
+	Content  string
+	ClearEOL bool
+	Click    string
+}
+
+type Row struct {
+	Cells        []Cell
+	Wrap         bool
+	Continuation bool
+	Prompt       string
+}
+
+type Cell struct {
+	Text           string
+	Width          string
+	Foreground     string
+	Background     string
+	UnderlineColor string
+	Flags          string
+	Hyperlink      string
+	Protected      bool
+	Content        string
+	ContentTag     string
+}
+
+func Compare(want, got Dump) string {
+	if want.Cols != got.Cols {
+		return $"cols: want {want.Cols}, got {got.Cols}"
+	}
+	if want.Buffer != got.Buffer {
+		return $"buffer: want {want.Buffer}, got {got.Buffer}"
+	}
+	if want.Core != got.Core {
+		return fieldDiff("core", want.Core, got.Core)
+	}
+	if diff := sequenceDiff("mode", want.Modes, got.Modes); diff != "" {
+		return diff
+	}
+	if diff := sequenceDiff("saved mode", want.SavedModes, got.SavedModes); diff != "" {
+		return diff
+	}
+	if diff := sequenceDiff("default mode", want.DefaultModes, got.DefaultModes); diff != "" {
+		return diff
+	}
+	if want.Input != got.Input {
+		return fieldDiff("input", want.Input, got.Input)
+	}
+	if diff := screenDiff("", want.Screen, got.Screen); diff != "" {
+		return diff
+	}
+	if diff := screenDiff("other ", want.Other, got.Other); diff != "" {
+		return diff
+	}
+	return sequenceDiff("reply", want.Replies, got.Replies)
+}
+
+func screenDiff(prefix string, want, got Screen) string {
+	if want.Cursor != got.Cursor {
+		return fieldDiff(prefix+"cursor", want.Cursor, got.Cursor)
+	}
+	regs := got.Registers
+	regs.Link, regs.NextLinkID = want.Link, want.NextLinkID
+	if want.Registers != regs {
+		return fieldDiff(prefix+"screen", want.Registers, regs)
+	}
+	order := linkOrder{make(linkNames), make(linkNames)}
+	if diff := order.rowsDiff("history ", want.History, got.History); diff != "" {
+		return prefix + diff
+	}
+	if diff := order.rowsDiff("", want.Rows, got.Rows); diff != "" {
+		return prefix + diff
+	}
+	if diff := order.linkDiff(want.Link, got.Link); diff != "" {
+		return prefix + "screen Link" + diff
+	}
+	if len(order.want) == 0 {
+		return ""
+	}
+	w := order.want[strconv.FormatUint(uint64(want.NextLinkID), 10)] ?? 0
+	g := order.got[strconv.FormatUint(uint64(got.NextLinkID), 10)] ?? 0
+	if w != g {
+		return $"{prefix}screen NextLinkID: want {want.NextLinkID} (group {w}), got {got.NextLinkID} (group {g})"
+	}
+	return ""
+}
+
+type linkNames map[string]int
+
+type linkOrder struct {
+	want, got linkNames
+}
+
+func (names linkNames) ordinal(id string) int {
+	if n, ok := names[id]; ok {
+		return n
+	}
+	n := len(names) + 1
+	names[id] = n
+	return n
+}
+
+func (order linkOrder) linkDiff(want, got string) string {
+	if !strings.HasPrefix(want, "i") || !strings.HasPrefix(got, "i") {
+		if want != got {
+			return fmt.Sprintf(": want %q, got %q", want, got)
+		}
+		return ""
+	}
+	w, target, _ := strings.Cut(want[1:], ":")
+	g, actual, _ := strings.Cut(got[1:], ":")
+	left, right := order.want.ordinal(w), order.got.ordinal(g)
+	if target != actual || left != right {
+		return fmt.Sprintf(": want %q (group %d), got %q (group %d)", want, left, got, right)
+	}
+	return ""
+}
+
+func (order linkOrder) rowsDiff(prefix string, want, got []Row) string {
+	if len(want) != len(got) {
+		return $"{prefix}rows: want {len(want)}, got {len(got)}"
+	}
+	for y, row := range want {
+		if diff := order.rowDiff(y, row, got[y]); diff != "" {
+			return prefix + diff
+		}
+	}
+	return ""
+}
+
+func sequenceDiff(name string, want, got []string) string {
+	for i := range min(len(want), len(got)) {
+		if want[i] != got[i] {
+			return fmt.Sprintf("%s %d: want %q, got %q", name, i, want[i], got[i])
+		}
+	}
+	if len(want) != len(got) {
+		return $"{name} count: want {len(want)}, got {len(got)}"
+	}
+	return ""
+}
+
+func (order linkOrder) rowDiff(y int, want, got Row) string {
+	if want.Wrap != got.Wrap {
+		return $"row {y} wrap: want {want.Wrap}, got {got.Wrap}"
+	}
+	if want.Continuation != got.Continuation {
+		return $"row {y} continuation: want {want.Continuation}, got {got.Continuation}"
+	}
+	if want.Prompt != got.Prompt {
+		return $"row {y} prompt: want {want.Prompt}, got {got.Prompt}"
+	}
+	if len(want.Cells) != len(got.Cells) {
+		return $"row {y} cells: want {len(want.Cells)}, got {len(got.Cells)}"
+	}
+	for x := range want.Cells {
+		a, b := &want.Cells[x], &got.Cells[x]
+		if a.Hyperlink == "" && b.Hyperlink == "" && *a == *b {
+			continue
+		}
+		if diff := order.cellDiff(a, b); diff != "" {
+			return $"row {y} col {x} {diff}"
+		}
+	}
+	return ""
+}
+
+func (order linkOrder) cellDiff(want, got *Cell) string {
+	const for _, f := range comptime.Fields[Cell]() {
+		if f.Name == "Hyperlink" {
+			if diff := order.linkDiff(want.Hyperlink, got.Hyperlink); diff != "" {
+				return f.Name + diff
+			}
+		} else if (*want).[f] != (*got).[f] {
+			return fmt.Sprintf("%s: want %#v, got %#v", f.Name, (*want).[f], (*got).[f])
+		}
+	}
+	return ""
+}
+
+func fieldDiff[T any](prefix string, want, got T) string {
+	const for _, f := range comptime.Fields[T]() {
+		if want.[f] != got.[f] {
+			return fmt.Sprintf("%s %s: want %#v, got %#v", prefix, f.Name, want.[f], got.[f])
+		}
+	}
+	return ""
+}

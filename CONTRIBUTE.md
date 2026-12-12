@@ -2,7 +2,7 @@
 
 ## Before you change code
 
-Run `just install-hooks` in a new clone. Run `just check` before each commit. A change that does not pass the gate is not ready.
+Run `just install-hooks` in a new clone. Set `LOGOS_ROOT` to a LoGOs checkout that holds both drivers, as `README.md` describes. Run `just check` before each commit. A change that does not pass the gate is not ready.
 
 ## What a change must hold
 
