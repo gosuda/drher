@@ -1,0 +1,321 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const okLine = "HTTP/1.1 200 OK\r\n"
+const wireBody = `{"BackendState":"Running","Self":{"HostName":"box","DNSName":"box.ts.net.","OS":"linux","Online":false,"TailscaleIPs":null,"InNetworkMap":true},"Peer":null}`
+const replyCap = 128 << 20
+
+func readReply(reply io.Reader) ([]byte, error) {
+	body := readAnswer(reply)?
+	return io.ReadAll(body)
+}
+
+func checkReply(t *testing.T, reply string, want error) {
+	t.Helper()
+	body, err := readReply(strings.NewReader(reply))
+	if !errors.Is(err, want) {
+		t.Fatalf("want error %v, got %v", want, err)
+	}
+	if err != nil {
+		return
+	}
+	if string(body) != wireBody {
+		t.Fatalf("wrong body: %q", body)
+	}
+}
+
+func TestReplyGrammar(t *testing.T) {
+	length := $"Content-Length: {len(wireBody)}\r\n"
+	fixed := okLine + length + "\r\n" + wireBody
+	chunks := fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", len(wireBody), wireBody)
+	coded := "Transfer-Encoding: chunked\r\n"
+	chunked := okLine + coded + "\r\n" + chunks
+	for name, fault := range map[string]struct{ reply string; cause error }{
+		"switching":        {strings.Replace(fixed, "200 OK", "101 Switching Protocols", 1), httpUpgrade},
+		"redirect":         {strings.Replace(fixed, "200 OK", "302 Found", 1), httpRejected},
+		"server error":     {strings.Replace(fixed, "200 OK", "503 Unavailable", 1), httpRejected},
+		"bad server head":  {"HTTP/1.1 503 Unavailable\r\nBad Header: value\r\n\r\n", badHeader},
+		"bad upgrade head": {"HTTP/1.1 101 Switching Protocols\r\nContent-Length: -1\r\n\r\n", badFrame},
+		"no framing":       {okLine + "\r\n" + wireBody, badFrame},
+		"signed length":    {strings.Replace(fixed, ": ", ": +", 1), badFrame},
+		"two lengths":      {okLine + length + strings.ToLower(length) + "\r\n" + wireBody, badFrame},
+		"ambiguous frame":  {okLine + $"Content-Length: {len(chunks)}\r\n" + coded + "\r\n" + chunks, badFrame},
+		"wrong encoding":   {strings.Replace(chunked, "chunked", "gzip, chunked", 1), badFrame},
+		"folded header":    {okLine + "X-Extra: value\r\n continued\r\n" + length + "\r\n" + wireBody, badHeader},
+		"bare newline":     {strings.Replace(fixed, "OK\r\n", "OK\n", 1), badLine},
+		"wide header":      {okLine + "X-Large: " + strings.Repeat("a", 4096) + "\r\n" + length + "\r\n" + wireBody, lineTooLong},
+		"bad chunk":        {strings.Replace(chunked, fmt.Sprintf("%x\r\n", len(wireBody)), "zz\r\n", 1), badFrame},
+		"bad chunk seam":   {strings.Replace(chunked, "\r\n0\r\n", "x\r\n0\r\n", 1), badFrame},
+		"sign-bit chunk":   {strings.Replace(chunked, fmt.Sprintf("%x\r\n", len(wireBody)), "ffffffffffffffff\r\n", 1), badFrame},
+		"wrapping last chunk": {strings.Replace(chunked, "\r\n0\r\n", "\r\n10000000000000000\r\n", 1), badFrame},
+		"empty extension":  {strings.Replace(chunked, "\r\n0\r\n", "\r\n0;\r\n", 1), badFrame},
+		"trailer framing":  {strings.TrimSuffix(chunked, "\r\n") + "Content-Length: 0\r\n\r\n", badFrame},
+		"Kelvin coding":    {strings.Replace(chunked, "chunked", "chun\u212aed", 1), badFrame},
+		"long s name":      {strings.Replace(chunked, "Transfer", "Tran\u017ffer", 1), badHeader},
+		"short body":       {strings.TrimSuffix(fixed, "}"), replyTruncated},
+		"short chunk":      {strings.TrimSuffix(chunked, "0\r\n\r\n"), replyTruncated},
+		"ASCII coding":     {strings.Replace(chunked, coded, "tRaNsFeR-eNcOdInG:\t ChUnKeD\t\r\n", 1), nil},
+		"Unicode value":    {okLine + "X-Extra: \xc3\xa9\xff\r\n" + length + "\r\n" + wireBody, nil},
+	} {
+		t.Run(name, func(t *testing.T) { checkReply(t, fault.reply, fault.cause) })
+	}
+}
+
+func TestFieldSectionBudget(t *testing.T) {
+	length := $"Content-Length: {len(wireBody)}\r\n"
+	fill := strings.Repeat("X-P:" + strings.Repeat("p", 3994) + "\r\n", 4)
+	room := 16384 - len(fill) - len(length) - len("X-P:\r\n\r\n")
+	field := "X-P:" + strings.Repeat("p", room)
+	checkReply(t, okLine+fill+field+"\r\n"+length+"\r\n"+wireBody, nil)
+	checkReply(t, okLine+fill+field+"p\r\n"+length+"\r\n"+wireBody, headerTooLarge)
+}
+
+type repeatedReply struct {
+	pending []byte
+	block   []byte
+	count   int
+	tail    []byte
+}
+
+func (r *repeatedReply) Read(p []byte) (int, error) {
+	for len(r.pending) == 0 {
+		switch {
+		case r.count > 0:
+			r.pending, r.count = r.block, r.count-1
+		case len(r.tail) > 0:
+			r.pending, r.tail = r.tail, nil
+		default:
+			return 0, io.EOF
+		}
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
+}
+
+func fixedReply(total, extra int) (*repeatedReply, int) {
+	const frame = len(okLine) + len("Content-Length: \r\n\r\n")
+	head := ""
+	for digits := 1; len(head) != frame+digits-1; digits++ {
+		head = okLine + "Content-Length: " + strconv.Itoa(total-frame-digits) + "\r\n\r\n"
+	}
+	block := bytes.Repeat([]byte{' '}, 4096)
+	fill := total - len(head) + extra
+	return &repeatedReply{pending: []byte(head), block: block, count: fill / len(block), tail: block[:fill%len(block)]}, total - len(head)
+}
+
+func chunkedReply(total int) (*repeatedReply, int) {
+	const head = okLine + "Transfer-Encoding: chunked\r\n\r\n"
+	const end = "0\r\n\r\n"
+	frame := "1000\r\n" + strings.Repeat(" ", 4096) + "\r\n"
+	full := (total - len(head) - len(end) - 64) / len(frame)
+	room := total - len(head) - len(end) - full*len(frame)
+	last, size := "", 0
+	for digits := 1; len(last) != room; digits++ {
+		size = room - 4 - digits
+		last = fmt.Sprintf("%x\r\n%s\r\n", size, strings.Repeat(" ", size))
+	}
+	reply := &repeatedReply{pending: []byte(head), block: []byte(frame), count: full, tail: []byte(last + end)}
+	return reply, full*4096 + size
+}
+
+func TestReplyCap(t *testing.T) {
+	for _, sample := range []struct {
+		name  string
+		total int
+		extra int
+		want  error
+		kind  Kind
+	}{
+		{"fixed at cap", replyCap, 0, nil, ""},
+		{"fixed over cap", replyCap + 1, 0, replyTooLarge, TooLarge},
+		{"fixed short at cap", replyCap, -1, replyTruncated, IO},
+		{"fixed short", 1024, -1, replyTruncated, IO},
+		{"chunked at cap", replyCap, 0, nil, ""},
+		{"chunked over cap", replyCap + 1, 0, replyTooLarge, TooLarge},
+	} {
+		reply, declared := fixedReply(sample.total, sample.extra)
+		if strings.HasPrefix(sample.name, "chunked") {
+			reply, declared = chunkedReply(sample.total)
+		}
+		body, err := readAnswer(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := io.Copy(io.Discard, body)
+		if !errors.Is(err, sample.want) || err == nil && n != int64(declared) {
+			t.Fatalf("%s (%d bytes): copied %d of %d, got %v, want %v", sample.name, sample.total, n, declared, err, sample.want)
+		}
+		if err != nil && classify(err).Kind != sample.kind {
+			t.Fatalf("%s: %v classified as %q, want %q", sample.name, err, classify(err).Kind, sample.kind)
+		}
+	}
+}
+
+func ReadBefore(ctx context.Context, socket string, deadline time.Time) (Status, error) {
+	path := cmp.Or(socket, Socket)
+	return readWith(ctx, deadline, func(dialCtx context.Context) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(dialCtx, "unix", path)
+	})
+}
+
+func TestChunkExtensionProperty(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 5))
+	bws := [...]string{"", " ", "\t", " \t"}
+	badEnds := [...]string{";", " ;=v", " ", "\t", ";n=", ";n=\"v", ";n=\"v\\\"", ";n@x", ";n=v w", ";\x80", ";n=\x80"}
+	for round := range 176 {
+		quoted := `"quote: \" slash: \\ semi: ;` + "\t\xff" + `"`
+		gap := bws[rng.IntN(len(bws))]
+		valid := gap + ";" + gap + fmt.Sprintf("v-%x", rng.Uint64()) + gap + "=" + gap + quoted + gap + ";flag"
+		ext := [2]string{valid, valid}
+		var want error
+		if round%2 == 1 {
+			ext[rng.IntN(2)] += badEnds[round/2%len(badEnds)]
+			want = badFrame
+		}
+		checkReply(t, fmt.Sprintf("%sTransfer-Encoding: chunked\r\n\r\n%x%s\r\n%s\r\n00%s\r\n\r\n", okLine, len(wireBody), ext[0], wireBody, ext[1]), want)
+	}
+}
+
+func FuzzReadAnswer(f *testing.F) {
+	f.Add([]byte("status payload"), "field token", uint16(2))
+	f.Add([]byte("\x00\xff\r\n0\r\n\r\n"), "value:", uint16(5))
+	f.Add([]byte(""), "", uint16(0))
+	f.Fuzz(func(t *testing.T, payload []byte, field string, split uint16) {
+		if len(payload) > 8192 || len(field) > 128 {
+			return
+		}
+		body := string(payload)
+		name := fmt.Sprintf("X-%x", field)
+		line := name + ": " + strconv.QuoteToASCII(field) + "\r\n"
+		length := "Content-Length: " + strconv.Itoa(len(body)) + "\r\n"
+		assertFramedBody(t, okLine+line+length+"\r\n"+body+"extra", payload)
+		cut := int(split) % (len(body) + 1)
+		head := okLine + line + "Transfer-Encoding: chunked\r\n\r\n"
+		chunks := encodeChunk(body[:cut]) + encodeChunk(body[cut:])
+		assertFramedBody(t, head+chunks+"0;x=\"a;b\"\r\n"+line+"\r\nextra", payload)
+		checkFramingFaults(t, head+chunks, line)
+	})
+}
+
+func encodeChunk(body string) string {
+	if body == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x\r\n%s\r\n", len(body), body)
+}
+
+func assertFramedBody(t *testing.T, reply string, want []byte) {
+	t.Helper()
+	body, err := readReply(strings.NewReader(reply))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, want) {
+		t.Fatalf("want %d payload bytes without framing or suffix, got %d", len(want), len(body))
+	}
+}
+
+func checkFramingFaults(t *testing.T, prefix, trailer string) {
+	t.Helper()
+	for _, suffix := range []string{"0;\r\n\r\n", "0\r\n" + trailer, "0\r\n " + trailer + "\r\n", "0\r\nContent-Length: 0\r\n\r\n"} {
+		if _, err := readReply(strings.NewReader(prefix + suffix)); err == nil {
+			t.Fatalf("accepted malformed final chunk and trailer %q", suffix)
+		}
+	}
+}
+
+var (
+	denialStatusPattern = regexp.MustCompile(`^HTTP/1\.1 40[13] [^\x00-\x08\x0A-\x1F\x7F]*$`)
+	oneFieldPattern     = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\\x00-\\x08\\x0A-\\x1F\\x7F]*$")
+	lengthPattern       = regexp.MustCompile(`^0*([0-9]{0,19})$`)
+	chunkedPattern      = regexp.MustCompile(`^[cC][hH][uU][nN][kK][eE][dD]$`)
+)
+
+func fitsInt63(digits string) bool {
+	const largest = "9223372036854775807"
+	match := lengthPattern.FindStringSubmatch(digits)
+	if match == nil || digits == "" {
+		return false
+	}
+	significant := match[1]
+	return len(significant) < len(largest) || significant <= largest
+}
+
+func validDenialHead(status, field string, terminated bool) bool {
+	if !terminated || len(status)+2 > 4096 || !denialStatusPattern.MatchString(status) {
+		return false
+	}
+	if field == "" {
+		return true
+	}
+	if len(field)+2 > 4096 || !oneFieldPattern.MatchString(field) {
+		return false
+	}
+	name, value, _ := strings.Cut(field, ":")
+	value = strings.Trim(value, " \t")
+	switch asciiLowerTest(name) {
+	case "content-length":
+		return fitsInt63(value)
+	case "transfer-encoding":
+		return chunkedPattern.MatchString(value)
+	default:
+		return true
+	}
+}
+
+func asciiLowerTest(text string) string {
+	lower := []byte(text)
+	for i, c := range lower {
+		if 'A' <= c && c <= 'Z' {
+			lower[i] = c + 'a' - 'A'
+		}
+	}
+	return string(lower)
+}
+
+func FuzzHTTPHead(f *testing.F) {
+	f.Add("HTTP/1.1 401 Unauthorized", "", true)
+	f.Add("HTTP/1.1 403 Forbidden", "Content-Length: -1", true)
+	f.Add("HTTP/1.1 403 Forbidden", "Content-Length: 9223372036854775808", true)
+	f.Add("HTTP/1.1 403 Forbidden", "Content-Length: 0009223372036854775807", true)
+	f.Add("HTTP/1.1 403 Forbidden", "Transfer-Encoding: ChUnKeD", true)
+	f.Add("HTTP/1.1 403 Forbidden", "Transfer-Encoding: chun\u212aed", true)
+	f.Add("HTTP/1.1 401 Unauthorized", "X-Extra: value", false)
+	f.Add("HTTP/1.1 403 Bad\rReason", "", true)
+	f.Add("http/1.1 403 Forbidden", "X-Extra: value", true)
+	f.Fuzz(func(t *testing.T, status, field string, terminated bool) {
+		if strings.Contains(status, "\n") || strings.Contains(field, "\n") {
+			return
+		}
+		reply := status + "\r\n"
+		if field != "" {
+			reply += field + "\r\n"
+		}
+		if terminated {
+			reply += "\r\n"
+		}
+		_, err := readAnswer(strings.NewReader(reply))
+		if want := validDenialHead(status, field, terminated); errors.Is(err, Denied) != want {
+			t.Fatalf("raw reply %q: denial want %t, got %v", reply, want, err)
+		}
+	})
+}

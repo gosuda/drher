@@ -1,0 +1,476 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const validStatus = `{"BackendState":"Running","Self":{"HostName":"workbox","DNSName":"workbox.ts.net.","Online":false,"OS":"","TailscaleIPs":null,"InNetworkMap":true},"Peer":null}`
+
+func decodeText(body string) (Status, error) {
+	status, err := decodeStatus(context.Background().Err, strings.NewReader(body))
+	if err != nil {
+		return Status{}, classify(err)
+	}
+	return status, nil
+}
+
+func kindOf(err error) Kind {
+	if failure, ok := err.(*Error); ok {
+		return failure.Kind
+	}
+	return ""
+}
+
+func addMember(body, member string) string {
+	return body[:len(body)-1] + "," + member + "}"
+}
+
+func withAddress(addr string) string {
+	return strings.Replace(validStatus, `"TailscaleIPs":null`, `"TailscaleIPs":["`+addr+`"]`, 1)
+}
+
+func fixtureMachine() string {
+	return strings.TrimSuffix(strings.TrimPrefix(validStatus, `{"BackendState":"Running","Self":`), `,"Peer":null}`)
+}
+
+func withPeers(entries string) string {
+	return strings.Replace(validStatus, `"Peer":null`, `"Peer":{`+entries+`}`, 1)
+}
+
+func invalidDocuments() map[string]string {
+	return map[string]string{
+		"UTF-8":           strings.Replace(validStatus, "workbox", "\xff", 1),
+		"UTF-8 unknown":   `{"unknown":"\u0022` + "\xff" + `",` + validStatus[1:],
+		"lone surrogate":  strings.Replace(validStatus, "workbox", `\ud800`, 1),
+		"long name":       strings.Replace(validStatus, "workbox", strings.Repeat("a", 257), 1),
+		"invalid DNS":     strings.Replace(validStatus, "workbox.ts.net.", "user@host.ts.net.", 1),
+		"DNS label size":  strings.Replace(validStatus, "workbox.ts.net.", strings.Repeat("x", 64)+".ts.net.", 1),
+		"invalid address": withAddress("100.64.0.256"),
+		"prefix":          withAddress("100.64.0.1/32"),
+		"zone":            withAddress("fe80::1%eth0"),
+		"missing state":   strings.Replace(validStatus, `"BackendState":"Running",`, "", 1),
+		"missing self":    `{"BackendState":"Running","Peer":null}`,
+		"missing peers":   strings.Replace(validStatus, `,"Peer":null`, "", 1),
+		"unknown state":   strings.Replace(validStatus, "Running", "Sleeping", 1),
+		"in use state":    strings.Replace(validStatus, "Running", "InUseOtherUser", 1),
+		"null self":       `{"BackendState":"Running","Self":null,"Peer":null}`,
+		"null peer":       withPeers(`"nodekey:1":null`),
+		"untyped state":   strings.Replace(validStatus, `"Running"`, "true", 1),
+		"untyped flag":    strings.Replace(validStatus, `"InNetworkMap":true`, `"InNetworkMap":"true"`, 1),
+		"duplicate state": addMember(validStatus, `"Backend\u0053tate":"Running"`),
+		"duplicate peer":  withPeers(`"x":` + fixtureMachine() + `,"x":` + fixtureMachine()),
+		"duplicate ignored member": addMember(validStatus, `"Extra":[{"x":1,"x":2}]`),
+		"depth":           addMember(validStatus, `"Extra":`+strings.Repeat("[", 64)+"null"+strings.Repeat("]", 64)),
+		"unclosed":        validStatus[:len(validStatus)-1],
+		"trailing data":   validStatus + "\x00",
+		"second object":   validStatus + "{}",
+		"byte order mark": "\ufeff" + validStatus,
+		"untyped sharee":  withPeers(`"x":` + addMember(fixtureMachine(), `"ShareeNode":1`)),
+	}
+}
+
+func TestInvalidDocuments(t *testing.T) {
+	for name, body := range invalidDocuments() {
+		t.Run(name, func(t *testing.T) {
+			_, failure := decodeText(body)
+			if kindOf(failure) != Malformed {
+				t.Fatalf("want a malformed status, got %v", failure)
+			}
+		})
+	}
+}
+
+func TestRequiredMachineMembers(t *testing.T) {
+	for _, member := range []string{`"HostName":"workbox",`, `"DNSName":"workbox.ts.net.",`, `"Online":false,`, `"OS":"",`, `"TailscaleIPs":null,`, `,"InNetworkMap":true`} {
+		t.Run(member, func(t *testing.T) {
+			checkMissingMember(t, strings.Replace(validStatus, member, "", 1))
+			peer := strings.Replace(fixtureMachine(), member, "", 1)
+			checkMissingMember(t, withPeers(`"x":`+peer))
+		})
+	}
+}
+
+func checkMissingMember(t *testing.T, body string) {
+	t.Helper()
+	_, failure := decodeText(body)
+	if !errors.Is(failure, missingJSON) {
+		t.Fatalf("want absence error for %s, got %v", body, failure)
+	}
+}
+
+func TestHostNameIsData(t *testing.T) {
+	for _, name := range []string{"box\tlab", "room/box @ lab", "\u001b[5;1H", "\u0000", "\u212a\u00e9"} {
+		encoded, err := json.Marshal(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, failure := decodeText(strings.Replace(validStatus, `"workbox"`, string(encoded), 1))
+		if failure != nil {
+			t.Fatalf("hostname %q rejected: %v", name, failure)
+		}
+		if status.Self().Name() != name {
+			t.Fatalf("want hostname %q unchanged, got %q", name, status.Self().Name())
+		}
+	}
+}
+
+type documentLimitCase struct {
+	name string
+	body string
+	want error
+}
+
+func documentLimits() []documentLimitCase {
+	label := strings.Repeat("a", 63)
+	prefix := strings.Repeat(label+".", 3)
+	return []documentLimitCase{
+		{"skipped value with high surrogate", addMember(validStatus, `"Extra":{"inner":["\ud800"]}`), badJSON},
+		{"skipped value with low surrogate", addMember(validStatus, `"Extra":["\udc00"]`), badJSON},
+		{"skipped key with high surrogate", addMember(validStatus, `"Extra":{"\ud800":null}`), badJSON},
+		{"root key with low surrogate", addMember(validStatus, `"\udc00":null`), badJSON},
+		{"depth at cap", addMember(validStatus, `"Extra":`+strings.Repeat("[", 63)+"null"+strings.Repeat("]", 63)), nil},
+		{"DNS at cap", strings.Replace(validStatus, "workbox.ts.net.", prefix+strings.Repeat("a", 61)+".", 1), nil},
+		{"DNS one over cap", strings.Replace(validStatus, "workbox.ts.net.", prefix+strings.Repeat("a", 62)+".", 1), badDNS},
+		{"name at cap", strings.Replace(validStatus, "workbox", strings.Repeat("é", 128), 1), nil},
+		{"name one over cap", strings.Replace(validStatus, "workbox", strings.Repeat("é", 128)+"x", 1), badName},
+		{"OS at cap", strings.Replace(validStatus, `"OS":""`, `"OS":"`+strings.Repeat("é", 32)+`"`, 1), nil},
+		{"OS one over cap", strings.Replace(validStatus, `"OS":""`, `"OS":"`+strings.Repeat("é", 32)+`x"`, 1), badName},
+	}
+}
+
+func TestDocumentLimits(t *testing.T) {
+	for _, sample := range documentLimits() {
+		t.Run(sample.name, func(t *testing.T) {
+			_, failure := decodeText(sample.body)
+			if sample.want == nil && failure != nil || sample.want != nil && !errors.Is(failure, sample.want) {
+				t.Fatalf("want %v, got %v (cause %v)", sample.want, failure, errors.Unwrap(failure))
+			}
+		})
+	}
+}
+
+type cancelingReader struct {
+	text   string
+	at     int
+	cancel context.CancelFunc
+}
+
+func (r *cancelingReader) Read(p []byte) (int, error) {
+	if r.text == "" {
+		return 0, io.EOF
+	}
+	if r.at <= 0 {
+		r.cancel()
+	}
+	n := copy(p[:min(len(p), 256)], r.text)
+	r.text = r.text[n:]
+	r.at -= n
+	return n, nil
+}
+
+func cancellationDocument() (string, map[string]int) {
+	peer := strings.Replace(fixtureMachine(), `"TailscaleIPs":null`, `"TailscaleIPs":[`+strings.Repeat(`"100.64.0.1",`, 3000)+`"100.64.0.2"]`, 1)
+	var entries strings.Builder
+	for i := range 40 {
+		entries.WriteString(`"peer-` + strings.Repeat("k", i) + `":` + fixtureMachine() + ",")
+	}
+	entries.WriteString(`"addresses":` + peer)
+	body := addMember(withPeers(entries.String()), `"Extra":[`+strings.Repeat("0,", 20000)+"0]")
+	return body, map[string]int{
+		"in ignored tokens":   strings.Index(body, `"Extra"`) + 20000,
+		"in the peer table":   strings.Index(body, `"peer-kkkkkkkkkk"`),
+		"in an address list":  strings.Index(body, `"TailscaleIPs":["100.64.0.1"`) + 9000,
+	}
+}
+
+func TestDecodeStopsWhenCanceled(t *testing.T) {
+	body, offsets := cancellationDocument()
+	if _, failure := decodeText(body); failure != nil {
+		t.Fatalf("control document rejected: %v", failure)
+	}
+	for name, offset := range offsets {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reader := &cancelingReader{text: body, at: offset, cancel: cancel}
+			_, err := decodeStatus(ctx.Err, reader)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("decoding went on after cancellation at byte %d: %v", offset, err)
+			}
+			if len(reader.text) == 0 {
+				t.Fatalf("the reader was drained; cancellation at byte %d came too late to test", offset)
+			}
+		})
+	}
+}
+
+type ignoredStrings struct {
+	head    string
+	tail    string
+	element string
+	left    int
+	pending string
+}
+
+func (r *ignoredStrings) Read(p []byte) (int, error) {
+	switch {
+	case r.head != "":
+		n := copy(p, r.head)
+		r.head = r.head[n:]
+		return n, nil
+	case r.pending != "":
+		n := copy(p, r.pending)
+		r.pending = r.pending[n:]
+		return n, nil
+	case r.left > 0:
+		r.left--
+		r.pending = r.element
+		return r.Read(p)
+	case r.tail != "":
+		n := copy(p, r.tail)
+		r.tail = r.tail[n:]
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func TestDecodeMemoryDoesNotFollowReplySize(t *testing.T) {
+	const elements = 2048
+	element := `"` + strings.Repeat("x", 4094) + `",`
+	reader := &ignoredStrings{head: validStatus[:len(validStatus)-1] + `,"Extra":[`, tail: "null]}", element: element, left: elements}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := decodeStatus(context.Background().Err, reader)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if replySize := uint64(elements * len(element)); allocated*4 > replySize {
+		t.Fatalf("decoding a %d-byte reply allocated %d bytes", replySize, allocated)
+	}
+}
+
+type expiringReader struct {
+	text string
+	ctx  context.Context
+}
+
+func (r *expiringReader) Read(p []byte) (int, error) {
+	if r.text == "" {
+		return 0, io.EOF
+	}
+	n := copy(p, r.text)
+	r.text = r.text[n:]
+	if r.text == "" {
+		<-r.ctx.Done()
+	}
+	return n, nil
+}
+
+func TestDecodeStopsAtDeadlineWithEverythingBuffered(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	deadline := effectiveDeadline(ctx, time.Now())
+	reader := &expiringReader{text: validStatus, ctx: ctx}
+	_, err := decodeStatus(func() error { return callEnded(ctx, deadline) }, reader)
+	if reader.text != "" {
+		t.Fatalf("the decoder asked for the reply in pieces; %d bytes were never buffered", len(reader.text))
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || classify(err).Kind != TimedOut {
+		t.Fatalf("decoded a fully buffered reply after the deadline: %v", err)
+	}
+}
+
+func TestIgnoredMembersTakeAnyJSONValue(t *testing.T) {
+	for _, value := range []string{"1e9999", "-0.0e-9999", "123456789012345678901234567890", `"\ud83d\ude00\u0000"`, `[{"":[{}]},true,null]`} {
+		status, err := decodeText(addMember(validStatus, `"Extra":`+value))
+		if err != nil {
+			t.Errorf("ignored member %s: %v", value, err)
+			continue
+		}
+		if status.Self().Name() != "workbox" {
+			t.Errorf("ignored member %s: self is %q", value, status.Self().Name())
+		}
+	}
+}
+
+func TestTransportErrorsNeverClassifyAsCanceledOrTimedOut(t *testing.T) {
+	transport := []error{
+		os.ErrDeadlineExceeded,
+		context.DeadlineExceeded,
+		context.Canceled,
+		&net.OpError{Op: "read", Net: "unix", Err: os.ErrDeadlineExceeded},
+	}
+	for _, err := range transport {
+		failure := classify(err)
+		if failure.Kind != IO {
+			t.Errorf("transport error %v: want kind %v, got %v", err, IO, failure.Kind)
+		}
+		if errors.Is(failure, context.Canceled) || errors.Is(failure, context.DeadlineExceeded) || errors.Is(failure, os.ErrDeadlineExceeded) {
+			t.Errorf("transport error %v: classified error %v matches a cancellation or deadline sentinel", err, failure)
+		}
+	}
+}
+
+type fakeConn struct {
+	readErr          error
+	ctx              context.Context
+	readEntered      chan struct{}
+	readUnblock      chan struct{}
+	interruptEntered chan struct{}
+	releaseInterrupt chan struct{}
+	inInterrupt      atomic.Int32
+	closed           atomic.Bool
+	racedClose       atomic.Bool
+}
+
+func (c *fakeConn) Read([]byte) (int, error) {
+	if c.readEntered != nil {
+		close(c.readEntered)
+	}
+	if c.readUnblock != nil {
+		select {
+		case <-c.readUnblock:
+		case <-c.ctx.Done():
+		}
+	}
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+	return 0, io.EOF
+}
+
+func (c *fakeConn) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func (c *fakeConn) Close() error {
+	if c.inInterrupt.Load() != 0 {
+		c.racedClose.Store(true)
+	}
+	c.closed.Store(true)
+	return nil
+}
+
+func (c *fakeConn) LocalAddr() net.Addr {
+	return nil
+}
+
+func (c *fakeConn) RemoteAddr() net.Addr {
+	return nil
+}
+
+func (c *fakeConn) SetDeadline(t time.Time) error {
+	if c.interruptEntered == nil || !t.Equal(time.Unix(1, 0)) {
+		return nil
+	}
+	c.inInterrupt.Add(1)
+	if c.closed.Load() {
+		c.racedClose.Store(true)
+	}
+	close(c.readUnblock)
+	close(c.interruptEntered)
+	select {
+	case <-c.releaseInterrupt:
+	case <-c.ctx.Done():
+	}
+	if c.closed.Load() {
+		c.racedClose.Store(true)
+	}
+	c.inInterrupt.Add(-1)
+	return nil
+}
+
+func (c *fakeConn) SetReadDeadline(time.Time) error {
+	return nil
+}
+
+func (c *fakeConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
+func TestExchangeTransportDeadlineWithoutExpiryIsIO(t *testing.T) {
+	for _, readErr := range []error{os.ErrDeadlineExceeded, context.DeadlineExceeded, context.Canceled} {
+		_, err := readWith(context.Background(), time.Now().Add(5*time.Second), func(context.Context) (net.Conn, error) { return &fakeConn{readErr: readErr}, nil })
+		if kindOf(err) != IO {
+			t.Errorf("transport error %v: want kind %v, got %v", readErr, IO, kindOf(err))
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("transport error %v: returned error %v matches a cancellation or deadline sentinel", readErr, err)
+		}
+	}
+}
+
+func runJoinTest(t *testing.T) error {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	conn := &fakeConn{
+		readErr:          os.ErrDeadlineExceeded,
+		ctx:              t.Context(),
+		readEntered:      make(chan struct{}),
+		readUnblock:      make(chan struct{}),
+		interruptEntered: make(chan struct{}),
+		releaseInterrupt: make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go group (t.Context()) {
+		go { _, err := readWith(ctx, time.Now().Add(5*time.Second), func(context.Context) (net.Conn, error) { return conn, nil }); done <- err }
+		select {
+		case <-conn.readEntered:
+		case <-t.Context().Done():
+			close(conn.releaseInterrupt)
+			t.Fatal(t.Context().Err())
+		}
+		cancel()
+		select {
+		case <-conn.interruptEntered:
+		case <-t.Context().Done():
+			close(conn.releaseInterrupt)
+			t.Fatal(t.Context().Err())
+		}
+		time.Sleep(25 * time.Millisecond)
+		select {
+		case err := <-done:
+			t.Errorf("readWith returned %v before the interrupt finished", err)
+		default:
+		}
+		if conn.closed.Load() {
+			t.Errorf("conn was closed before the interrupt finished")
+		}
+		close(conn.releaseInterrupt)
+		err := <-done
+		if conn.inInterrupt.Load() != 0 {
+			t.Errorf("interrupt still running after readWith returned: %d", conn.inInterrupt.Load())
+		}
+		if !conn.closed.Load() {
+			t.Errorf("conn was not closed after readWith returned")
+		}
+		if conn.racedClose.Load() {
+			t.Errorf("conn was closed while the interrupt was running")
+		}
+		if kindOf(err) != Canceled {
+			t.Errorf("want kind %v, got %v (%v)", Canceled, kindOf(err), err)
+		}
+	}
+	return nil
+}
+
+func TestExchangeJoinsWatcherAndInterruptBeforeReturn(t *testing.T) {
+	if err := runJoinTest(t); err != nil {
+		t.Fatal(err)
+	}
+}

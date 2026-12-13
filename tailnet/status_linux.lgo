@@ -1,0 +1,264 @@
+//go:build linux
+
+// Package tailnet lists the machines of this machine's tailnet. It asks the
+// local tailscaled over its LocalAPI socket.
+//
+// Every failed Read returns an *Error whose Kind tells a caller what to show
+// and do:
+//
+//	Absent            no socket: offer to install Tailscale or to start it
+//	NotListening      a socket but no daemon behind it: offer to restart Tailscale
+//	SocketForbidden   the system refused this user the socket: fix the socket's
+//	                  permissions or run as a user that may open it
+//	BadSocketPath     the path cannot name a socket: fix the configured path
+//	Denied            tailscaled refused this user: check daemon access with the
+//	                  administrator
+//	Loading           tailscaled is starting: retry shortly
+//	Stopped           Tailscale is off: offer to turn it on
+//	SignedOut         offer to sign in
+//	AwaitingApproval  ask the tailnet administrator to approve this machine
+//	Canceled          the caller gave up: show nothing
+//	TimedOut          no answer in time: offer to retry
+//	IO                the connection broke off: offer to retry
+//	TooLarge          the list exceeds the reply cap: retrying does not help
+//	Malformed         an answer drher cannot use: report it
+//
+// Read refuses a reply over 128 MiB, a reply line over 4 KiB and a header
+// section over 16 KiB. It gives up after 5 seconds, or at the caller's deadline
+// when that comes first, and it returns no Status once the caller's context has
+// ended. 128 MiB holds the indented status of a tailnet of 10,000 machines at
+// about 13,000 bytes per machine including its user profile. Larger records
+// reach the cap with fewer machines.
+//
+// Read decodes while it reads and keeps only the fields it returns. While it
+// reads it also holds the JSON token or whitespace run it is reading and the
+// member names of each open object, which it needs to reject duplicates; a
+// single token, whitespace run or object can approach the wire cap.
+//
+// A Machine's Name holds at most 256 bytes, its OS at most 64 bytes and its
+// DNSName at most 253 bytes before the final dot; a longer value makes the
+// reply Malformed. Name and OS are text that the remote machine chose: they
+// can hold any character, control characters included. Escape them before
+// display.
+package tailnet
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"io"
+	"iter"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+)
+
+const (
+	Socket      = "/var/run/tailscale/tailscaled.sock"
+	readCeiling = 5 * time.Second
+)
+
+type Machine struct {
+	name      string
+	dnsName   string
+	os        string
+	addresses []netip.Addr
+	online    bool
+	expired   bool
+}
+
+func (m Machine) Name() string {
+	return m.name
+}
+
+func (m Machine) DNSName() string {
+	return m.dnsName
+}
+
+func (m Machine) OS() string {
+	return m.os
+}
+
+func (m Machine) Online() bool {
+	return m.online
+}
+
+// Expired reports that the machine's node key expired; tailscaled keeps such a
+// machine in the tailnet until someone renews or removes it.
+func (m Machine) Expired() bool {
+	return m.expired
+}
+
+// Addresses yields the machine's tailnet addresses in the order tailscaled sent
+// them, repeats included. A machine without an address yields none.
+func (m Machine) Addresses() iter.Seq[netip.Addr] {
+	for _, address := range m.addresses {
+		yield address
+	}
+}
+
+type Status struct {
+	self  Machine
+	peers []Machine
+}
+
+// Self returns the machine that tailscaled runs on. It is never a peer.
+func (s Status) Self() Machine {
+	return s.self
+}
+
+// Peers yields the entries of tailscaled's peer table in the order tailscaled
+// sent them; tailscaled sorts the table by node key, so sort for display.
+// It excludes ShareeNode records: these machines belong to a recipient of a
+// share and appear only because they can connect in. They are not targets.
+// Offline, expired and addressless peers remain. Equal records under different
+// keys remain separate. An empty list means there are no visible targets.
+//
+// See [PeerStatus.ShareeNode] and the [upstream status command].
+//
+// [PeerStatus.ShareeNode]: https://github.com/tailscale/tailscale/blob/v1.106.5/ipn/ipnstate/ipnstate.go#L340-L344
+// [upstream status command]: https://github.com/tailscale/tailscale/blob/v1.106.5/cmd/tailscale/cli/status.go#L243-L256
+func (s Status) Peers() iter.Seq[Machine] {
+	for _, peer := range s.peers {
+		yield peer
+	}
+}
+
+// Read asks the tailscaled behind socket, or behind Socket when socket is
+// empty, for the machine list. Every error is an *Error. Read returns no
+// Status once ctx has ended or its effective deadline has passed, and a
+// cancellation of ctx outranks any other failure.
+func Read(ctx context.Context, socket string) (Status, error) {
+	path := cmp.Or(socket, Socket)
+	return readWith(ctx, effectiveDeadline(ctx, time.Now()), func(dialCtx context.Context) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(dialCtx, "unix", path)
+	})
+}
+
+func effectiveDeadline(ctx context.Context, now time.Time) time.Time {
+	deadline := now.Add(readCeiling)
+	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
+		return parent
+	}
+	return deadline
+}
+
+func callEnded(ctx context.Context, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return newError(TimedOut, deadlinePassed)
+		}
+		return newError(Canceled, callerCanceled)
+	}
+	if !time.Now().Before(deadline) {
+		return newError(TimedOut, deadlinePassed)
+	}
+	return nil
+}
+
+type deadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c deadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+type callWatch struct {
+	mu           sync.Mutex
+	conn         net.Conn
+	fired        bool
+	interruptErr error
+	stop         chan struct{}
+	cancel       context.CancelFunc
+}
+
+func (w *callWatch) run(callerDone <-chan struct{}, deadline time.Time) {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-callerDone:
+		w.trigger()
+	case <-timer.C:
+		w.trigger()
+	case <-w.stop:
+	}
+}
+
+func (w *callWatch) trigger() {
+	w.cancel()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.fired = true
+	if w.conn != nil {
+		w.interruptErr = w.conn.SetDeadline(time.Unix(1, 0))
+	}
+}
+
+func (w *callWatch) attach(conn net.Conn) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.fired {
+		return false
+	}
+	w.conn = conn
+	return true
+}
+
+func (w *callWatch) detach() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.conn = nil
+	return w.interruptErr
+}
+
+func readWith(ctx context.Context, deadline time.Time, dial func(context.Context) (net.Conn, error)) (Status, error) {
+	if cause := callEnded(ctx, deadline); cause != nil {
+		return Status{}, cause
+	}
+	status, err := exchange(ctx, deadline, dial)
+	if cause := callEnded(ctx, deadline); cause != nil {
+		return Status{}, cause
+	}
+	if err != nil {
+		return Status{}, classify(err)
+	}
+	return status, nil
+}
+
+func exchange(ctx context.Context, deadline time.Time, dial func(context.Context) (net.Conn, error)) (status Status, err error) {
+	dialCtx, cancelDial := context.WithCancel(context.Background())
+	defer cancelDial()
+	watch := &callWatch{
+		stop:   make(chan struct{}),
+		cancel: cancelDial,
+	}
+	go group (context.Background()) {
+		go { watch.run(ctx.Done(), deadline) }
+		func() {
+			defer close(watch.stop)
+			status, err = watch.exchange(deadlineContext{Context: dialCtx, deadline: deadline}, ctx, deadline, dial)
+		}()
+	}
+	return status, err
+}
+
+func (w *callWatch) exchange(dialCtx, caller context.Context, deadline time.Time, dial func(context.Context) (net.Conn, error)) (status Status, err error) {
+	conn := dial(dialCtx)?
+	defer conn.Close()?
+	conn.SetDeadline(deadline)?
+	if !w.attach(conn) {
+		return Status{}, cmp.Or(callEnded(caller, deadline), error(operationFailed))
+	}
+	defer func() {
+		if interruptErr := w.detach(); interruptErr != nil {
+			err = errors.Join(err, interruptErr)
+		}
+	}()
+	io.WriteString(conn, request)?
+	body := readAnswer(conn)?
+	return decodeStatus(func() error { return callEnded(caller, deadline) }, body)
+}

@@ -1,0 +1,291 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"encoding/json/jsontext"
+	"errors"
+	"io"
+	"net/netip"
+	"strings"
+)
+
+const (
+	depthLimit = 64
+	nameLimit  = 256
+	osLimit    = 64
+	dnsLimit   = 253
+	addrLimit  = 45
+)
+
+func availability(state string, mapped bool) error {
+	switch state {
+	case "Running", "Starting":
+		if !mapped {
+			return newError(Loading, networkMapPending)
+		}
+		return nil
+	case "NoState":
+		return newError(Loading, daemonLoading)
+	case "Stopped":
+		return newError(Stopped, daemonStopped)
+	case "NeedsLogin":
+		return newError(SignedOut, loginRequired)
+	case "NeedsMachineAuth":
+		return newError(AwaitingApproval, approvalRequired)
+	default:
+		return newError(Malformed, badState)
+	}
+}
+
+type statusReader struct {
+	ended func() error
+	json  *jsontext.Decoder
+}
+
+func decodeStatus(ended func() error, body io.Reader) (Status, error) {
+	s := &statusReader{ended: ended, json: jsontext.NewDecoder(body)}
+	status, state, mapped, err := s.document()
+	if errors.Is(err, io.EOF) {
+		return Status{}, badJSON
+	}
+	if err != nil {
+		return Status{}, err
+	}
+	s.end()?
+	availability(state, mapped)?
+	s.ended()?
+	return status, nil
+}
+
+func (s *statusReader) token() (jsontext.Token, error) {
+	s.ended()?
+	return s.json.ReadToken()
+}
+
+func (s *statusReader) open() bool {
+	return s.json.PeekKind() != '}'
+}
+
+func (s *statusReader) end() error {
+	_, err := s.token()
+	switch {
+	case errors.Is(err, io.EOF):
+		return nil
+	case err != nil:
+		return err
+	default:
+		return badJSON
+	}
+}
+
+func (s *statusReader) document() (Status, string, bool, error) {
+	s.expect('{')?
+	var status Status
+	var state string
+	var mapped bool
+	var presence uint8
+	const (
+		hasState uint8 = 1 << iota
+		hasSelf
+		hasPeers
+	)
+	for s.open() {
+		key := s.text()?
+		switch key {
+		case "BackendState":
+			state = s.text()?
+			presence |= hasState
+		case "Self":
+			self := s.machine()?
+			status.self, mapped = self.machine, self.mapped
+			presence |= hasSelf
+		case "Peer":
+			status.peers = s.peers()?
+			presence |= hasPeers
+		default:
+			s.skip()?
+		}
+	}
+	s.expect('}')?
+	if presence != hasState|hasSelf|hasPeers {
+		return Status{}, "", false, missingJSON
+	}
+	return status, state, mapped, nil
+}
+
+func (s *statusReader) peers() ([]Machine, error) {
+	if s.json.PeekKind() == 'n' {
+		return nil, s.expect('n')
+	}
+	s.expect('{')?
+	var peers []Machine
+	for s.open() {
+		s.expect('"')?
+		peer := s.machine()?
+		if !peer.sharee {
+			peers = append(peers, peer.machine)
+		}
+	}
+	return peers, s.expect('}')
+}
+
+type machineRecord struct {
+	machine Machine
+	mapped  bool
+	sharee  bool
+}
+
+const (
+	hasName uint8 = 1 << iota
+	hasDNS
+	hasOS
+	hasOnline
+	hasAddresses
+	hasMapped
+	machineMembers = hasName | hasDNS | hasOS | hasOnline | hasAddresses | hasMapped
+)
+
+func (s *statusReader) machine() (machineRecord, error) {
+	s.expect('{')?
+	var record machineRecord
+	var presence uint8
+	for s.open() {
+		key := s.text()?
+		found := s.machineMember(key, &record)?
+		presence |= found
+	}
+	if presence != machineMembers {
+		return machineRecord{}, missingJSON
+	}
+	return record, s.expect('}')
+}
+
+func (s *statusReader) machineMember(key string, record *machineRecord) (uint8, error) {
+	var err error
+	switch key {
+	case "HostName":
+		record.machine.name, err = s.boundedText(nameLimit)
+		return hasName, err
+	case "DNSName":
+		record.machine.dnsName, err = s.dnsName()
+		return hasDNS, err
+	case "OS":
+		record.machine.os, err = s.boundedText(osLimit)
+		return hasOS, err
+	case "Online":
+		record.machine.online, err = s.boolean()
+		return hasOnline, err
+	case "TailscaleIPs":
+		record.machine.addresses, err = s.addresses()
+		return hasAddresses, err
+	case "InNetworkMap":
+		record.mapped, err = s.boolean()
+		return hasMapped, err
+	case "Expired":
+		record.machine.expired, err = s.boolean()
+		return 0, err
+	case "ShareeNode":
+		record.sharee, err = s.boolean()
+		return 0, err
+	}
+	return 0, s.skip()
+}
+
+func (s *statusReader) boolean() (bool, error) {
+	token := s.token()?
+	switch token.Kind() {
+	case 't', 'f':
+		return token.Bool(), nil
+	default:
+		return false, badJSON
+	}
+}
+
+func (s *statusReader) addresses() ([]netip.Addr, error) {
+	if s.json.PeekKind() == 'n' {
+		return nil, s.expect('n')
+	}
+	s.expect('[')?
+	var addresses []netip.Addr
+	for s.json.PeekKind() != ']' {
+		address := s.address()?
+		addresses = append(addresses, address)
+	}
+	return addresses, s.expect(']')
+}
+
+func (s *statusReader) address() (netip.Addr, error) {
+	value := s.text()?
+	if len(value) > addrLimit || strings.Contains(value, "%") {
+		return netip.Addr{}, badAddress
+	}
+	addr, err := netip.ParseAddr(value)
+	if err != nil {
+		return netip.Addr{}, badAddress
+	}
+	return addr, nil
+}
+
+func (s *statusReader) text() (string, error) {
+	token := s.token()?
+	if token.Kind() != '"' {
+		return "", badJSON
+	}
+	return token.String(), nil
+}
+
+func (s *statusReader) boundedText(limit int) (string, error) {
+	value := s.text()?
+	if len(value) > limit {
+		return "", badName
+	}
+	return value, nil
+}
+
+func (s *statusReader) dnsName() (string, error) {
+	value := s.text()?
+	if value == "" {
+		return "", nil
+	}
+	domain := strings.TrimSuffix(value, ".")
+	if len(domain) > dnsLimit {
+		return "", badDNS
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if !dnsLabel(label) {
+			return "", badDNS
+		}
+	}
+	return value, nil
+}
+
+func dnsLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+	return strings.IndexFunc(label, func(c rune) bool { return !strings.ContainsRune(alphabet, c) }) < 0
+}
+
+func (s *statusReader) expect(kind jsontext.Kind) error {
+	token := s.token()?
+	if token.Kind() != kind {
+		return badJSON
+	}
+	return nil
+}
+
+func (s *statusReader) skip() error {
+	depth := s.json.StackDepth()
+	for {
+		s.token()?
+		next := s.json.StackDepth()
+		if next <= depth {
+			return nil
+		}
+		if next > depthLimit {
+			return deepJSON
+		}
+	}
+}

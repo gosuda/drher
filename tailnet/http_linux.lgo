@@ -1,0 +1,283 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"io"
+	"strconv"
+)
+
+const (
+	request     = "GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+	answerLimit = 128 << 20
+	lineLimit   = 4096
+	headerLimit = 16 << 10
+	httpToken   = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	controlBytes = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f"
+)
+
+type wire struct {
+	conn io.Reader
+	left int
+}
+
+func (w *wire) Read(p []byte) (int, error) {
+	if w.left == 0 {
+		return 0, replyTooLarge
+	}
+	n, err := w.conn.Read(p[:min(len(p), w.left)])
+	w.left -= n
+	if errors.Is(err, io.EOF) {
+		return n, replyTruncated
+	}
+	return n, err
+}
+
+func readAnswer(conn io.Reader) (io.Reader, error) {
+	r := bufio.NewReaderSize(&wire{conn: conn, left: answerLimit}, lineLimit)
+	code := readFinalCode(r)?
+	var frame bodyFrame
+	readHeaders(r, frame.header)?
+	switch code {
+	case 200:
+		return frame.body(r)
+	case 401, 403:
+		return nil, newError(Denied, httpDenied)
+	case 101:
+		return nil, newError(Malformed, httpUpgrade)
+	default:
+		return nil, newError(Malformed, httpRejected)
+	}
+}
+
+func readFinalCode(r *bufio.Reader) (int, error) {
+	for {
+		line := httpLine(r)?
+		code := statusCode(line)?
+		if code < 100 || code >= 200 || code == 101 {
+			return code, nil
+		}
+		readHeaders(r, rejectFramingField)?
+	}
+}
+
+func statusCode(line []byte) (int, error) {
+	const prefix = "HTTP/1.1 "
+	if !bytes.HasPrefix(line, []byte(prefix)) || len(line) < len(prefix)+4 || line[len(prefix)+3] != ' ' {
+		return 0, badStatus
+	}
+	code, err := strconv.ParseUint(string(line[len(prefix):len(prefix)+3]), 10, 16)
+	if err != nil {
+		return 0, badStatus
+	}
+	return int(code), nil
+}
+
+func httpLine(r *bufio.Reader) ([]byte, error) {
+	line, err := r.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return nil, lineTooLong
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(line) < 2 || line[len(line)-2] != '\r' {
+		return nil, badLine
+	}
+	line = line[:len(line)-2]
+	for _, c := range []byte(controlBytes) {
+		if bytes.IndexByte(line, c) >= 0 {
+			return nil, badLine
+		}
+	}
+	return line, nil
+}
+
+type bodyFrame struct {
+	length  int64
+	fixed   bool
+	chunked bool
+}
+
+func (f *bodyFrame) header(name, value []byte) error {
+	switch {
+	case asciiEqual(name, "content-length"):
+		if f.fixed || f.chunked {
+			return badFrame
+		}
+		f.length = parseNumber(value, 10)?
+		f.fixed = true
+	case asciiEqual(name, "transfer-encoding"):
+		if f.fixed || f.chunked || !asciiEqual(value, "chunked") {
+			return badFrame
+		}
+		f.chunked = true
+	}
+	return nil
+}
+
+func (f bodyFrame) body(r *bufio.Reader) (io.Reader, error) {
+	switch {
+	case f.chunked:
+		return &chunkedBody{r: r}, nil
+	case f.fixed:
+		return &fixedBody{r: r, left: f.length}, nil
+	default:
+		return nil, badFrame
+	}
+}
+
+func readHeaders(r *bufio.Reader, accept func(name, value []byte) error) error {
+	remaining := headerLimit
+	for {
+		line := httpLine(r)?
+		remaining -= len(line) + 2
+		if remaining < 0 {
+			return headerTooLarge
+		}
+		if len(line) == 0 {
+			return nil
+		}
+		name, value, ok := bytes.Cut(line, []byte{':'})
+		if !ok || len(name) == 0 || tokenLength(name) != len(name) {
+			return badHeader
+		}
+		accept(name, bytes.Trim(value, " \t"))?
+	}
+}
+
+func tokenLength(text []byte) int {
+	return len(text) - len(bytes.TrimLeft(text, httpToken))
+}
+
+func asciiEqual(text []byte, lower string) bool {
+	if len(text) != len(lower) {
+		return false
+	}
+	for i, c := range text {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func parseNumber(text []byte, base int) (int64, error) {
+	size, err := strconv.ParseUint(string(text), base, 63)
+	if err != nil {
+		return 0, badFrame
+	}
+	return int64(size), nil
+}
+
+type fixedBody struct {
+	r    *bufio.Reader
+	left int64
+}
+
+func (b *fixedBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	b.left -= int64(n)
+	return n, err
+}
+
+type chunkedBody struct {
+	r       *bufio.Reader
+	left    int64
+	started bool
+	done    bool
+}
+
+func (b *chunkedBody) Read(p []byte) (int, error) {
+	for b.left == 0 {
+		if b.done {
+			return 0, io.EOF
+		}
+		b.nextChunk()?
+	}
+	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	b.left -= int64(n)
+	return n, err
+}
+
+func (b *chunkedBody) nextChunk() error {
+	if b.started {
+		var end [2]byte
+		io.ReadFull(b.r, end[:])?
+		if end != [2]byte{'\r', '\n'} {
+			return badFrame
+		}
+	}
+	b.started = true
+	line := httpLine(b.r)?
+	b.left = chunkSize(line)?
+	if b.left == 0 {
+		readHeaders(b.r, rejectFramingField)?
+		b.done = true
+	}
+	return nil
+}
+
+func rejectFramingField(name, _ []byte) error {
+	if asciiEqual(name, "content-length") || asciiEqual(name, "transfer-encoding") {
+		return badFrame
+	}
+	return nil
+}
+
+func chunkSize(line []byte) (int64, error) {
+	const hexDigits = "0123456789abcdefABCDEF"
+	n := len(line) - len(bytes.TrimLeft(line, hexDigits))
+	size := parseNumber(line[:n], 16)?
+	for rest := line[n:]; len(rest) > 0; {
+		rest = chunkExtension(rest)?
+	}
+	return size, nil
+}
+
+func chunkExtension(rest []byte) ([]byte, error) {
+	rest, sep := bytes.CutPrefix(bytes.TrimLeft(rest, " \t"), []byte{';'})
+	if !sep {
+		return nil, badFrame
+	}
+	rest = bytes.TrimLeft(rest, " \t")
+	name := tokenLength(rest)
+	if name == 0 {
+		return nil, badFrame
+	}
+	rest = rest[name:]
+	value, eq := bytes.CutPrefix(bytes.TrimLeft(rest, " \t"), []byte{'='})
+	if !eq {
+		return rest, nil
+	}
+	value = bytes.TrimLeft(value, " \t")
+	n := extensionValueLength(value)
+	if n == 0 {
+		return nil, badFrame
+	}
+	return value[n:], nil
+}
+
+func extensionValueLength(value []byte) int {
+	if len(value) == 0 || value[0] != '"' {
+		return tokenLength(value)
+	}
+	for i := 1; i < len(value); i++ {
+		switch value[i] {
+		case '"':
+			return i + 1
+		case '\\':
+			i++
+		}
+	}
+	return 0
+}
