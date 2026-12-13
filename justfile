@@ -88,6 +88,7 @@ parity: drivers
     root="$(realpath -- "$LOGOS_ROOT")"
     for driver in "$root/bin/logos" "$root/bin/bootstrap/logos"; do
         "$driver" test -tags parity -count=1 ./internal/parity
+        "$driver" test -tags parity -count=1 -run '^TestEncodeParityWithGhostty$' ./vt
     done
 
 install-hooks:

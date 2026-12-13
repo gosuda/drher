@@ -1,0 +1,417 @@
+package vt
+
+import (
+	"math"
+	"strconv"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+)
+
+// InputModes is the Pane state that the reference encoders read. Each field
+// names the reference field it sets:
+//
+//	Size                    screen columns and rows: mouse_encode Options.size, cell 1x1, no padding
+//	ApplicationCursorKeys   DEC 1: key_encode Options.cursor_key_application
+//	ApplicationKeypad       DEC 66: key_encode Options.keypad_key_application
+//	Backarrow               DEC 67: key_encode Options.backarrow_key_mode
+//	IgnoreKeypadWithNumLock DEC 1035: key_encode Options.ignore_keypad_with_numlock
+//	AltSendsEscape          DEC 1036: key_encode Options.alt_esc_prefix
+//	ModifyOtherKeys         modifyOtherKeys level: key_encode Options.modify_other_keys_state_2 (level 2)
+//	KittyFlags              Kitty keyboard flags of the active screen: key_encode Options.kitty_flags
+//	BracketedPaste          DEC 2004: paste Options.bracketed
+//	FocusReporting          DEC 1004: the Pane gate for focus events
+//	MouseReporting          mouse tracking: mouse_encode Options.event
+//	MouseEncoding           mouse format: mouse_encode Options.format
+//	HeldButtons             aggregate held buttons across Peers after this event: mouse_encode Options.any_button_pressed (HeldButtons != 0)
+//
+// key_encode macos_option_as_alt and win32_input are false on Linux and no
+// field carries them. The zero value is a Pane with every mode off. A new Pane
+// is NewInputModes, which sets DEC 1035 and 1036 as terminal/modes.zig does.
+type InputModes struct {
+	screen.Size
+	screen.Modes
+	ModifyOtherKeys         byte
+	KittyFlags              KittyFlags
+	HeldButtons             MouseButtonMask
+	Backarrow               bool
+	AltSendsEscape          bool
+	IgnoreKeypadWithNumLock bool
+}
+
+// NewInputModes returns the input modes of a new Pane of the given size: the
+// reference defaults of terminal/modes.zig lines 375-405.
+func NewInputModes(size screen.Size) InputModes {
+	return InputModes{Size: size, AltSendsEscape: true, IgnoreKeypadWithNumLock: true}
+}
+
+// KittyFlags is the Kitty keyboard protocol flag set, bit for bit.
+type KittyFlags byte
+
+const (
+	KittyDisambiguate KittyFlags = 1 << iota
+	KittyReportEvents
+	KittyReportAlternates
+	KittyReportAll
+	KittyReportAssociated
+	kittyFlagsAll = KittyReportAssociated<<1 - 1
+)
+
+type InputEvent interface {
+	KeyEvent | Pointer | Paste | Commit | Focus
+}
+
+type Paste string
+type Commit string
+type Focus bool
+
+type InputError string
+
+const (
+	ErrInputEvent InputError = "vt: invalid input event"
+	ErrInputText  InputError = "vt: invalid UTF-8 input"
+	ErrInputPoint InputError = "vt: pointer position out of range"
+	ErrInputModes InputError = "vt: invalid input modes"
+)
+
+func (e InputError) Error() string {
+	return string(e)
+}
+
+// Encode appends to dst the bytes that the reference terminal writes to the
+// child for event under modes, and returns the Pane's last-cell pointer state
+// after the event. Only a pointer event changes the state; every other event
+// returns the state it was given.
+//
+// An admitted event that the reference encodes to nothing appends nothing and
+// returns a nil error. A rejected event appends nothing, returns a typed
+// InputError, and returns the state it was given.
+func Encode(dst []byte, modes InputModes, state PointerState, event InputEvent) ([]byte, PointerState, error) {
+	switch e := event.(type) {
+	case KeyEvent:
+		out, err := encodeKey(dst, modes, e)
+		return out, state, err
+	case Pointer:
+		return encodePointer(dst, modes, state, e)
+	case Paste:
+		return appendPaste(dst, string(e), modes.BracketedPaste), state, nil
+	case Commit:
+		if !utf8.ValidString(string(e)) {
+			return dst, state, ErrInputText
+		}
+		return append(dst, string(e)...), state, nil
+	case Focus:
+		if !modes.FocusReporting {
+			return dst, state, nil
+		}
+		if e {
+			return append(dst, "\x1b[I"...), state, nil
+		}
+		return append(dst, "\x1b[O"...), state, nil
+	case nil:
+		return dst, state, ErrInputEvent
+	}
+	return dst, state, ErrInputEvent
+}
+
+const pasteBlank = [256]bool{
+	0: true, 3: true, 4: true, 5: true, 8: true, 15: true, 17: true, 18: true,
+	19: true, 21: true, 22: true, 23: true, 26: true, 27: true, 28: true, 127: true,
+}
+
+func appendPaste(dst []byte, body string, bracketed bool) []byte {
+	if bracketed {
+		dst = append(dst, "\x1b[200~"...)
+	}
+	start := 0
+	for i := range len(body) {
+		c := body[i]
+		switch {
+		case pasteBlank[c]:
+			c = ' '
+		case c == '\n' && !bracketed:
+			c = '\r'
+		default:
+			continue
+		}
+		dst = append(dst, body[start:i]...)
+		dst = append(dst, c)
+		start = i + 1
+	}
+	dst = append(dst, body[start:]...)
+	if bracketed {
+		dst = append(dst, "\x1b[201~"...)
+	}
+	return dst
+}
+
+type PointerAction uint8
+
+const (
+	PointerPress PointerAction = iota
+	PointerRelease
+	PointerMotion
+)
+
+// MouseButton is the reference mouse.Button plus NoButton. The value is the
+// wire value: 0 is no button, and b in 1..12 is reference Button b-1
+// (unknown, left, right, middle, four, ..., eleven).
+type MouseButton uint8
+
+const (
+	NoButton MouseButton = iota
+	ButtonUnknown
+	ButtonLeft
+	ButtonRight
+	ButtonMiddle
+	ButtonFour
+	ButtonFive
+	ButtonSix
+	ButtonSeven
+	ButtonEight
+	ButtonNine
+	ButtonTen
+	ButtonEleven
+)
+
+// MouseButtonMask is a bitmask of held mouse buttons: bit (b - 1) for each
+// holdable MouseButton b (ButtonUnknown through ButtonMiddle and ButtonEight
+// through ButtonEleven). Wheel steps (ButtonFour through ButtonSeven) and bits
+// 12 through 15 are never held.
+type MouseButtonMask uint16
+
+const (
+	HeldUnknown MouseButtonMask = 1 << (ButtonUnknown - 1)
+	HeldLeft    MouseButtonMask = 1 << (ButtonLeft - 1)
+	HeldRight   MouseButtonMask = 1 << (ButtonRight - 1)
+	HeldMiddle  MouseButtonMask = 1 << (ButtonMiddle - 1)
+	HeldEight   MouseButtonMask = 1 << (ButtonEight - 1)
+	HeldNine    MouseButtonMask = 1 << (ButtonNine - 1)
+	HeldTen     MouseButtonMask = 1 << (ButtonTen - 1)
+	HeldEleven  MouseButtonMask = 1 << (ButtonEleven - 1)
+
+	holdableButtons = HeldUnknown | HeldLeft | HeldRight | HeldMiddle | HeldEight | HeldNine | HeldTen | HeldEleven
+)
+
+// Apply returns mask after applying one pointer event to a single Peer's held
+// set (docs/protocol/input.md, Surface.zig 3791-3805, 3997). Press sets and
+// release clears holdable buttons; motion, NoButton, and wheel steps leave
+// mask unchanged.
+func (mask MouseButtonMask) Apply(action PointerAction, button MouseButton) MouseButtonMask {
+	if button == NoButton || button > ButtonEleven || button >= ButtonFour && button <= ButtonSeven {
+		return mask
+	}
+	bit := MouseButtonMask(1) << (button - 1)
+	switch action {
+	case PointerPress:
+		return mask | bit
+	case PointerRelease:
+		return mask &^ bit
+	}
+	return mask
+}
+
+// Pointer is the reference mouse Event (mouse_encode.zig lines 54-76), field for field:
+//	reference field    LoGOs field   values
+//	action             Action        press 0, release 1, motion 2 (PointerPress, PointerRelease, PointerMotion); mouse.zig Action
+//	button             Button        none 0 (NoButton); unknown 1, left 2, right 3, middle 4, four 5 ... eleven 12 (reference Button value + 1)
+//	mods               Modifiers     the Mods bits of key_mods.zig; bits 10-15 are invalid
+//	pos (x)            X             pixel position, finite, -65535 to 65535; the reference clamps a reported cell to the grid (renderer/size.zig 129-148)
+//	pos (y)            Y             the same
+//	any_button_pressed InputModes.HeldButtons != 0 (caller-owned aggregate held mask)
+//	last_cell          PointerState (caller-owned Pane cell history, threaded by Encode)
+type Pointer struct {
+	Action    PointerAction
+	Button    MouseButton
+	Modifiers Mods
+	X, Y      float32
+}
+
+// PointerState is the Pane's last reported cell (mouse_encode.zig Options.last_cell).
+// The zero value is a Pane with no reported cell. Held-button sets are owned by
+// the caller and passed as the aggregate mask in InputModes.HeldButtons.
+type PointerState struct {
+	last    cell
+	tracked bool
+}
+
+type cell struct {
+	x, y int
+}
+
+func (p Pointer) valid() error {
+	switch p.Action {
+	case PointerPress, PointerRelease, PointerMotion:
+	default:
+		return ErrInputEvent
+	}
+	if p.Button > ButtonEleven || p.Modifiers&^allMods != 0 {
+		return ErrInputEvent
+	}
+	if !(p.X >= -65535 && p.X <= 65535 && p.Y >= -65535 && p.Y <= 65535) {
+		return ErrInputPoint
+	}
+	return nil
+}
+
+func (m InputModes) validMouse() error {
+	if m.Columns < 1 || m.Columns > screen.MaxColumns || m.Rows < 1 || m.Rows > screen.MaxRows {
+		return ErrInputModes
+	}
+	if m.MouseReporting > screen.MouseAnyMotion || m.MouseEncoding > screen.EncodingSGRPixels {
+		return ErrInputModes
+	}
+	if m.HeldButtons&^holdableButtons != 0 {
+		return ErrInputModes
+	}
+	return nil
+}
+
+// reports is mouse_encode.zig shouldReport.
+func (m InputModes) reports(p Pointer) bool {
+	switch m.MouseReporting {
+	case screen.MouseX10:
+		return p.Action == PointerPress && (p.Button == ButtonLeft || p.Button == ButtonMiddle || p.Button == ButtonRight)
+	case screen.MouseNormal:
+		return p.Action != PointerMotion
+	case screen.MouseButtonMotion:
+		return p.Button != NoButton
+	case screen.MouseAnyMotion:
+		return true
+	}
+	return false
+}
+
+// outside is mouse_encode.zig posOutOfViewport with cells of 1x1 pixels.
+func (m InputModes) outside(p Pointer) bool {
+	return p.X < 0 || p.Y < 0 || p.X > float32(m.Columns) || p.Y > float32(m.Rows)
+}
+
+// cellOf is mouse_encode.zig posToCell: a position is clamped to the grid,
+// with the origin at 0 and the last cell at columns-1 and rows-1.
+func (m InputModes) cellOf(p Pointer) cell {
+	return cell{x: clampCell(p.X, m.Columns), y: clampCell(p.Y, m.Rows)}
+}
+
+func clampCell(v float32, n int) int {
+	c := int(math.Max(0, float64(v)))
+	return min(c, n-1)
+}
+
+// buttonBase is mouse_encode.zig buttonCode before the modifiers; -1 marks a
+// button with no code (unknown, ten, eleven).
+var buttonBase = [...]int{ButtonUnknown: -1, ButtonLeft: 0, ButtonRight: 2, ButtonMiddle: 1, ButtonFour: 64, ButtonFive: 65, ButtonSix: 66, ButtonSeven: 67, ButtonEight: 128, ButtonNine: 129, ButtonTen: -1, ButtonEleven: -1}
+
+// code is mouse_encode.zig buttonCode.
+func (p Pointer) code(m InputModes) (byte, bool) {
+	legacy := m.MouseEncoding != screen.EncodingSGR && m.MouseEncoding != screen.EncodingSGRPixels
+	base := buttonBase[p.Button]
+	if p.Button == NoButton || p.Action == PointerRelease && legacy {
+		base = 3
+	}
+	if base < 0 {
+		return 0, false
+	}
+	code := byte(base)
+	if m.MouseReporting != screen.MouseX10 {
+		code += modifierCode(p.Modifiers)
+	}
+	if p.Action == PointerMotion {
+		code += 32
+	}
+	return code, true
+}
+
+func modifierCode(m Mods) byte {
+	var code byte
+	if m&Shift != 0 {
+		code += 4
+	}
+	if m&Alt != 0 {
+		code += 8
+	}
+	if m&Ctrl != 0 {
+		code += 16
+	}
+	return code
+}
+
+func encodePointer(dst []byte, m InputModes, state PointerState, p Pointer) ([]byte, PointerState, error) {
+	if err := m.validMouse(); err != nil {
+		return dst, state, err
+	}
+	if err := p.valid(); err != nil {
+		return dst, state, err
+	}
+	if !m.reports(p) {
+		return dst, state, nil
+	}
+	if p.Action != PointerRelease && m.outside(p) && (!sendsMotion(m.MouseReporting) || m.HeldButtons == 0) {
+		return dst, state, nil
+	}
+	c := m.cellOf(p)
+	if p.Action == PointerMotion && m.MouseEncoding != screen.EncodingSGRPixels && state.tracked && state.last == c {
+		return dst, state, nil
+	}
+	state.last, state.tracked = c, true
+	code, ok := p.code(m)
+	if !ok {
+		return dst, state, nil
+	}
+	return appendMouse(dst, m, p, report{cell: c, code: code}), state, nil
+}
+
+// sendsMotion is terminal/mouse.zig eventSendsMotion.
+func sendsMotion(r screen.MouseReporting) bool {
+	return r == screen.MouseButtonMotion || r == screen.MouseAnyMotion
+}
+
+// report is one reported mouse event: the grid cell and the button code.
+type report struct {
+	cell cell
+	code byte
+}
+
+// appendMouse is mouse_encode.zig encode for the formats after the cell and
+// the button code are known.
+func appendMouse(dst []byte, m InputModes, p Pointer, r report) []byte {
+	c, code := r.cell, r.code
+	final := byte('M')
+	if p.Action == PointerRelease {
+		final = 'm'
+	}
+	switch m.MouseEncoding {
+	case screen.EncodingX10:
+		if c.x > 222 || c.y > 222 {
+			return dst
+		}
+		return append(dst, 0x1b, '[', 'M', code+32, byte(c.x+33), byte(c.y+33))
+	case screen.EncodingUTF8:
+		dst = append(dst, 0x1b, '[', 'M')
+		dst = utf8.AppendRune(dst, rune(32+int(code)))
+		dst = utf8.AppendRune(dst, rune(c.x+33))
+		return utf8.AppendRune(dst, rune(c.y+33))
+	case screen.EncodingURXVT:
+		dst = append(dst, 0x1b, '[')
+		dst = strconv.AppendInt(dst, int64(32+int(code)), 10)
+		dst = strconv.AppendInt(append(dst, ';'), int64(c.x+1), 10)
+		dst = strconv.AppendInt(append(dst, ';'), int64(c.y+1), 10)
+		return append(dst, 'M')
+	case screen.EncodingSGRPixels:
+		dst = append(dst, 0x1b, '[', '<')
+		dst = strconv.AppendInt(dst, int64(code), 10)
+		dst = strconv.AppendInt(append(dst, ';'), int64(pixel(p.X)), 10)
+		dst = strconv.AppendInt(append(dst, ';'), int64(pixel(p.Y)), 10)
+		return append(dst, final)
+	}
+	dst = append(dst, 0x1b, '[', '<')
+	dst = strconv.AppendInt(dst, int64(code), 10)
+	dst = strconv.AppendInt(append(dst, ';'), int64(c.x+1), 10)
+	dst = strconv.AppendInt(append(dst, ';'), int64(c.y+1), 10)
+	return append(dst, final)
+}
+
+// pixel is mouse_encode.zig posToPixels with padding 0 and cells of 1 pixel.
+func pixel(v float32) int32 {
+	return int32(math.Round(float64(v)))
+}

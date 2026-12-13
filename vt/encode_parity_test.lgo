@@ -1,0 +1,527 @@
+//go:build parity
+
+package vt_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+var vtKeyNames = [vt.KeyPaste + 1]string{
+	vt.KeyUnidentified: "Unidentified", vt.KeyBackquote: "Backquote", vt.KeyBackslash: "Backslash", vt.KeyBracketLeft: "BracketLeft",
+	vt.KeyBracketRight: "BracketRight", vt.KeyComma: "Comma", vt.KeyDigit0: "Digit0", vt.KeyDigit1: "Digit1",
+	vt.KeyDigit2: "Digit2", vt.KeyDigit3: "Digit3", vt.KeyDigit4: "Digit4", vt.KeyDigit5: "Digit5",
+	vt.KeyDigit6: "Digit6", vt.KeyDigit7: "Digit7", vt.KeyDigit8: "Digit8", vt.KeyDigit9: "Digit9",
+	vt.KeyEqual: "Equal", vt.KeyIntlBackslash: "IntlBackslash", vt.KeyIntlRo: "IntlRo", vt.KeyIntlYen: "IntlYen",
+	vt.KeyA: "KeyA", vt.KeyB: "KeyB", vt.KeyC: "KeyC", vt.KeyD: "KeyD",
+	vt.KeyE: "KeyE", vt.KeyF: "KeyF", vt.KeyG: "KeyG", vt.KeyH: "KeyH",
+	vt.KeyI: "KeyI", vt.KeyJ: "KeyJ", vt.KeyK: "KeyK", vt.KeyL: "KeyL",
+	vt.KeyM: "KeyM", vt.KeyN: "KeyN", vt.KeyO: "KeyO", vt.KeyP: "KeyP",
+	vt.KeyQ: "KeyQ", vt.KeyR: "KeyR", vt.KeyS: "KeyS", vt.KeyT: "KeyT",
+	vt.KeyU: "KeyU", vt.KeyV: "KeyV", vt.KeyW: "KeyW", vt.KeyX: "KeyX",
+	vt.KeyY: "KeyY", vt.KeyZ: "KeyZ", vt.KeyMinus: "Minus", vt.KeyPeriod: "Period",
+	vt.KeyQuote: "Quote", vt.KeySemicolon: "Semicolon", vt.KeySlash: "Slash", vt.KeyAltLeft: "AltLeft",
+	vt.KeyAltRight: "AltRight", vt.KeyBackspace: "Backspace", vt.KeyCapsLock: "CapsLock", vt.KeyContextMenu: "ContextMenu",
+	vt.KeyControlLeft: "ControlLeft", vt.KeyControlRight: "ControlRight", vt.KeyEnter: "Enter", vt.KeyMetaLeft: "MetaLeft",
+	vt.KeyMetaRight: "MetaRight", vt.KeyShiftLeft: "ShiftLeft", vt.KeyShiftRight: "ShiftRight", vt.KeySpace: "Space",
+	vt.KeyTab: "Tab", vt.KeyConvert: "Convert", vt.KeyKanaMode: "KanaMode", vt.KeyNonConvert: "NonConvert",
+	vt.KeyDelete: "Delete", vt.KeyEnd: "End", vt.KeyHelp: "Help", vt.KeyHome: "Home",
+	vt.KeyInsert: "Insert", vt.KeyPageDown: "PageDown", vt.KeyPageUp: "PageUp", vt.KeyArrowDown: "ArrowDown",
+	vt.KeyArrowLeft: "ArrowLeft", vt.KeyArrowRight: "ArrowRight", vt.KeyArrowUp: "ArrowUp", vt.KeyNumLock: "NumLock",
+	vt.KeyNumpad0: "Numpad0", vt.KeyNumpad1: "Numpad1", vt.KeyNumpad2: "Numpad2", vt.KeyNumpad3: "Numpad3",
+	vt.KeyNumpad4: "Numpad4", vt.KeyNumpad5: "Numpad5", vt.KeyNumpad6: "Numpad6", vt.KeyNumpad7: "Numpad7",
+	vt.KeyNumpad8: "Numpad8", vt.KeyNumpad9: "Numpad9", vt.KeyNumpadAdd: "NumpadAdd", vt.KeyNumpadBackspace: "NumpadBackspace",
+	vt.KeyNumpadClear: "NumpadClear", vt.KeyNumpadClearEntry: "NumpadClearEntry", vt.KeyNumpadComma: "NumpadComma", vt.KeyNumpadDecimal: "NumpadDecimal",
+	vt.KeyNumpadDivide: "NumpadDivide", vt.KeyNumpadEnter: "NumpadEnter", vt.KeyNumpadEqual: "NumpadEqual", vt.KeyNumpadMemoryAdd: "NumpadMemoryAdd",
+	vt.KeyNumpadMemoryClear: "NumpadMemoryClear", vt.KeyNumpadMemoryRecall: "NumpadMemoryRecall", vt.KeyNumpadMemoryStore: "NumpadMemoryStore", vt.KeyNumpadMemorySubtract: "NumpadMemorySubtract",
+	vt.KeyNumpadMultiply: "NumpadMultiply", vt.KeyNumpadParenLeft: "NumpadParenLeft", vt.KeyNumpadParenRight: "NumpadParenRight", vt.KeyNumpadSubtract: "NumpadSubtract",
+	vt.KeyNumpadSeparator: "NumpadSeparator", vt.KeyNumpadUp: "NumpadUp", vt.KeyNumpadDown: "NumpadDown", vt.KeyNumpadRight: "NumpadRight",
+	vt.KeyNumpadLeft: "NumpadLeft", vt.KeyNumpadBegin: "NumpadBegin", vt.KeyNumpadHome: "NumpadHome", vt.KeyNumpadEnd: "NumpadEnd",
+	vt.KeyNumpadInsert: "NumpadInsert", vt.KeyNumpadDelete: "NumpadDelete", vt.KeyNumpadPageUp: "NumpadPageUp", vt.KeyNumpadPageDown: "NumpadPageDown",
+	vt.KeyEscape: "Escape", vt.KeyF1: "F1", vt.KeyF2: "F2", vt.KeyF3: "F3",
+	vt.KeyF4: "F4", vt.KeyF5: "F5", vt.KeyF6: "F6", vt.KeyF7: "F7",
+	vt.KeyF8: "F8", vt.KeyF9: "F9", vt.KeyF10: "F10", vt.KeyF11: "F11",
+	vt.KeyF12: "F12", vt.KeyF13: "F13", vt.KeyF14: "F14", vt.KeyF15: "F15",
+	vt.KeyF16: "F16", vt.KeyF17: "F17", vt.KeyF18: "F18", vt.KeyF19: "F19",
+	vt.KeyF20: "F20", vt.KeyF21: "F21", vt.KeyF22: "F22", vt.KeyF23: "F23",
+	vt.KeyF24: "F24", vt.KeyF25: "F25", vt.KeyFn: "Fn", vt.KeyFnLock: "FnLock",
+	vt.KeyPrintScreen: "PrintScreen", vt.KeyScrollLock: "ScrollLock", vt.KeyPause: "Pause", vt.KeyBrowserBack: "BrowserBack",
+	vt.KeyBrowserFavorites: "BrowserFavorites", vt.KeyBrowserForward: "BrowserForward", vt.KeyBrowserHome: "BrowserHome", vt.KeyBrowserRefresh: "BrowserRefresh",
+	vt.KeyBrowserSearch: "BrowserSearch", vt.KeyBrowserStop: "BrowserStop", vt.KeyEject: "Eject", vt.KeyLaunchApp1: "LaunchApp1",
+	vt.KeyLaunchApp2: "LaunchApp2", vt.KeyLaunchMail: "LaunchMail", vt.KeyMediaPlayPause: "MediaPlayPause", vt.KeyMediaSelect: "MediaSelect",
+	vt.KeyMediaStop: "MediaStop", vt.KeyMediaTrackNext: "MediaTrackNext", vt.KeyMediaTrackPrevious: "MediaTrackPrevious", vt.KeyPower: "Power",
+	vt.KeySleep: "Sleep", vt.KeyAudioVolumeDown: "AudioVolumeDown", vt.KeyAudioVolumeMute: "AudioVolumeMute", vt.KeyAudioVolumeUp: "AudioVolumeUp",
+	vt.KeyWakeUp: "WakeUp", vt.KeyCopy: "Copy", vt.KeyCut: "Cut", vt.KeyPaste: "Paste",
+}
+
+var (
+	parityTexts = []string{
+		"", "a", "A", "ф", "é", "e\u0301", "한글", "ab", "x\ty", "\r", "\t", "\x1b", "\x7f",
+		"a\x01", "\x00", "é\n", "\x80", "\xff", "\x1b[201~", "a\x03b",
+		"한글\u0085\U0001f600", strings.Repeat("ab", 32),
+	}
+	parityUnshifted = []rune{0, 0, 'a', 'A', 'ф', 1, 0x1b, '\r', '\t', 0x7f, 0x10ffff, 0xd800, 0x1fffff}
+	parityPositions = []float32{-65535, -1, -0.5, 0, 0.25, 4.5, 5, 79.9, 80, 81, 222, 223, 224, 300.7, 1023, 65535}
+	paritySizes     = []screen.Size{{Columns: 1, Rows: 1}, {Columns: 2, Rows: 2}, {Columns: 80, Rows: 24}, {Columns: 223, Rows: 30}, {Columns: 300, Rows: 24}, {Columns: 1024, Rows: 512}}
+	usKeys          = map[rune]vt.Key{
+		'a': vt.KeyA, 'b': vt.KeyB, 'c': vt.KeyC, 'd': vt.KeyD, 'e': vt.KeyE, 'f': vt.KeyF, 'g': vt.KeyG, 'h': vt.KeyH,
+		'i': vt.KeyI, 'j': vt.KeyJ, 'k': vt.KeyK, 'l': vt.KeyL, 'm': vt.KeyM, 'n': vt.KeyN, 'o': vt.KeyO, 'p': vt.KeyP,
+		'q': vt.KeyQ, 'r': vt.KeyR, 's': vt.KeyS, 't': vt.KeyT, 'u': vt.KeyU, 'v': vt.KeyV, 'w': vt.KeyW, 'x': vt.KeyX,
+		'y': vt.KeyY, 'z': vt.KeyZ, '1': vt.KeyDigit1, '2': vt.KeyDigit2, '3': vt.KeyDigit3, '4': vt.KeyDigit4,
+		'5': vt.KeyDigit5, '6': vt.KeyDigit6, '7': vt.KeyDigit7, '8': vt.KeyDigit8, '9': vt.KeyDigit9, '0': vt.KeyDigit0,
+		'-': vt.KeyMinus, '=': vt.KeyEqual, '[': vt.KeyBracketLeft, ']': vt.KeyBracketRight, '\\': vt.KeyBackslash,
+		';': vt.KeySemicolon, '\'': vt.KeyQuote, '`': vt.KeyBackquote, ',': vt.KeyComma, '.': vt.KeyPeriod,
+		'/': vt.KeySlash, ' ': vt.KeySpace,
+	}
+	usLayout  = "abcdefghijklmnopqrstuvwxyz1234567890-=[]\\;'`,./ "
+	usShifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()_+{}|:\"~<>? "
+)
+
+func runProbe(t *testing.T, probe, requests string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 600*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, probe, "--encode")
+	cmd.WaitDelay = time.Second
+	cmd.Stdin = strings.NewReader(requests)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("ghostty-probe --encode: %v", err)
+	}
+	return out
+}
+
+// probeKeyList asks the compiled reference probe for its Key enumeration:
+// one "value:name" pair for each member, in declaration order.
+func probeKeyList(t *testing.T, probe string) []string {
+	t.Helper()
+	out := runProbe(t, probe, "key-list\n")
+	if len(out) == 0 || out[len(out)-1] != '\n' {
+		t.Fatalf("key-list output is not newline-terminated: %q", out)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("key-list answered %d lines, want 1", len(lines))
+	}
+	raw, err := hex.DecodeString(lines[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(string(raw), ",")
+}
+
+// checkKeyEnumeration requires the LoGOs Key constants to hold the reference
+// values and W3C names in declaration order: a swapped pair with identical
+// encodings is caught here.
+func checkKeyEnumeration(t *testing.T, list []string) {
+	t.Helper()
+	if len(list) != len(vtKeyNames) {
+		t.Fatalf("reference has %d Key members, vt has %d", len(list), len(vtKeyNames))
+	}
+	for i, item := range list {
+		value, name, ok := strings.Cut(item, ":")
+		if !ok || value != strconv.Itoa(i) {
+			t.Fatalf("reference member %d is %q", i, item)
+		}
+		if vtKeyNames[i] != name {
+			t.Fatalf("vt.Key(%d) is %q, reference member %d is %q", i, vtKeyNames[i], i, name)
+		}
+	}
+}
+
+type parityCorpus struct {
+	t        *testing.T
+	rng      *rand.Rand
+	requests []string
+	expected bytes.Buffer
+	counts   map[string]int
+	resets   int
+	state    vt.PointerState
+	held     vt.MouseButtonMask
+}
+
+func hexText(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return hex.EncodeToString([]byte(s))
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func modeBits(m vt.InputModes) int {
+	bits := 0
+	for i, set := range []bool{m.ApplicationCursorKeys, m.ApplicationKeypad, m.Backarrow, m.IgnoreKeypadWithNumLock, m.AltSendsEscape} {
+		bits |= boolInt(set) << i
+	}
+	return bits
+}
+
+func fmtFloat(v float32) string {
+	return strconv.FormatFloat(float64(v), 'g', -1, 32)
+}
+
+// emit encodes one admitted event with the corpus pointer state, records the
+// request line and the LoGOs bytes, and threads the returned pointer state.
+func (c *parityCorpus) emit(stratum, request string, m vt.InputModes, e vt.InputEvent) {
+	var storage [4096]byte
+	got, state, err := vt.Encode(storage[:0], m, c.state, e)
+	if err != nil {
+		c.t.Fatalf("admitted %q rejected: %v", request, err)
+	}
+	c.state = state
+	c.requests = append(c.requests, request)
+	c.expected.WriteString(hex.EncodeToString(got))
+	c.expected.WriteByte('\n')
+	c.counts[stratum]++
+}
+
+// reset starts a new Pane pointer state on both sides. It is a control line
+// rather than an Encode call, so it is counted apart from events.
+func (c *parityCorpus) reset() {
+	c.requests = append(c.requests, "ptr-reset")
+	c.state = vt.PointerState{}
+	c.held = 0
+	c.expected.WriteByte('\n')
+	c.resets++
+}
+
+func (c *parityCorpus) keyModes(kitty int) vt.InputModes {
+	bits := c.rng.IntN(32)
+	m := vt.InputModes{Size: screen.Size{Columns: 80, Rows: 24}, KittyFlags: vt.KittyFlags(kitty), ModifyOtherKeys: byte(c.rng.IntN(3))}
+	m.ApplicationCursorKeys = bits&1 != 0
+	m.ApplicationKeypad = bits&2 != 0
+	m.Backarrow = bits&4 != 0
+	m.IgnoreKeypadWithNumLock = bits&8 != 0
+	m.AltSendsEscape = bits&16 != 0
+	return m
+}
+
+func (c *parityCorpus) key(stratum string, m vt.InputModes, e vt.KeyEvent) {
+	request := fmt.Sprintf("key %d %d %d %d %d %d %d %d %d %s", modeBits(m), m.ModifyOtherKeys, m.KittyFlags,
+		e.Key, e.Action, e.Mods, e.Consumed, boolInt(e.Composing), e.Unshifted, hexText(e.Text))
+	c.emit(stratum, request, m, e)
+}
+
+func (c *parityCorpus) pointer(stratum string, m vt.InputModes, p vt.Pointer) {
+	request := fmt.Sprintf("mouse %d %d %d %d %d %d %d %d %s %s", m.MouseReporting, m.MouseEncoding, m.Columns, m.Rows,
+		m.HeldButtons, p.Action, p.Button, p.Modifiers, fmtFloat(p.X), fmtFloat(p.Y))
+	c.emit(stratum, request, m, p)
+}
+
+func (c *parityCorpus) singlePointer(stratum string, m vt.InputModes, p vt.Pointer) {
+	c.held = c.held.Apply(p.Action, p.Button)
+	m.HeldButtons = c.held
+	c.pointer(stratum, m, p)
+}
+
+// keys covers every physical key member with each Kitty flag set and each action,
+// random unshifted code points (zero and control included), texts of one to
+// 64 bytes with controls, valid C1 and 4-byte scalars, composing, and the full
+// modifier range.
+func (c *parityCorpus) keys(rounds int) {
+	const members = int(vt.KeyPaste) + 1
+	for n := range rounds * members * 32 * 3 {
+		e := vt.KeyEvent{
+			Key:       vt.Key(n % members),
+			Action:    vt.KeyAction(n / (members * 32) % 3),
+			Mods:      vt.Mods(c.rng.IntN(1024)),
+			Consumed:  vt.Mods(c.rng.IntN(1024)),
+			Composing: c.rng.IntN(6) == 0,
+			Unshifted: parityUnshifted[c.rng.IntN(len(parityUnshifted))],
+			Text:      parityTexts[c.rng.IntN(len(parityTexts))],
+		}
+		c.key("keys", c.keyModes(n/members%32), e)
+	}
+}
+
+// naturalTyping covers ordinary US typing: the physical key, its own character
+// as unshifted and text, shift consumed when it changed the character, and the
+// modifier combinations typed with each key.
+func (c *parityCorpus) naturalTyping() {
+	combos := []vt.Mods{0, vt.Shift, vt.Ctrl, vt.Alt, vt.Super, vt.Ctrl | vt.Shift, vt.Alt | vt.Shift, vt.Ctrl | vt.Alt, vt.CapsLock}
+	chars := []rune(usLayout)
+	shifts := []rune(usShifted)
+	for n := range len(chars) * len(combos) * 32 * 3 {
+		i := n % len(chars)
+		mods := combos[n/len(chars)%len(combos)]
+		e := naturalKey(chars[i], shifts[i], mods)
+		key, ok := usKeys[chars[i]]
+		if !ok {
+			c.t.Fatalf("no physical key for %q", chars[i])
+		}
+		e.Key = key
+		e.Action = vt.KeyAction(n / (len(chars) * len(combos) * 32) % 3)
+		c.key("natural typing", c.keyModes(n/(len(chars)*len(combos))%32), e)
+	}
+}
+
+func naturalKey(base, shifted rune, mods vt.Mods) vt.KeyEvent {
+	e := vt.KeyEvent{Mods: mods, Unshifted: base, Text: string(base)}
+	if mods&vt.Shift != 0 && shifted != base {
+		e.Text = string(shifted)
+		e.Consumed = vt.Shift
+	}
+	if mods&vt.CapsLock != 0 && base >= 'a' && base <= 'z' {
+		e.Text = string(base - 32)
+	}
+	return e
+}
+
+func (c *parityCorpus) coordinate(n int) float32 {
+	if c.rng.IntN(3) == 0 {
+		return parityPositions[c.rng.IntN(len(parityPositions))]
+	}
+	return float32(c.rng.IntN(n+4)) - 2 + float32(c.rng.IntN(4))/4
+}
+
+func (c *parityCorpus) randomPointer(m vt.InputModes) vt.Pointer {
+	return vt.Pointer{
+		Action:    vt.PointerAction(c.rng.IntN(3)),
+		Button:    vt.MouseButton(c.rng.IntN(13)),
+		Modifiers: vt.Mods(c.rng.IntN(1024)),
+		X:         c.coordinate(m.Columns),
+		Y:         c.coordinate(m.Rows),
+	}
+}
+
+// mouse covers every tracking mode and format with fixed-mode sequences, then
+// single-stream and two-Peer sequences that switch tracking mode and format,
+// resize the pane, clean up peers while buttons are held, and interleave keys.
+func (c *parityCorpus) mouse(sequences int) {
+	for pair := range 25 {
+		for range sequences {
+			c.mouseSequence(pair/5, pair%5)
+		}
+	}
+	c.transitionReviewCase()
+	c.twoPeerTransitionCase()
+	for range sequences {
+		c.transitionSequence()
+		c.twoPeerSequence()
+	}
+}
+
+func (c *parityCorpus) mouseSequence(track, format int) {
+	size := paritySizes[c.rng.IntN(len(paritySizes))]
+	m := vt.NewInputModes(size)
+	m.MouseReporting = screen.MouseReporting(track)
+	m.MouseEncoding = screen.MouseEncoding(format)
+	c.reset()
+	for range 60 {
+		c.singlePointer("mouse", m, c.randomPointer(m))
+	}
+}
+
+// transitionReviewCase presses Left with reporting off, interleaves a key,
+// switches to button motion + SGR and moves outside the pane (expecting
+// \x1b[<32;80;6M), resizes across the X10 overflow boundary, changes format,
+// releases clamped, and moves to a different outside row (90,6) so release
+// handling is isolated from same-cell deduplication.
+func (c *parityCorpus) transitionReviewCase() {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	c.reset()
+	c.singlePointer("mouse transitions", m, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5})
+	c.key("mouse transitions", m, vt.KeyEvent{Key: vt.KeyA, Unshifted: 'a', Text: "a", Action: vt.KeyPress})
+	m.MouseReporting, m.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	c.singlePointer("mouse transitions", m, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 5})
+	m.Size = screen.Size{Columns: 300, Rows: 24}
+	m.MouseReporting, m.MouseEncoding = screen.MouseAnyMotion, screen.EncodingX10
+	c.singlePointer("mouse transitions", m, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 250, Y: 5})
+	c.singlePointer("mouse transitions", m, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 10, Y: 5})
+	m.MouseEncoding = screen.EncodingUTF8
+	c.singlePointer("mouse transitions", m, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 10, Y: 5})
+	m.MouseEncoding = screen.EncodingSGRPixels
+	c.singlePointer("mouse transitions", m, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 10, Y: 5})
+	m.Size = screen.Size{Columns: 40, Rows: 10}
+	m.MouseEncoding = screen.EncodingURXVT
+	c.singlePointer("mouse transitions", m, vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonLeft, X: 90, Y: 5})
+	m.MouseEncoding = screen.EncodingSGR
+	c.singlePointer("mouse transitions", m, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 6})
+}
+
+// twoPeerTransitionCase runs the review's overlapping two-Peer hold sequence
+// and a peer-cleanup sequence directly against Ghostty's mouse encoder.
+func (c *parityCorpus) twoPeerTransitionCase() {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	c.reset()
+	var peerA, peerB vt.MouseButtonMask
+	step := func(peer *vt.MouseButtonMask, p vt.Pointer) {
+		*peer = peer.Apply(p.Action, p.Button)
+		m.HeldButtons = peerA | peerB
+		c.pointer("mouse transitions", m, p)
+	}
+	step(&peerA, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5})
+	step(&peerB, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 6, Y: 5})
+	step(&peerB, vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonLeft, X: 6, Y: 5})
+	m.MouseReporting, m.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	step(&peerA, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 5})
+	step(&peerB, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonRight, X: 6, Y: 5})
+	peerA = 0
+	step(&peerB, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonRight, X: 6, Y: 5})
+	step(&peerB, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonRight, X: 90, Y: 5})
+	peerB = 0
+	m.HeldButtons = 0
+	c.pointer("mouse transitions", m, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonRight, X: 90, Y: 6})
+}
+
+// transitionSequence varies tracking mode (including MouseOff), format, and
+// pane size while buttons stay held, interleaving key events without resetting
+// pointer state.
+func (c *parityCorpus) transitionSequence() {
+	m := vt.NewInputModes(paritySizes[c.rng.IntN(len(paritySizes))])
+	c.reset()
+	for range 50 {
+		m = c.stepTransitionModes(m)
+		if c.rng.IntN(4) == 0 {
+			c.randomInterleavedKey("mouse transitions", m)
+			continue
+		}
+		c.singlePointer("mouse transitions", m, c.randomPointer(m))
+	}
+}
+
+// twoPeerSequence drives two independent Peer held masks with overlapping
+// presses, releases, and peer cleanups while sharing one Pane last cell.
+func (c *parityCorpus) twoPeerSequence() {
+	m := vt.NewInputModes(paritySizes[c.rng.IntN(len(paritySizes))])
+	c.reset()
+	var peers [2]vt.MouseButtonMask
+	for range 50 {
+		m = c.stepTransitionModes(m)
+		if c.rng.IntN(5) == 0 {
+			peers[c.rng.IntN(2)] = 0
+		}
+		if c.rng.IntN(4) == 0 {
+			c.randomInterleavedKey("mouse transitions", m)
+			continue
+		}
+		p := c.randomPointer(m)
+		who := c.rng.IntN(2)
+		peers[who] = peers[who].Apply(p.Action, p.Button)
+		m.HeldButtons = peers[0] | peers[1]
+		c.pointer("mouse transitions", m, p)
+	}
+}
+
+func (c *parityCorpus) randomInterleavedKey(stratum string, m vt.InputModes) {
+	e := vt.KeyEvent{
+		Key:       vt.Key(c.rng.IntN(int(vt.KeyPaste) + 1)),
+		Action:    vt.KeyAction(c.rng.IntN(3)),
+		Mods:      vt.Mods(c.rng.IntN(1024)),
+		Unshifted: parityUnshifted[c.rng.IntN(len(parityUnshifted))],
+		Text:      parityTexts[c.rng.IntN(len(parityTexts))],
+	}
+	c.key(stratum, m, e)
+}
+
+func (c *parityCorpus) stepTransitionModes(m vt.InputModes) vt.InputModes {
+	if c.rng.IntN(2) == 0 {
+		m.MouseReporting = screen.MouseReporting(c.rng.IntN(5))
+	}
+	if c.rng.IntN(2) == 0 {
+		m.MouseEncoding = screen.MouseEncoding(c.rng.IntN(5))
+	}
+	if c.rng.IntN(3) == 0 {
+		m.Size = paritySizes[c.rng.IntN(len(paritySizes))]
+	}
+	m.KittyFlags = vt.KittyFlags(c.rng.IntN(32))
+	return m
+}
+
+func (c *parityCorpus) paste(body string, bracketed int) {
+	m := vt.InputModes{Modes: screen.Modes{BracketedPaste: bracketed == 1}}
+	c.emit("paste", fmt.Sprintf("paste %d %s", bracketed, hexText(body)), m, vt.Paste(body))
+}
+
+func (c *parityCorpus) focus(enabled, gained int) {
+	m := vt.InputModes{Modes: screen.Modes{FocusReporting: enabled == 1}}
+	c.emit("focus", fmt.Sprintf("focus %d %d", enabled, gained), m, vt.Focus(gained == 1))
+}
+
+func (c *parityCorpus) pasteAndFocus() {
+	var all, high []byte
+	for b := range 128 {
+		all = append(all, byte(b))
+	}
+	for b := 128; b < 256; b++ {
+		high = append(high, byte(b))
+	}
+	bodies := []string{"", "a", "한글\n\x1b[201~\r\n", string(all), string(high), "\xff\xfe\x80", "\x1b[201~", "x\ny\rz\x1b\x7f"}
+	for _, body := range bodies {
+		c.paste(body, 0)
+		c.paste(body, 1)
+	}
+	for n := range 4 {
+		c.focus(n/2, n%2)
+	}
+}
+
+// compare requires exactly one newline-terminated answer per request and checks
+// every line against the LoGOs output.
+func (c *parityCorpus) compare(oracle []byte) int {
+	if len(oracle) == 0 || oracle[len(oracle)-1] != '\n' {
+		c.t.Fatalf("probe output is not newline-terminated")
+	}
+	theirs := strings.Split(strings.TrimSuffix(string(oracle), "\n"), "\n")
+	if len(theirs) != len(c.requests) {
+		c.t.Fatalf("probe answered %d lines for %d requests", len(theirs), len(c.requests))
+	}
+	ours := strings.Split(strings.TrimSuffix(c.expected.String(), "\n"), "\n")
+	if len(ours) != len(c.requests) {
+		c.t.Fatalf("internal error: recorded %d outputs for %d requests", len(ours), len(c.requests))
+	}
+	differences := 0
+	for i, request := range c.requests {
+		if ours[i] == theirs[i] {
+			continue
+		}
+		differences++
+		if differences <= 20 {
+			c.t.Errorf("%s: drher=%s ghostty=%s", request, ours[i], theirs[i])
+		}
+	}
+	return differences
+}
+
+func TestEncodeParityWithGhostty(t *testing.T) {
+	probe := os.Getenv("DRHER_GHOSTTY_PROBE")
+	if probe == "" {
+		t.Fatal("DRHER_GHOSTTY_PROBE is unset; run just parity")
+	}
+	checkKeyEnumeration(t, probeKeyList(t, probe))
+	c := &parityCorpus{t: t, rng: rand.New(rand.NewPCG(11, 251)), counts: map[string]int{}}
+	c.keys(6)
+	c.naturalTyping()
+	c.mouse(12)
+	c.pasteAndFocus()
+	if differences := c.compare(runProbe(t, probe, strings.Join(c.requests, "\n")+"\n")); differences != 0 {
+		t.Fatalf("%d of %d requests differ from the reference encoder", differences, len(c.requests))
+	}
+	events := 0
+	for stratum, n := range c.counts {
+		t.Logf("%s: %d events", stratum, n)
+		events += n
+	}
+	if events+c.resets != len(c.requests) {
+		t.Fatalf("accounting mismatch: %d events + %d resets != %d requests", events, c.resets, len(c.requests))
+	}
+	t.Logf("%d events agree with the reference encoder (%d resets, not events)", events, c.resets)
+}

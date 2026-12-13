@@ -1,6 +1,7 @@
 const std = @import("std");
 const vt = @import("ghostty-vt");
 const screen = @import("screen.zig");
+const encode = @import("encode.zig");
 const Writer = std.Io.Writer;
 const max_cells = screen.max_cells;
 const max_reply_bytes = 8 << 20;
@@ -8,7 +9,7 @@ const max_reply_bytes = 8 << 20;
 pub fn main(init: std.process.Init) u8 {
     run(init) catch |err| {
         const message: []const u8 = if (err == error.InvalidArguments)
-            "usage: ghostty-probe COLS ROWS --grapheme=on|off"
+            "usage: ghostty-probe COLS ROWS --grapheme=on|off | --encode"
         else if (err == error.ReadFailed)
             "cannot read standard input"
         else
@@ -28,6 +29,13 @@ fn dimension(text: []const u8) !u16 {
 
 fn run(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--encode")) {
+        var in_buffer: [16384]u8 = undefined;
+        var out_buffer: [16384]u8 = undefined;
+        var input = std.Io.File.stdin().reader(init.io, &in_buffer);
+        var output = std.Io.File.stdout().writer(init.io, &out_buffer);
+        return encode.run(&input.interface, &output.interface);
+    }
     if (args.len != 4) return error.InvalidArguments;
     const cols = try dimension(args[1]);
     const rows = try dimension(args[2]);
