@@ -1,0 +1,6 @@
+package agent
+
+func SetCountersForTest(t *Tracker, lastRun, lastPrompt uint64) {
+	t.lastRun = lastRun
+	t.lastPrompt = lastPrompt
+}

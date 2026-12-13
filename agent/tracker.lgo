@@ -1,0 +1,448 @@
+package agent
+
+import (
+	"math"
+	"time"
+)
+
+const maxCounter = math.MaxUint64
+
+type owner uint8
+
+const (
+	ownerNone owner = iota
+	ownerTerminal
+	ownerChannel
+)
+
+type Tracker struct {
+	slot             View
+	shownDisplay     View
+	lastRun          uint64
+	lastPrompt       uint64
+	seen             uint64
+	clock            time.Duration
+	displaySince     time.Duration
+	lastPublished    time.Duration
+	group            int32
+	launch           Launch
+	owner            owner
+	channelOpen      bool
+	runActive        bool
+	exited           bool
+	hasClock         bool
+	hasDisplayShown  bool
+	displayPending   bool
+	hasPublished     bool
+	promptPublished  bool
+	notifiedEligible bool
+}
+
+func NewTracker(launch Launch) Tracker {
+	return Tracker{
+		launch:      launch,
+		channelOpen: launch.hasChannel(),
+	}
+}
+
+func (t *Tracker) Launch() Launch {
+	return t.launch
+}
+
+func (t *Tracker) HasChannel() bool {
+	return t.channelOpen && !t.exited
+}
+
+func (t *Tracker) Open() bool {
+	return t.owner == ownerChannel && t.runActive && !t.exited
+}
+
+func (t *Tracker) Exited() bool {
+	return t.exited
+}
+
+func (t *Tracker) WatchedGroup() int32? {
+	if t.exited || t.owner != ownerTerminal || t.slot.Label == Done {
+		return nil
+	}
+	return t.group
+}
+
+func dwellElapsed(now, since time.Duration) bool {
+	return now >= since && uint64(now)-uint64(since) >= uint64(Dwell)
+}
+
+func dwellDeadline(since time.Duration) time.Duration? {
+	if since > math.MaxInt64-Dwell {
+		return nil
+	}
+	return since + Dwell
+}
+
+func (t *Tracker) advance(now time.Duration) time.Duration {
+	if !t.hasClock || now > t.clock {
+		t.clock = now
+		t.hasClock = true
+	}
+	return t.clock
+}
+
+func (t *Tracker) displayDeadline() time.Duration? {
+	if !t.displayPending {
+		return nil
+	}
+	return dwellDeadline(t.displaySince)
+}
+
+func (t *Tracker) promptDue() time.Duration? {
+	if t.exited || t.owner != ownerChannel || t.slot.Prompt.Serial == 0 || t.promptPublished || t.notifiedEligible || !t.hasPublished {
+		return nil
+	}
+	return dwellDeadline(t.lastPublished)
+}
+
+func (t *Tracker) Due() time.Duration? {
+	if t.exited {
+		return nil
+	}
+	dd := t.displayDeadline()
+	pd := t.promptDue()
+	if dd != nil && pd != nil {
+		return min(dd, pd)
+	}
+	if dd != nil {
+		return dd
+	}
+	return pd
+}
+
+func (t *Tracker) currentDisplayShown() View {
+	if !t.hasDisplayShown {
+		return View{Label: Unknown}
+	}
+	return t.shownDisplay
+}
+
+func (t *Tracker) rawDisplayView() View {
+	if t.owner == ownerNone {
+		return View{Label: Unknown}
+	}
+	return t.slot
+}
+
+func (t *Tracker) settleDisplay(now time.Duration) bool {
+	if t.exited || t.owner == ownerChannel {
+		t.displayPending = false
+		return false
+	}
+	v := t.rawDisplayView()
+	if v == t.currentDisplayShown() {
+		t.displayPending = false
+		return false
+	}
+	if t.hasDisplayShown && !dwellElapsed(now, t.displaySince) {
+		t.displayPending = true
+		return false
+	}
+	t.shownDisplay = v
+	t.hasDisplayShown = true
+	t.displaySince = now
+	t.displayPending = false
+	return true
+}
+
+func (t *Tracker) clearSlot(now time.Duration) {
+	t.owner = ownerNone
+	t.runActive = false
+	t.slot = View{}
+	t.lastPrompt = 0
+	t.seen = 0
+	t.promptPublished = false
+	t.notifiedEligible = false
+	t.shownDisplay = View{Label: Unknown}
+	t.hasDisplayShown = true
+	t.displaySince = now
+	t.displayPending = false
+}
+
+func (t *Tracker) projectFor(person uint8, includePrompt bool) View {
+	if t.exited {
+		return View{Label: Exited}
+	}
+	if t.owner != ownerChannel {
+		return t.currentDisplayShown()
+	}
+	v := t.slot
+	if !includePrompt {
+		v.Prompt = Prompt{}
+	}
+	if v.Label == Done && person < MaxPersons && t.seen&(uint64(1)<<person) != 0 {
+		v.Label = Quiet
+	}
+	return v
+}
+
+func (t *Tracker) View(person uint8) View {
+	return t.projectFor(person, t.promptPublished)
+}
+
+func (t *Tracker) promptEligible(now time.Duration) bool {
+	return !t.hasPublished || dwellElapsed(now, t.lastPublished)
+}
+
+func (t *Tracker) StartTree(now time.Duration, included bool, person uint8) (View, bool) {
+	now = t.advance(now)
+	if !included {
+		return t.projectFor(person, false), false
+	}
+	if !t.exited && t.owner == ownerChannel && t.slot.Prompt.Serial != 0 && !t.promptPublished && t.promptEligible(now) {
+		t.promptPublished = true
+		t.notifiedEligible = true
+		t.hasPublished = true
+		t.lastPublished = now
+		return t.projectFor(person, true), true
+	}
+	return t.projectFor(person, t.promptPublished), false
+}
+
+func (t *Tracker) Tick(now time.Duration) bool {
+	now = t.advance(now)
+	if t.exited {
+		return false
+	}
+	changed := t.settleDisplay(now)
+	if t.owner == ownerChannel && t.slot.Prompt.Serial != 0 && !t.promptPublished && !t.notifiedEligible && t.promptEligible(now) {
+		t.notifiedEligible = true
+		changed = true
+	}
+	return changed
+}
+
+func (t *Tracker) ObserveTerminal(report Report, group int32, now time.Duration) bool {
+	now = t.advance(now)
+	if t.exited || !t.launch.approved() || t.owner == ownerChannel {
+		return false
+	}
+	if !report.Root || report.State < StateClear || report.State > StateError {
+		return false
+	}
+	name, err := NewName(report.App)
+	if err != nil {
+		return false
+	}
+	if report.State == StateClear {
+		if t.owner == ownerTerminal {
+			t.owner = ownerNone
+			t.slot = View{}
+		}
+		return t.settleDisplay(now)
+	}
+	if t.owner != ownerTerminal || t.group != group {
+		if t.lastRun == maxCounter {
+			return false
+		}
+		t.lastRun++
+		t.owner = ownerTerminal
+		t.group = group
+		t.slot = View{Run: t.lastRun}
+	}
+	t.slot.Name = name
+	t.slot.Label = terminalLabel(report.State)
+	return t.settleDisplay(now)
+}
+
+func terminalLabel(state State) Label {
+	switch state {
+	case StateIdle:
+		return Quiet
+	case StateWorking:
+		return Working
+	case StateBlocked:
+		return NeedsYou
+	case StateDone, StateError:
+		return Done
+	}
+	return Unknown
+}
+
+func (t *Tracker) ObserveMark(now time.Duration) bool {
+	now = t.advance(now)
+	if t.exited || t.owner != ownerTerminal {
+		return false
+	}
+	if t.slot.Label == Working || t.slot.Label == NeedsYou {
+		t.slot.Label = Unknown
+	}
+	return t.settleDisplay(now)
+}
+
+func (t *Tracker) ObserveReset(now time.Duration) bool {
+	now = t.advance(now)
+	if t.exited || t.owner != ownerTerminal {
+		return false
+	}
+	t.owner = ownerNone
+	t.slot = View{}
+	return t.settleDisplay(now)
+}
+
+func (t *Tracker) GroupEnded(group int32, now time.Duration) bool {
+	now = t.advance(now)
+	if t.exited || t.owner != ownerTerminal || t.group != group || t.slot.Label == Done {
+		return false
+	}
+	t.owner = ownerNone
+	t.slot = View{}
+	return t.settleDisplay(now)
+}
+
+func (t *Tracker) ChannelStart(name string, now time.Duration) (uint64, bool, error) {
+	now = t.advance(now)
+	if t.exited {
+		return 0, false, wrapOp("channel start", ErrExited)
+	}
+	if !t.channelOpen {
+		return 0, false, wrapOp("channel start", ErrNoChannel)
+	}
+	if t.owner == ownerChannel && t.runActive {
+		return 0, false, wrapOp("channel start", ErrRunOpen)
+	}
+	valid, err := NewName(name)
+	if err != nil {
+		return 0, false, wrapOp("channel start", err)
+	}
+	if t.lastRun == maxCounter {
+		return 0, false, wrapOp("channel start", ErrExhausted)
+	}
+	t.lastRun++
+	t.owner = ownerChannel
+	t.runActive = true
+	t.lastPrompt = 0
+	t.seen = 0
+	t.promptPublished = false
+	t.notifiedEligible = false
+	t.displayPending = false
+	t.shownDisplay = View{Label: Unknown}
+	t.slot = View{Run: t.lastRun, Name: valid, Label: Working, Authenticated: true}
+	return t.lastRun, true, nil
+}
+
+func (t *Tracker) ChannelUpdate(r ChannelReport, now time.Duration) (bool, error) {
+	now = t.advance(now)
+	if t.exited || !t.channelOpen || t.owner != ownerChannel || r.Run == 0 || r.Run != t.slot.Run || !t.runActive {
+		return false, nil
+	}
+	switch r.Label {
+	case Working, Quiet:
+		if r.Question != "" {
+			return false, wrapOp("channel update", ErrQuestion)
+		}
+		return t.applyChannelSteady(r.Label), nil
+	case Done:
+		if r.Question != "" {
+			return false, wrapOp("channel update", ErrQuestion)
+		}
+		return t.applyChannelDone(), nil
+	case NeedsYou:
+		return t.applyChannelPrompt(r.Question, now)
+	}
+	return false, wrapOp("channel update", ErrUpdate)
+}
+
+func (t *Tracker) applyChannelSteady(label Label) bool {
+	changed := t.slot.Label != label || t.slot.Prompt.Serial != 0
+	t.slot.Label = label
+	t.slot.Prompt = Prompt{}
+	t.slot.Completion = 0
+	t.seen = 0
+	t.promptPublished = false
+	t.notifiedEligible = false
+	return changed
+}
+
+func (t *Tracker) applyChannelDone() bool {
+	t.runActive = false
+	t.slot.Label = Done
+	t.slot.Prompt = Prompt{}
+	t.slot.Completion = 1
+	t.seen = 0
+	t.promptPublished = false
+	t.notifiedEligible = false
+	return true
+}
+
+func (t *Tracker) applyChannelPrompt(question string, now time.Duration) (bool, error) {
+	valid, err := NewQuestion(question)
+	if err != nil {
+		return false, wrapOp("channel update", err)
+	}
+	if t.slot.Label == NeedsYou && t.slot.Prompt.Serial != 0 && t.slot.Prompt.Question == valid {
+		return false, nil
+	}
+	if t.lastPrompt == maxCounter {
+		t.clearSlot(now)
+		return false, wrapOp("channel update", ErrExhausted)
+	}
+	prevLabel := t.slot.Label
+	wasPublished := t.slot.Prompt.Serial != 0 && t.promptPublished
+	t.lastPrompt++
+	t.slot.Label = NeedsYou
+	t.slot.Prompt = Prompt{Serial: t.lastPrompt, Question: valid}
+	t.slot.Completion = 0
+	t.seen = 0
+	t.promptPublished = false
+	if t.promptEligible(now) {
+		t.notifiedEligible = true
+		return true, nil
+	}
+	t.notifiedEligible = false
+	return wasPublished || prevLabel != NeedsYou, nil
+}
+
+func (t *Tracker) ChannelClear(run uint64, now time.Duration) bool {
+	now = t.advance(now)
+	if t.exited || !t.channelOpen || t.owner != ownerChannel || run == 0 || run != t.slot.Run {
+		return false
+	}
+	t.clearSlot(now)
+	return true
+}
+
+func (t *Tracker) ChannelEnd(now time.Duration) bool {
+	now = t.advance(now)
+	if t.exited || !t.channelOpen {
+		return false
+	}
+	t.channelOpen = false
+	if t.owner != ownerChannel {
+		return false
+	}
+	t.clearSlot(now)
+	return true
+}
+
+func (t *Tracker) Seen(person uint8, run, completion uint64) bool {
+	if t.exited || person >= MaxPersons || t.owner != ownerChannel {
+		return false
+	}
+	if t.slot.Label != Done || t.slot.Completion == 0 || run != t.slot.Run || completion != t.slot.Completion {
+		return false
+	}
+	bit := uint64(1) << person
+	if t.seen&bit != 0 {
+		return false
+	}
+	t.seen |= bit
+	return true
+}
+
+func (t *Tracker) Exit(now time.Duration) bool {
+	now = t.advance(now)
+	if t.exited {
+		return false
+	}
+	t.exited = true
+	t.channelOpen = false
+	t.clearSlot(now)
+	return true
+}
