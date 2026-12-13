@@ -1,0 +1,164 @@
+package session
+
+import "math"
+
+func (s scopeTree) target(id ID) (Kind, bool) {
+	if pane := s.panes.get(id, s.meter); pane != nil {
+		return PaneKind, s.parkOf(pane) == 0
+	}
+	if view := s.views.get(id, s.meter); view != nil {
+		return ViewKind, view.Park == 0
+	}
+	if project := s.projects.get(id, s.meter); project != nil {
+		return ProjectKind, project.Park == 0
+	}
+	return PaneKind, false
+}
+
+func (s scopeTree) overlaps(kind Kind, id ID) bool {
+	switch kind {
+	case PaneKind:
+		pane := s.panes.get(id, s.meter)
+		return pane != nil && s.view(pane.view).reserved()
+	case ViewKind:
+		return s.view(id).reserved()
+	case ProjectKind:
+		return s.project(id).parked != 0
+	}
+	return false
+}
+
+func (k attempt) close(c Close) (change, Refusal) {
+	s := k.tree.scope(c.Target.Scope())
+	kind, ok := s.target(c.Target)
+	if !ok {
+		return change{scope: s.number}, Denied
+	}
+	if !k.current(s, c.Layout) || s.overlaps(kind, c.Target) {
+		return change{scope: s.number}, Conflict
+	}
+	if !k.room(s, Counts{Parks: 1}) || k.now > math.MaxInt64-parkTime {
+		return change{scope: s.number}, Limit
+	}
+	if c.Kind != kind {
+		return change{scope: s.number}, Invalid
+	}
+	if k.base == 0 {
+		return change{scope: s.number}, 0
+	}
+	park := Park{ID: k.firstID(s.number), Kind: kind, Target: c.Target, Deadline: k.now + parkTime, order: k.closes}
+	fx, lost := k.mark(&s, &park)
+	k.earliest = min(k.earliest, park.Deadline)
+	k.issued[s.number]++
+	k.closes++
+	return k.install(s, park.ID, fx, lost...), 0
+}
+
+func (k attempt) mark(s *scopeTree, park *Park) (Effects, []ID) {
+	var fx Effects
+	var lost []ID
+	m := k.meter
+	park.Charge.Parks = 1
+	switch park.Kind {
+	case PaneKind:
+		pane := s.panes.get(park.Target, m) ?? Pane{}
+		view := s.view(pane.view)
+		view.leaf, view.leafPark = park.Target, park.ID
+		s.views = s.views.with(view, m)
+		park.Project = pane.Project
+		fx.Parked = []ID{park.Target}
+	case ViewKind:
+		view := s.view(park.Target)
+		view.Park = park.ID
+		s.views = s.views.with(view, m)
+		park.Project = view.Project
+		park.Charge.Views = 1
+		fx.Parked = membersOf(view, m)
+		lost = []ID{view.ID}
+	case ProjectKind:
+		project := s.project(park.Target)
+		park.Project = project.ID
+		park.Charge.Projects = 1
+		views := project.views.list(m)
+		for _, id := range views {
+			view := s.view(id)
+			view.Park = park.ID
+			s.views = s.views.with(view, m)
+			park.Charge.Views++
+		}
+		fx.Parked = project.panes.list(m)
+		for range fx.Parked {
+			m.count(paneVisit, 1)
+		}
+		lost = append(views, project.ID)
+	}
+	park.Charge.Panes = len(fx.Parked)
+	owner := s.project(park.Project)
+	owner.parked++
+	if park.Kind == ProjectKind {
+		owner.Park = park.ID
+	}
+	s.projects = s.projects.with(owner, m)
+	s.parks = s.parks.with(*park, m)
+	k.schedule = scheduling(k.schedule, *park, m)
+	return fx, lost
+}
+
+func membersOf(view View, m meter) []ID {
+	ids := view.members.list(m)
+	for range ids {
+		m.count(paneVisit, 1)
+	}
+	return ids
+}
+
+func (k attempt) restore(c Restore) (change, Refusal) {
+	s := k.tree.scope(c.Park.Scope())
+	found := s.parks.get(c.Park, k.meter)
+	if found == nil {
+		return change{}, Denied
+	}
+	if !k.current(s, c.Layout) {
+		return change{}, Conflict
+	}
+	if k.preparedFull() {
+		return change{}, Limit
+	}
+	park := found
+	if k.base == 0 {
+		return change{scope: s.number, result: park.Target}, 0
+	}
+	m := k.meter
+	s.parks = s.parks.without(park.ID, m)
+	k.schedule = unscheduling(k.schedule, park, m)
+	s.release(park, m)
+	next := k.install(s, park.Target, Effects{Retired: []ID{c.Park}})
+	k.reschedule()
+	return next, 0
+}
+
+func (s *scopeTree) release(park Park, m meter) {
+	switch park.Kind {
+	case PaneKind:
+		pane := s.panes.get(park.Target, m) ?? Pane{}
+		view := s.view(pane.view)
+		view.leaf, view.leafPark = 0, 0
+		s.views = s.views.with(view, m)
+	case ViewKind:
+		view := s.view(park.Target)
+		view.Park = 0
+		s.views = s.views.with(view, m)
+	case ProjectKind:
+		project := s.project(park.Target)
+		for _, id := range project.views.list(m) {
+			view := s.view(id)
+			view.Park = 0
+			s.views = s.views.with(view, m)
+		}
+		project.Park = 0
+		s.projects = s.projects.with(project, m)
+	}
+	owner := s.project(park.Project)
+	owner.parked--
+	s.projects = s.projects.with(owner, m)
+}

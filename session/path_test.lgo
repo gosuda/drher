@@ -1,0 +1,54 @@
+package session
+
+import "testing"
+
+func TestAbsoluteFolderRules(t *testing.T) {
+	cases := []struct {
+		path  string
+		rules pathRules
+		want  bool
+	}{
+		{"/", posixPaths, true},
+		{"/w/a", posixPaths, true},
+		{`/w\a`, posixPaths, true},
+		{"/w/a/", posixPaths, false},
+		{"/w//a", posixPaths, false},
+		{"/w/./a", posixPaths, false},
+		{"/w/../a", posixPaths, false},
+		{"relative", posixPaths, false},
+		{`C:\w\a`, posixPaths, false},
+		{`C:\`, windowsPaths, true},
+		{`C:\work`, windowsPaths, true},
+		{`C:/work`, windowsPaths, true},
+		{`C:\a/file`, windowsPaths, true},
+		{`C:/a\file`, windowsPaths, true},
+		{`c:\work`, windowsPaths, true},
+		{`C:work`, windowsPaths, false},
+		{`C:\work\`, windowsPaths, false},
+		{`C:\work\\a`, windowsPaths, false},
+		{`C:\w\.\a`, windowsPaths, false},
+		{`C:\w\..\a`, windowsPaths, false},
+		{`C:\w\`, windowsPaths, false},
+		{`C:..\w`, windowsPaths, false},
+		{`/w/a`, windowsPaths, false},
+		{`\\server\share`, windowsPaths, true},
+		{`\\server\share\dir`, windowsPaths, true},
+		{`//server/share/w`, windowsPaths, true},
+		{`\\server/share\w`, windowsPaths, true},
+		{`\\server`, windowsPaths, false},
+		{`\\server\`, windowsPaths, false},
+		{`\\server\share\`, windowsPaths, false},
+		{`\\server\.\work`, windowsPaths, false},
+		{`\\server\share\..\work`, windowsPaths, false},
+		{`//server//work`, windowsPaths, false},
+		{`//server/./work`, windowsPaths, false},
+		{`\\.\pipe\x`, windowsPaths, false},
+		{`\\`, windowsPaths, false},
+		{`\\\server\share`, windowsPaths, false},
+	}
+	for _, c := range cases {
+		if got := validUnder(c.path, c.rules); got != c.want {
+			t.Errorf("validUnder(%q, %d) = %v, want %v", c.path, c.rules, got, c.want)
+		}
+	}
+}

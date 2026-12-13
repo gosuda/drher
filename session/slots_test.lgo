@@ -1,0 +1,235 @@
+package session_test
+
+import (
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestSwapAcrossViewsKeepsSlotsLocal(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.LeftRight)
+	_, c := w.newView(p)
+	big := w.viewOf(a)
+	w.do(session.Swap{Layout: w.serial(b), Pane: b, Other: c})
+	if got := w.layout(big); !slices.Equal(got, []session.Node{split(0, 5000), leaf(a), leaf(c)}) {
+		t.Fatalf("after the swap the first View holds %v, want [A C]", got)
+	}
+	w.do(session.Proportion{Layout: w.serial(a), First: a, Second: c, Ratio: 4000})
+	w.close(session.PaneKind, c)
+	w.now = parkFor
+	fx := w.Expire(parkFor)
+	if !slices.Equal(fx.Disposed, []session.ID{c}) || !slices.Equal(w.layout(big), []session.Node{leaf(a)}) {
+		t.Fatalf("expiry disposed %v and left %v, want [C] and [A]", fx.Disposed, w.layout(big))
+	}
+}
+
+// comb divides pane `levels` times down the second child, keeping each split
+// at ratio 1, so the last Pane sits at that depth inside 10000 columns.
+func comb(w *world, pane session.ID, levels int) session.ID {
+	w.t.Helper()
+	for range levels {
+		next := w.divide(pane, session.LeftRight)
+		w.do(session.Proportion{Layout: w.serial(pane), First: pane, Second: next, Ratio: 1})
+		pane = next
+	}
+	return pane
+}
+
+func TestMoveDecidesDepthAndEdgeBeforeBuildingGeometry(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	_, source := w.newView(p)
+	deep := comb(w, a, 32)
+	cost := session.CountWork(w.Instance)
+	tooDeep := session.Move{Layout: w.serial(source), Pane: source, Beside: deep, Edge: session.Left}
+	if got := w.refusal(tooDeep); got != session.Limit || cost.LayoutCopies != 0 || cost.ExtentCalcs != 0 {
+		t.Fatalf("a Move one level too deep: %v after building %d layout nodes and %d extent calcs, want Limit and none", got, cost.LayoutCopies, cost.ExtentCalcs)
+	}
+	tooDeep.Edge = session.Bottom + 1
+	if got := w.refusal(tooDeep); got != session.Limit || cost.LayoutCopies != 0 || cost.ExtentCalcs != 0 {
+		t.Fatalf("depth comes before the edge: %v after building %d layout nodes and %d extent calcs, want Limit and none", got, cost.LayoutCopies, cost.ExtentCalcs)
+	}
+	badEdge := session.Move{Layout: w.serial(source), Pane: source, Beside: a, Edge: session.Bottom + 1}
+	if got := w.refusal(badEdge); got != session.Invalid || cost.LayoutCopies != 0 || cost.ExtentCalcs != 0 {
+		t.Fatalf("a Move with an undefined edge: %v after building %d layout nodes and %d extent calcs, want Invalid and none", got, cost.LayoutCopies, cost.ExtentCalcs)
+	}
+	checkMoveExtentOracle(t)
+}
+
+func checkMoveExtentOracle(t *testing.T) {
+	t.Helper()
+	w2 := roomy(t)
+	p2, a2 := w2.open(0, hostPath("/w/a"))
+	_, b2 := w2.newView(p2)
+
+	crossViewBadEdge := session.Move{Layout: w2.serial(a2), Pane: b2, Beside: a2, Edge: session.Bottom + 1}
+	cost2 := session.CountWork(w2.Instance)
+	if got := w2.refusal(crossViewBadEdge); got != session.Invalid || cost2.LayoutCopies != 0 || cost2.ExtentCalcs != 0 {
+		t.Fatalf("a cross-View Move with an undefined edge: %v after building %d layout nodes and %d extent calcs, want Invalid and none", got, cost2.LayoutCopies, cost2.ExtentCalcs)
+	}
+
+	vertical := session.Move{Layout: w2.serial(a2), Pane: b2, Beside: a2, Edge: session.Top}
+	cost2 = session.CountWork(w2.Instance)
+	step, plan := w2.Prepare(vertical, w2.now)
+	if step.Refusal != 0 || cost2.LayoutCopies != 0 || cost2.ExtentCalcs != 1 {
+		t.Fatalf("a valid vertical Move Prepare = %v after building %d layout nodes and %d extent calcs, want OK, none and one", step.Refusal, cost2.LayoutCopies, cost2.ExtentCalcs)
+	}
+	if r := w2.Abandon(plan); r != 0 {
+		t.Fatalf("Abandon(%+v) = %v, want OK", vertical, r)
+	}
+
+	c2 := w2.divide(a2, session.LeftRight)
+	sameViewBadEdge := session.Move{Layout: w2.serial(a2), Pane: c2, Beside: a2, Edge: session.Bottom + 1}
+	cost2 = session.CountWork(w2.Instance)
+	if got := w2.refusal(sameViewBadEdge); got != session.Invalid || cost2.LayoutCopies != 0 || cost2.ExtentCalcs != 0 {
+		t.Fatalf("a same-View Move with an undefined edge: %v after building %d layout nodes and %d extent calcs, want Invalid and none", got, cost2.LayoutCopies, cost2.ExtentCalcs)
+	}
+}
+
+func TestMoveSameViewDepthBeforeEdgeAndUnchangedAtLimit(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	x := w.chain(a, 31, alternating)
+	y := w.divide(x, session.LeftRight)
+	a2 := w.divide(a, session.LeftRight)
+	view := w.viewOf(x)
+	if got := session.ForkDepth(w.Tree(), view); got != session.MaxDepth {
+		t.Fatalf("fixture ForkDepth = %d, want %d", got, session.MaxDepth)
+	}
+	serial := w.serial(x)
+	for _, tc := range []struct {
+		name string
+		cmd  session.Move
+		want session.Refusal
+	}{
+		{"unchangedInvalidEdgeAtLimit", session.Move{Layout: serial, Pane: y, Beside: x, Edge: session.Bottom + 1}, session.Invalid},
+		{"sameViewTooDeepInvalidEdge", session.Move{Layout: serial, Pane: a2, Beside: x, Edge: session.Bottom + 1}, session.Limit},
+		{"sameViewTooDeepValidEdge", session.Move{Layout: serial, Pane: a2, Beside: x, Edge: session.Right}, session.Limit},
+	} {
+		cost := session.CountWork(w.Instance)
+		if got := w.refusal(tc.cmd); got != tc.want || cost.LayoutCopies != 0 || cost.ExtentCalcs != 0 {
+			t.Fatalf("%s: refusal=%v copies=%d extents=%d, want %v and none", tc.name, got, cost.LayoutCopies, cost.ExtentCalcs, tc.want)
+		}
+	}
+	unchanged := session.Move{Layout: serial, Pane: y, Beside: x, Edge: session.Right}
+	cost := session.CountWork(w.Instance)
+	prep, plan := w.Prepare(unchanged, w.now)
+	if prep.Refusal != 0 || cost.LayoutCopies != 0 || cost.ExtentCalcs != 0 {
+		t.Fatalf("unchanged valid edge at depth limit Prepare: refusal=%v copies=%d extents=%d, want OK and none", prep.Refusal, cost.LayoutCopies, cost.ExtentCalcs)
+	}
+	committed := w.Commit(plan, w.now)
+	if committed.Refusal != 0 || cost.LayoutCopies != 0 || cost.ExtentCalcs != 0 || w.serial(x) != serial {
+		t.Fatalf("unchanged valid edge at depth limit Commit: refusal=%v copies=%d extents=%d serial=%d want %d", committed.Refusal, cost.LayoutCopies, cost.ExtentCalcs, w.serial(x), serial)
+	}
+	swapped := session.Move{Layout: serial, Pane: y, Beside: x, Edge: session.Left}
+	*cost = session.Work{}
+	prepSwap, swapPlan := w.Prepare(swapped, w.now)
+	if prepSwap.Refusal != 0 || cost.LayoutCopies != 0 || cost.ExtentCalcs == 0 {
+		t.Fatalf("changed sibling move at depth limit Prepare: refusal=%v copies=%d extents=%d, want OK, 0 copies, >0 extents", prepSwap.Refusal, cost.LayoutCopies, cost.ExtentCalcs)
+	}
+	if r := w.Abandon(swapPlan); r != 0 {
+		t.Fatalf("Abandon changed sibling move: %v", r)
+	}
+}
+
+func checkRefusedZeroAlloc(t *testing.T, w *world, cmd session.Command, want session.Refusal) {
+	t.Helper()
+	cost := session.CountWork(w.Instance)
+	step, plan := w.Prepare(cmd, w.now)
+	if step.Refusal != want || plan.Result != 0 || len(plan.Launches) != 0 {
+		t.Fatalf("Prepare(%+v) = %v, plan %+v; want %v", cmd, step.Refusal, plan, want)
+	}
+	if cost.LayoutCopies != 0 {
+		t.Fatalf("refused Prepare(%+v) copied %d layout nodes, want 0", cmd, cost.LayoutCopies)
+	}
+	if allocs := testing.AllocsPerRun(20, func() { w.Prepare(cmd, w.now) }); allocs != 0 {
+		t.Fatalf("refused Prepare(%+v) allocated %v times per call, want 0", cmd, allocs)
+	}
+}
+
+func checkPreparedNoLayoutCopies(t *testing.T, w *world, cmd session.Command) {
+	t.Helper()
+	cost := session.CountWork(w.Instance)
+	step, plan := w.Prepare(cmd, w.now)
+	if step.Refusal != 0 {
+		t.Fatalf("Prepare(%+v) = %v, want OK", cmd, step.Refusal)
+	}
+	if cost.LayoutCopies != 0 {
+		t.Fatalf("accepted Prepare(%+v) materialized %d layout nodes before Commit, want 0", cmd, cost.LayoutCopies)
+	}
+	if r := w.Abandon(plan); r != 0 {
+		t.Fatalf("Abandon(%+v) = %v", cmd, r)
+	}
+}
+
+func TestRefusedGeometryDoesNotAllocate(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	deepest := w.chain(a, 31, across)
+	_, solo := w.newView(p)
+	serial := w.serial(a)
+
+	// 32nd horizontal Divide exceeds 2^31-1 columns: Limit before Invalid, 0 allocs.
+	checkRefusedZeroAlloc(t, w, session.Divide{Layout: serial, Pane: deepest, Axis: session.LeftRight, Start: term}, session.Limit)
+	checkRefusedZeroAlloc(t, w, session.Divide{Layout: serial, Pane: deepest, Axis: session.LeftRight, Start: session.Start{Size: session.Size{Columns: 80, Rows: 0}}}, session.Limit)
+	// Moving a second View's sole Pane horizontally beside the 31st-depth leaf: Limit, 0 allocs.
+	checkRefusedZeroAlloc(t, w, session.Move{Layout: serial, Pane: solo, Beside: deepest, Edge: session.Left}, session.Limit)
+	// Fitting Divide with zero rows: Invalid, 0 allocs.
+	checkRefusedZeroAlloc(t, w, session.Divide{Layout: serial, Pane: a, Axis: session.LeftRight, Start: session.Start{Size: session.Size{Columns: 80, Rows: 0}}}, session.Invalid)
+
+	// Valid Prepare of Divide, Move, and Proportion materializes 0 layout nodes until Commit.
+	checkPreparedNoLayoutCopies(t, w, session.Divide{Layout: serial, Pane: deepest, Axis: session.TopBottom, Start: term})
+	checkPreparedNoLayoutCopies(t, w, session.Move{Layout: serial, Pane: solo, Beside: deepest, Edge: session.Top})
+	checkPreparedNoLayoutCopies(t, w, session.Proportion{Layout: serial, First: a, Second: deepest, Ratio: 4000})
+
+	// Three nested leftmost horizontal 1/10000 ratios exceed 2^31-1 columns: Limit, 0 allocs.
+	w2 := roomy(t)
+	_, x := w2.open(0, hostPath("/w/a"))
+	for range 2 {
+		y := w2.divide(x, session.LeftRight)
+		w2.do(session.Proportion{Layout: w2.serial(x), First: x, Second: y, Ratio: 1})
+	}
+	z := w2.divide(x, session.LeftRight)
+	checkRefusedZeroAlloc(t, w2, session.Proportion{Layout: w2.serial(x), First: x, Second: z, Ratio: 1}, session.Limit)
+}
+
+func TestMeasuredLandingDepthMatchesTheBuiltLayout(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 1, Views: 6, Panes: 60, Parks: 1}, session.Counts{})
+	p, _ := w.open(0, hostPath("/w/a"))
+	for range 4 {
+		w.newView(p)
+	}
+	rng := rand.New(rand.NewPCG(5, 11))
+	built := 0
+	for range 400 {
+		panes := w.Tree().AppendPanes(nil, 0)
+		x, y := panes[rng.IntN(len(panes))], panes[rng.IntN(len(panes))]
+		cmd := session.Move{Pane: x.ID, Beside: y.ID, Edge: session.Edge(rng.IntN(4))}
+		cmd.Layout = w.serial(x.ID)
+		wantCols, wantRows, wantDepth, defined := session.ShapeAfter(w.Tree(), cmd)
+		step, plan := w.Prepare(cmd, w.now)
+		if step.Refusal != 0 {
+			continue
+		}
+		if !defined {
+			t.Fatalf("Prepare accepted %+v, which measures as undefined", cmd)
+		}
+		host := w.viewOf(y.ID)
+		if got := w.Commit(plan, w.now); got.Refusal != 0 {
+			t.Fatalf("Commit(%+v): %v", cmd, got.Refusal)
+		}
+		w.indexed(cmd)
+		gotCols, gotRows := session.MinimumExtent(w.Tree(), host)
+		if gotDepth := session.ForkDepth(w.Tree(), host); gotDepth != wantDepth || gotCols != wantCols || gotRows != wantRows {
+			t.Fatalf("Move(%d, %d): measured (%d,%d,d=%d), built (%d,%d,d=%d)", x.ID, y.ID, wantCols, wantRows, wantDepth, gotCols, gotRows, gotDepth)
+		}
+		built++
+	}
+	if built < 100 {
+		t.Fatalf("only %d moves were built", built)
+	}
+}

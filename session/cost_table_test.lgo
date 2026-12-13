@@ -1,0 +1,577 @@
+package session_test
+
+import (
+	"runtime"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+const trieOp = 65
+
+func TestCostOpenNewProjectScansOnlyItsScope(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 4, Views: 4, Panes: 40, Parks: 1}, session.Counts{Projects: 1, Views: 1, Panes: 1})
+	for _, folder := range []string{"/w/a", "/w/c", "/w/d"} {
+		w.open(0, hostPath(folder))
+	}
+	w.open(1, hostPath("/w/b"))
+	cost := session.CountWork(w.Instance)
+	w.open(0, hostPath("/w/e"))
+	if cost.ProjectVisits != 2*3 || cost.PaneVisits != 0 || cost.LayoutCopies != 1 || cost.ParkVisits != 0 || cost.IndexWrites > 4*trieOp {
+		t.Fatalf("Open of a new Project: %+v", *cost)
+	}
+}
+
+func TestCostOpenExistingFolderStopsAtItsProject(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 4, Views: 4, Panes: 40, Parks: 1}, session.Counts{})
+	for _, folder := range []string{"/w/a", "/w/c", "/w/d"} {
+		w.open(0, hostPath(folder))
+	}
+	cost := session.CountWork(w.Instance)
+	reopen := w.do(session.Open{Layout: w.Tree().Serial(0), Folder: hostPath("/alias"), Resolved: hostPath("/w/c"), Start: term})
+	if reopen.Result.Scope() != 0 || cost.ProjectVisits != 2*2 || cost.PaneVisits != 0 || cost.LayoutCopies != 0 || cost.IndexWrites != 0 {
+		t.Fatalf("reopen of an existing Project: %+v", *cost)
+	}
+}
+
+// ancestors returns, for a Pane of the rendered layout of view, the indexes
+// just past each split above it, from the root down. Its length is the Pane's depth.
+func ancestors(w *world, view, pane session.ID) []int {
+	v := session.Unmetered(w.Tree()).View(view)
+	if v == nil {
+		return nil
+	}
+	nodes := v.Layout.AppendNodes(nil)
+	var chain []int
+	for i, n := range nodes {
+		for len(chain) > 0 && chain[len(chain)-1] == i {
+			chain = chain[:len(chain)-1]
+		}
+		if n.Leaf() {
+			if n.Pane == pane {
+				return chain
+			}
+			continue
+		}
+		chain = append(chain, subtreeEnd(nodes, i))
+	}
+	return nil
+}
+
+// subtreeEnd is the index just past the split tree that starts at at.
+func subtreeEnd(nodes []session.Node, at int) int {
+	open := 1
+	for open > 0 {
+		if nodes[at].Leaf() {
+			open--
+		} else {
+			open++
+		}
+		at++
+	}
+	return at
+}
+
+// sharedForks is the number of splits above both Panes of one View.
+func sharedForks(w *world, view, first, second session.ID) int {
+	a, b := ancestors(w, view, first), ancestors(w, view, second)
+	shared := 0
+	for shared < len(a) && shared < len(b) && a[shared] == b[shared] {
+		shared++
+	}
+	return shared
+}
+
+// deepLeaf is the last-created Pane of view at the greatest depth: the one
+// with the highest slot there.
+func deepLeaf(w *world, view session.ID) session.ID {
+	depth, leaf := 0, session.ID(0)
+	for _, p := range session.Unmetered(w.Tree()).AppendPanes(nil, idScope(view)) {
+		if d := len(ancestors(w, view, p.ID)); d >= depth {
+			depth, leaf = d, p.ID
+		}
+	}
+	return leaf
+}
+
+// besideBig opens a second, one-Pane View of the first View's Project and returns both Panes.
+func besideBig(t *testing.T, depth int) (*world, []session.ID, session.ID, session.ID) {
+	t.Helper()
+	w, panes := balancedView(t, depth)
+	session.WithShare(w.Instance, 0, session.Counts{Projects: 1, Views: 3, Panes: 512, Parks: 1})
+	project := w.Tree().Pane(panes[0])?.Project ?? 0
+	_, small := w.newView(project)
+	return w, panes, panes[0], small
+}
+
+func TestCostDivideCopiesOnlyTheLeafPath(t *testing.T) {
+	w, panes, big, _ := besideBig(t, 8)
+	leaf := deepLeaf(w, w.viewOf(big))
+	depth := len(ancestors(w, w.viewOf(big), leaf))
+	cost := session.CountWork(w.Instance)
+	w.divide(leaf, session.LeftRight)
+	if depth != 8 || cost.LayoutCopies != depth+3 || cost.PaneVisits != 0 || cost.ParkVisits != 0 {
+		t.Fatalf("Divide of a leaf at depth %d in a View of %d Panes: %+v", depth, len(panes), *cost)
+	}
+}
+
+// A changed Move copies max(source depth - 1, 0) forks on the way out of the
+// source leaf, then the destination depth after that removal, one split and
+// two leaves on the way in.
+func moveCopies(source, destination int) int {
+	return max(source-1, 0) + destination + 3
+}
+
+func TestCostMoveCopiesTheTwoLeafPaths(t *testing.T) {
+	t.Run("into a one-Pane View", func(t *testing.T) {
+		w, panes, big, small := besideBig(t, 8)
+		leaf := deepLeaf(w, w.viewOf(big))
+		source, destination := len(ancestors(w, w.viewOf(big), leaf)), len(ancestors(w, w.viewOf(small), small))
+		cost := session.CountWork(w.Instance)
+		w.do(session.Move{Layout: w.serial(leaf), Pane: leaf, Beside: small, Edge: session.Right})
+		if source != 8 || destination != 0 || cost.LayoutCopies != moveCopies(source, destination) || cost.PaneVisits != 0 || cost.LeafLookups != 4 {
+			t.Fatalf("Move from depth %d into depth %d beside %d Panes: %+v, want %d copies", source, destination, len(panes), *cost, moveCopies(source, destination))
+		}
+	})
+	t.Run("into a deeper View", func(t *testing.T) {
+		w, _, big, small := besideBig(t, 8)
+		leaf, tip := deepLeaf(w, w.viewOf(big)), comb(w, small, 3)
+		source, destination := len(ancestors(w, w.viewOf(big), leaf)), len(ancestors(w, w.viewOf(small), tip))
+		cost := session.CountWork(w.Instance)
+		w.do(session.Move{Layout: w.serial(leaf), Pane: leaf, Beside: tip, Edge: session.Left})
+		if source != 8 || destination != 3 || cost.LayoutCopies != moveCopies(source, destination) || cost.PaneVisits != 0 {
+			t.Fatalf("Move from depth %d into depth %d: %+v, want %d copies", source, destination, *cost, moveCopies(source, destination))
+		}
+	})
+	t.Run("inside one View", func(t *testing.T) {
+		w := roomy(t)
+		_, x := w.open(0, hostPath("/w/a"))
+		y := w.divide(x, session.LeftRight)
+		z := w.divide(y, session.LeftRight)
+		view := w.viewOf(z)
+		// [x, [y, z]] becomes [[y, x], z]: with x gone the root gives way, so
+		// y sits at depth 1 before the new split takes it back to depth 2.
+		source, destination := len(ancestors(w, view, x)), 1
+		cost := session.CountWork(w.Instance)
+		w.do(session.Move{Layout: w.serial(x), Pane: x, Beside: y, Edge: session.Right})
+		if got := w.layout(view); !slices.Equal(got, []session.Node{split(0, 5000), split(0, 5000), leaf(y), leaf(x), leaf(z)}) || len(ancestors(w, view, y)) != destination+1 {
+			t.Fatalf("the move left %v with y at depth %d", got, len(ancestors(w, view, y)))
+		}
+		if source != 1 || cost.LayoutCopies != moveCopies(source, destination) {
+			t.Fatalf("Move from depth %d beside a leaf that ends at depth %d: %+v, want %d copies", source, destination, *cost, moveCopies(source, destination))
+		}
+	})
+}
+
+func TestCostSwapCopiesTheTwoLeafPaths(t *testing.T) {
+	w, panes, big, small := besideBig(t, 8)
+	leaf := deepLeaf(w, w.viewOf(big))
+	depth := len(ancestors(w, w.viewOf(big), leaf))
+	cost := session.CountWork(w.Instance)
+	w.do(session.Swap{Layout: w.serial(leaf), Pane: leaf, Other: small})
+	if depth != 8 || cost.LayoutCopies != depth+2 || cost.PaneVisits != 0 || cost.LeafLookups != 4 {
+		t.Fatalf("Swap of a leaf at depth %d in a View of %d Panes: %+v", depth, len(panes), *cost)
+	}
+	// small now holds the deep leaf's nonzero slot: routing to it must still work.
+	w.divide(small, session.TopBottom)
+}
+
+func TestCostClosePaneTouchesNoOtherPane(t *testing.T) {
+	w, panes := balancedView(t, 9)
+	cost := session.CountWork(w.Instance)
+	w.do(session.Close{Layout: w.serial(panes[1]), Kind: session.PaneKind, Target: panes[1]})
+	if cost.PaneVisits != 0 || cost.LeafLookups != 0 || cost.LayoutCopies != 0 || cost.IndexWrites > 5*trieOp {
+		t.Fatalf("Close of one Pane of %d: %+v", len(panes), *cost)
+	}
+}
+
+func TestCostCloseProjectVisitsItsPanesOnly(t *testing.T) {
+	w, panes := balancedView(t, 9)
+	project := w.Tree().Pane(panes[0])?.Project ?? 0
+	cost := session.CountWork(w.Instance)
+	closed := w.do(session.Close{Layout: w.serial(project), Kind: session.ProjectKind, Target: project})
+	if len(closed.Parked) != len(panes) || cost.PaneVisits != len(panes) || cost.ParkVisits != 0 {
+		t.Fatalf("Close of a Project of %d Panes: %+v", len(panes), *cost)
+	}
+}
+
+func TestCostExpireOfOnePanePark(t *testing.T) {
+	w, panes := balancedView(t, 9)
+	view := w.viewOf(panes[0])
+	depth := len(ancestors(w, view, panes[1]))
+	w.do(session.Close{Layout: w.serial(panes[1]), Kind: session.PaneKind, Target: panes[1]})
+	w.now = parkFor
+	cost := session.CountWork(w.Instance)
+	fx := w.Expire(parkFor)
+	if depth == 0 || len(fx.Disposed) != 1 || cost.ParkVisits != 1 || cost.PaneVisits != 0 || cost.LayoutCopies != depth-1 || cost.IndexWrites > 6*trieOp {
+		t.Fatalf("expiry of one Pane park at depth %d in a View of %d Panes disposed %v: %+v", depth, len(panes), fx.Disposed, *cost)
+	}
+}
+
+func TestCostNewViewTouchesNoPane(t *testing.T) {
+	w, panes := balancedView(t, 8)
+	session.WithShare(w.Instance, 0, session.Counts{Projects: 1, Views: 2, Panes: 512, Parks: 1})
+	project := w.Tree().Pane(panes[0])?.Project ?? 0
+	cost := session.CountWork(w.Instance)
+	w.newView(project)
+	if cost.PaneVisits != 0 || cost.LayoutCopies != 1 || cost.LeafLookups != 0 || cost.IndexWrites > 2*4*trieOp {
+		t.Fatalf("NewView beside %d Panes: %+v", len(panes), *cost)
+	}
+}
+
+func TestCostProportionCopiesOnlyTheSharedForks(t *testing.T) {
+	w, panes := balancedView(t, 9)
+	view, first, second := w.viewOf(panes[0]), panes[0], panes[len(panes)/2]
+	shared := sharedForks(w, view, first, second)
+	cost := session.CountWork(w.Instance)
+	w.do(session.Proportion{Layout: w.serial(first), First: first, Second: second, Ratio: 4000})
+	if shared != 9 || cost.LayoutCopies != shared || cost.PaneVisits != 0 || cost.LeafLookups != 4 {
+		t.Fatalf("Proportion under %d shared forks of a View of %d Panes: %+v", shared, len(panes), *cost)
+	}
+}
+
+func TestCostExitWritesOnePaneRecord(t *testing.T) {
+	w, panes := balancedView(t, 9)
+	target := panes[len(panes)-1]
+	cost := session.CountWork(w.Instance)
+	w.Exit(target)
+	if (w.Tree().Pane(target)?.Status ?? session.Live) != session.Exited || cost.IndexWrites == 0 || cost.IndexWrites > trieOp || cost.IndexVisits == 0 || cost.IndexVisits > 2*trieOp || cost.PaneVisits != 0 || cost.LayoutCopies != 0 || cost.ParkVisits != 0 {
+		t.Fatalf("Exit of one Pane of %d (status %v): %+v", len(panes), w.Tree().Pane(target)?.Status ?? session.Live, *cost)
+	}
+}
+
+func TestCostRestoreOfAProjectWritesItsViewsAndNoPanes(t *testing.T) {
+	w, panes := balancedView(t, 8)
+	session.WithShare(w.Instance, 0, session.Counts{Projects: 1, Views: 3, Panes: 512, Parks: 1})
+	project := w.Tree().Pane(panes[0])?.Project ?? 0
+	w.newView(project)
+	w.newView(project)
+	closed := w.do(session.Close{Layout: w.serial(project), Kind: session.ProjectKind, Target: project})
+	cost := session.CountWork(w.Instance)
+	w.do(session.Restore{Layout: w.serial(project), Park: closed.Result})
+	if cost.PaneVisits != 0 || cost.ParkVisits != 0 || cost.LayoutCopies != 0 || cost.IndexWrites > (3+6)*trieOp {
+		t.Fatalf("Restore of a Project of three Views and %d Panes: %+v", len(panes), *cost)
+	}
+}
+
+func TestSnapshotReadsReuseTheCallerBuffer(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	w.divide(a, session.LeftRight)
+	w.newView(p)
+	w.close(session.PaneKind, a)
+	tree := w.Tree()
+	projects := tree.AppendProjects(nil, 0)
+	views := tree.AppendViews(nil, 0)
+	panes := tree.AppendPanes(nil, 0)
+	parks := tree.AppendParks(nil, 0)
+	nodes := views[0].Layout.AppendNodes(nil)
+	area := rect(1, 1, 80, 24)
+	laid := placements(t, tree, views[0].ID, area)
+	if len(laid) == 0 {
+		t.Fatalf("Layout of view %d in %v placed nothing", views[0].ID, area)
+	}
+	if len(projects)*len(views)*len(panes)*len(parks)*len(nodes) == 0 {
+		t.Fatalf("the fixture must hold records of every kind: %d %d %d %d %d", len(projects), len(views), len(panes), len(parks), len(nodes))
+	}
+	var layoutErr error
+	allocs := testing.AllocsPerRun(20, func() {
+		projects = tree.AppendProjects(projects[:0], 0)
+		views = tree.AppendViews(views[:0], 0)
+		panes = tree.AppendPanes(panes[:0], 0)
+		parks = tree.AppendParks(parks[:0], 0)
+		nodes = views[0].Layout.AppendNodes(nodes[:0])
+		next, e := tree.Layout(laid[:0], views[0].ID, area)
+		if e != nil {
+			layoutErr = e
+			return
+		}
+		laid = next
+	})
+	if layoutErr != nil {
+		t.Fatalf("Layout into reused buffer failed: %v", layoutErr)
+	}
+	if allocs != 0 {
+		t.Fatalf("repeated reads of one snapshot allocated %v times per pass", allocs)
+	}
+	if !slices.Equal(panes, tree.AppendPanes(nil, 0)) || !slices.Equal(nodes, tree.AppendViews(nil, 0)[0].Layout.AppendNodes(nil)) || !slices.Equal(laid, placements(t, tree, views[0].ID, area)) {
+		t.Fatal("a read into a reused buffer differed from a fresh read")
+	}
+}
+
+func TestAppendPanesPreservesPopulatedPrefixAcrossScopes(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	_, b := w.open(1, hostPath("/w/b"))
+	park0 := w.close(session.PaneKind, a)
+	tree := w.Tree()
+	panes := tree.AppendPanes(nil, 0)
+	panes = tree.AppendPanes(panes, 1)
+	if len(panes) != 2 || panes[0].ID != a || panes[0].Park != park0 || panes[1].ID != b || panes[1].Park != 0 {
+		t.Fatalf("AppendPanes with populated prefix = %+v, want [%d park %d, %d park 0]", panes, a, park0, b)
+	}
+	park1 := w.close(session.PaneKind, b)
+	tree2 := w.Tree()
+	rawA := tree2.Pane(a)
+	rawB := tree2.Pane(b)
+	if rawA == nil || rawB == nil {
+		t.Fatal("parked Panes missing from Tree.Pane")
+	}
+	wantA, wantB := rawA ?? session.Pane{}, rawB ?? session.Pane{}
+	panes = tree2.AppendPanes(panes[:0], 0)
+	panes = tree2.AppendPanes(panes, 1)
+	if len(panes) != 2 || panes[0] != wantA || panes[1] != wantB || panes[0].Park != park0 || panes[1].Park != park1 {
+		t.Fatalf("AppendPanes two parked scopes = %+v, want [%+v, %+v]", panes, wantA, wantB)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		panes = tree2.AppendPanes(panes[:0], 0)
+		panes = tree2.AppendPanes(panes, 1)
+	}); allocs != 0 {
+		t.Fatalf("AppendPanes buffer reuse across scopes allocated %v times, want 0", allocs)
+	}
+}
+
+// abandonPlans abandons every lost plan, failing if any abandon is refused.
+func abandonPlans(t *testing.T, w *world, plans []session.Plan) {
+	t.Helper()
+	for _, p := range plans {
+		if r := w.Abandon(p); r != 0 {
+			t.Fatalf("Abandon lost plan: %v", r)
+		}
+	}
+}
+
+func TestCostExpiryNotifiesWatchingClaims(t *testing.T) {
+	const held = 128
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	w.open(1, hostPath("/w/b"))
+	park := w.close(session.PaneKind, a)
+	wantDenied := make([]session.Claim, 0, held)
+	lostPlans := make([]session.Plan, 0, held)
+	for range held {
+		step, plan := w.Prepare(session.Restore{Layout: w.serial(p), Park: park}, w.now)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare(Restore %d): %v", park, step.Refusal)
+		}
+		wantDenied = append(wantDenied, plan.Claim())
+		lostPlans = append(lostPlans, plan)
+	}
+	unrelated := make([]session.Plan, 0, held)
+	for range held {
+		step, plan := w.Prepare(session.Open{Folder: hostPath("/w/b"), Resolved: hostPath("/w/b"), Start: term}, w.now)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare(Open /w/b): %v", step.Refusal)
+		}
+		unrelated = append(unrelated, plan)
+	}
+	w.now = parkFor
+	cost := session.CountWork(w.Instance)
+	fx := w.Expire(parkFor)
+	if cost.ParkVisits != 1 || cost.TargetVisits != held {
+		t.Fatalf("expiry with %d claims on the park: %d target visits, %v notified, %+v", held, cost.TargetVisits, fx.Denied, *cost)
+	}
+	if !slices.Equal(fx.Denied, wantDenied) { t.Fatalf("expiry denied claims out of FIFO order: got %v, want %v", fx.Denied, wantDenied) }
+	abandonPlans(t, w, lostPlans)
+	if session.Outstanding(w.Instance) != held {
+		t.Fatalf("expiry with %d claims on the park left %d outstanding, %+v", held, session.Outstanding(w.Instance), *cost)
+	}
+	if step := w.Commit(unrelated[0], w.now); step.Refusal != 0 {
+		t.Fatalf("commit unrelated claim: %v", step.Refusal)
+	}
+}
+
+func TestCostRestoreAndCloseNotifyOnlyAffectedClaims(t *testing.T) {
+	t.Run("Restore", func(t *testing.T) {
+		costRestoreNotifiesOnlyAffectedClaims(t)
+	})
+	t.Run("Close", func(t *testing.T) {
+		costCloseNotifiesOnlyAffectedClaims(t)
+	})
+}
+
+func costRestoreNotifiesOnlyAffectedClaims(t *testing.T) {
+	const held = 128
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	w.open(1, hostPath("/w/b"))
+	park := w.close(session.PaneKind, a)
+	wantDenied := make([]session.Claim, 0, held-1)
+	lostPlans := make([]session.Plan, 0, held-1)
+	var firstPlan session.Plan
+	for i := range held {
+		step, plan := w.Prepare(session.Restore{Layout: w.serial(p), Park: park}, w.now)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare(Restore %d): %v", park, step.Refusal)
+		}
+		if i == 0 {
+			firstPlan = plan
+		} else {
+			wantDenied = append(wantDenied, plan.Claim())
+			lostPlans = append(lostPlans, plan)
+		}
+	}
+	unrelated := make([]session.Plan, 0, held)
+	for range held {
+		step, plan := w.Prepare(session.Open{Folder: hostPath("/w/b"), Resolved: hostPath("/w/b"), Start: term}, w.now)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare(Open /w/b): %v", step.Refusal)
+		}
+		unrelated = append(unrelated, plan)
+	}
+	cost := session.CountWork(w.Instance)
+	step := w.Commit(firstPlan, w.now)
+	if step.Refusal != 0 {
+		t.Fatalf("Commit(Restore %d): %v", park, step.Refusal)
+	}
+	if cost.TargetVisits != held-1 {
+		t.Fatalf("Restore with %d claims on the park: %d target visits, %+v", held, cost.TargetVisits, *cost)
+	}
+	if !slices.Equal(step.Effects.Denied, wantDenied) { t.Fatalf("restore denied claims out of FIFO order: got %v, want %v", step.Effects.Denied, wantDenied) }
+	abandonPlans(t, w, lostPlans)
+	if session.Outstanding(w.Instance) != held {
+		t.Fatalf("Restore with %d claims on the park left %d outstanding, %+v", held, session.Outstanding(w.Instance), *cost)
+	}
+	if step := w.Commit(unrelated[0], w.now); step.Refusal != 0 {
+		t.Fatalf("commit unrelated claim: %v", step.Refusal)
+	}
+}
+
+func costCloseNotifiesOnlyAffectedClaims(t *testing.T) {
+	const held = 128
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	w.open(1, hostPath("/w/b"))
+	a2 := w.divide(a, session.LeftRight)
+	wantDenied := make([]session.Claim, 0, held)
+	lostPlans := make([]session.Plan, 0, held)
+	for range held {
+		step, plan := w.Prepare(session.Swap{Layout: w.serial(a), Pane: a, Other: a2}, w.now)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare(Swap %d, %d): %v", a, a2, step.Refusal)
+		}
+		wantDenied = append(wantDenied, plan.Claim())
+		lostPlans = append(lostPlans, plan)
+	}
+	unrelated := make([]session.Plan, 0, held)
+	for range held {
+		step, plan := w.Prepare(session.Open{Folder: hostPath("/w/b"), Resolved: hostPath("/w/b"), Start: term}, w.now)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare(Open /w/b): %v", step.Refusal)
+		}
+		unrelated = append(unrelated, plan)
+	}
+	cost := session.CountWork(w.Instance)
+	closed := w.do(session.Close{Layout: w.serial(a), Kind: session.PaneKind, Target: a})
+	if cost.TargetVisits != held {
+		t.Fatalf("Close of Pane %d with %d claims on it: %d target visits, %+v", a, held, cost.TargetVisits, *cost)
+	}
+	if !slices.Equal(closed.Denied, wantDenied) { t.Fatalf("close denied claims out of FIFO order: got %v, want %v", closed.Denied, wantDenied) }
+	abandonPlans(t, w, lostPlans)
+	if session.Outstanding(w.Instance) != held {
+		t.Fatalf("Close of Pane %d with %d claims on it left %d outstanding, %+v", a, held, session.Outstanding(w.Instance), *cost)
+	}
+	if step := w.Commit(unrelated[0], w.now); step.Refusal != 0 {
+		t.Fatalf("commit unrelated claim: %v", step.Refusal)
+	}
+}
+
+func seedWatchers(w *world, cmd session.Command, count int) session.Plan {
+	w.t.Helper()
+	var last session.Plan
+	for range count {
+		step, plan := w.Prepare(cmd, 0)
+		if step.Refusal != 0 {
+			w.t.Fatalf("seed Prepare: %v", step.Refusal)
+		}
+		last = plan
+	}
+	return last
+}
+
+func checkSinglePrepare(w *world, cmd session.Command, wantAllocs float64) {
+	w.t.Helper()
+	cost := session.CountWork(w.Instance)
+	step, _ := w.Prepare(cmd, 0)
+	if step.Refusal != 0 || cost.ClaimRegistrations != 1 {
+		w.t.Fatalf("single Prepare: refusal=%v registrations=%d, want 0 and 1", step.Refusal, cost.ClaimRegistrations)
+	}
+	if allocs := testing.AllocsPerRun(1, func() { w.Prepare(cmd, 0) }); allocs != wantAllocs {
+		w.t.Fatalf("single Prepare allocated %v times, want %v", allocs, wantAllocs)
+	}
+}
+
+func measurePrepareWindow(w *world, cmd session.Command, chunks, chunkSize int) uint64 {
+	w.t.Helper()
+	cost := session.CountWork(w.Instance)
+	var maxBytes uint64
+	for range chunks {
+		*cost = session.Work{}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		seedWatchers(w, cmd, chunkSize)
+		runtime.ReadMemStats(&after)
+		if cost.ClaimRegistrations != chunkSize {
+			w.t.Fatalf("chunk of %d Prepares recorded %d registrations, want %d", chunkSize, cost.ClaimRegistrations, chunkSize)
+		}
+		maxBytes = max(maxBytes, after.TotalAlloc-before.TotalAlloc)
+	}
+	return maxBytes
+}
+
+func TestClaimRegistrationIsWorstCaseConstant(t *testing.T) {
+	w := roomy(t)
+	p, _ := w.open(0, hostPath("/w/a"))
+	var cmd session.Command = session.NewView{Layout: w.serial(p), Project: p, Start: term}
+
+	// W = 1: create target bucket, then measure baseline single-Prepare and 256-call chunk.
+	seedWatchers(w, cmd, 1)
+	checkSinglePrepare(w, cmd, 2)
+	baseBytes := measurePrepareWindow(w, cmd, 1, 256)
+	if baseBytes == 0 {
+		t.Fatal("baseline 256-Prepare chunk reported 0 bytes allocated")
+	}
+
+	// W = 1,000: constant step count, allocation count, and chunk bytes across growth window.
+	seedWatchers(w, cmd, 1000-session.Outstanding(w.Instance))
+	checkSinglePrepare(w, cmd, 2)
+	if got := measurePrepareWindow(w, cmd, 2, 256); got > 2*baseBytes {
+		t.Fatalf("W=1,000 max chunk bytes %d > 2x baseline %d", got, baseBytes)
+	}
+
+	// W = 100,000: 120 * 256 = 30,720 Prepares (> 1.25x slice growth and 2^17 map threshold).
+	middle := seedWatchers(w, cmd, 50000-session.Outstanding(w.Instance))
+	successor := seedWatchers(w, cmd, 1)
+	seedWatchers(w, cmd, 100000-session.Outstanding(w.Instance))
+	checkSinglePrepare(w, cmd, 2)
+	if got := measurePrepareWindow(w, cmd, 120, 256); got > 2*baseBytes {
+		t.Fatalf("W=100,000 max chunk bytes %d > 2x baseline %d", got, baseBytes)
+	}
+	tail := seedWatchers(w, cmd, 1)
+	checkAbandonLinkVisits(w, "middle at W>130,000", middle, 1)
+	checkAbandonLinkVisits(w, "successor at W>130,000", successor, 1)
+	checkAbandonLinkVisits(w, "tail at W>130,000", tail, 1)
+	checkTwoTargetUnlinkLinks(t)
+}
+
+func checkAbandonLinkVisits(w *world, label string, plan session.Plan, wantLinks int) {
+	w.t.Helper()
+	cost := session.CountWork(w.Instance)
+	*cost = session.Work{}
+	if r := w.Abandon(plan); r != 0 || cost.ClaimLookups != 1 || cost.LinkVisits != wantLinks {
+		w.t.Fatalf("Abandon %s: refusal=%v lookups=%d links=%d, want 0, 1, %d", label, r, cost.ClaimLookups, cost.LinkVisits, wantLinks)
+	}
+}
+
+func checkTwoTargetUnlinkLinks(t *testing.T) {
+	t.Helper()
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.LeftRight)
+	cmd := session.Swap{Layout: w.serial(a), Pane: a, Other: b}
+	middle := seedWatchers(w, cmd, 1024)
+	tail := seedWatchers(w, cmd, 1024)
+	checkAbandonLinkVisits(w, "middle 2-target Swap", middle, 2)
+	checkAbandonLinkVisits(w, "tail 2-target Swap", tail, 2)
+}

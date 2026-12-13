@@ -1,0 +1,362 @@
+package session
+
+import (
+	"math/bits"
+	"slices"
+	"time"
+)
+
+const Scopes = 64
+
+const (
+	maxProjects = 64
+	maxViews    = 128
+	maxPanes    = 512
+	maxParks    = 512
+	serialBits  = 58
+	maxSerial   = 1<<serialBits - 1
+	parkTime    = 8 * time.Second
+)
+
+type ID uint64
+
+func (id ID) Scope() int {
+	return int(id >> serialBits)
+}
+
+func (id ID) key() ID {
+	return id
+}
+
+type Refusal uint16
+
+const (
+	Invalid  Refusal = 3
+	Limit    Refusal = 4
+	Denied   Refusal = 5
+	Conflict Refusal = 6
+	Failed   Refusal = 13
+)
+
+func (r Refusal) Error() string {
+	switch r {
+	case Invalid:
+		return "session: invalid command"
+	case Limit:
+		return "session: capacity or size limit"
+	case Denied:
+		return "session: target unavailable"
+	case Conflict:
+		return "session: layout changed or reserved"
+	case Failed:
+		return "session: plan is not pending in this instance"
+	}
+	return $"session: refusal {uint16(r)}"
+}
+
+type Error string
+
+const (
+	ErrShares Error = "session: scope shares exceed the session limits"
+	ErrArea   Error = "session: viewport too small for the layout"
+	ErrGrid   Error = "session: grid maximum outside the protocol table"
+)
+
+func (e Error) Error() string {
+	return string(e)
+}
+
+type Counts struct {
+	Projects int
+	Views    int
+	Panes    int
+	Parks    int
+}
+
+func (c Counts) plus(d Counts) Counts {
+	return Counts{c.Projects + d.Projects, c.Views + d.Views, c.Panes + d.Panes, c.Parks + d.Parks}
+}
+
+func (c Counts) within(limit Counts) bool {
+	return c.Projects <= limit.Projects && c.Views <= limit.Views && c.Panes <= limit.Panes && c.Parks <= limit.Parks
+}
+
+type Status uint8
+
+const (
+	Live Status = iota
+	Exited
+)
+
+type Kind uint8
+
+const (
+	PaneKind Kind = iota
+	ViewKind
+	ProjectKind
+)
+
+type Project struct {
+	ID     ID
+	Name   string
+	Folder string
+	Park   ID
+	views  trie[ID]
+	panes  trie[ID]
+	parked int
+}
+
+type View struct {
+	ID       ID
+	Project  ID
+	Name     string
+	Layout   Layout
+	Park     ID
+	number   int
+	leaf     ID
+	leafPark ID
+	seats    slots
+	members  trie[ID]
+}
+
+type Pane struct {
+	ID      ID
+	Project ID
+	Status  Status
+	Park    ID
+	view    ID
+	slot    int
+}
+
+type Park struct {
+	ID       ID
+	Project  ID
+	Kind     Kind
+	Target   ID
+	Deadline time.Duration
+	Charge   Counts
+	order    uint64
+}
+
+func (p Project) key() ID { return p.ID }
+func (v View) key() ID    { return v.ID }
+func (p Pane) key() ID    { return p.ID }
+func (p Park) key() ID    { return p.ID }
+
+func (v View) reserved() bool {
+	return v.Park != 0 || v.leafPark != 0
+}
+
+type numbers [2]uint64
+
+func (n numbers) lowestFree() int {
+	if free := ^n[0]; free != 0 {
+		return bits.TrailingZeros64(free) + 1
+	}
+	return bits.TrailingZeros64(^n[1]) + 65
+}
+
+func (n *numbers) flip(number int) {
+	n[(number-1)/64] ^= 1 << ((number - 1) % 64)
+}
+
+// scopeTree is one scope of a snapshot. Its meter reports every record the
+// scope reads; it is nil outside tests, and it travels with the scope so a
+// read cannot forget to report.
+type scopeTree struct {
+	number   int
+	share    Counts
+	serial   uint64
+	numbers  numbers
+	projects trie[Project]
+	views    trie[View]
+	panes    trie[Pane]
+	parks    trie[Park]
+	meter    meter
+}
+
+type Partition func(path string) (int, bool)
+
+type Tree struct {
+	scopes []scopeTree
+}
+
+func (t Tree) scope(n int) scopeTree {
+	if uint(n) >= uint(len(t.scopes)) {
+		return scopeTree{number: n}
+	}
+	return t.scopes[n]
+}
+
+func (t Tree) with(s scopeTree) Tree {
+	scopes := slices.Clone(t.scopes)
+	scopes[s.number] = s
+	return Tree{scopes: scopes}
+}
+
+func (t Tree) Serial(n int) uint64 {
+	return t.scope(n).serial
+}
+
+func (t Tree) Share(n int) Counts {
+	return t.scope(n).share
+}
+
+// AppendProjects, AppendViews, AppendPanes and AppendParks append a scope's
+// records in creation order to dst and return the extended slice. A read of
+// an unchanged snapshot into a reused buffer allocates nothing.
+func (t Tree) AppendProjects(dst []Project, n int) []Project {
+	s := t.scope(n)
+	return s.projects.appended(s.meter, dst)
+}
+
+func (t Tree) AppendViews(dst []View, n int) []View {
+	s := t.scope(n)
+	return s.views.appended(s.meter, dst)
+}
+
+func (t Tree) AppendPanes(dst []Pane, n int) []Pane {
+	s := t.scope(n)
+	first := len(dst)
+	dst = s.panes.appended(s.meter, dst)
+	for i := first; i < len(dst); i++ {
+		dst[i].Park = s.parkOf(dst[i])
+	}
+	return dst
+}
+
+func (t Tree) AppendParks(dst []Park, n int) []Park {
+	s := t.scope(n)
+	return s.parks.appended(s.meter, dst)
+}
+
+func (t Tree) Project(id ID) Project? {
+	s := t.scope(id.Scope())
+	return s.projects.get(id, s.meter)
+}
+
+func (t Tree) View(id ID) View? {
+	s := t.scope(id.Scope())
+	return s.views.get(id, s.meter)
+}
+
+func (t Tree) Pane(id ID) Pane? {
+	s := t.scope(id.Scope())
+	pane := s.panes.get(id, s.meter)
+	if pane == nil {
+		return nil
+	}
+	pane.Park = s.parkOf(pane)
+	return pane
+}
+
+func (t Tree) Park(id ID) Park? {
+	s := t.scope(id.Scope())
+	return s.parks.get(id, s.meter)
+}
+
+// parkOf is the reservation that hides pane: its leaf's, or its View's.
+func (s scopeTree) parkOf(p Pane) ID {
+	view := s.views.get(p.view, s.meter)
+	if view == nil {
+		return 0
+	}
+	if view.leaf == p.ID {
+		return view.leafPark
+	}
+	return view.Park
+}
+
+func (s scopeTree) project(id ID) Project {
+	return s.projects.get(id, s.meter) ?? Project{}
+}
+
+func (s scopeTree) view(id ID) View {
+	return s.views.get(id, s.meter) ?? View{}
+}
+
+func (s scopeTree) livePane(id ID) (Pane, bool) {
+	pane := s.panes.get(id, s.meter)
+	if pane == nil {
+		return Pane{}, false
+	}
+	return pane, s.parkOf(pane) == 0
+}
+
+func (s scopeTree) alive(id ID) ID {
+	if _, ok := s.livePane(id); ok {
+		return id
+	}
+	return 0
+}
+
+func (s scopeTree) liveView(id ID) ID {
+	view := s.views.get(id, s.meter)
+	if view == nil {
+		return 0
+	}
+	if view.Park != 0 {
+		return 0
+	}
+	return id
+}
+
+func (s scopeTree) liveProject(id ID) ID {
+	project := s.projects.get(id, s.meter)
+	if project == nil {
+		return 0
+	}
+	if project.Park != 0 {
+		return 0
+	}
+	return id
+}
+
+// retire removes view from the scope and from owner.views. The caller
+// writes owner back.
+func (s *scopeTree) retire(view View, owner *Project, m meter) {
+	s.views = s.views.without(view.ID, m)
+	s.numbers.flip(view.number)
+	owner.views = owner.views.without(view.ID, m)
+}
+
+// drop removes pane from the scope and from owner.panes. The caller writes
+// owner back.
+func (s *scopeTree) drop(pane ID, owner *Project, m meter) {
+	s.panes = s.panes.without(pane, m)
+	owner.panes = owner.panes.without(pane, m)
+}
+
+// reseat moves pane into View to at slot, joining that View's members.
+func (s *scopeTree) reseat(pane ID, to ID, slot int, m meter) {
+	p := s.panes.get(pane, m) ?? Pane{}
+	p.slot = slot
+	if p.view != to {
+		from := s.view(p.view)
+		from.members = from.members.without(pane, m)
+		s.views = s.views.with(from, m)
+		dest := s.view(to)
+		dest.members = dest.members.with(pane, m)
+		s.views = s.views.with(dest, m)
+		p.view = to
+	}
+	s.panes = s.panes.with(p, m)
+}
+
+func (i Instance) Exit(pane ID) {
+	a := i.owner
+	if a == nil {
+		return
+	}
+	s := a.tree.scope(pane.Scope())
+	found := s.panes.get(pane, a.meter)
+	if found == nil {
+		return
+	}
+	if found.Status == Exited {
+		return
+	}
+	found.Status = Exited
+	s.panes = s.panes.with(found, a.meter)
+	a.tree = a.tree.with(s)
+}

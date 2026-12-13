@@ -1,0 +1,410 @@
+package session_test
+
+import (
+	"math"
+	"math/bits"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+type defect uint32
+
+const (
+	missing defect = 1 << iota
+	parked
+	stale
+	reservedView
+	full
+	exhausted
+	oversize
+	badStart
+	badText
+	badAxis
+	deep
+	cramped
+	foreign
+	self
+	badEdge
+	reversed
+	otherView
+	badRatio
+	late
+	badKind
+	unassigned
+	expiredPark
+	wrongScope
+	noResolution
+)
+
+type pairFixture struct {
+	instance                    session.Instance
+	epoch                       session.Epoch
+	model                       *model
+	project, otherProject       session.ID
+	first, beside, remote, solo session.ID
+	deep, narrow, deepNarrow    session.ID
+	tiny, end                   session.ID
+	park, spare                 session.ID
+}
+
+func newPairFixture(t *testing.T, d defect) pairFixture {
+	var shares [session.Scopes]session.Counts
+	shares[0] = session.Counts{Projects: 5, Views: 12, Panes: 150, Parks: 20}
+	instance, err := session.New(shares, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := instance.Epoch(hardGrid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := pairFixture{instance: instance, epoch: epoch, model: newModel(shares)}
+	f.project, f.first = f.open(t, hostPath("/w/alpha"))
+	f.otherProject, f.remote = f.open(t, hostPath("/w/beta"))
+	f.beside = f.divide(t, f.first, session.LeftRight)
+	f.spare = f.divide(t, f.beside, session.TopBottom)
+	f.solo = f.newPane(t)
+	if d&deep != 0 || d&otherView != 0 {
+		f.deep = f.chain(t, 32, alternating)
+	}
+	if d&cramped != 0 {
+		f.narrow = f.chain(t, 31, across)
+		f.tiny = f.newPane(t)
+		for n := range 3 {
+			f.end = f.divide(t, f.tiny, session.LeftRight)
+			if n < 2 {
+				f.must(t, session.Proportion{Layout: f.serial(), First: f.tiny, Second: f.end, Ratio: 1})
+			}
+		}
+	}
+	if d&(deep|cramped) == deep|cramped {
+		f.deepNarrow = f.crampedChain(t)
+	}
+	f.park = f.must(t, session.Close{Layout: f.serial(), Kind: session.PaneKind, Target: f.solo}).Result
+	return f
+}
+
+func (f pairFixture) serial() uint64 {
+	return f.instance.Tree().Serial(0)
+}
+
+func (f *pairFixture) must(t *testing.T, c session.Command) done {
+	t.Helper()
+	step, p := f.epoch.Prepare(c, 0)
+	if step.Refusal != 0 {
+		t.Fatalf("fixture Prepare(%+v): %v", c, step.Refusal)
+	}
+	committed := f.instance.Commit(p, 0)
+	want := f.model.command(c, mcall{grid: hardGrid})
+	if committed.Refusal != 0 || want.err != nil || committed.Result != want.result {
+		t.Fatalf("fixture Commit(%+v): %v; oracle %v", c, committed.Refusal, want.err)
+	}
+	requireIndexed(t, f.instance.Tree(), "fixture")
+	return done{Result: committed.Result, Launches: p.Launches, Effects: committed.Effects}
+}
+
+func (f *pairFixture) open(t *testing.T, folder string) (session.ID, session.ID) {
+	p := f.must(t, session.Open{Layout: f.serial(), Folder: folder, Resolved: folder, Start: term})
+	if len(p.Launches) != 1 {
+		t.Fatalf("fixture Open launches %d", len(p.Launches))
+	}
+	return p.Result, p.Launches[0].Pane
+}
+
+func (f *pairFixture) newPane(t *testing.T) session.ID {
+	p := f.must(t, session.NewView{Layout: f.serial(), Project: f.project, Start: term})
+	if len(p.Launches) != 1 {
+		t.Fatalf("fixture NewView launches %d", len(p.Launches))
+	}
+	return p.Launches[0].Pane
+}
+
+func (f *pairFixture) divide(t *testing.T, pane session.ID, axis session.Axis) session.ID {
+	return f.must(t, session.Divide{Layout: f.serial(), Pane: pane, Axis: axis, Start: term}).Result
+}
+
+func (f *pairFixture) chain(t *testing.T, count int, axis func(int) session.Axis) session.ID {
+	pane := f.newPane(t)
+	for n := range count {
+		pane = f.divide(t, pane, axis(n))
+	}
+	return pane
+}
+
+func (f *pairFixture) crampedChain(t *testing.T) session.ID {
+	pane := f.newPane(t)
+	for range 2 {
+		other := f.divide(t, pane, session.LeftRight)
+		f.must(t, session.Proportion{Layout: f.serial(), First: pane, Second: other, Ratio: 1})
+	}
+	for range 4 {
+		f.divide(t, pane, session.LeftRight)
+	}
+	for range 26 {
+		other := f.divide(t, pane, session.TopBottom)
+		f.must(t, session.Swap{Layout: f.serial(), Pane: pane, Other: other})
+		f.must(t, session.Proportion{Layout: f.serial(), First: other, Second: pane, Ratio: 1})
+	}
+	return pane
+}
+
+func (f pairFixture) tightPane(d defect, fallback session.ID) session.ID {
+	switch d & (deep | cramped) {
+	case deep | cramped:
+		return f.deepNarrow
+	case deep:
+		return f.deep
+	case cramped:
+		return f.narrow
+	}
+	return fallback
+}
+
+func (f *pairFixture) constrain(d defect) {
+	s := &f.model.scopes[0]
+	if d&full != 0 {
+		s.share = session.Counts{Projects: len(s.projects), Views: len(s.views), Panes: len(s.panes), Parks: len(s.parks)}
+		session.WithShare(f.instance, 0, s.share)
+	}
+	if d&exhausted != 0 {
+		s.next = serialLimit + 1
+		s.serial = serialLimit - uint64(len(s.parks))
+		session.WithCounters(f.instance, 0, s.next, s.serial)
+	}
+}
+
+func pairStart(d defect) session.Start {
+	start := term
+	if d&oversize != 0 {
+		start.Size.Columns = 1025
+	}
+	if d&badStart != 0 {
+		start.Size.Rows = 0
+	}
+	if d&badText != 0 {
+		start.Program = "\xff"
+	}
+	return start
+}
+
+func (f pairFixture) pairLayout(d defect) uint64 {
+	if d&stale != 0 {
+		return f.serial() - 1
+	}
+	return f.serial()
+}
+
+func (f pairFixture) pane(d defect, initial session.ID) session.ID {
+	if d&missing != 0 {
+		return 0
+	}
+	if d&parked != 0 {
+		return f.solo
+	}
+	return initial
+}
+
+func (f pairFixture) openCommand(d defect) session.Command {
+	folder, resolved := hostPath("/w/long"), hostPath("/w/long")
+	if d&parked != 0 {
+		folder, resolved = hostPath("/w/beta"), hostPath("/w/beta")
+	}
+	if d&unassigned != 0 {
+		resolved = hostPath("/unassigned")
+	}
+	if d&badKind != 0 {
+		folder = ""
+	}
+	if d&noResolution != 0 {
+		resolved = ""
+	}
+	layout := f.pairLayout(d)
+	if d&wrongScope != 0 {
+		layout |= 1 << scopeShift
+	}
+	return session.Open{Layout: layout, Folder: folder, Resolved: resolved, Start: pairStart(d)}
+}
+
+func (f pairFixture) newViewCommand(d defect) session.Command {
+	project := f.project
+	if d&missing != 0 {
+		project = 0
+	} else if d&parked != 0 {
+		project = f.otherProject
+	}
+	return session.NewView{Layout: f.pairLayout(d), Project: project, Start: pairStart(d)}
+}
+
+func (f pairFixture) divideCommand(d defect) session.Command {
+	pane := f.tightPane(d, f.first)
+	axis := session.LeftRight
+	if d&badAxis != 0 {
+		axis = 2
+	}
+	return session.Divide{Layout: f.pairLayout(d), Pane: f.pane(d, pane), Axis: axis, Start: pairStart(d)}
+}
+
+func (f pairFixture) moveCommand(d defect) session.Command {
+	pane, beside := f.first, f.tightPane(d, f.beside)
+	if d&foreign != 0 {
+		pane = f.remote
+	} else if d&self != 0 {
+		pane = beside
+	}
+	edge := session.Left
+	if d&badEdge != 0 {
+		edge = 4
+	}
+	return session.Move{Layout: f.pairLayout(d), Pane: f.pane(d, pane), Beside: beside, Edge: edge}
+}
+
+func (f pairFixture) swapCommand(d defect) session.Command {
+	other := f.beside
+	if d&foreign != 0 {
+		other = f.remote
+	} else if d&self != 0 {
+		other = f.first
+	}
+	return session.Swap{Layout: f.pairLayout(d), Pane: f.pane(d, f.first), Other: other}
+}
+
+func (f pairFixture) proportionCommand(d defect) session.Command {
+	a, b, ratio := f.first, f.beside, uint16(4000)
+	if d&cramped != 0 {
+		a, b, ratio = f.tiny, f.end, 1
+	}
+	if d&reversed != 0 {
+		a, b = b, a
+	} else if d&otherView != 0 {
+		b = f.deep
+	} else if d&self != 0 {
+		b = a
+	}
+	if d&badRatio != 0 {
+		ratio = 0
+	}
+	return session.Proportion{Layout: f.pairLayout(d), First: f.pane(d, a), Second: b, Ratio: ratio}
+}
+
+func (f pairFixture) closeCommand(d defect) session.Command {
+	kind := session.PaneKind
+	if d&badKind != 0 {
+		kind = session.ViewKind
+	}
+	return session.Close{Layout: f.pairLayout(d), Kind: kind, Target: f.pane(d, f.first)}
+}
+
+func (f pairFixture) restoreCommand(d defect) session.Command {
+	park := f.park
+	if d&missing != 0 {
+		park = 0
+	}
+	return session.Restore{Layout: f.pairLayout(d), Park: park}
+}
+
+type commandDefects struct {
+	name string
+	make func(pairFixture, defect) session.Command
+	mask defect
+}
+
+func pairedDefects() []commandDefects {
+	start := oversize | badStart | badText
+	target := missing | parked | stale
+	layout := target | reservedView | exhausted
+	return []commandDefects{
+		{"Open", pairFixture.openCommand, start | stale | parked | full | exhausted | badKind | unassigned | wrongScope | noResolution},
+		{"NewView", pairFixture.newViewCommand, start | target | full | exhausted},
+		{"Divide", pairFixture.divideCommand, start | layout | full | badAxis | deep | cramped},
+		{"Move", pairFixture.moveCommand, layout | deep | cramped | foreign | self | badEdge},
+		{"Swap", pairFixture.swapCommand, layout | foreign | self},
+		{"Proportion", pairFixture.proportionCommand, layout | cramped | self | reversed | otherView | badRatio},
+		{"Close", pairFixture.closeCommand, layout | full | late | badKind},
+		{"Restore", pairFixture.restoreCommand, missing | stale | expiredPark},
+	}
+}
+
+func TestEveryPairOfCommandDefectKinds(t *testing.T) {
+	for _, family := range pairedDefects() {
+		t.Run(family.name, func(t *testing.T) {
+			count := 0
+			for upper := range bits.Len32(uint32(family.mask)) {
+				for lower := range upper {
+					d := defect(1<<upper | 1<<lower)
+					if family.mask&d == d && compatible(d) {
+						checkDefectPair(t, family, d)
+						count++
+					}
+				}
+			}
+			t.Logf("%d defect pairs", count)
+		})
+	}
+}
+
+func compatible(d defect) bool {
+	switch d {
+	case missing|parked, foreign|self, reversed|self, reversed|otherView, otherView|self, missing|expiredPark, unassigned|noResolution:
+		return false
+	}
+	return true
+}
+
+func checkDefectPair(t *testing.T, family commandDefects, d defect) {
+	t.Helper()
+	f := newPairFixture(t, d)
+	if d&parked != 0 && (family.name == "Open" || family.name == "NewView") {
+		f.must(t, session.Close{Layout: f.serial(), Kind: session.ProjectKind, Target: f.otherProject})
+	}
+	if d&reservedView != 0 {
+		f.parkSibling(t, family.name, d)
+	}
+	var now time.Duration
+	if d&late != 0 {
+		now = math.MaxInt64 - parkFor + 1
+		if d&(parked|reservedView) == 0 {
+			f.instance.Expire(now)
+			requireIndexed(t, f.instance.Tree(), family.name)
+			f.model.expire(now)
+		}
+	} else if d&expiredPark != 0 {
+		now = parkFor
+	}
+	f.constrain(d)
+	c := family.make(f, d)
+	fx := f.model.expire(now)
+	want := f.model.command(c, mcall{now: now, grid: hardGrid})
+	got, _ := f.epoch.Prepare(c, now)
+	requireIndexed(t, f.instance.Tree(), family.name)
+	if got.Refusal != refusalOf(want.err) || !sameEffects(got.Effects, fx) {
+		t.Fatalf("pair %#x (%+v): got %v / %+v, oracle %v / %+v", d, c, got.Refusal, got.Effects, want.err, fx)
+	}
+}
+
+func requireIndexed(t *testing.T, tree session.Tree, context string) {
+	t.Helper()
+	if !indexed(tree) {
+		t.Fatalf("%s: layout index invalid", context)
+	}
+}
+
+func (f *pairFixture) parkSibling(t *testing.T, family string, d defect) {
+	pane := f.spare
+	switch {
+	case family == "Divide" && d&(deep|cramped) != 0:
+		pane = f.spareIn(f.tightPane(d, f.first), 0)
+	case family == "Proportion" && d&cramped != 0:
+		pane = f.spareIn(f.tiny, f.end)
+	}
+	f.must(t, session.Close{Layout: f.serial(), Kind: session.PaneKind, Target: pane})
+}
+
+func (f pairFixture) spareIn(pane, except session.ID) session.ID {
+	s := &f.model.scopes[0]
+	flat := f.model.flatten(nil, s.views[f.model.holder(s, pane)].root)
+	i := slices.IndexFunc(flat, func(n session.Node) bool { return n.Pane != 0 && n.Pane != pane && n.Pane != except })
+	return flat[i].Pane
+}

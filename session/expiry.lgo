@@ -1,0 +1,168 @@
+package session
+
+import (
+	"math"
+	"slices"
+	"time"
+)
+
+type deadlineGroup struct {
+	at      ID
+	entries trie[schedEntry]
+}
+
+func (g deadlineGroup) key() ID {
+	return g.at
+}
+
+type schedEntry struct {
+	order ID
+	park  Park
+}
+
+func (e schedEntry) key() ID {
+	return e.order
+}
+
+func deadlineKey(deadline time.Duration) ID {
+	return ID(uint64(deadline) ^ uint64(1)<<63)
+}
+
+func deadlineOf(at ID) time.Duration {
+	return time.Duration(int64(uint64(at) ^ uint64(1)<<63))
+}
+
+type expiry struct {
+	panes   []ID
+	views   []ID
+	project ID
+}
+
+func scheduling(t trie[deadlineGroup], park Park, m meter) trie[deadlineGroup] {
+	at := deadlineKey(park.Deadline)
+	group := t.get(at, m) ?? deadlineGroup{at: at}
+	group.entries = group.entries.with(schedEntry{order: ID(park.order), park: park}, m)
+	return t.with(group, m)
+}
+
+func unscheduling(t trie[deadlineGroup], park Park, m meter) trie[deadlineGroup] {
+	return t.update(deadlineKey(park.Deadline), m, func(group deadlineGroup) (deadlineGroup, bool) { group.entries = group.entries.without(ID(park.order), m); return group, group.entries.count() != 0 })
+}
+
+func (a *authority) reschedule() {
+	a.earliest = math.MaxInt64
+	if group := a.schedule.head(a.meter); group != nil {
+		a.earliest = deadlineOf(group.at)
+	}
+}
+
+func (i Instance) Expire(now time.Duration) Effects {
+	a := i.owner
+	if a == nil {
+		return Effects{}
+	}
+	if now < a.earliest {
+		return Effects{}
+	}
+	var scopes []scopeTree
+	var fx Effects
+	for a.earliest <= now {
+		next, group := a.schedule.pop(a.meter)
+		if group == nil {
+			break
+		}
+		if scopes == nil {
+			scopes = slices.Clone(a.tree.scopes)
+		}
+		a.schedule = next
+		for _, entry := range group.entries.list(a.meter) {
+			a.meter.count(parkVisit, 1)
+			n := entry.park.ID.Scope()
+			var item expiry
+			scopes[n], item = scopes[n].expire(entry.park, a.meter)
+			scopes[n].serial++
+			fx.Disposed = append(fx.Disposed, item.panes...)
+			fx.Retired = append(fx.Retired, entry.park.ID)
+			fx.Retired = append(fx.Retired, item.views...)
+			if item.project != 0 {
+				fx.Retired = append(fx.Retired, item.project)
+			}
+		}
+		a.reschedule()
+	}
+	if scopes == nil {
+		return fx
+	}
+	a.tree = Tree{scopes: scopes}
+	a.invalidate(&fx)
+	return fx
+}
+
+// expire removes park and what it reserved. The owner is read once and
+// written once: a View park of P Panes costs 6 + 2P point trie operations
+// plus 2P - 1 member visits (8 point operations plus 1 member visit for a
+// one-Pane View).
+func (s scopeTree) expire(park Park, m meter) (scopeTree, expiry) {
+	if park.Kind == ProjectKind {
+		return s.expireProject(park, m)
+	}
+	var item expiry
+	s.parks = s.parks.without(park.ID, m)
+	owner := s.project(park.Project)
+	switch park.Kind {
+	case PaneKind:
+		pane := s.panes.get(park.Target, m) ?? Pane{}
+		item.panes = []ID{pane.ID}
+		if retired := s.expirePane(pane, &owner, m); retired != 0 {
+			item.views = []ID{retired}
+		}
+	case ViewKind:
+		view := s.view(park.Target)
+		item.views = []ID{view.ID}
+		item.panes = view.members.list(m)
+		for _, id := range item.panes {
+			m.count(paneVisit, 1)
+			s.drop(id, &owner, m)
+		}
+		s.retire(view, &owner, m)
+	}
+	owner.parked--
+	if owner.panes.count() == 0 && owner.parked == 0 {
+		item.project = owner.ID
+		s.projects = s.projects.without(owner.ID, m)
+	} else {
+		s.projects = s.projects.with(owner, m)
+	}
+	return s, item
+}
+
+func (s scopeTree) expireProject(park Park, m meter) (scopeTree, expiry) {
+	s.parks = s.parks.without(park.ID, m)
+	owner := s.project(park.Project)
+	item := expiry{project: owner.ID, views: owner.views.list(m), panes: owner.panes.list(m)}
+	for _, id := range item.panes {
+		m.count(paneVisit, 1)
+		s.panes = s.panes.without(id, m)
+	}
+	for _, id := range item.views {
+		s.numbers.flip(s.view(id).number)
+		s.views = s.views.without(id, m)
+	}
+	s.projects = s.projects.without(owner.ID, m)
+	return s, item
+}
+
+func (s *scopeTree) expirePane(pane Pane, owner *Project, m meter) ID {
+	s.drop(pane.ID, owner, m)
+	view := s.view(pane.view)
+	view.Layout = view.Layout.pruned(m, pane.slot)
+	view.seats.give(pane.slot)
+	view.leaf, view.leafPark = 0, 0
+	view.members = view.members.without(pane.ID, m)
+	if view.Layout.root == nil {
+		s.retire(view, owner, m)
+		return view.ID
+	}
+	s.views = s.views.with(view, m)
+	return 0
+}

@@ -1,0 +1,287 @@
+package session_test
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+func balancedView(t *testing.T, depth int) (*world, []session.ID) {
+	t.Helper()
+	w := newWorld(t, session.Counts{Projects: 1, Views: 1, Panes: 512, Parks: 1}, session.Counts{})
+	_, a := w.open(0, hostPath("/w/a"))
+	panes := []session.ID{a}
+	for d := range depth {
+		for _, pane := range panes {
+			panes = append(panes, w.divide(pane, session.Axis(d%2)))
+		}
+	}
+	return w, panes
+}
+
+func TestExhaustionDoesNotBuildAProportion(t *testing.T) {
+	w, panes := balancedView(t, 9)
+	a, b := panes[0], panes[len(panes)/2]
+	session.WithCounters(w.Instance, 0, uint64(panes[len(panes)-1])+1, serialLimit)
+	cost := session.CountWork(w.Instance)
+	if step, _ := w.Prepare(session.Proportion{Layout: serialLimit, First: a, Second: b, Ratio: 4000}, 0); step.Refusal != session.Limit {
+		t.Fatalf("out of structural revisions: %v", step.Refusal)
+	}
+	if cost.LayoutCopies != 0 {
+		t.Fatalf("exhaustion did work on a candidate: %+v", cost)
+	}
+}
+
+func TestNoOpAndRefusedMovesDoNotMaterializeLayouts(t *testing.T) {
+	w, panes := balancedView(t, 9)
+	a, b := panes[0], panes[len(panes)/2]
+	serial := w.serial(a)
+	cost := session.CountWork(w.Instance)
+	for range 8 {
+		w.do(session.Move{Layout: serial, Pane: a, Beside: b, Edge: session.Left})
+		if got := w.refusal(session.Move{Layout: serial, Pane: b, Beside: b}); got != session.Invalid {
+			t.Fatalf("self Move: %v", got)
+		}
+	}
+	if cost.LayoutCopies != 0 || cost.LeafLookups != 48 || w.serial(a) != serial {
+		t.Fatalf("no-op or self Move copied or projected the View: %+v", cost)
+	}
+}
+
+func TestCloseViewVisitsEachPaneOnceInCreationOrder(t *testing.T) {
+	w, panes := balancedView(t, 9)
+	v := w.viewOf(panes[0])
+	cost := session.CountWork(w.Instance)
+	closed := w.do(session.Close{Layout: w.serial(v), Target: v, Kind: session.ViewKind})
+	if !slices.Equal(closed.Parked, panes) || cost.PaneVisits != len(panes) {
+		t.Fatalf("Close did not visit the View's Panes once in creation order: %+v", cost)
+	}
+}
+
+func TestCloseAndRestoreOfOneViewCostOnlyItsOwnPanes(t *testing.T) {
+	w, panes := balancedView(t, 8)
+	session.WithShare(w.Instance, 0, session.Counts{Projects: 1, Views: 2, Panes: 512, Parks: 1})
+	big := panes[0]
+	project := w.Tree().Pane(big)?.Project ?? 0
+	small, pane := w.newView(project)
+	cost := session.CountWork(w.Instance)
+	closed := w.do(session.Close{Layout: w.serial(small), Kind: session.ViewKind, Target: small})
+	if !slices.Equal(closed.Parked, []session.ID{pane}) || cost.PaneVisits != 1 || cost.LeafLookups != 0 {
+		t.Fatalf("closing a one-Pane View beside %d Panes: %+v", len(panes), *cost)
+	}
+	*cost = session.Work{}
+	w.do(session.Restore{Layout: w.serial(small), Park: closed.Result})
+	if cost.PaneVisits != 0 || cost.ParkVisits != 0 {
+		t.Fatalf("restoring a one-Pane View beside %d Panes: %+v", len(panes), *cost)
+	}
+}
+
+func TestBeforeDeadlineCommandsDoNotVisitParks(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 1, Views: 127, Panes: 127, Parks: 127}, session.Counts{Projects: 1, Views: 1, Panes: 1})
+	p, a := w.open(0, hostPath("/w/a"))
+	w.close(session.PaneKind, a)
+	for range 126 {
+		v, _ := w.newView(p)
+		w.close(session.ViewKind, v)
+	}
+	w.open(1, hostPath("/w/b"))
+	cost := session.CountWork(w.Instance)
+	w.Expire(parkFor - time.Second)
+	if cost.ParkVisits != 0 || cost.IndexVisits != 0 || cost.ScheduleVisits != 0 {
+		t.Fatalf("expiry before the earliest deadline read the schedule: %+v", cost)
+	}
+	if actual := w.Expire(parkFor); len(actual.Disposed) != 127 || cost.ParkVisits != 127 {
+		t.Fatalf("one batch should visit the due set once: %+v", cost)
+	}
+}
+
+func TestRestoreReschedulesEarliestExpiry(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	_, b := w.newView(p)
+	early := w.close(session.PaneKind, a)
+	w.now = time.Second
+	late := w.close(session.PaneKind, b)
+	w.do(session.Restore{Layout: w.serial(a), Park: early})
+	cost := session.CountWork(w.Instance)
+	w.Expire(parkFor)
+	if cost.ParkVisits != 0 || w.Tree().Park(late) == nil {
+		t.Fatal("canceling the earliest park left the old deadline scheduled")
+	}
+	if got := w.Expire(parkFor + time.Second); !slices.Equal(got.Disposed, []session.ID{b}) {
+		t.Fatalf("new earliest deadline was lost: %+v", got)
+	}
+}
+
+func TestExpiryTakesDueParksInDeadlineThenCloseOrder(t *testing.T) {
+	var shares [session.Scopes]session.Counts
+	for n := range shares {
+		shares[n] = session.Counts{Projects: 1, Views: 1, Panes: 1, Parks: 1}
+	}
+	instance, err := session.New(shares, scopeOfFolder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := instance.Epoch(hardGrid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &world{t: t, Instance: instance, Epoch: epoch}
+	views := make([]session.ID, session.Scopes)
+	for n := range session.Scopes {
+		_, pane := w.open(n, scopeFolder(onWindows, n))
+		views[n] = w.viewOf(pane)
+	}
+	order := []int{5, 63, 0, 17, 42, 1, 33, 8}
+	for n := range session.Scopes {
+		if !slices.Contains(order, n) {
+			order = append(order, n)
+		}
+	}
+	var want []session.ID
+	for _, n := range order {
+		want = append(want, w.close(session.ViewKind, views[n]))
+	}
+	cost := session.CountWork(w.Instance)
+	fx := w.Expire(parkFor)
+	var got []session.ID
+	for at := 0; at < len(fx.Retired); at += 3 {
+		got = append(got, fx.Retired[at])
+	}
+	if !slices.Equal(got, want) || cost.ParkVisits != session.Scopes {
+		t.Fatalf("expiry order %v want %v; %+v", got, want, *cost)
+	}
+	if cost.ScheduleVisits > scheduleVisits(1) || cost.IndexVisits > expiryReads(session.Scopes, 1) {
+		t.Fatalf("expiry of %d due parks in one group made %d schedule and %d index visits, bounds %d and %d", session.Scopes, cost.ScheduleVisits, cost.IndexVisits, scheduleVisits(1), expiryReads(session.Scopes, 1))
+	}
+}
+
+// scheduleVisits bounds the deadline walk of an expiry: one descent pops each
+// due group and one finds the next earliest deadline.
+func scheduleVisits(groups int) int {
+	return 2 * trieOp * (groups + 1)
+}
+
+// expiryReads bounds the index visits of expiring `parks` one-Pane View parks
+// across `groups` due deadline groups:
+//   - 8 point trie ops per park (at most 8 * trieOp * parks):
+//     parks.without, projects.get, views.get, panes.without, owner.panes.without,
+//     views.without, owner.views.without, projects.without/with
+//   - 1 member-enumeration visit per one-Pane View (parks)
+//   - 2*parks - groups entry-enumeration visits across the `groups` due groups.
+func expiryReads(parks, groups int) int {
+	return 8*trieOp*parks + 3*parks - groups
+}
+
+func TestExpiryOrdersManyDeadlinesAcrossScopes(t *testing.T) {
+	var shares [session.Scopes]session.Counts
+	for n := range shares {
+		shares[n] = session.Counts{Projects: 1, Views: 1, Panes: 1, Parks: 1}
+	}
+	instance, err := session.New(shares, scopeOfFolder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := instance.Epoch(hardGrid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &world{t: t, Instance: instance, Epoch: epoch}
+	views := make([]session.ID, session.Scopes)
+	for n := range session.Scopes {
+		_, pane := w.open(n, scopeFolder(onWindows, n))
+		views[n] = w.viewOf(pane)
+	}
+	order := []int{63, 0, 40, 7, 22}
+	for n := range session.Scopes {
+		if !slices.Contains(order, n) {
+			order = append(order, n)
+		}
+	}
+	var want []session.ID
+	for at, n := range order {
+		w.now = time.Duration(at) * time.Millisecond
+		want = append(want, w.close(session.ViewKind, views[n]))
+	}
+	cost := session.CountWork(w.Instance)
+	fx := w.Expire(parkFor + time.Duration(len(order))*time.Millisecond)
+	var got []session.ID
+	for at := 0; at < len(fx.Retired); at += 3 {
+		got = append(got, fx.Retired[at])
+	}
+	if !slices.Equal(got, want) || cost.ParkVisits != session.Scopes || cost.ScheduleVisits > scheduleVisits(session.Scopes) || cost.IndexVisits > expiryReads(session.Scopes, session.Scopes) {
+		t.Fatalf("expiry of %d distinct deadlines gave %v, want %v; %+v, bounds %d and %d", session.Scopes, got, want, *cost, scheduleVisits(session.Scopes), expiryReads(session.Scopes, session.Scopes))
+	}
+}
+
+func TestExpiryOfOneDueGroupAmongManyIsOutputSensitive(t *testing.T) {
+	const groups = 33 // the longest power-of-two spine whose Closes all precede the first deadline
+	const far = 1 << 33
+	w := newWorld(t, session.Counts{Projects: 1, Views: groups, Panes: groups, Parks: groups}, session.Counts{})
+	p, first := w.open(0, hostPath("/w/a"))
+	views := []session.ID{w.viewOf(first)}
+	for range groups - 1 {
+		v, _ := w.newView(p)
+		views = append(views, v)
+	}
+	w.now = far - parkFor
+	due := w.close(session.ViewKind, views[0])
+	for j := range groups - 1 {
+		w.now = far - parkFor + time.Duration(1)<<uint(j)
+		w.close(session.ViewKind, views[j+1])
+	}
+	cost := session.CountWork(w.Instance)
+	fx := w.Expire(far)
+	if len(fx.Retired) < 2 || fx.Retired[0] != due || cost.ParkVisits != 1 || cost.ScheduleVisits > scheduleVisits(1) || cost.IndexVisits > expiryReads(1, 1) {
+		t.Fatalf("one due group among %d: retired %v, %+v, bounds %d and %d", groups, fx.Retired, *cost, scheduleVisits(1), expiryReads(1, 1))
+	}
+	*cost = session.Work{}
+	later := w.Expire(far + time.Duration(1)<<(groups-1))
+	if len(later.Retired) == 0 || cost.ParkVisits != groups-1 || cost.ScheduleVisits > scheduleVisits(groups-1) {
+		t.Fatalf("%d due groups: %+v, bound %d", groups-1, *cost, scheduleVisits(groups-1))
+	}
+}
+
+// TestCostExpireOnePaneViewPointOperations verifies the exact derived count
+// in a singleton scope: 8 point trie operations + 1 member visit + 1 group
+// entry visit = 10 index visits.
+func TestCostExpireOnePaneViewPointOperations(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 1, Views: 1, Panes: 1, Parks: 1}, session.Counts{})
+	_, a := w.open(0, hostPath("/w/a"))
+	view := w.viewOf(a)
+	w.close(session.ViewKind, view)
+	cost := session.CountWork(w.Instance)
+	fx := w.Expire(parkFor)
+	if len(fx.Disposed) != 1 || cost.PaneVisits != 1 || cost.ScheduleVisits != 1 || cost.IndexVisits != 10 {
+		t.Fatalf("one-Pane View expiry in singleton scope: %+v, want PaneVisits=1 ScheduleVisits=1 IndexVisits=10", *cost)
+	}
+}
+
+// TestCostRestoreFirstParkInDeepSpineIsBounded restores the earliest park in
+// the 33-key spine right before its deadline and proves the unschedule walk
+// and reschedule minimum stay single-descent and metered.
+func TestCostRestoreFirstParkInDeepSpineIsBounded(t *testing.T) {
+	const groups = 33
+	const far = 1 << 33
+	w := newWorld(t, session.Counts{Projects: 1, Views: groups, Panes: groups, Parks: groups}, session.Counts{})
+	p, first := w.open(0, hostPath("/w/a"))
+	views := []session.ID{w.viewOf(first)}
+	for range groups - 1 {
+		v, _ := w.newView(p)
+		views = append(views, v)
+	}
+	w.now = far - parkFor
+	due := w.close(session.ViewKind, views[0])
+	for j := range groups - 1 {
+		w.now = far - parkFor + time.Duration(1)<<uint(j)
+		w.close(session.ViewKind, views[j+1])
+	}
+	w.now = far - 1
+	cost := session.CountWork(w.Instance)
+	w.do(session.Restore{Layout: w.serial(views[0]), Park: due})
+	if cost.ScheduleVisits != groups-1 || cost.IndexVisits > 2*trieOp {
+		t.Fatalf("Restore of first park in %d-key spine: %+v, want ScheduleVisits=%d and IndexVisits<=%d", groups, *cost, groups-1, 2*trieOp)
+	}
+}

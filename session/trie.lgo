@@ -1,0 +1,246 @@
+package session
+
+import "math/bits"
+
+type keyed interface {
+	key() ID
+}
+
+type trie[T keyed] struct {
+	root *crit[T]?
+	size int
+}
+
+type crit[T keyed] struct {
+	item T
+	bit  int
+	kids *pair[T]?
+}
+
+type pair[T keyed] [2]*crit[T]
+
+func side(id ID, bit int) int {
+	return int(id>>uint(bit)) & 1
+}
+
+func (t trie[T]) count() int {
+	return t.size
+}
+
+func (t trie[T]) get(id ID, m meter) T? {
+	root := t.root
+	if root == nil {
+		return nil
+	}
+	leaf := root.nearest(id, m)
+	if leaf.item.key() != id {
+		return nil
+	}
+	return leaf.item
+}
+
+func (n *crit[T]) nearest(id ID, m meter) *crit[T] {
+	for {
+		m.count(indexVisit, 1)
+		kids := n.kids
+		if kids == nil {
+			return n
+		}
+		n = kids[side(id, n.bit)]
+	}
+}
+
+func (t trie[T]) with(item T, m meter) trie[T] {
+	root := t.root
+	if root == nil {
+		m.count(indexWrite, 1)
+		return trie[T]{root: &crit[T]{item: item}, size: 1}
+	}
+	next, splitBit, added := root.put(item, m)
+	if splitBit >= 0 {
+		next = splice(next, item, splitBit, m)
+	}
+	if added {
+		return trie[T]{root: next, size: t.size + 1}
+	}
+	return trie[T]{root: next, size: t.size}
+}
+
+func splice[T keyed](n *crit[T], item T, bit int, m meter) *crit[T] {
+	m.count(indexWrite, 2)
+	leaf := &crit[T]{item: item}
+	split := pair[T]{leaf, n}
+	if side(item.key(), bit) == 1 {
+		split = pair[T]{n, leaf}
+	}
+	return &crit[T]{bit: bit, kids: &split}
+}
+
+func (n *crit[T]) put(item T, m meter) (*crit[T], int, bool) {
+	m.count(indexVisit, 1)
+	kids := n.kids
+	if kids == nil {
+		differs := uint64(n.item.key() ^ item.key())
+		if differs == 0 {
+			m.count(indexWrite, 1)
+			return &crit[T]{item: item}, -1, false
+		}
+		return n, bits.Len64(differs)-1, true
+	}
+	at := side(item.key(), n.bit)
+	child, splitBit, added := kids[at].put(item, m)
+	if splitBit >= 0 && n.bit < splitBit {
+		return n, splitBit, true
+	}
+	if splitBit >= 0 {
+		child = splice(child, item, splitBit, m)
+		splitBit = -1
+	}
+	m.count(indexWrite, 1)
+	next := *kids
+	next[at] = child
+	return &crit[T]{bit: n.bit, kids: &next}, splitBit, added
+}
+
+func (t trie[T]) update(id ID, m meter, fn func(T) (T, bool)) trie[T] {
+	root := t.root
+	if root == nil {
+		return t
+	}
+	next, delta, changed := root.updated(id, m, fn)
+	if !changed {
+		return t
+	}
+	return trie[T]{root: next, size: t.size + delta}
+}
+
+func (n *crit[T]) updated(id ID, m meter, fn func(T) (T, bool)) (*crit[T]?, int, bool) {
+	m.count(indexVisit, 1)
+	kids := n.kids
+	if kids == nil {
+		if n.item.key() != id {
+			return n, 0, false
+		}
+		replacement, keep := fn(n.item)
+		if !keep {
+			return nil, -1, true
+		}
+		m.count(indexWrite, 1)
+		return &crit[T]{item: replacement}, 0, true
+	}
+	at := side(id, n.bit)
+	rest, delta, changed := kids[at].updated(id, m, fn)
+	if !changed {
+		return n, 0, false
+	}
+	if rest == nil {
+		return kids[1-at], delta, true
+	}
+	m.count(indexWrite, 1)
+	next := *kids
+	next[at] = rest
+	return &crit[T]{bit: n.bit, kids: &next}, delta, true
+}
+
+func (t trie[T]) without(id ID, m meter) trie[T] {
+	return t.update(id, m, func(T) (T, bool) {
+		var zero T
+		return zero, false
+	})
+}
+
+// appended lists the items in key order, reporting every node it reads.
+func (t trie[T]) appended(m meter, dst []T) []T {
+	root := t.root
+	if root == nil {
+		return dst
+	}
+	return root.appended(m, dst)
+}
+
+func (t trie[T]) list(m meter) []T {
+	out := make([]T, 0, t.size)
+	return t.appended(m, out)
+}
+
+func (n *crit[T]) appended(m meter, out []T) []T {
+	m.count(indexVisit, 1)
+	kids := n.kids
+	if kids == nil {
+		return append(out, n.item)
+	}
+	return kids[1].appended(m, kids[0].appended(m, out))
+}
+
+// head is the least item: one descent along the left edge, counted as schedule work.
+func (t trie[T]) head(m meter) T? {
+	root := t.root
+	if root == nil {
+		return nil
+	}
+	return root.leftmost(m)
+}
+
+func (n *crit[T]) leftmost(m meter) T {
+	for {
+		m.count(scheduleVisit, 1)
+		kids := n.kids
+		if kids == nil {
+			return n.item
+		}
+		n = kids[0]
+	}
+}
+
+// pop removes the least item. It walks the left spine once and copies only
+// the nodes above the removed leaf's parent, which gives way to its other child.
+func (t trie[T]) pop(m meter) (trie[T], T?) {
+	root := t.root
+	if root == nil {
+		return t, nil
+	}
+	m.count(scheduleVisit, 1)
+	kids := root.kids
+	if kids == nil {
+		return trie[T]{}, root.item
+	}
+	rest, item := kids.popLeft(m, root.bit)
+	return trie[T]{root: rest, size: t.size - 1}, item
+}
+
+// popLeft removes the least item below the children in p, whose parent
+// splits at bit. A parent whose first child is that leaf gives way to its
+// second child; every other node on the left spine is copied once.
+func (p *pair[T]) popLeft(m meter, bit int) (*crit[T], T) {
+	m.count(scheduleVisit, 1)
+	first := p[0]
+	kids := first.kids
+	if kids == nil {
+		return p[1], first.item
+	}
+	m.count(indexWrite, 1)
+	rest, item := kids.popLeft(m, first.bit)
+	return &crit[T]{bit: bit, kids: &pair[T]{rest, p[1]}}, item
+}
+
+func (t trie[T]) first(match func(T) bool) T? {
+	root := t.root
+	if root == nil {
+		return nil
+	}
+	return root.first(match)
+}
+
+func (n *crit[T]) first(match func(T) bool) T? {
+	kids := n.kids
+	if kids == nil {
+		if match(n.item) {
+			return n.item
+		}
+		return nil
+	}
+	if found := kids[0].first(match); found != nil {
+		return found
+	}
+	return kids[1].first(match)
+}

@@ -1,0 +1,142 @@
+package session_test
+
+import (
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+func hostPath(path string) string {
+	if runtime.GOOS != "windows" || !strings.HasPrefix(path, "/") {
+		return path
+	}
+	return "C:" + strings.ReplaceAll(path, "/", `\`)
+}
+
+func rootName() string {
+	if filepath.Separator == '\\' {
+		return "C:"
+	}
+	return "/"
+}
+
+const onWindows = runtime.GOOS == "windows"
+
+// scopeAlphabet names the 64 scopes with one byte that is an ordinary path
+// component character under both rule sets.
+const scopeAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
+
+// scopeFolder is the complete path of scope n for a host family: a root, one
+// component, then the scope's letter. The expiry tests use it because a
+// decimal suffix runs past '9' into ':' and a rune suffix runs into a separator.
+func scopeFolder(windows bool, n int) string {
+	if windows {
+		return `C:\w\` + scopeAlphabet[n:n+1]
+	}
+	return "/w/" + scopeAlphabet[n:n+1]
+}
+
+// scopeOfFolder is the inverse of scopeFolder: the scope its last byte names.
+func scopeOfFolder(path string) (int, bool) {
+	if path == "" {
+		return 0, false
+	}
+	n := strings.IndexByte(scopeAlphabet, path[len(path)-1])
+	return n, n >= 0
+}
+
+// modelAbsolute is the model's own reading of a lexically valid absolute
+// folder on this host. modelFolder is the same reading for a rule family,
+// so the tests can exercise the Windows one on any host.
+func modelAbsolute(path string) bool {
+	return modelFolder(path, runtime.GOOS == "windows")
+}
+
+func modelFolder(path string, windows bool) bool {
+	if !windows {
+		rest, rooted := strings.CutPrefix(path, "/")
+		return rooted && namedTail(rest)
+	}
+	return windowsAbsolute(strings.ReplaceAll(path, `\`, "/"))
+}
+
+// windowsAbsolute reads a Windows path whose separators are all '/'. A UNC
+// path names a server and a share before any folder; a drive path names its
+// letter, a root delimiter, then folders. The two roots are read apart.
+func windowsAbsolute(path string) bool {
+	if share, unc := strings.CutPrefix(path, "//"); unc {
+		parts := strings.Split(share, "/")
+		if len(parts) < 2 || !namedPart(parts[0]) || !namedPart(parts[1]) {
+			return false
+		}
+		return len(parts) == 2 || parts[2] != "" && namedTail(strings.Join(parts[2:], "/"))
+	}
+	letter, rest, found := strings.Cut(path, ":")
+	if !found || len(letter) != 1 || !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", rune(letter[0])) {
+		return false
+	}
+	tail, rooted := strings.CutPrefix(rest, "/")
+	return rooted && namedTail(tail)
+}
+
+func namedPart(part string) bool {
+	return part != "" && part != "." && part != ".."
+}
+
+func namedTail(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	for _, part := range strings.Split(rest, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// The Windows oracle must accept every drive-rooted and UNC spelling the
+// protocol's grammar accepts, and reject the rest, on whatever host runs it.
+func TestWindowsOracleReadsDriveRoots(t *testing.T) {
+	for _, c := range []struct {
+		path string
+		want bool
+	}{
+		{`C:\`, true}, {`C:\w\alpha`, true}, {`C:/w/alpha`, true}, {`C:\a/b`, true}, {`c:\w`, true},
+		{`C:`, false}, {`C:w`, false}, {`C:\w\`, false}, {`C:\w\\a`, false}, {`C:\w\.\a`, false}, {`C:\w\..\a`, false},
+		{`\w\a`, false}, {`/w/a`, false}, {`1:\w`, false},
+		{`\\server\share`, true}, {`\\server\share\w`, true}, {`//server/share/w`, true},
+		{`\\server`, false}, {`\\server\`, false}, {`\\server\share\`, false}, {`\\server\\share`, false},
+		{`\\server\.\share`, false}, {`\\.\pipe\x`, false}, {`\\`, false},
+	} {
+		if got := modelFolder(c.path, true); got != c.want {
+			t.Errorf("the model reads the Windows folder %q as %v, want %v", c.path, got, c.want)
+		}
+		if got := session.Grammar(c.path, true); got != c.want {
+			t.Errorf("the grammar reads the Windows folder %q as %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
+func TestScopeFolderPassesTheGrammarOfItsRules(t *testing.T) {
+	if len(scopeAlphabet) != session.Scopes {
+		t.Fatalf("the scope alphabet has %d letters, want %d", len(scopeAlphabet), session.Scopes)
+	}
+	for n := range session.Scopes {
+		for _, windows := range []bool{false, true} {
+			path := scopeFolder(windows, n)
+			if !session.Grammar(path, windows) {
+				t.Errorf("scope %d folder %q is not a valid folder under windows=%v", n, path, windows)
+			}
+			if scope, ok := scopeOfFolder(path); !ok || scope != n {
+				t.Errorf("scopeOfFolder(%q) = %d, %v; want %d, true", path, scope, ok, n)
+			}
+		}
+		if !filepath.IsAbs(scopeFolder(onWindows, n)) {
+			t.Errorf("scope %d folder %q is not absolute on this host", n, scopeFolder(onWindows, n))
+		}
+	}
+}

@@ -1,0 +1,149 @@
+package session_test
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+func split(axis session.Axis, ratio uint16) session.Node {
+	return session.Node{Axis: axis, Ratio: ratio}
+}
+
+func leaf(pane session.ID) session.Node {
+	return session.Node{Pane: pane}
+}
+
+func TestOpenNamesAndReusesProjects(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 8, Views: 8, Panes: 8, Parks: 1}, session.Counts{})
+	cases := []struct{ folder, name string }{
+		{hostPath(`/w/v\gamma`), "gamma"},
+		{hostPath("/w/a"), "a"},
+		{hostPath("/"), rootName()},
+		{hostPath("/w/") + strings.Repeat("가", 86), strings.Repeat("가", 85)},
+		{hostPath("/w/") + strings.Repeat("a", 254) + "가", strings.Repeat("a", 254)},
+	}
+	var first session.ID
+	for i, tc := range cases {
+		plan := w.do(session.Open{Layout: w.Tree().Serial(0), Folder: tc.folder, Resolved: fmt.Sprintf(hostPath("/r/%d"), i), Start: term})
+		project := w.Tree().Project(plan.Result)
+		if name := project?.Name ?? ""; name != tc.name {
+			t.Fatalf("Open(%q) named the project %q, want %q", tc.folder, name, tc.name)
+		}
+		if first == 0 {
+			first = plan.Result
+		}
+	}
+	serial := w.Tree().Serial(0)
+	again := w.do(session.Open{Layout: serial, Folder: hostPath("/alias"), Resolved: hostPath("/r/0"), Start: session.Start{Program: "vim", Size: term.Size}})
+	if again.Result != first || len(again.Launches) != 0 || w.Tree().Serial(0) != serial {
+		t.Fatalf("reopening /r/0 gave %d with %d launches at serial %d, want %d, none, %d",
+			again.Result, len(again.Launches), w.Tree().Serial(0), first, serial)
+	}
+}
+
+func TestViewNamesUseLowestFreeNumber(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 2, Views: 4, Panes: 4, Parks: 1}, session.Counts{})
+	p, _ := w.open(0, hostPath("/w/a"))
+	second, _ := w.newView(p)
+	w.newView(p)
+	w.close(session.ViewKind, second)
+	w.now += parkFor
+	w.Expire(w.now)
+	view, _ := w.newView(p)
+	q, _ := w.open(0, hostPath("/w/c"))
+	var names []string
+	for _, v := range w.Tree().AppendViews(nil, 0) {
+		names = append(names, v.Name)
+	}
+	if want := []string{"View 1", "View 3", "View 2", "View 4"}; !slices.Equal(names, want) || view == second || q == p {
+		t.Fatalf("view names %q, want %q with fresh IDs", names, want)
+	}
+}
+
+func TestMoveFollowsTheEdgeTable(t *testing.T) {
+	for edge, order := range map[session.Edge][3]int{
+		session.Left: {0, 0, 1}, session.Right: {0, 1, 0}, session.Top: {1, 0, 1}, session.Bottom: {1, 1, 0},
+	} {
+		w := roomy(t)
+		p, beside := w.open(0, hostPath("/w/a"))
+		source, pane := w.newView(p)
+		plan := w.do(session.Move{Layout: w.serial(p), Pane: pane, Beside: beside, Edge: edge})
+		pair := [2]session.ID{pane, beside}
+		want := []session.Node{split(session.Axis(order[0]), 5000), leaf(pair[order[1]]), leaf(pair[order[2]])}
+		if got := w.layout(w.viewOf(beside)); !slices.Equal(got, want) {
+			t.Fatalf("edge %d: layout %v, want %v", edge, got, want)
+		}
+		if w.Tree().View(source) != nil || !slices.Equal(plan.Retired, []session.ID{source}) {
+			t.Fatalf("edge %d: emptied source view %d still present or not retired: %v", edge, source, plan.Retired)
+		}
+	}
+}
+
+func TestMoveInsideOneView(t *testing.T) {
+	w := roomy(t)
+	_, x := w.open(0, hostPath("/w/a"))
+	y := w.divide(x, session.LeftRight)
+	view := w.viewOf(x)
+	serial := w.serial(x)
+	w.do(session.Move{Layout: serial, Pane: x, Beside: y, Edge: session.Left})
+	if w.serial(x) != serial || !slices.Equal(w.layout(view), []session.Node{split(0, 5000), leaf(x), leaf(y)}) {
+		t.Fatalf("a move to the same place changed serial %d to %d or the layout %v", serial, w.serial(x), w.layout(view))
+	}
+	z := w.divide(y, session.LeftRight)
+	w.do(session.Proportion{Layout: w.serial(x), First: y, Second: z, Ratio: 3000})
+	w.do(session.Move{Layout: w.serial(x), Pane: y, Beside: x, Edge: session.Bottom})
+	want := []session.Node{split(0, 5000), split(1, 5000), leaf(x), leaf(y), leaf(z)}
+	if got := w.layout(view); !slices.Equal(got, want) {
+		t.Fatalf("layout after moving y below x: %v, want %v", got, want)
+	}
+}
+
+func TestDivideSwapProportion(t *testing.T) {
+	w := roomy(t)
+	_, x := w.open(0, hostPath("/w/a"))
+	view := w.viewOf(x)
+	y := w.divide(x, session.LeftRight)
+	z := w.divide(y, session.TopBottom)
+	w.do(session.Proportion{Layout: w.serial(x), First: x, Second: z, Ratio: 2500})
+	w.do(session.Proportion{Layout: w.serial(x), First: y, Second: z, Ratio: 7000})
+	w.do(session.Swap{Layout: w.serial(x), Pane: x, Other: z})
+	want := []session.Node{split(0, 2500), leaf(z), split(1, 7000), leaf(y), leaf(x)}
+	if got := w.layout(view); !slices.Equal(got, want) {
+		t.Fatalf("layout %v, want %v", got, want)
+	}
+	if w.serial(x) != 7 {
+		t.Fatalf("serial %d after six structural commits from 1, want 7", w.serial(x))
+	}
+}
+
+func TestNewRejectsSharesAboveTheSessionLimits(t *testing.T) {
+	var shares [session.Scopes]session.Counts
+	for n := range shares {
+		shares[n] = session.Counts{Projects: 1, Views: 2, Panes: 8, Parks: 8}
+	}
+	if _, err := session.New(shares, testScope); err != nil {
+		t.Fatalf("shares that sum to 64, 128, 512 and 512: %v", err)
+	}
+	for _, over := range []session.Counts{{Projects: 1}, {Views: 1}, {Panes: 1}, {Parks: 1}, {Panes: -9}, {Views: math.MaxInt - 2}} {
+		bigger := shares
+		bigger[7].Projects += over.Projects
+		bigger[7].Views += over.Views
+		bigger[7].Panes += over.Panes
+		bigger[7].Parks += over.Parks
+		if _, err := session.New(bigger, testScope); !errors.Is(err, session.ErrShares) {
+			t.Fatalf("New with scope 7 changed by %+v = %v, want ErrShares", over, err)
+		}
+	}
+	var wrapped [session.Scopes]session.Counts
+	wrapped[0] = session.Counts{Projects: 1, Views: math.MaxInt, Panes: 130}
+	wrapped[1] = session.Counts{Views: 1}
+	if _, err := session.New(wrapped, testScope); !errors.Is(err, session.ErrShares) {
+		t.Fatalf("View shares of MaxInt and 1, whose sum wraps negative = %v, want ErrShares", err)
+	}
+}

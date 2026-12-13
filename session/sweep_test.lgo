@@ -1,0 +1,61 @@
+package session_test
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestBatchExpiryRetiresEachProjectAtItsLastChild(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 1, Views: 128, Panes: 128, Parks: 128}, session.Counts{})
+	p, a := w.open(0, hostPath("/w/a"))
+	views := []session.ID{w.viewOf(a)}
+	panes := []session.ID{a}
+	for range 127 {
+		v, pane := w.newView(p)
+		views = append(views, v)
+		panes = append(panes, pane)
+	}
+	var retired, disposed []session.ID
+	for j := range views {
+		index := (j * 17) % len(views)
+		v := views[index]
+		park := w.close(session.ViewKind, v)
+		retired = append(retired, park, v)
+		disposed = append(disposed, panes[index])
+	}
+	retired = append(retired, p)
+	before := w.Tree()
+	fx := w.Expire(parkFor)
+	if !slices.Equal(retired, fx.Retired) || !slices.Equal(disposed, fx.Disposed) {
+		t.Fatalf("batch expiry did not follow Close order: %+v", fx)
+	}
+	if len(before.AppendParks(nil, 0)) != 128 || w.Tree().Serial(0) != before.Serial(0)+128 || w.Tree().Project(p) != nil {
+		t.Fatal("batch mutated history, miscounted revisions or retained the empty project")
+	}
+}
+
+func TestBatchExpiryPreservesFutureParksAndUnparkedSiblings(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 2, Views: 4, Panes: 6, Parks: 4}, session.Counts{})
+	p, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.TopBottom)
+	v, _ := w.newView(p)
+	q, _ := w.open(0, hostPath("/w/c"))
+	k := w.close(session.PaneKind, b)
+	w.close(session.ProjectKind, q)
+	w.now = time.Second
+	future := w.close(session.ViewKind, v)
+	fx := w.Expire(parkFor)
+	if fx.Retired[0] != k || w.Tree().Project(q) != nil || w.Tree().Park(future) == nil || w.Tree().Pane(b) != nil {
+		t.Fatalf("wrong retirement at the first deadline: %+v", fx)
+	}
+	if got := w.layout(w.viewOf(a)); !slices.Equal(got, []session.Node{leaf(a)}) {
+		t.Fatalf("survivor did not replace its parent split: %v", got)
+	}
+	w.Expire(parkFor + time.Second)
+	if w.Tree().Project(p) == nil || w.Tree().View(v) != nil {
+		t.Fatal("expiry lost the project with a surviving Pane")
+	}
+}

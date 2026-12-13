@@ -1,0 +1,300 @@
+package session
+
+import (
+	"fmt"
+	"math/bits"
+	"slices"
+	"strings"
+)
+
+func WithCounters(i Instance, n int, next, serial uint64) {
+	a := i.owner
+	if a != nil {
+		s := a.tree.scope(n)
+		s.serial = serial
+		a.tree = a.tree.with(s)
+		a.issued[n] = next - 1
+	}
+}
+
+func WithPrepared(i Instance, prepared uint64) {
+	a := i.owner
+	if a != nil {
+		a.prepared = prepared
+	}
+}
+
+func PlanGrid(p Plan) Size {
+	return p.pending?.grid ?? Size{}
+}
+
+func WithPlanGrid(p Plan, grid Size) {
+	if ticket := p.pending; ticket != nil {
+		ticket.grid = grid
+	}
+}
+
+const MaxDepth = maxDepth
+
+func MinimumExtent(t Tree, view ID) (uint64, uint64) {
+	v := t.View(view)
+	if v == nil {
+		return 0, 0
+	}
+	root := v.Layout.root
+	if root == nil {
+		return 0, 0
+	}
+	return root.shape.columns, root.shape.rows
+}
+
+// Grammar reports whether path is a lexically valid folder under the Windows
+// rules, or under the POSIX rules when windows is false.
+func Grammar(path string, windows bool) bool {
+	if windows {
+		return validUnder(path, windowsPaths)
+	}
+	return validUnder(path, posixPaths)
+}
+
+// Unmetered is t with every recorder detached: a test that reads through it
+// never adds to a Work, so a bound measures the operation and not the harness.
+func Unmetered(t Tree) Tree {
+	scopes := slices.Clone(t.scopes)
+	for n := range scopes {
+		scopes[n].meter = nil
+	}
+	return Tree{scopes: scopes}
+}
+
+// Indexed reports whether scope n's layouts agree with its Panes: a walk of
+// each View finds every leaf at the slot its Pane stores with no duplicate
+// slot or overlapping child masks, each fork holds exactly the slots of its
+// children, the View occupies exactly those slots, and every Pane is a leaf
+// and member of the View its record names.
+func Indexed(t Tree, n int) bool {
+	s := t.scope(n)
+	s.meter = nil
+	for _, v := range s.views.list(nil) {
+		var found slots
+		leaves, ok := indexed(v.Layout.root, s, v.ID, &found)
+		if !ok || found != v.seats || leaves != v.members.count() {
+			return false
+		}
+	}
+	for _, p := range s.panes.list(nil) {
+		v := s.views.get(p.view, nil)
+		if v == nil {
+			return false
+		}
+		if !v.Layout.holds(p) || v.members.get(p.ID, nil) == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (s slots) freeOf() int {
+	for word, taken := range s {
+		if taken != 0 {
+			return word*64 + bits.TrailingZeros64(taken)
+		}
+	}
+	return -1
+}
+
+func (s slots) overlaps(t slots) bool {
+	for word := range s {
+		if s[word]&t[word] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// holds walks from the root by the Pane's slot and reports whether it reaches a leaf naming that Pane.
+func (l Layout) holds(p Pane) bool {
+	root := l.root
+	if root == nil {
+		return false
+	}
+	return root.holds(p)
+}
+
+func (n *split) holds(p Pane) bool {
+	kids := n.kids
+	if kids == nil {
+		return n.node.Pane == p.ID && n.seats.has(p.slot)
+	}
+	if kids.first.seats.has(p.slot) {
+		return kids.first.holds(p)
+	}
+	return kids.second.holds(p)
+}
+
+func indexed(n *split?, s scopeTree, view ID, found *slots) (int, bool) {
+	if n == nil {
+		return 0, true
+	}
+	kids := n.kids
+	if kids == nil {
+		p := s.panes.get(n.node.Pane, nil)
+		if p == nil {
+			return 0, false
+		}
+		var one slots
+		one.take(p.slot)
+		if p.view != view || n.seats != one || found.has(p.slot) {
+			return 0, false
+		}
+		found.take(p.slot)
+		return 1, true
+	}
+	if kids.first.seats.overlaps(kids.second.seats) || n.seats != kids.first.seats.united(kids.second.seats) {
+		return 0, false
+	}
+	left, ok := indexed(kids.first, s, view, found)
+	if !ok {
+		return 0, false
+	}
+	right, ok := indexed(kids.second, s, view, found)
+	return left + right, ok
+}
+
+// IndexReport lists, for scope n, each View's leaves with their slots and
+// each Pane with the View and slot it stores.
+func IndexReport(t Tree, n int) string {
+	s := t.scope(n)
+	s.meter = nil
+	var b strings.Builder
+	for _, v := range s.views.list(nil) {
+		fmt.Fprintf(&b, "view %d seats %032b %032b:", v.ID, v.seats[0], v.seats[1])
+		report(v.Layout.root, &b)
+		b.WriteString("\n")
+	}
+	for _, p := range s.panes.list(nil) {
+		fmt.Fprintf(&b, "pane %d view %d slot %d\n", p.ID, p.view, p.slot)
+	}
+	return b.String()
+}
+
+func report(n *split?, b *strings.Builder) {
+	if n == nil {
+		return
+	}
+	kids := n.kids
+	if kids == nil {
+		fmt.Fprintf(b, " [pane %d seat %d]", n.node.Pane, n.seats.freeOf())
+		return
+	}
+	report(kids.first, b)
+	report(kids.second, b)
+}
+
+// ForkDepth is the number of splits above the deepest leaf of view.
+func ForkDepth(t Tree, view ID) int {
+	v := t.View(view)
+	if v == nil {
+		return 0
+	}
+	root := v.Layout.root
+	if root == nil {
+		return 0
+	}
+	return root.shape.depth
+}
+
+// ShapeAfter measures the minimum columns, minimum rows, and fork depth of
+// the host View after the move, without allocating layout nodes. ok is false
+// when the two Panes or edge do not define a move.
+func ShapeAfter(t Tree, c Move) (uint64, uint64, int, bool) {
+	k := attempt{authority: &authority{tree: t}}
+	a, b := k.site(c.Pane), k.site(c.Beside)
+	defined := a.ok && b.ok && c.Edge <= Bottom && a.project == b.project && !(a.sharesView(b) && a.pane.slot == b.pane.slot)
+	if !defined {
+		return 0, 0, 0, false
+	}
+	s := landingShape(nil, a, b, Axis(c.Edge/2))
+	return s.columns, s.rows, s.depth, true
+}
+
+func WithShare(i Instance, n int, share Counts) {
+	a := i.owner
+	if a != nil {
+		s := a.tree.scope(n)
+		s.share = share
+		a.tree = a.tree.with(s)
+	}
+}
+
+func Outstanding(i Instance) int {
+	a := i.owner
+	if a == nil {
+		return 0
+	}
+	return a.outstanding
+}
+
+type Work struct {
+	ClaimLookups       int
+	ClaimRegistrations int
+	TargetVisits       int
+	LayoutCopies       int
+	ParkVisits         int
+	LeafLookups        int
+	PaneVisits         int
+	ProjectVisits      int
+	IndexVisits        int
+	IndexWrites        int
+	ScheduleVisits     int
+	LayoutVisits       int
+	ExtentCalcs        int
+	LinkVisits         int
+}
+
+// CountWork attaches the recorder to the instance and to the scope records
+// of its current tree, so that snapshot reads report too.
+func CountWork(i Instance) *Work {
+	w := &Work{}
+	a := i.owner
+	if a != nil {
+		a.meter = w.count
+		for n := range a.tree.scopes {
+			a.tree.scopes[n].meter = w.count
+		}
+	}
+	return w
+}
+
+func (w *Work) count(op operation, count int) {
+	switch op {
+	case claimLookup:
+		w.ClaimLookups += count
+	case claimRegister:
+		w.ClaimRegistrations += count
+	case targetVisit:
+		w.TargetVisits += count
+	case layoutCopies:
+		w.LayoutCopies += count
+	case parkVisit:
+		w.ParkVisits += count
+	case leafLookup:
+		w.LeafLookups += count
+	case paneVisit:
+		w.PaneVisits += count
+	case projectVisit:
+		w.ProjectVisits += count
+	case indexVisit:
+		w.IndexVisits += count
+	case indexWrite:
+		w.IndexWrites += count
+	case scheduleVisit:
+		w.ScheduleVisits += count
+	case layoutVisit:
+		w.LayoutVisits += count
+	case extentCalc:
+		w.ExtentCalcs += count
+	case linkVisit:
+		w.LinkVisits += count
+	}
+}

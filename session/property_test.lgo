@@ -1,0 +1,842 @@
+package session_test
+
+import (
+	"errors"
+	"math"
+	"math/bits"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+const (
+	propertySeeds = 48
+	propertySteps = 250
+)
+
+type heldPlan struct {
+	plan    session.Plan
+	cmd     session.Command
+	grid    session.Size
+	order   int
+	base    uint64
+	first   uint64
+	targets [2]session.ID
+	lost    bool
+}
+
+type frozen struct {
+	tree session.Tree
+	snap string
+}
+
+type epochPeer struct {
+	epoch session.Epoch
+	grid  session.Size
+}
+
+type harness struct {
+	t                *testing.T
+	rng              *rand.Rand
+	epochs           [2]epochPeer
+	now              time.Duration
+	instance         session.Instance
+	tree             session.Tree
+	model            *model
+	seen             map[session.ID]bool
+	alive            map[session.ID]bool
+	ids              []session.ID
+	issued           map[session.ID]bool
+	held             []heldPlan
+	old              []frozen
+	sels             [3]session.Selection
+	committedLayout  int
+	committedDivides int
+	committedMoves   int
+	committedSwaps   int
+	nextOrder        int
+}
+
+var folders = []struct {
+	folder   string
+	resolved string
+	scope    int
+}{
+	{hostPath("/w/alpha"), hostPath("/w/alpha"), 0},
+	{hostPath("/w/alpha//"), hostPath("/w/alpha"), 0},
+	{hostPath("/w/alias"), hostPath("/w/alpha"), 0},
+	{hostPath("/w/alias"), hostPath("/w/gamma"), 1},
+	{hostPath("/w/alpha"), "", 0},
+	{hostPath("/w/beta"), hostPath("/w/beta"), 0},
+	{hostPath("/w/gamma"), hostPath("/w/gamma"), 1},
+	{hostPath("/"), hostPath("/"), 0},
+	{hostPath("/w/") + strings.Repeat("가", 90), hostPath("/w/long"), 0},
+	{"", "", 0},
+	{hostPath("/w/bad\xff"), hostPath("/w/bad"), 1},
+	{hostPath("/w/delta"), hostPath("/w/delta"), 2},
+	{hostPath("/w/alpha"), hostPath("/unassigned"), -1},
+	{hostPath("/w/beta"), hostPath("/out-of-range"), 64},
+}
+
+// negotiated are the grids the sequence tests negotiate across Peers on the
+// same Host, so that the oracle's size limit comes from each epoch's own
+// negotiation rather than a Host-wide constant.
+var negotiated = []session.Size{
+	{Columns: 1024, Rows: 512}, {Columns: 80, Rows: 24}, {Columns: 200, Rows: 50},
+	{Columns: 1, Rows: 1}, {Columns: 1000, Rows: 3}, {Columns: 7, Rows: 500},
+}
+
+func testShares() [session.Scopes]session.Counts {
+	var shares [session.Scopes]session.Counts
+	shares[0] = session.Counts{Projects: 3, Views: 6, Panes: 24, Parks: 3}
+	shares[1] = session.Counts{Projects: 2, Views: 3, Panes: 8, Parks: 3}
+	shares[63] = session.Counts{Projects: 1, Views: 1, Panes: 1, Parks: 1}
+	return shares
+}
+
+func newHarness(t *testing.T, seed uint64) *harness {
+	instance, err := session.New(testShares(), testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := uint64(len(negotiated))
+	g0 := negotiated[seed%n]
+	g1 := negotiated[(seed+1+(seed/n)%(n-1))%n]
+	e0, err := instance.Epoch(g0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1, err := instance.Epoch(g1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewPCG(seed, 99))
+	m := newModel(testShares())
+	if seed%3 == 2 {
+		next := serialLimit + 1 - uint64(rng.IntN(12))
+		serial := serialLimit - uint64(rng.IntN(12))
+		session.WithCounters(instance, 1, next, serial)
+		m.scopes[1].next, m.scopes[1].serial = next, serial
+	}
+	return &harness{
+		t: t, rng: rng, epochs: [2]epochPeer{{e0, g0}, {e1, g1}},
+		instance: instance, tree: instance.Tree(), model: m,
+		seen: map[session.ID]bool{}, alive: map[session.ID]bool{}, issued: map[session.ID]bool{},
+	}
+}
+
+func (h *harness) pickPeer() epochPeer {
+	return h.epochs[h.rng.IntN(len(h.epochs))]
+}
+
+func (h *harness) abandonHeld() {
+	if len(h.held) == 0 {
+		return
+	}
+	index := h.rng.IntN(len(h.held))
+	plan := h.held[index].plan
+	h.held = slices.Delete(h.held, index, index+1)
+	if r := h.instance.Abandon(plan); r != 0 {
+		h.t.Fatalf("Abandon: %v", r)
+	}
+}
+
+func TestCommandSequencesMatchModel(t *testing.T) {
+	for seed := range uint64(propertySeeds) {
+		h := newHarness(t, seed)
+		for range propertySteps {
+			h.step()
+		}
+		h.checkFrozen()
+	}
+}
+
+func TestLayoutCommandsMatchModel(t *testing.T) {
+	for seed := range uint64(propertySeeds) {
+		h := newHarness(t, seed)
+		g := h.epochs[0].grid
+		fit := session.Size{Columns: min(80, g.Columns), Rows: min(24, g.Rows)}
+		h.openCommitted(h.epochs[0], session.Open{
+			Layout: 1, Folder: hostPath("/w/alpha"), Resolved: hostPath("/w/alpha"),
+			Start: session.Start{Size: fit},
+		})
+		for range propertySteps {
+			h.layoutStep()
+		}
+		h.checkFrozen()
+		if h.committedLayout < 20 || h.committedDivides == 0 || h.committedMoves == 0 || h.committedSwaps == 0 {
+			h.t.Fatalf("seed %d (grids %+v, %+v): thin layout coverage: total=%d divides=%d moves=%d swaps=%d",
+				seed, h.epochs[0].grid, h.epochs[1].grid, h.committedLayout, h.committedDivides, h.committedMoves, h.committedSwaps)
+		}
+	}
+}
+
+func (h *harness) openCommitted(peer epochPeer, c session.Open) {
+	step, plan := peer.epoch.Prepare(c, h.now)
+	if step.Refusal != 0 || len(plan.Launches) != 1 {
+		h.t.Fatalf("initial Open(%+v) on grid %+v refused %v", c, peer.grid, step.Refusal)
+	}
+	trial := h.model.clone()
+	want := trial.command(c, mcall{now: h.now, grid: peer.grid})
+	if want.err != nil {
+		h.t.Fatalf("model refused initial Open(%+v): %v", c, want.err)
+	}
+	n := scopeOf(c)
+	s := &h.model.scopes[n]
+	first := s.next
+	h.recordBatch(n, s.next, trial.scopes[n].next)
+	s.next = trial.scopes[n].next
+	h.nextOrder++
+	h.commit(heldPlan{
+		plan: plan, cmd: c, grid: peer.grid, order: h.nextOrder, base: s.serial, first: first,
+		targets: expectedTargets(c, want.result, want.launches),
+	})
+	h.checkTree()
+}
+
+func (h *harness) layoutStep() {
+	h.tick()
+	switch h.rng.IntN(8) {
+	case 0:
+		h.commitHeld()
+	case 1:
+		h.abandonHeld()
+	case 2:
+		h.exit()
+	default:
+		peer := h.pickPeer()
+		h.commandOn(peer, h.layoutCommand(peer))
+	}
+	h.checkTree()
+}
+
+func (h *harness) layoutCommand(peer epochPeer) session.Command {
+	if h.rng.IntN(8) == 0 {
+		project := h.choose(h.model.projects)
+		return session.NewView{Layout: h.layout(idScope(project)), Project: project, Start: h.startFor(peer.grid)}
+	}
+	pane, other := h.twoPanes()
+	switch h.rng.IntN(8) {
+	case 0, 1, 2:
+		return session.Divide{Layout: h.layout(idScope(pane)), Pane: pane, Axis: session.Axis(h.rng.IntN(2)), Start: h.startFor(peer.grid)}
+	case 3, 4:
+		return session.Move{Layout: h.layout(idScope(pane)), Pane: pane, Beside: other, Edge: session.Edge(h.rng.IntN(4))}
+	case 5:
+		return session.Swap{Layout: h.layout(idScope(pane)), Pane: pane, Other: other}
+	}
+	first, second := h.model.ordered(pane, other)
+	ratios := []uint16{1, 2, 3, 9998, 9999}
+	return session.Proportion{Layout: h.layout(idScope(first)), First: first, Second: second, Ratio: ratios[h.rng.IntN(len(ratios))]}
+}
+
+func (h *harness) step() {
+	h.tick()
+	switch h.rng.IntN(14) {
+	case 0, 1:
+		h.expire()
+	case 2:
+		h.exit()
+	case 3, 4:
+		h.commitHeld()
+	case 5:
+		h.abandonHeld()
+	case 6:
+		h.command(h.closeIn(1))
+		h.command(h.closeIn(0))
+	default:
+		peer := h.pickPeer()
+		h.commandOn(peer, h.randomCommand(peer))
+	}
+	h.checkTree()
+	h.follow()
+}
+
+func (h *harness) tick() {
+	switch h.rng.IntN(6) {
+	case 3:
+		h.now -= time.Duration(1+h.rng.IntN(5000)) * time.Millisecond
+		return
+	case 0, 1:
+		return
+	case 2:
+		if due := h.model.deadlines(); len(due) > 0 {
+			h.now = max(h.now, due[h.rng.IntN(len(due))])
+			return
+		}
+	}
+	h.now += time.Duration(h.rng.IntN(2600)) * time.Millisecond
+}
+
+func (h *harness) adopt() {
+	if h.rng.IntN(4) == 0 {
+		h.old = append(h.old, frozen{tree: h.tree, snap: snapshot(h.tree)})
+	}
+	h.tree = h.instance.Tree()
+	if got, want := snapshot(h.tree), h.model.snapshot(); got != want {
+		h.t.Fatalf("tree differs from the model:\n%s\nmodel:\n%s", got, want)
+	}
+	if !indexed(h.tree) {
+		var report string
+		for n := range session.Scopes {
+			if !session.Indexed(h.tree, n) {
+				report += session.IndexReport(h.tree, n)
+			}
+		}
+		h.t.Fatalf("layout index invalid after transition:\n%s", report)
+	}
+}
+
+func refusalOf(err error) session.Refusal {
+	r, _ := errors.AsType[session.Refusal](err)
+	return r
+}
+
+func (h *harness) expire() {
+	fx := h.instance.Expire(h.now)
+	want := h.model.expire(h.now)
+	assertDeniedClaims(h.t, fx.Denied, h.latch())
+	if !sameEffects(fx, want) {
+		h.t.Fatalf("Expire(%v) effects %+v, model %+v", h.now, fx, want)
+	}
+	h.adopt()
+}
+
+func (h *harness) exit() {
+	pane := h.pick()
+	h.model.exit(pane)
+	h.instance.Exit(pane)
+	h.adopt()
+}
+
+func (h *harness) command(c session.Command) {
+	h.commandOn(h.pickPeer(), c)
+}
+
+func (h *harness) commandOn(peer epochPeer, c session.Command) {
+	before := snapshot(h.tree)
+	step, plan := peer.epoch.Prepare(c, h.now)
+	if snapshot(h.tree) != before {
+		h.t.Fatalf("Prepare(%+v) changed the tree it read", c)
+	}
+	fx := h.model.expire(h.now)
+	assertDeniedClaims(h.t, step.Effects.Denied, h.latch())
+	if !sameEffects(step.Effects, fx) {
+		h.t.Fatalf("Prepare(%+v) at %v gave expiry %+v, model %+v", c, h.now, step.Effects, fx)
+	}
+	trial := h.model.clone()
+	want := trial.command(c, mcall{now: h.now, grid: peer.grid})
+	if step.Refusal != refusalOf(want.err) {
+		h.t.Fatalf("Prepare(%+v) on grid %+v refused %v, model %v", c, peer.grid, step.Refusal, want.err)
+	}
+	h.adopt()
+	if snapshot(step.Tree) != snapshot(h.tree) {
+		h.t.Fatal("Prepare returned a snapshot other than its post-expiry tree")
+	}
+	if want.err != nil {
+		return
+	}
+	if _, closing := c.(session.Close); closing { want.result = 0 }
+	if plan.Result != want.result || !slices.Equal(plan.Launches, want.launches) {
+		h.t.Fatalf("Prepare(%+v) planned %d %+v, model %d %+v", c, plan.Result, plan.Launches, want.result, want.launches)
+	}
+	n := scopeOf(c)
+	s := &h.model.scopes[n]
+	h.nextOrder++
+	held := heldPlan{
+		plan: plan, cmd: c, grid: peer.grid, order: h.nextOrder, base: s.serial,
+		targets: expectedTargets(c, want.result, want.launches),
+	}
+	if len(plan.Launches) != 0 {
+		held.first = s.next
+		h.recordBatch(n, s.next, trial.scopes[n].next)
+		s.next = trial.scopes[n].next
+	}
+	if h.rng.IntN(4) == 0 {
+		h.held = append(h.held, held)
+		return
+	}
+	h.commit(held)
+}
+
+func (h *harness) commitHeld() {
+	if len(h.held) == 0 {
+		return
+	}
+	i := h.rng.IntN(len(h.held))
+	held := h.held[i]
+	h.held = slices.Delete(h.held, i, i+1)
+	h.commit(held)
+}
+
+func (h *harness) recordBatch(n int, first, end uint64) {
+	for serial := first; serial < end; serial++ {
+		id := session.ID(uint64(n)<<scopeShift | serial)
+		if h.issued[id] ?? false {
+			h.t.Fatalf("ID %d was issued twice", id)
+		}
+		h.issued[id] = true
+	}
+}
+
+func (h *harness) commit(held heldPlan) {
+	step := h.instance.Commit(held.plan, h.now)
+	fx := h.model.expire(h.now)
+	denied := h.latchWith(&held)
+	n := scopeOf(held.cmd)
+	s := &h.model.scopes[n]
+	before := s.next
+	if held.first != 0 {
+		s.next = held.first
+	}
+	want := outcome{err: session.Denied}
+	if !held.lost {
+		want = h.model.command(held.cmd, mcall{now: h.now, base: held.base, grid: held.grid})
+	}
+	denied = append(denied, h.latch()...)
+	assertDeniedClaims(h.t, step.Effects.Denied, denied)
+	if held.first == 0 {
+		h.recordBatch(n, before, s.next)
+	}
+	s.next = max(before, s.next)
+	if step.Refusal != refusalOf(want.err) || step.Result != want.result {
+		h.t.Fatalf("Commit(%+v) at %v: %v/%d, model %v/%d", held.cmd, h.now, step.Refusal, step.Result, want.err, want.result)
+	}
+	if want.err == nil {
+		h.checkCommitLaunches(held, want)
+		h.recordCommit(held.cmd)
+	}
+	fx = session.Effects{
+		Parked:   append(fx.Parked, want.fx.Parked...),
+		Disposed: append(fx.Disposed, want.fx.Disposed...),
+		Retired:  append(fx.Retired, want.fx.Retired...),
+	}
+	if !sameEffects(step.Effects, fx) {
+		h.t.Fatalf("Commit(%+v) effects %+v, model %+v", held.cmd, step.Effects, fx)
+	}
+	h.adopt()
+	if snapshot(step.Tree) != snapshot(h.tree) {
+		h.t.Fatal("Commit returned a snapshot other than its completed tree")
+	}
+}
+
+func (h *harness) recordCommit(c session.Command) {
+	switch c.(type) {
+	case session.Open:
+	case session.NewView:
+		h.committedLayout++
+	case session.Divide:
+		h.committedLayout++
+		h.committedDivides++
+	case session.Move:
+		h.committedLayout++
+		h.committedMoves++
+	case session.Swap:
+		h.committedLayout++
+		h.committedSwaps++
+	case session.Proportion:
+		h.committedLayout++
+	case session.Close, session.Restore, nil:
+	}
+}
+
+func (h *harness) checkCommitLaunches(held heldPlan, want outcome) {
+	if !slices.Equal(want.launches, held.plan.Launches) {
+		h.t.Fatalf("Commit(%+v) installed %+v but launched %+v", held.cmd, want.launches, held.plan.Launches)
+	}
+}
+
+// indexed holds when every Pane of every scope agrees with its View's layout.
+func indexed(tree session.Tree) bool {
+	plain := session.Unmetered(tree)
+	for n := range session.Scopes {
+		if !session.Indexed(plain, n) {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *harness) latch() []session.Claim {
+	var denied []session.Claim
+	for at, plan := range h.held {
+		if !plan.lost && h.model.targetLost(plan.targets) {
+			h.held[at].lost = true
+			denied = append(denied, plan.plan.Claim())
+		}
+	}
+	return denied
+}
+
+func (h *harness) latchWith(active *heldPlan) []session.Claim {
+	activeLost := !active.lost && h.model.targetLost(active.targets)
+	if activeLost {
+		active.lost = true
+	}
+	var denied []session.Claim
+	inserted := !activeLost
+	for at, plan := range h.held {
+		if !inserted && plan.order > active.order {
+			denied = append(denied, active.plan.Claim())
+			inserted = true
+		}
+		if !plan.lost && h.model.targetLost(plan.targets) {
+			h.held[at].lost = true
+			denied = append(denied, plan.plan.Claim())
+		}
+	}
+	if !inserted {
+		denied = append(denied, active.plan.Claim())
+	}
+	return denied
+}
+
+func sameEffects(a, b session.Effects) bool {
+	return slices.Equal(a.Parked, b.Parked) && slices.Equal(a.Disposed, b.Disposed) && slices.Equal(a.Retired, b.Retired)
+}
+
+func (h *harness) checkFrozen() {
+	for _, f := range h.old {
+		if snapshot(f.tree) != f.snap {
+			h.t.Fatalf("an earlier tree changed after later transitions:\n%s\nnow:\n%s", f.snap, snapshot(f.tree))
+		}
+	}
+}
+
+func scopeOf(c session.Command) int {
+	var n int
+	switch x := c.(type) {
+	case session.Open:
+		n = folderScope(x.Resolved)
+	case session.NewView:
+		n = idScope(x.Project)
+	case session.Divide:
+		n = idScope(x.Pane)
+	case session.Move:
+		n = idScope(x.Pane)
+	case session.Swap:
+		n = idScope(x.Pane)
+	case session.Proportion:
+		n = idScope(x.First)
+	case session.Close:
+		n = idScope(x.Target)
+	case session.Restore:
+		n = idScope(x.Park)
+	case nil:
+		n = -1
+	}
+	return n
+}
+
+func (h *harness) pick() session.ID {
+	if len(h.ids) == 0 || h.rng.IntN(12) == 0 {
+		return session.ID(uint64(h.rng.IntN(3))<<scopeShift | uint64(h.rng.IntN(40)))
+	}
+	return h.ids[h.rng.IntN(len(h.ids))]
+}
+
+func (h *harness) layout(n int) uint64 {
+	serial := h.model.scopes[max(n, 0)%session.Scopes].serial
+	switch h.rng.IntN(14) {
+	case 0:
+		return serial - 1
+	case 1:
+		return serial + 1
+	}
+	return serial
+}
+
+// startFor is a Start near grid, or near the sibling epoch's grid so one
+// Peer rejects sizes that another Peer on the same Host accepts.
+func (h *harness) startFor(grid session.Size) session.Start {
+	st := session.Start{Size: grid}
+	switch h.rng.IntN(20) {
+	case 0:
+		st.Size.Columns = 0
+	case 1:
+		st.Size.Rows = grid.Rows + 1
+	case 2:
+		st.Size.Columns = grid.Columns + 1
+	case 3:
+		st.Program = "\xff"
+	case 4:
+		st.Program = "sh"
+	case 5:
+		st.Size = session.Size{Columns: grid.Columns%80 + 1, Rows: grid.Rows%24 + 1}
+	case 6:
+		st.Size = h.epochs[0].grid
+	case 7:
+		st.Size = h.epochs[1].grid
+	}
+	return st
+}
+
+func (h *harness) randomCommand(peer epochPeer) session.Command {
+	m := h.model
+	switch h.rng.IntN(18) {
+	case 0, 1:
+		return h.randomOpen(peer.grid)
+	case 2:
+		project := h.choose(m.projects)
+		return session.NewView{Layout: h.layout(idScope(project)), Project: project, Start: h.startFor(peer.grid)}
+	case 3, 4, 5:
+		pane := h.choose(m.panes)
+		return session.Divide{Layout: h.layout(idScope(pane)), Pane: pane, Axis: session.Axis(h.rng.IntN(3)), Start: h.startFor(peer.grid)}
+	case 6, 7:
+		pane, beside := h.twoPanes()
+		return session.Move{Layout: h.layout(idScope(pane)), Pane: pane, Beside: beside, Edge: session.Edge(h.rng.IntN(5))}
+	case 8:
+		pane, other := h.twoPanes()
+		return session.Swap{Layout: h.layout(idScope(pane)), Pane: pane, Other: other}
+	case 9, 10, 16, 17:
+		return h.randomProportion()
+	case 11, 12:
+		return h.randomClose()
+	case 13:
+		return nil
+	}
+	park := h.choose(m.parks)
+	return session.Restore{Layout: h.layout(idScope(park)), Park: park}
+}
+
+func (h *harness) choose(list func() []session.ID) session.ID {
+	ids := list()
+	if len(ids) == 0 || h.rng.IntN(10) == 0 {
+		return h.pick()
+	}
+	return ids[h.rng.IntN(len(ids))]
+}
+
+// twoPanes picks two Panes: siblings, or any two, so that a third of the
+// pairs names Panes of different Views.
+func (h *harness) twoPanes() (session.ID, session.ID) {
+	pane := h.choose(h.model.panes)
+	if h.rng.IntN(3) == 0 {
+		return pane, h.choose(h.model.panes)
+	}
+	return pane, h.choose(func() []session.ID { return h.model.siblings(pane) })
+}
+
+func (h *harness) randomOpen(grid session.Size) session.Command {
+	f := folders[h.rng.IntN(len(folders))]
+	layout := h.layout(f.scope) | uint64(max(f.scope, 0))<<scopeShift
+	switch h.rng.IntN(5) {
+	case 0:
+		layout = 0
+	case 1:
+		layout ^= 1 << scopeShift
+	}
+	return session.Open{Layout: layout, Folder: f.folder, Resolved: f.resolved, Start: h.startFor(grid)}
+}
+
+func (h *harness) randomProportion() session.Command {
+	first, second := h.twoPanes()
+	if h.rng.IntN(4) != 0 {
+		first, second = h.model.ordered(first, second)
+	}
+	ratios := []uint16{0, 1, 1, 2, 3, 13, 5000, 9987, 9998, 9999, 9999, 10000}
+	return session.Proportion{Layout: h.layout(idScope(first)), First: first, Second: second, Ratio: ratios[h.rng.IntN(len(ratios))]}
+}
+
+func (h *harness) closeIn(n int) session.Command {
+	projects := slices.DeleteFunc(h.model.projects(), func(id session.ID) bool { return idScope(id) != n })
+	if len(projects) == 0 {
+		return h.randomClose()
+	}
+	target := projects[h.rng.IntN(len(projects))]
+	return session.Close{Layout: h.model.scopes[n].serial, Kind: session.ProjectKind, Target: target}
+}
+
+func (h *harness) randomClose() session.Command {
+	var target session.ID
+	switch h.rng.IntN(3) {
+	case 0:
+		target = h.choose(h.model.panes)
+	case 1:
+		target = h.choose(h.model.views)
+	default:
+		target = h.choose(h.model.projects)
+	}
+	kind, _ := h.model.scopes[idScope(target)].kindOf(target)
+	if h.rng.IntN(6) == 0 {
+		kind = session.Kind(h.rng.IntN(4))
+	}
+	return session.Close{Layout: h.layout(idScope(target)), Kind: kind, Target: target}
+}
+
+func (h *harness) checkTree() {
+	if n := session.Outstanding(h.instance); n != len(h.held) {
+		h.t.Fatalf("%d live claims but %d outstanding plans", n, len(h.held))
+	}
+	current := map[session.ID]bool{}
+	for n := range session.Scopes {
+		h.collect(current, n)
+		h.checkLeaves(n)
+		h.checkParks(n)
+		if h.tree.Serial(n)+uint64(len(h.tree.AppendParks(nil, n))) > serialLimit {
+			h.t.Fatalf("scope %d serial %d with %d reservations can pass 2^58-1", n, h.tree.Serial(n), len(h.tree.AppendParks(nil, n)))
+		}
+	}
+	h.alive = current
+}
+
+func (h *harness) collect(current map[session.ID]bool, n int) {
+	tree := h.tree
+	var ids []session.ID
+	for _, p := range tree.AppendProjects(nil, n) {
+		ids = append(ids, p.ID)
+	}
+	for _, v := range tree.AppendViews(nil, n) {
+		ids = append(ids, v.ID)
+	}
+	for _, p := range tree.AppendPanes(nil, n) {
+		ids = append(ids, p.ID)
+	}
+	for _, k := range tree.AppendParks(nil, n) {
+		ids = append(ids, k.ID)
+	}
+	for _, id := range ids {
+		if (current[id] ?? false) || uint64(id)&serialLimit == 0 || idScope(id) != n {
+			h.t.Fatalf("ID %d in scope %d has a zero serial, is foreign, or is listed twice", id, n)
+		}
+		current[id] = true
+		if h.alive[id] ?? false {
+			continue
+		}
+		if h.seen[id] ?? false {
+			h.t.Fatalf("ID %d was retired and is in use again", id)
+		}
+		h.seen[id], h.ids = true, append(h.ids, id)
+	}
+}
+
+func (h *harness) checkLeaves(n int) {
+	tree := h.tree
+	holders := map[session.ID]int{}
+	for _, v := range tree.AppendViews(nil, n) {
+		for _, node := range v.Layout.AppendNodes(nil) {
+			holders[node.Pane] = (holders[node.Pane] ?? 0) + 1
+			pane := tree.Pane(node.Pane)
+			if node.Pane != 0 && (pane?.Project ?? 0) != v.Project {
+				h.t.Fatalf("view %d holds pane %d of another project", v.ID, node.Pane)
+			}
+		}
+		h.checkGeometry(v.ID)
+	}
+	for _, p := range tree.AppendPanes(nil, n) {
+		if (holders[p.ID] ?? 0) != 1 {
+			h.t.Fatalf("pane %d occurs in %d leaves", p.ID, holders[p.ID] ?? 0)
+		}
+	}
+}
+
+func addCounts(a, b session.Counts) session.Counts {
+	return session.Counts{Projects: a.Projects + b.Projects, Views: a.Views + b.Views, Panes: a.Panes + b.Panes, Parks: a.Parks + b.Parks}
+}
+
+func (h *harness) checkParks(n int) {
+	tree := h.tree
+	marked := map[session.ID]session.Counts{}
+	for _, p := range tree.AppendProjects(nil, n) {
+		marked[p.Park] = addCounts(marked[p.Park] ?? session.Counts{}, session.Counts{Projects: 1})
+	}
+	for _, v := range tree.AppendViews(nil, n) {
+		marked[v.Park] = addCounts(marked[v.Park] ?? session.Counts{}, session.Counts{Views: 1})
+	}
+	for _, p := range tree.AppendPanes(nil, n) {
+		marked[p.Park] = addCounts(marked[p.Park] ?? session.Counts{}, session.Counts{Panes: 1})
+	}
+	delete(marked, 0)
+	for _, k := range tree.AppendParks(nil, n) {
+		want := addCounts(marked[k.ID] ?? session.Counts{}, session.Counts{Parks: 1})
+		if k.Charge != want {
+			h.t.Fatalf("park %d charges %+v for a reserved subtree of %+v", k.ID, k.Charge, want)
+		}
+		delete(marked, k.ID)
+	}
+	share := tree.Share(n)
+	if len(marked) != 0 || len(tree.AppendProjects(nil, n)) > share.Projects || len(tree.AppendViews(nil, n)) > share.Views ||
+		len(tree.AppendPanes(nil, n)) > share.Panes || len(tree.AppendParks(nil, n)) > share.Parks {
+		h.t.Fatalf("scope %d exceeds share %+v or marks objects with unlisted parks %v", n, share, marked)
+	}
+}
+
+func (h *harness) checkGeometry(view session.ID) {
+	small := session.Rect{Column: 1 + h.rng.IntN(4), Row: 1 + h.rng.IntN(4), Columns: 1 + h.rng.IntN(48), Rows: 1 + h.rng.IntN(24)}
+	if got := h.compareLayout(view, small); got != nil {
+		tiled(h.t, got, small)
+	}
+	shift := func() int { return math.MaxInt >> h.rng.IntN(bits.UintSize-1) }
+	h.compareLayout(view, session.Rect{Column: h.rng.IntN(5) - 1, Row: h.rng.IntN(5) - 1,
+		Columns: 1 + h.rng.IntN(shift()), Rows: 1 + h.rng.IntN(shift())})
+	if _, err := h.tree.Layout(nil, view, session.Rect{Column: 1, Row: 1, Columns: math.MaxInt32, Rows: math.MaxInt32}); err != nil {
+		h.t.Fatalf("view %d does not fit in 2^31-1 columns and rows: %v", view, err)
+	}
+}
+
+func (h *harness) compareLayout(view session.ID, area session.Rect) []session.Placement {
+	got, err := h.tree.Layout(nil, view, area)
+	want, wantErr := h.model.layout(view, area)
+	if !errors.Is(err, wantErr) {
+		h.t.Fatalf("Layout(%d, %+v) error %v, model %v", view, area, err, wantErr)
+	}
+	if err != nil {
+		return nil
+	}
+	if wantErr != nil {
+		h.t.Fatalf("Layout(%d, %+v) succeeded; model %v", view, area, wantErr)
+	}
+	if !slices.Equal(got, want) {
+		h.t.Fatalf("Layout(%d, %+v) = %+v, model %+v", view, area, got, want)
+	}
+	return got
+}
+
+func tiled(t *testing.T, placements []session.Placement, area session.Rect) {
+	t.Helper()
+	covered := make([]bool, area.Columns*area.Rows)
+	for _, p := range placements {
+		r := p.Rect
+		if r.Columns < 1 || r.Rows < 1 || r.Column < area.Column || r.Row < area.Row ||
+			r.Column+r.Columns > area.Column+area.Columns || r.Row+r.Rows > area.Row+area.Rows {
+			t.Fatalf("pane %d rectangle %+v is empty or outside %+v", p.Pane, r, area)
+		}
+		cover(t, covered, r, area)
+	}
+	if len(placements) > 0 && slices.Contains(covered, false) {
+		t.Fatalf("placements %+v leave a gap in %+v", placements, area)
+	}
+}
+
+func cover(t *testing.T, covered []bool, r, area session.Rect) {
+	t.Helper()
+	for y := r.Row; y < r.Row+r.Rows; y++ {
+		for x := r.Column; x < r.Column+r.Columns; x++ {
+			cell := (y-area.Row)*area.Columns + x - area.Column
+			if covered[cell] {
+				t.Fatalf("rectangle %+v overlaps another at %d,%d", r, x, y)
+			}
+			covered[cell] = true
+		}
+	}
+}
+
+func (h *harness) follow() {
+	for i := range h.sels {
+		got := h.sels[i].Follow(h.tree)
+		if want := h.model.follow(h.sels[i]); got != want {
+			h.t.Fatalf("Follow(%+v) = %+v, model %+v", h.sels[i], got, want)
+		}
+		h.sels[i] = got
+		if h.rng.IntN(3) == 0 {
+			h.sels[i] = session.Selection{
+				Place:    session.Place{Project: h.pick(), View: h.pick(), Focus: h.pick()},
+				Zoom:     h.pick(),
+				Previous: session.Place{Project: h.pick(), View: h.pick(), Focus: h.pick()},
+			}
+		}
+	}
+}

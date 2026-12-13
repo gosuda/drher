@@ -1,0 +1,303 @@
+package session_test
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestStartIsLimitedByTheNegotiatedGrid negotiates 80x24 on an epoch: a
+// positive Start above it is Limit at step 9, before the zero size of step 10,
+// and a refused Open reserves no ID.
+func TestStartIsLimitedByTheNegotiatedGrid(t *testing.T) {
+	shares := [session.Scopes]session.Counts{}
+	shares[0] = session.Counts{Projects: 4, Views: 8, Panes: 16, Parks: 1}
+	grid := session.Size{Columns: 80, Rows: 24}
+	instance, err := session.New(shares, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := instance.Epoch(grid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &world{t: t, Instance: instance, Epoch: epoch}
+	for _, size := range []session.Size{{Columns: 81, Rows: 24}, {Columns: 80, Rows: 25}, {Columns: 81, Rows: 0}, {Columns: 0, Rows: 25}} {
+		if got := w.refusal(session.Open{Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: session.Start{Size: size}}); got != session.Limit {
+			t.Fatalf("Open with %dx%d under an 80x24 grid: %v, want Limit", size.Columns, size.Rows, got)
+		}
+	}
+	project, a := w.open(0, hostPath("/w/a"))
+	if project != 1 {
+		t.Fatalf("a refused Open consumed ID 1: the first Project is %d", project)
+	}
+	_, other := w.open(0, hostPath("/w/c"))
+	view := w.viewOf(other)
+	wide := session.Start{Size: session.Size{Columns: 81, Rows: 24}}
+	tall := session.Start{Size: session.Size{Columns: 81, Rows: 0}}
+	for _, c := range []session.Command{
+		session.Divide{Layout: w.serial(a), Pane: a, Start: wide},
+		session.NewView{Layout: w.serial(project), Project: project, Start: tall},
+	} {
+		if got := w.refusal(c); got != session.Limit {
+			t.Fatalf("%+v under an 80x24 grid: %v, want Limit", c, got)
+		}
+	}
+	w.divide(a, session.LeftRight)
+	if len(w.layout(view)) != 1 || w.serial(a) != 4 {
+		t.Fatalf("refused commands changed the tree: serial %d", w.serial(a))
+	}
+}
+
+// TestEpochRejectsInvalidGridAndZeroHandles verifies that Epoch refuses
+// grids outside the table (and accepts its largest grid), and that the zero
+// Instance and Epoch handles are Denied.
+func TestEpochRejectsInvalidGridAndZeroHandles(t *testing.T) {
+	shares := [session.Scopes]session.Counts{}
+	shares[0] = session.Counts{Projects: 4, Views: 8, Panes: 16, Parks: 1}
+	grid := session.Size{Columns: 80, Rows: 24}
+	instance, err := session.New(shares, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []session.Size{{}, {Columns: 1025, Rows: 24}, {Columns: 80, Rows: 513}, {Columns: -1, Rows: 24}} {
+		if _, err := instance.Epoch(bad); !errors.Is(err, session.ErrGrid) {
+			t.Fatalf("a grid of %+v was accepted or refused as %v", bad, err)
+		}
+	}
+	if _, err := instance.Epoch(session.Size{Columns: 1024, Rows: 512}); err != nil {
+		t.Fatalf("the table's largest grid: %v", err)
+	}
+	if _, err := (session.Instance{}).Epoch(grid); !errors.Is(err, session.Denied) {
+		t.Fatalf("zero Instance.Epoch = %v, want Denied", err)
+	}
+	if step, _ := (session.Epoch{}).Prepare(session.Open{Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}, 0); step.Refusal != session.Denied {
+		t.Fatalf("zero Epoch.Prepare = %v, want Denied", step.Refusal)
+	}
+}
+
+// TestEachEpochEnforcesItsOwnNegotiatedGrid runs two Peers with different
+// negotiated maxima (120x40 and 80x24) against the same Host Instance and
+// shared tree, verifying both Prepare refusal without launch/ID burn and
+// Commit grid retention on held claims.
+func TestEachEpochEnforcesItsOwnNegotiatedGrid(t *testing.T) {
+	t.Run("PrepareAndCommitRetention", func(t *testing.T) {
+		gridPrepareAndCommitRetention(t)
+	})
+	t.Run("InterleavedPeers", func(t *testing.T) {
+		gridInterleavedPeers(t)
+	})
+}
+
+// mustEpoch returns inst's Epoch at grid or fails the test if inst refuses it.
+func mustEpoch(t *testing.T, inst session.Instance, grid session.Size) session.Epoch {
+	t.Helper()
+	epoch, err := inst.Epoch(grid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return epoch
+}
+
+type gridPeers struct { instance session.Instance; peerP, peerQ session.Epoch; project, paneA session.ID }
+
+// openGridPeerProject builds a Host Instance with Peer P (120x40) and Peer Q
+// (80x24), then has P open Project A at 80x24. It returns the Instance, both
+// Epochs, the Project ID and the Project's first Pane ID.
+func openGridPeerProject(t *testing.T) gridPeers {
+	t.Helper()
+	var shares [session.Scopes]session.Counts
+	shares[0] = session.Counts{Projects: 4, Views: 8, Panes: 16, Parks: 2}
+	instance, err := session.New(shares, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerP := mustEpoch(t, instance, session.Size{Columns: 120, Rows: 40})
+	peerQ := mustEpoch(t, instance, session.Size{Columns: 80, Rows: 24})
+
+	// Peer P opens Project A at 80x24 on the shared Host.
+	openStep, openPlan := peerP.Prepare(session.Open{Layout: 1, Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}, 0)
+	if openStep.Refusal != 0 {
+		t.Fatalf("Peer P Open: %v", openStep.Refusal)
+	}
+	opened := instance.Commit(openPlan, 0)
+	if opened.Refusal != 0 {
+		t.Fatalf("Peer P Commit Open: %v", opened.Refusal)
+	}
+	if len(openPlan.Launches) != 1 {
+		t.Fatalf("Peer P Open launches %d, want 1", len(openPlan.Launches))
+	}
+	return gridPeers{instance: instance, peerP: peerP, peerQ: peerQ, project: opened.Result, paneA: openPlan.Launches[0].Pane}
+}
+
+// gridPrepareAndCommitRetention verifies Prepare refusal without a launch or
+// burned ID and Commit retention of a held claim's negotiated grid, and that
+// a claim superseded by that Commit conflicts while a fresh one commits.
+func gridPrepareAndCommitRetention(t *testing.T) {
+	peers := openGridPeerProject(t)
+	instance, peerP, peerQ, project, paneA := peers.instance, peers.peerP, peers.peerQ, peers.project, peers.paneA
+	serial := instance.Tree().Serial(0)
+
+	// Peer Q (80x24) requests NewView(A, 81x24): must receive Limit without a launch or burned ID.
+	nv81 := session.NewView{Layout: serial, Project: project, Start: session.Start{Size: session.Size{Columns: 81, Rows: 24}}}
+	qStep, qPlan := peerQ.Prepare(nv81, 0)
+	if qStep.Refusal != session.Limit || qPlan.Result != 0 || len(qPlan.Launches) != 0 {
+		t.Fatalf("Peer Q (80x24) NewView(81x24) = %v, plan %+v; want Limit with no launch", qStep.Refusal, qPlan)
+	}
+
+	// Peer P (120x40) prepares that exact same request: must succeed and receive the next unburned ID.
+	pStep, pPlan := peerP.Prepare(nv81, 0)
+	if pStep.Refusal != 0 || pPlan.Result != paneA+1 || len(pPlan.Launches) != 1 {
+		t.Fatalf("Peer P (120x40) NewView(81x24) = %v, plan %+v; want OK with View ID %d", pStep.Refusal, pPlan, paneA+1)
+	}
+
+	// While P's plan is pending, Q fails Divide(80x25) with Limit and prepares Divide(80x24).
+	if s, pl := peerQ.Prepare(session.Divide{Layout: serial, Pane: paneA, Start: session.Start{Size: session.Size{Columns: 80, Rows: 25}}}, 0); s.Refusal != session.Limit || len(pl.Launches) != 0 {
+		t.Fatalf("Peer Q Divide(80x25) = %v, plan %+v; want Limit", s.Refusal, pl)
+	}
+	qDivStep, qDivPlan := peerQ.Prepare(session.Divide{Layout: serial, Pane: paneA, Start: term}, 0)
+	if qDivStep.Refusal != 0 {
+		t.Fatalf("Peer Q Divide(80x24) = %v, want OK", qDivStep.Refusal)
+	}
+
+	// Peer P commits its held 81x24 NewView: claim retains P's 120x40 grid.
+	pCommit := instance.Commit(pPlan, 0)
+	if pCommit.Refusal != 0 || instance.Tree().View(pCommit.Result) == nil {
+		t.Fatalf("Peer P Commit NewView(81x24) = %v", pCommit.Refusal)
+	}
+
+	// Q's earlier Divide now conflicts, while a fresh Divide(80x24) at the new serial commits.
+	gridSupersededDivideConflictsAndFreshCommits(t, peers, qDivPlan)
+}
+
+// gridSupersededDivideConflictsAndFreshCommits verifies the layout index
+// after Peer P's NewView commit, that Peer Q's earlier Divide now conflicts,
+// and that a fresh Divide(80x24) at the new serial commits.
+func gridSupersededDivideConflictsAndFreshCommits(t *testing.T, peers gridPeers, superseded session.Plan) {
+	t.Helper()
+	if !indexed(peers.instance.Tree()) {
+		t.Fatal("layout index invalid after Peer P NewView commit")
+	}
+	if got := peers.instance.Commit(superseded, 0).Refusal; got != session.Conflict {
+		t.Fatalf("superseded Peer Q Divide = %v, want Conflict", got)
+	}
+	serial := peers.instance.Tree().Serial(0)
+	step, plan := peers.peerQ.Prepare(session.Divide{Layout: serial, Pane: peers.paneA, Start: term}, 0)
+	if step.Refusal != 0 {
+		t.Fatalf("Peer Q Divide(80x24) at current serial failed: %v", step.Refusal)
+	}
+	if got := peers.instance.Commit(plan, 0).Refusal; got != 0 {
+		t.Fatalf("Peer Q Divide(80x24) at current serial Commit = %v, want OK", got)
+	}
+}
+
+// gridInterleavedPeers verifies Peer P's held 120x40 Divide still commits
+// after Peer Q is refused an 81x24 Open between its Prepare and Commit.
+func gridInterleavedPeers(t *testing.T) {
+	peers := openGridPeerProject(t)
+	instance, peerP, peerQ, paneA := peers.instance, peers.peerP, peers.peerQ, peers.paneA
+
+	// Peer P commits a 120x40 Divide while Peer Q is refused an 81x24 Open on the same tree.
+	serial := instance.Tree().Serial(0)
+	pBig, pBigPlan := peerP.Prepare(session.Divide{Layout: serial, Pane: paneA, Start: session.Start{Size: session.Size{Columns: 120, Rows: 40}}}, 0)
+	if pBig.Refusal != 0 {
+		t.Fatalf("Peer P Divide(120x40) = %v", pBig.Refusal)
+	}
+	if s, _ := peerQ.Prepare(session.Open{Layout: serial, Folder: hostPath("/w/c"), Resolved: hostPath("/w/c"), Start: session.Start{Size: session.Size{Columns: 81, Rows: 24}}}, 0); s.Refusal != session.Limit {
+		t.Fatalf("Peer Q Open(81x24) = %v, want Limit", s.Refusal)
+	}
+	if got := instance.Commit(pBigPlan, 0); got.Refusal != 0 || instance.Tree().Pane(got.Result) == nil {
+		t.Fatalf("Peer P Commit Divide(120x40) = %v", got.Refusal)
+	}
+	if !indexed(instance.Tree()) {
+		t.Fatal("layout index invalid after Peer P Divide(120x40)")
+	}
+}
+
+func TestCommitEnforcesCapturedEpochGrid(t *testing.T) {
+	peers := openGridPeerProject(t)
+	instance, peerP, peerQ, paneA := peers.instance, peers.peerP, peers.peerQ, peers.paneA
+	wantP := session.Size{Columns: 120, Rows: 40}
+	wantQ := session.Size{Columns: 80, Rows: 24}
+	serial := instance.Tree().Serial(0)
+
+	pStep, pPlan := peerP.Prepare(session.Divide{Layout: serial, Pane: paneA, Start: session.Start{Size: wantP}}, 0)
+	qStep, qPlan := peerQ.Prepare(session.Divide{Layout: serial, Pane: paneA, Start: session.Start{Size: wantQ}}, 0)
+	if pStep.Refusal != 0 || qStep.Refusal != 0 {
+		t.Fatalf("Prepare: P=%v Q=%v", pStep.Refusal, qStep.Refusal)
+	}
+	if gotP, gotQ := session.PlanGrid(pPlan), session.PlanGrid(qPlan); gotP != wantP || gotQ != wantQ {
+		t.Fatalf("captured grids = %+v and %+v, want %+v and %+v", gotP, gotQ, wantP, wantQ)
+	}
+	session.WithPlanGrid(pPlan, wantQ)
+	if refused := instance.Commit(pPlan, 0); refused.Refusal != session.Limit || instance.Tree().Pane(pPlan.Result) != nil {
+		t.Fatalf("Commit with narrowed captured grid = %v, want Limit without install", refused.Refusal)
+	}
+	pStep2, pPlan2 := peerP.Prepare(session.Divide{Layout: serial, Pane: paneA, Start: session.Start{Size: wantP}}, 0)
+	if pStep2.Refusal != 0 || session.PlanGrid(pPlan2) != wantP {
+		t.Fatalf("second Peer P Prepare = %v grid %+v", pStep2.Refusal, session.PlanGrid(pPlan2))
+	}
+	if committed := instance.Commit(pPlan2, 0); committed.Refusal != 0 || instance.Tree().Pane(pPlan2.Result) == nil {
+		t.Fatalf("Commit with retained 120x40 grid = %v, want OK", committed.Refusal)
+	}
+	if r := instance.Abandon(qPlan); r != 0 || session.Outstanding(instance) != 0 {
+		t.Fatalf("Abandon qPlan = %v, outstanding = %d", r, session.Outstanding(instance))
+	}
+}
+
+// placedCount is how many Panes the View places in area.
+func placedCount(t *testing.T, tree session.Tree, view session.ID, area session.Rect) int {
+	t.Helper()
+	got, err := tree.Layout(nil, view, area)
+	if err != nil {
+		t.Fatalf("Layout(%d, %+v): %v", view, area, err)
+		return -1
+	}
+	return len(got)
+}
+
+// assertLayoutVisits verifies that laying out view in the standard area
+// places wantPlaced Panes after exactly wantVisits layout-node visits and
+// one index visit.
+func assertLayoutVisits(w *world, view session.ID, wantPlaced, wantVisits int) {
+	w.t.Helper()
+	area := session.Rect{Column: 1, Row: 1, Columns: 100, Rows: 100}
+	cost := session.CountWork(w.Instance)
+	*cost = session.Work{}
+	got := placedCount(w.t, w.Tree(), view, area)
+	if got != wantPlaced || cost.LayoutVisits != wantVisits || cost.IndexVisits != 1 {
+		w.t.Fatalf("Layout of View %d placed %d Panes, read %d layout nodes and %d index nodes; want %d placed, %d layout nodes and 1 index node", view, got, cost.LayoutVisits, cost.IndexVisits, wantPlaced, wantVisits)
+	}
+}
+
+func TestLayoutOfAParkedViewReadsNothing(t *testing.T) {
+	// A 512-Pane unparked View (L = 512, H = 0) reads every layout node.
+	w, panes := balancedView(t, 9)
+	view := w.viewOf(panes[0])
+	assertLayoutVisits(w, view, 512, 2*512-1)
+
+	// The same View with 1 Pane parked (L = 511, H = 1) reads the collapsed
+	// forks plus the live Panes, but not the hidden leaf.
+	park := w.close(session.PaneKind, panes[0])
+	assertLayoutVisits(w, view, 511, 2*511)
+
+	// The wholly parked View (closed by ViewKind) reads nothing.
+	w.do(session.Restore{Layout: w.serial(view), Park: park})
+	w.close(session.ViewKind, view)
+	assertLayoutVisits(w, view, 0, 0)
+
+	// A 2-Pane View (Open A, Divide B) with B parked (L = 1, H = 1) reads
+	// the collapsed fork and A; the hidden leaf is skipped.
+	w2, panes2 := balancedView(t, 1)
+	view2 := w2.viewOf(panes2[0])
+	w2.close(session.PaneKind, panes2[1])
+	assertLayoutVisits(w2, view2, 1, 2)
+
+	// A 1-Pane View (Open C) with its sole Pane C parked (L = 0, H = 1) reads
+	// only the hidden singleton root.
+	w3, panes3 := balancedView(t, 0)
+	view3 := w3.viewOf(panes3[0])
+	w3.close(session.PaneKind, panes3[0])
+	assertLayoutVisits(w3, view3, 0, 1)
+}

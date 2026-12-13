@@ -1,0 +1,214 @@
+package session
+
+import (
+	"math"
+	"time"
+)
+
+type Instance struct {
+	owner *authority?
+}
+
+// Epoch binds one Peer epoch's negotiated Start grid to a Host Instance.
+type Epoch struct {
+	owner *authority?
+	grid  Size
+}
+
+type authority struct {
+	tree        Tree
+	partition   Partition
+	issued      [Scopes]uint64
+	outstanding int
+	closes      uint64
+	prepared    uint64
+	watching    map[ID]*watchBucket
+	schedule    trie[deadlineGroup]
+	earliest    time.Duration
+	meter       meter
+}
+
+type claim struct {
+	owner   *authority
+	active  bool
+	lost    bool
+	order   uint64
+	command Command
+	grid    Size
+	scope   int
+	base    uint64
+	first   ID
+	links   [2]watchLink
+}
+
+type Plan struct {
+	Result   ID
+	Launches []Launch
+	pending  *claim?
+}
+
+type Step struct {
+	Tree    Tree
+	Effects Effects
+	Refusal Refusal
+	Result  ID
+}
+
+func New(shares [Scopes]Counts, partition Partition) (Instance, error) {
+	left := Counts{maxProjects, maxViews, maxPanes, maxParks}
+	scopes := make([]scopeTree, Scopes)
+	for n, share := range shares {
+		if !(Counts{}).within(share) || !share.within(left) {
+			return Instance{}, ErrShares
+		}
+		left = Counts{left.Projects - share.Projects, left.Views - share.Views, left.Panes - share.Panes, left.Parks - share.Parks}
+		scopes[n] = scopeTree{number: n, share: share, serial: 1}
+	}
+	a := &authority{
+		tree: Tree{scopes: scopes}, partition: partition, earliest: math.MaxInt64,
+		watching: make(map[ID]*watchBucket),
+	}
+	return Instance{owner: a}, nil
+}
+
+// Epoch binds one Peer epoch's negotiated maximum Start grid to this Host.
+// A grid outside the protocol table is ErrGrid.
+func (i Instance) Epoch(grid Size) (Epoch, error) {
+	if grid.Columns < 1 || grid.Columns > maxColumns || grid.Rows < 1 || grid.Rows > maxRows {
+		return Epoch{}, ErrGrid
+	}
+	if i.owner == nil {
+		return Epoch{}, Denied
+	}
+	return Epoch{owner: i.owner, grid: grid}, nil
+}
+
+func (i Instance) Tree() Tree {
+	return i.owner?.tree ?? Tree{}
+}
+
+func (e Epoch) Prepare(c Command, now time.Duration) (Step, Plan) {
+	a := e.owner
+	if a == nil {
+		return Step{Refusal: Denied}, Plan{}
+	}
+	step := Step{Effects: Instance{owner: a}.Expire(now)}
+	step.Tree = a.tree
+	next, r := attempt{authority: a, grid: e.grid, now: now}.run(c)
+	if r != 0 {
+		step.Refusal = r
+		return step, Plan{}
+	}
+	a.prepared++
+	pending := &claim{owner: a, active: true, order: a.prepared, command: c, grid: e.grid, scope: next.scope, base: a.tree.Serial(next.scope)}
+	if len(next.launches) != 0 {
+		pending.first = ID(next.scope)<<serialBits | ID(a.issued[next.scope]+1)
+		a.issued[next.scope] = uint64(next.launches[0].Pane) & maxSerial
+	}
+	a.track(pending, watchTargets(c, next))
+	return step, Plan{Result: next.result, Launches: next.launches, pending: pending}
+}
+
+func (a *authority) take(ticket *claim) bool {
+	a.meter.count(claimLookup, 1)
+	if ticket.owner != a || !ticket.active {
+		return false
+	}
+	ticket.active = false
+	a.outstanding--
+	if !ticket.lost {
+		a.untrack(ticket)
+	}
+	return true
+}
+
+func (i Instance) Abandon(p Plan) Refusal {
+	ticket := p.pending
+	if ticket == nil {
+		return Invalid
+	}
+	a := i.owner
+	if a != nil && a.take(ticket) {
+		return 0
+	}
+	return Failed
+}
+
+func (i Instance) Commit(p Plan, now time.Duration) Step {
+	step := Step{Effects: i.Expire(now)}
+	step.Tree = i.Tree()
+	ticket := p.pending
+	if ticket == nil {
+		step.Refusal = Invalid
+		return step
+	}
+	a := i.owner
+	if a == nil {
+		step.Refusal = Failed
+		return step
+	}
+	if !a.take(ticket) {
+		step.Refusal = Failed
+		return step
+	}
+	if ticket.lost {
+		step.Refusal = Denied
+		return step
+	}
+	k := attempt{authority: a, grid: ticket.grid, now: now, base: ticket.base, scope: ticket.scope, first: ticket.first}
+	next, r := k.run(ticket.command)
+	step.Refusal = r
+	step.Tree = a.tree
+	step.Result = next.result
+	step.Effects = step.Effects.then(next.effects)
+	return step
+}
+
+type attempt struct {
+	*authority
+	grid  Size
+	now   time.Duration
+	base  uint64
+	scope int
+	first ID
+}
+
+type change struct {
+	scope    int
+	result   ID
+	launches []Launch
+	effects  Effects
+}
+
+func (k attempt) current(s scopeTree, serial uint64) bool {
+	return serial == s.serial && (k.base == 0 || k.scope == s.number && k.base == s.serial)
+}
+
+func (k attempt) preparedFull() bool {
+	return k.base == 0 && k.prepared == math.MaxUint64
+}
+
+func (k attempt) room(s scopeTree, add Counts) bool {
+	if k.preparedFull() {
+		return false
+	}
+	used := Counts{s.projects.count(), s.views.count(), s.panes.count(), s.parks.count()}
+	ids := uint64(add.Projects + add.Views + add.Panes + add.Parks)
+	increments := uint64(s.parks.count()+add.Parks) + 1
+	return used.plus(add).within(s.share) && increments <= maxSerial-s.serial &&
+		(k.first != 0 || ids <= maxSerial-k.issued[s.number])
+}
+
+func (k attempt) firstID(n int) ID {
+	if k.first != 0 {
+		return k.first
+	}
+	return ID(n)<<serialBits | ID(k.issued[n]+1)
+}
+
+func (k attempt) install(s scopeTree, result ID, fx Effects, extra ...ID) change {
+	s.serial++
+	k.invalidate(&fx, extra...)
+	k.tree = k.tree.with(s)
+	return change{scope: s.number, result: result, effects: fx}
+}
