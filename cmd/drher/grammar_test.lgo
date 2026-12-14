@@ -35,6 +35,69 @@ func TestPaneBeforeEvents(t *testing.T) {
 	} {
 		checkRejection(t, rejected{argv, "send: PANE must precede --key and --paste", sendUsage})
 	}
+	for _, tc := range []struct {
+		events []string
+		want   SendEvent
+	}{
+		{[]string{"--key", "Enter"}, KeyEvent{KeyPress{Key: vt.KeyEnter}}},
+		{[]string{"--paste"}, PasteEvent{}},
+	} {
+		argv := append([]string{"send", testPane1}, tc.events...)
+		checkCLILiteral(t, []cliRow{
+			{argv, 5, "", localUnavailable},
+			{append(slices.Clone(argv), "--json"), 5, "", localUnavailableJSON},
+		})
+		if s := mustParse(t, argv...).(ReqSend); !slices.Equal(s.Events, []SendEvent{tc.want}) {
+			t.Fatalf("%q: got %#v, want one %#v", argv, s.Events, tc.want)
+		}
+	}
+}
+
+// TestFirstErrorIsLeftmost pins the order rule of ParseArgv: when two
+// arguments are wrong, the diagnostic names the leftmost one. A pair
+// error (handle and -m, folder and -h) is at the later of its two
+// arguments; a handle with @TARGET and no -m is wrong by itself; a -m
+// value that does not parse is the wrong argument, not the handle.
+func TestFirstErrorIsLeftmost(t *testing.T) {
+	const (
+		badHandle = `send: bad handle "bad": want KIND-N.INSTANCE[@TARGET]`
+		badKey    = `send: bad key "Entr"`
+		closeLine = "close [-m T] HANDLE"
+		helpLine  = "help [VERB]"
+		bound     = testPane1 + "@a.example"
+		boundErr  = `send: handle is for another machine: "` + bound + `"`
+	)
+	for _, r := range []rejected{
+		{[]string{"send", "bad", "--key", "Entr"}, badHandle, sendUsage},
+		{[]string{"send", "--key", "Entr", "bad"}, badKey, sendUsage},
+		{[]string{"send", "bad", "--bogus"}, badHandle, sendUsage},
+		{[]string{"send", "--bogus", "bad"}, `send: unknown flag "--bogus"`, sendUsage},
+		{[]string{"send", "bad", "-m", "h:0"}, badHandle, sendUsage},
+		{[]string{"send", "-m", "h:0", "bad"}, `send: bad machine target "h:0"`, sendUsage},
+		{[]string{"send", testProj, "--key", "Entr"}, `send: want a pane handle, got "` + testProj + `"`, sendUsage},
+		{[]string{"close", "bad", "-m", "h:0"}, `close: bad handle "bad": want KIND-N.INSTANCE[@TARGET]`, closeLine},
+		{[]string{"close", "-m", "h:0", "bad"}, `close: bad machine target "h:0"`, closeLine},
+		{[]string{"open", "\t", "--bogus"}, `open: bad folder "\x09"`, openUsage},
+		{[]string{"open", "--bogus", "\t"}, `open: unknown flag "--bogus"`, openUsage},
+		{[]string{"help", "bogus", "--bogus"}, `help: unknown verb "bogus"`, helpLine},
+		{[]string{"help", "--bogus", "bogus"}, `help: unknown flag "--bogus"`, helpLine},
+		{[]string{"./work", "-h", "--bogus"}, `attach: use attach --help for help with folder "./work"`, attachUsage},
+		{[]string{"./work", "--bogus", "-h"}, `attach: unknown flag "--bogus"`, attachUsage},
+		{[]string{"send", bound, "-m", "b.example", "--key", "Entr"}, boundErr, sendUsage},
+		{[]string{"send", bound, "--key", "Entr", "-m", "b.example"}, badKey, sendUsage},
+		{[]string{"send", bound, "--key", "Entr"}, boundErr, sendUsage},
+		{[]string{"send", bound, "-m", "h:0", "hi"}, `send: bad machine target "h:0"`, sendUsage},
+	} {
+		checkRejection(t, r)
+	}
+}
+
+func TestDiagnosticKeepsNeighbours(t *testing.T) {
+	for _, r := range []rejected{
+		{[]string{"send", testPane1, "--key", "\x1b[2J\u202e"}, `send: bad key "\x1b[2J\u{202e}"`, sendUsage},
+	} {
+		checkRejection(t, r)
+	}
 }
 
 func TestInvalidFlags(t *testing.T) {
@@ -70,7 +133,7 @@ func TestRepeatedFlagsAndTerminator(t *testing.T) {
 	const listExtra = "list: too many arguments: \"-h\""
 	checkCLILiteral(t, []cliRow{
 		{[]string{"./work", "-h"}, 2, "", "drher: attach: use attach --help for help with folder \"./work\"\nusage: drher " + attachUsage + "\n"},
-		{[]string{"./work", "-h", "--json"}, 2, "", jsonUsage("attach: flag --json not supported for attach", attachUsage)},
+		{[]string{"./work", "-h", "--json"}, 2, "", jsonUsage(`attach: use attach --help for help with folder "./work"`, attachUsage)},
 		{[]string{"list", "--", "-h"}, 2, "", "drher: " + listExtra + "\nusage: drher " + listUsage + "\n"},
 		{[]string{"list", "--json", "--", "-h"}, 2, "", jsonUsage(listExtra, listUsage)},
 		{[]string{"attach", "--", "-h"}, 5, "", localUnavailable},
@@ -160,11 +223,6 @@ func TestTextOperands(t *testing.T) {
 func checkBadFolder(t *testing.T, raw, escaped string) {
 	t.Helper()
 	for _, e := range []struct{ verb, synopsis string }{{"attach", attachUsage}, {"open", openUsage}} {
-		plain := "drher: " + e.verb + `: bad folder "` + escaped + "\"\nusage: drher " + e.synopsis + "\n"
-		unsupported := jsonUsage(e.verb+": flag --json not supported for "+e.verb, e.synopsis)
-		checkCLILiteral(t, []cliRow{
-			{[]string{e.verb, raw}, 2, "", plain},
-			{[]string{e.verb, raw, "--json"}, 2, "", unsupported},
-		})
+		checkRejection(t, rejected{[]string{e.verb, raw}, e.verb + `: bad folder "` + escaped + `"`, e.synopsis})
 	}
 }

@@ -218,6 +218,30 @@ func TestDestinationCliRejects(t *testing.T) {
 	}
 }
 
+// rfc1035Octets is the size of a host name in the wire form of RFC 1035
+// section 3.1: each label takes one length octet plus its bytes, and the
+// root label takes one zero octet. Section 2.3.4 limits a name to 255
+// octets and a label to 63 octets.
+func rfc1035Octets(name string) int {
+	octets := 1
+	for label := range strings.SplitSeq(name, ".") {
+		octets += 1 + len(label)
+	}
+	return octets
+}
+
+func TestDestinationHostOctetBound(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	for _, last := range []int{60, 61, 62} {
+		host := strings.Join([]string{label, label, label, strings.Repeat("b", last)}, ".")
+		if rfc1035Octets(host) <= 255 {
+			checkCLILiteral(t, []cliRow{{[]string{"list", "-m", host}, 5, "", machineUnavailable}})
+			continue
+		}
+		checkRejection(t, rejected{[]string{"list", "-m", host}, `list: bad machine target "` + host + `"`, listUsage})
+	}
+}
+
 func TestDestinationCanonicalString(t *testing.T) {
 	cases := []struct {
 		raw, want string

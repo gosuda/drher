@@ -302,7 +302,9 @@ func generateRequest(rng *rand.Rand, i int) Request {
 		return ReqList{dest}
 	case "send":
 		key := KeyPress{Key: vt.Key(1 + rng.IntN(len(ghosttyCodes))), Mods: KeyMods(rng.IntN(16))}
-		events := []SendEvent{TextEvent{"é"}, KeyEvent{key}, PasteEvent{}, KeyEvent{KeyPress{Mods: KeyModCtrl, Text: "c"}}, TextEvent{"-a"}, TextEvent{"-b"}}
+		pool := []SendEvent{TextEvent{"é"}, KeyEvent{key}, PasteEvent{}, KeyEvent{KeyPress{Mods: KeyModCtrl, Text: "c"}}, TextEvent{"-a"}, TextEvent{"-b"}}
+		from := rng.IntN(len(pool))
+		events := pool[from : from+1+rng.IntN(len(pool)-from)]
 		return ReqSend{dest, Handle{Kind: KindPane, ..h}, events}
 	case "close":
 		kind := []HandleKind{KindProject, KindView, KindPane}[rng.IntN(3)]

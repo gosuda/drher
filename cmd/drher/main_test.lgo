@@ -271,23 +271,39 @@ func TestRunHostileFlagDiagnosticEscaped(t *testing.T) {
 	}
 }
 
-type errWriter struct{}
+// partialWriter takes the first n bytes and then fails, as a pipe whose
+// reader closes after it reads n bytes.
+type partialWriter struct{ n int }
 
-func (errWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
+func (w *partialWriter) Write(p []byte) (int, error) {
+	if len(p) <= w.n {
+		w.n -= len(p)
+		return len(p), nil
+	}
+	n := w.n
+	w.n = 0
+	return n, errors.New("closed")
+}
 
+// TestRunKeepsOutcomeOnClosedStreams pins C1-I3 with the exit table of
+// the design (help 0, usage 2, unavailable 5): a write that fails at
+// once or after part of the text does not change the exit code.
 func TestRunKeepsOutcomeOnClosedStreams(t *testing.T) {
-	var out bytes.Buffer
-	code := run([]string{"view"}, &out, errWriter{})
-	if code != 2 {
-		t.Fatalf("usage with closed stderr: code %d, want 2", code)
-	}
-	code = run([]string{"--help"}, errWriter{}, &out)
-	if code != 0 {
-		t.Fatalf("help with closed stdout: code %d, want 0", code)
-	}
-	code = run([]string{"list", "-m", "h.example"}, &out, errWriter{})
-	if code != 5 {
-		t.Fatalf("-m with closed stderr: code %d, want 5", code)
+	for _, n := range []int{0, 1, 16} {
+		for _, tc := range []struct {
+			argv []string
+			want int
+		}{
+			{[]string{"view"}, 2},
+			{[]string{"list", "--bogus", "--json"}, 2},
+			{[]string{"--help"}, 0},
+			{[]string{"list", "-m", "h.example"}, 5},
+		} {
+			w := &partialWriter{n}
+			if code := run(tc.argv, w, w); code != tc.want {
+				t.Errorf("%q after %d bytes: code %d, want %d", tc.argv, n, code, tc.want)
+			}
+		}
 	}
 }
 
@@ -353,7 +369,7 @@ func TestCLILiteral(t *testing.T) {
 		{[]string{"-m", "alice@host:22", "work"}, 2, "",
 			"drher: unknown verb \"work\"\nusage: drher [-m T] [PATH | -- FOLDER]\n"},
 		{[]string{"help", "bogus", "--json"}, 2, "",
-			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"help: flag --json not supported for help; usage: drher help [VERB]\"}}\n"},
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"help: unknown verb \\\"bogus\\\"; usage: drher help [VERB]\"}}\n"},
 		{[]string{"--json", "list"}, 2, "",
 			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"attach: flag --json not supported for attach; usage: drher attach [-m T] [FOLDER]\"}}\n"},
 	}

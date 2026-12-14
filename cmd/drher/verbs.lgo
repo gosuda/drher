@@ -192,9 +192,6 @@ func HelpText(topic string) string {
 		writeFlags(&b, spec)
 		return b.String()
 	}
-	if topic != "" {
-		b.WriteString("drher: unknown verb " + quote(topic) + "\n\n")
-	}
 	b.WriteString("drher - terminal multiplexer client\n" + globalUsage + "\n")
 	b.WriteString("   or: drher <verb> [flags] [args]\nverbs:\n")
 	for _, spec := range verbTable {

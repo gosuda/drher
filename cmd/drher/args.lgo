@@ -40,7 +40,11 @@ const (
 
 // ParseArgv is total: one token scan yields one Invocation carrying the
 // verb's request and the invocation's output mode, or an Invocation
-// carrying Mode plus the first UsageError.
+// carrying Mode plus one UsageError. If more than one argument is
+// wrong, the UsageError is the one of the leftmost wrong argument. An
+// error between two arguments (a handle and -m, a folder and -h)
+// belongs to the later of the two. An error that no argument shows (a
+// missing operand, no event) comes after all arguments.
 func ParseArgv(argv []string) (Invocation, *UsageError?) {
 	if len(argv) == 0 {
 		return Invocation{Request: ReqAttach{}}, nil
@@ -65,11 +69,9 @@ func ParseArgv(argv []string) (Invocation, *UsageError?) {
 func parseVerb(spec verbSpec, argv []string, form commandForm) (Invocation, *UsageError?) {
 	f := flagSet{spec: spec}
 	f.scan(argv)
+	f.recordErr(f.validateOperand(form, len(argv)))
 	if f.firstErr != nil {
 		return Invocation{Mode: f.mode}, f.firstErr
-	}
-	if err := f.validateOperand(form); err != nil {
-		return Invocation{Mode: f.mode}, err
 	}
 	if form == globalHelp {
 		return Invocation{Request: ReqHelp{}}, nil
@@ -86,28 +88,36 @@ func parseVerb(spec verbSpec, argv []string, form commandForm) (Invocation, *Usa
 type flagSet struct {
 	spec       verbSpec
 	mode       OutputMode
+	at         int
 	target     Destination
 	sawMachine bool
+	machineAt  int
 	program    string
 	sawProgram bool
 	down       bool
 	paste      bool
 	help       bool
+	helpAt     int
 	word       string
+	wordAt     int
 	supplied   bool
 	literal    bool
 	handle     Handle
 	events     []SendEvent
 	firstErr   *UsageError?
+	errAt      int
 }
 
 func (f *flagSet) fail(msg string) *UsageError {
 	return usageErr(f.spec.name, msg)
 }
 
-func (f *flagSet) recordErr(err *UsageError?) {
-	if err != nil && f.firstErr == nil {
-		f.firstErr = err
+// recordErr keeps the error of the leftmost wrong argument: at is the
+// index of the token that shows err. At one token, the error recorded
+// first (the token's own) stays.
+func (f *flagSet) recordErr(at int, err *UsageError?) {
+	if err != nil && (f.firstErr == nil || at < f.errAt) {
+		f.firstErr, f.errAt = err, at
 	}
 }
 
@@ -121,9 +131,10 @@ func (f *flagSet) scan(argv []string) {
 	stopped := false
 	send := f.spec.operand.events
 	for i := 0; i < len(argv); i++ {
+		f.at = i
 		tok := argv[i]
 		if stopped || !optionLike(tok) && (!send || tok != "-") {
-			f.recordErr(f.takeOperand(tok, stopped))
+			f.recordErr(f.at, f.takeOperand(tok, stopped))
 			continue
 		}
 		if tok == "--" {
@@ -132,7 +143,7 @@ func (f *flagSet) scan(argv []string) {
 		}
 		name, val, inline := strings.Cut(tok, "=")
 		arg := flagArg{name: name, val: val, inline: inline, argv: argv, at: &i}
-		f.recordErr(f.takeFlag(arg))
+		f.recordErr(f.at, f.takeFlag(arg))
 	}
 }
 
@@ -165,7 +176,9 @@ func (f *flagSet) takeFlag(a flagArg) *UsageError? {
 	case downFlag:
 		f.down = true
 	case helpFlag:
-		f.help = true
+		if !f.help {
+			f.help, f.helpAt = true, f.at
+		}
 	case pasteFlag:
 		if f.paste {
 			return f.fail("flag " + a.name + " given twice")
@@ -181,7 +194,7 @@ func (f *flagSet) takeValue(flag option, a flagArg) *UsageError? {
 		return f.fail("flag " + a.name + " given twice")
 	}
 	if flag == machineFlag {
-		f.sawMachine = true
+		f.sawMachine, f.machineAt = true, f.at
 	}
 	if flag == programFlag {
 		f.sawProgram = true
@@ -224,7 +237,7 @@ func (f *flagSet) applyValue(flag option, value string) *UsageError? {
 
 func (f *flagSet) takeOperand(tok string, literal bool) *UsageError? {
 	if !f.supplied && f.spec.operand != noOperand {
-		f.word, f.supplied, f.literal = tok, true, literal
+		f.word, f.wordAt, f.supplied, f.literal = tok, f.at, true, literal
 		return nil
 	}
 	if !f.spec.operand.events {
@@ -245,49 +258,51 @@ func (f *flagSet) takeEvent(event SendEvent) *UsageError? {
 	return nil
 }
 
-func (f *flagSet) validateOperand(form commandForm) *UsageError? {
+// validateOperand returns the operand's error and the index of the
+// token that shows it; end stands for a missing operand.
+func (f *flagSet) validateOperand(form commandForm, end int) (int, *UsageError?) {
 	operand := f.spec.operand
 	if !f.supplied {
 		if !f.help && (operand.kind != 0 || operand == handleOperand) {
-			return f.fail("missing " + operand.label)
+			return end, f.fail("missing " + operand.label)
 		}
-		return nil
+		return end, nil
 	}
 	switch operand {
 	case folderOperand:
 		return f.validateFolder(form)
 	case topicOperand:
 		if _, ok := lookupVerb(f.word); !ok {
-			return f.fail("unknown verb " + quote(f.word))
+			return f.wordAt, f.fail("unknown verb " + quote(f.word))
 		}
-		return nil
+		return f.wordAt, nil
 	}
 	h, err := ParseHandle(f.word)
 	if err != nil {
-		return f.fail(err.Error())
+		return f.wordAt, f.fail(err.Error())
 	}
 	if operand == handleOperand && h.Kind == KindPark {
-		return f.fail("already parked: " + quote(f.word))
+		return f.wordAt, f.fail("already parked: " + quote(f.word))
 	}
 	if operand.kind != 0 && h.Kind != operand.kind {
-		return f.fail("want a " + operand.kind.String() + " handle, got " + quote(f.word))
+		return f.wordAt, f.fail("want a " + operand.kind.String() + " handle, got " + quote(f.word))
 	}
 	if err := CheckTargetBinding(h, f.target); err != nil {
-		return f.fail(err.Error() + ": " + quote(f.word))
+		return max(f.wordAt, f.machineAt), f.fail(err.Error() + ": " + quote(f.word))
 	}
 	f.handle = h
-	return nil
+	return f.wordAt, nil
 }
 
-func (f *flagSet) validateFolder(form commandForm) *UsageError? {
+func (f *flagSet) validateFolder(form commandForm) (int, *UsageError?) {
 	if checkText(f.word, 4096) != "" {
-		return f.fail("bad folder " + quote(f.word))
-	}
-	if form == implicitAttach && f.help {
-		return f.fail("use attach --help for help with folder " + quote(f.word))
+		return f.wordAt, f.fail("bad folder " + quote(f.word))
 	}
 	if form == implicitAttach && !f.literal && !isPathSyntax(f.word) {
-		return usageErr("", "unknown verb "+quote(f.word))
+		return f.wordAt, usageErr("", "unknown verb "+quote(f.word))
 	}
-	return nil
+	if form == implicitAttach && f.help {
+		return max(f.wordAt, f.helpAt), f.fail("use attach --help for help with folder " + quote(f.word))
+	}
+	return f.wordAt, nil
 }
