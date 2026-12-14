@@ -347,11 +347,18 @@ func TestCloseReapsHangupResistantChild(t *testing.T) {
 	}
 }
 
-func processStart(t *testing.T, pid int) string {
+// gone reports whether a failed read of a process entry proves that the
+// process exited and was reaped: the entry is missing (ENOENT), or it
+// vanished between the open and the read (ESRCH).
+func gone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH)
+}
+
+func processStart(t *testing.T, pid int) (string, bool) {
 	t.Helper()
 	data, err := os.ReadFile($"/proc/{pid}/stat")
-	if errors.Is(err, os.ErrNotExist) {
-		return ""
+	if gone(err) {
+		return "", false
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -361,9 +368,58 @@ func processStart(t *testing.T, pid int) string {
 		t.Fatalf("incomplete stat for pid %d: %q", pid, data)
 	}
 	if fields[0] == "Z" || fields[0] == "X" {
-		return ""
+		return "", false
 	}
-	return fields[19]
+	return fields[19], true
+}
+
+// running reports whether pid still names the process that started at born.
+// An exited process never matches, and neither does a later process that
+// reuses the pid: its start time differs.
+func running(t *testing.T, pid int, born string) bool {
+	t.Helper()
+	start, ok := processStart(t, pid)
+	return ok && start == born
+}
+
+func TestRunningRejectsReusedPid(t *testing.T) {
+	pid := os.Getpid()
+	born, ok := processStart(t, pid)
+	if !ok || !running(t, pid, born) {
+		t.Fatalf("test process %d does not run with its own start %q", pid, born)
+	}
+	start, err := strconv.ParseUint(born, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, earlier := range []uint64{0, start - 1} {
+		if running(t, pid, strconv.FormatUint(earlier, 10)) {
+			t.Fatalf("pid %d matched the start %d of an earlier owner; its own start is %s", pid, earlier, born)
+		}
+	}
+}
+
+func TestReapedProcessStatReadsAsGone(t *testing.T) {
+	cmd := exec.Command("/bin/true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	stat, err := os.Open($"/proc/{pid}/stat")
+	if err != nil {
+		t.Fatal(errors.Join(err, cmd.Wait()))
+	}
+	t.Cleanup(func() {
+		if err := stat.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stat.Read(make([]byte, 512)); !gone(err) {
+		t.Fatalf("read of the stat of reaped child %d = %v, want ESRCH or ENOENT", pid, err)
+	}
 }
 
 type sessionStarter func(string, []string, []string) (*Session, error)
@@ -408,8 +464,8 @@ func startGroup(t *testing.T, open sessionStarter, wantClose error) (*Session, i
 	if err != nil || group != sess.Pid() {
 		t.Fatalf("grandchild %d group = (%d, %v), want %d", pid, group, err, sess.Pid())
 	}
-	born := processStart(t, pid)
-	if born == "" {
+	born, ok := processStart(t, pid)
+	if !ok {
 		t.Fatalf("grandchild %d not alive", pid)
 	}
 	if err := writeAll(sess, "exit\n"); err != nil {
@@ -436,7 +492,7 @@ func checkExitedLeader(t *testing.T, sess *Session, pid int, born string) {
 		}
 		break
 	}
-	if processStart(t, pid) != born {
+	if !running(t, pid, born) {
 		t.Fatalf("grandchild %d exited before Close", pid)
 	}
 }
@@ -449,7 +505,7 @@ func checkGroupShutdown(t *testing.T, open sessionStarter) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for processStart(t, pid) == born {
+	for running(t, pid, born) {
 		if time.Now().After(deadline) {
 			t.Fatalf("grandchild %d survived group shutdown", pid)
 		}
@@ -483,7 +539,7 @@ func checkExternalReap(t *testing.T, open sessionStarter) {
 		}
 		break
 	}
-	if status.ExitStatus() != 19 || processStart(t, pid) != born {
+	if status.ExitStatus() != 19 || !running(t, pid, born) {
 		t.Fatalf("leader status %v, expected exit 19 with a live grandchild", status)
 	}
 	closeErr := sess.Close()
@@ -498,7 +554,7 @@ func checkExternalReap(t *testing.T, open sessionStarter) {
 	if _, ok := errors.AsType[*ReapedError](waitErr); !ok || !errors.Is(waitErr, unix.ECHILD) {
 		t.Fatalf("Wait = %v, want *ReapedError wrapping ECHILD", waitErr)
 	}
-	if processStart(t, pid) != born {
+	if !running(t, pid, born) {
 		t.Fatalf("grandchild %d did not survive external reap", pid)
 	}
 	checkGroupResponsive(t, gate, sess.Pid())

@@ -71,7 +71,7 @@ func TestCloseReportsGroupFailureAfterLeaderExits(t *testing.T) {
 	if err := groupFailureExit(sess.Wait()); err != nil {
 		t.Fatal(err)
 	}
-	if processStart(t, pid) != born {
+	if !running(t, pid, born) {
 		t.Fatalf("grandchild %d did not survive failed group delivery", pid)
 	}
 	checkGroupResponsive(t, gate, sess.Pid())
