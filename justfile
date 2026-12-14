@@ -34,8 +34,15 @@ gate: drivers
         "$driver" lint ./...
         "$driver" vet ./...
         "$driver" build ./...
-        "$driver" test -race -count=1 ./...
+        bash internal/sigexec/test.bash "$driver" gate
     done
+
+[positional-arguments]
+test *args: drivers
+    bash internal/sigexec/test.bash "$LOGOS_ROOT/bin/logos" test "$@"
+
+test-numeric-route: drivers
+    bash internal/sigexec/test.bash "$LOGOS_ROOT/bin/logos" numeric
 
 slop:
     sloplint check
@@ -86,9 +93,20 @@ parity: drivers
     env -C tools/ghostty-probe zig build --prefix "$cache/out" -Doptimize=ReleaseFast -j2
     export DRHER_GHOSTTY_PROBE="$cache/out/bin/ghostty-probe"
     root="$(realpath -- "$LOGOS_ROOT")"
+    scratch="$(mktemp -d)"
+    trap 'rm -rf -- "${scratch:?}"' EXIT
+    launcher="$scratch/sigexec"
+    case $launcher in
+        *$'\n'*|*\"*\'*|*\'*\"*) echo "cannot name the launcher in -exec: $launcher" >&2; exit 2 ;;
+        *\"*) exec_launcher="'$launcher'" ;;
+        *) exec_launcher="\"$launcher\"" ;;
+    esac
+    export DRHER_SIGNAL_MODE=strict
     for driver in "$root/bin/logos" "$root/bin/bootstrap/logos"; do
-        "$driver" test -tags parity -count=1 ./internal/parity
-        "$driver" test -tags parity -count=1 -run '^TestEncodeParityWithGhostty$' ./vt
+        export DRHER_LOGOS="$driver"
+        "$driver" build -o "$launcher" ./internal/sigexec
+        "$driver" test -exec "$exec_launcher" -tags parity -count=1 -skip '^TestNumericRoute' ./internal/parity ./internal/sigexec
+        "$driver" test -exec "$exec_launcher" -tags parity -count=1 -skip '^TestNumericRoute' -run '^TestEncodeParityWithGhostty$' ./vt ./internal/sigexec
     done
 
 install-hooks:

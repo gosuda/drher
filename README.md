@@ -23,12 +23,16 @@ A commit from a program that does not carry your shell environment needs the pat
 
 `just check` runs the lints, the build, and the tests with the race detector under each of the two drivers, then sloplint. It stops when a driver is missing or when both are the same file. The pre-commit hook runs the same gate on the staged tree.
 
+The gate requires every `.lgo` or `.go` file of the module to build in at least one gate configuration; it does not judge names that start with `_` or `.`, `testdata` directories, nested modules or `oracle/`.
+
 Two more checks run on demand. `just model` checks the protocol model under `model/` with TLC; it needs Java and the `tlc` command. `just parity` builds the probe under `tools/ghostty-probe` with zig 0.17.x, starting at 0.17.1 and checks a corpus of terminal behavior against the live Ghostty reference tree; it needs `oracle/ghostty` at its pinned commit, and it keeps its caches outside the repository.
 
-Run one test on Linux:
+Use `just test` to run project tests through the signal filter. It forwards only these flags: `-run`, `-p`, `-count`, `-parallel`, `-timeout`, `-shuffle`, `-cpu`, `-bench`, `-benchtime`, `-list`, `-v`, `-short`, `-failfast`, `-json` and `-benchmem`. It refuses every other flag, such as `-tags` or `-cover`. Package names can precede or follow the flags. With no package names, the recipe selects all packages. It refuses a selection that matches no package, and a temporary directory whose path holds a newline or both quote characters. It always sets `-race`, `-exec` and `-skip`, and always includes the filter self-check.
+
+On Linux 5.3 and later, the recipe probes whether a pidfd can address a process group. If it can, ordinary PTY tests run under the strict filter. Otherwise only the PTY tests and their self-check use the group filter. Run `just test-numeric-route` to exercise the numeric route even on a newer kernel. For example, to run one lifecycle test:
 
 ```bash
-"$LOGOS_ROOT/bin/logos" test -count=1 -run TestLinuxPTYLifecycle ./pty
+just test -run '^TestLinuxPTYLifecycle$' ./pty
 ```
 
 ### Reference trees

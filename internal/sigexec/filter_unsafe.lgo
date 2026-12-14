@@ -1,0 +1,60 @@
+//go:build linux
+
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	loadWord = unix.BPF_LD | unix.BPF_W | unix.BPF_ABS
+	equal    = unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K
+	archWord = 4
+	pidWord  = 16
+)
+
+func (p policy) filter() []unix.SockFilter {
+	deny := unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EACCES)}
+	allow := unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW}
+	program := []unix.SockFilter{
+		{Code: loadWord, K: archWord},
+		{Code: equal, K: p.arch, Jt: 1}, deny,
+		{Code: loadWord, K: 0},
+	}
+	if p.arch == unix.AUDIT_ARCH_X86_64 {
+		program = append(program, unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JGE | unix.BPF_K, K: 0x40000000, Jf: 1}, deny)
+	}
+	program = append(program,
+		unix.SockFilter{Code: equal, K: unix.SYS_KILL, Jt: 1}, allow,
+		unix.SockFilter{Code: loadWord, K: pidWord},
+		unix.SockFilter{Code: equal, K: 0, Jf: 1}, deny,
+	)
+	if p.group == 0 {
+		return append(program, unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JSET | unix.BPF_K, K: 0x80000000, Jf: 1}, deny, allow)
+	}
+	for _, target := range []int{-1, -p.group, -p.session} {
+		program = append(program, unix.SockFilter{Code: equal, K: uint32(target), Jf: 1}, deny)
+	}
+	return append(program, allow)
+}
+
+func (p policy) install(flags uintptr) error {
+	code := p.filter()
+	program := unix.SockFprog{Len: uint16(len(code)), Filter: &code[0]}
+	defer runtime.KeepAlive(code)
+	return syncResult(unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, flags, uintptr(unsafe.Pointer(&program))))
+}
+
+func syncResult(result, _ uintptr, errno unix.Errno) error {
+	if errno != 0 {
+		return fmt.Errorf("seccomp: %w", errno)
+	}
+	if result != 0 {
+		return fmt.Errorf("seccomp could not synchronize thread %d", result)
+	}
+	return nil
+}

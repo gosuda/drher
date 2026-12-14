@@ -1,0 +1,98 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const recipeChild = "DRHER_RECIPE_CHILD"
+
+func relativeFromRoot(t *testing.T, path string) string {
+	t.Helper()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(root, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return relative
+}
+
+func runRecipe(t *testing.T, env []string, args ...string) (string, int) {
+	t.Helper()
+	if os.Getenv(recipeChild) != "" {
+		t.Fatal("a test started by the test recipe must not start the recipe again")
+	}
+	driver := relativeFromRoot(t, os.Getenv("DRHER_LOGOS"))
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", append([]string{"internal/sigexec/test.bash", driver, "test"}, args...)...)
+	cmd.Dir = "../.."
+	cmd.Env = append(os.Environ(), append(env, recipeChild+"=1")...)
+	cmd.WaitDelay = 5 * time.Second
+	output, err := cmd.CombinedOutput()
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		return string(output), exit.ExitCode()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(output), 0
+}
+
+func TestStrictRecipeRefusesBeforeAnyTest(t *testing.T) {
+	driver, err := filepath.EvalSymlinks(os.Getenv("DRHER_LOGOS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "shadow ran")
+	shadow := `() { : >"$DRHER_SHADOW"; }`
+	bothQuotes := filepath.Join(t.TempDir(), `say "it's"`)
+	newline := filepath.Join(t.TempDir(), "two\nlines")
+	for _, dir := range []string{bothQuotes, newline} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, want, pkg string
+		env             []string
+	}{
+		{"shadowLogos", "logos on PATH is not the verified driver " + driver + "\n", "./internal/sigexec", []string{"BASH_FUNC_logos%%=" + shadow}},
+		{"shadowSigexec", "sigexec on PATH is not the launcher ", "./internal/sigexec", []string{"BASH_FUNC_sigexec%%=" + shadow}},
+		{"bothQuotes", "cannot name the launcher in -exec: ", "./internal/sigexec", []string{"TMPDIR=" + bothQuotes}},
+		{"newline", "cannot name the launcher in -exec: ", "./internal/sigexec", []string{"TMPDIR=" + newline}},
+		{"emptySelection", "no packages matched: ", "github.com/gosuda/drher/absent/...", nil},
+	} {
+		output, code := runRecipe(t, append(tc.env, "DRHER_SHADOW="+marker), "-run", "^$", tc.pkg)
+		if code != 2 || !strings.Contains(output, tc.want) {
+			t.Errorf("%s: exit %d, want 2 and %q:\n%s", tc.name, code, tc.want, output)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: a shadowed command ran: %v", tc.name, err)
+		}
+	}
+}
+
+func TestStrictRecipeExecReachesLauncher(t *testing.T) {
+	for _, name := range []string{"with space", `with "quote`} {
+		scratch := filepath.Join(t.TempDir(), name)
+		if err := os.Mkdir(scratch, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		output, _ := runRecipe(t, []string{"TMPDIR=" + relativeFromRoot(t, scratch)}, "-run", "^$", "./internal/sigexec")
+		if !strings.Contains(output, "drher sigexec: outer policy already denies kill(0, 0)") {
+			t.Errorf("TMPDIR %q: -exec did not reach the launcher:\n%s", name, output)
+		}
+	}
+}
