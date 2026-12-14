@@ -23,7 +23,15 @@
 //     calling ChannelStart, ChannelUpdate, or ChannelClear.
 //   - OSC 7501 framing (ESC ] 7501 ; <body> ST/BEL) and terminal marks
 //     (OSC 133;A, RIS) are extracted by vt; ParseOSC7501 validates the body
-//     after "7501;". Framing across reads belongs to vt; no production caller of ParseOSC7501 exists yet.
+//     after "7501;". Framing across reads belongs to vt; no production caller
+//     of ParseOSC7501 exists yet. ParseOSC7501 accepts the wire grammar that
+//     omp and pi emit; the two programs differ in negotiation, message use,
+//     and timing. pi sends the 7501 query before its device attributes
+//     query and reports only if the QueryReply arrives before the last
+//     device attributes answer (unless PI_PROGRAM_STATUS forces the
+//     reports on or off), so the terminal that owns negotiation must
+//     reply in that order; no terminal implementation is part of this
+//     package.
 //
 // OSC 7501 body grammar (not yet specified in docs/protocol/agent.md; stated
 // here for the protocol owner to adopt or correct).
@@ -122,4 +130,30 @@
 //     before decoding so it allocates nothing when msg is absent and on all
 //     queries and invalid reports (including late Base64 errors past byte 256);
 //     all Tracker methods allocate nothing on steady paths.
+//   - I11 (Per-Pane Notifier): Notifier is one per-Pane value with one
+//     slot. Observe is the processing of one complete Tree that holds the
+//     Pane (docs/protocol/agent.md:37-40): it confirms the tuple that the
+//     Tree carries, an authenticated Needs you with a nonzero prompt
+//     serial, or an authenticated Done with a nonzero completion when the
+//     policy admits it. A tuple that a hidden Pane newly confirms is
+//     presented once (model/Prompts.tla FirstProcessedPromptNotified): by
+//     Tick when Dwell passed on the Tracker clock (Stamp), or by the
+//     Observe that confirms another tuple, a withdrawal included, before
+//     that Observe arms its successor. A successor therefore never loses
+//     a confirmed tuple, also when Trees arrive closer together than the
+//     Host's 100 ms publication interval. Tick(now, visibility) is the
+//     local sample: the caller calls it at Due and at each local focus or
+//     visibility change, because focus does not change the shared Tree
+//     (docs/protocol/tree-and-layout.md:143-144). Any Visibility other
+//     than PaneHidden drops the armed tuple without presenting it: in
+//     Tick it keeps confirmation, in Observe it confirms the Tree's tuple
+//     without arming it. Hiding the Pane again, also before the next
+//     Tree, never presents a tuple that is still confirmed. Only a completely
+//     processed Tree that holds the Pane updates confirmation, so an
+//     interrupted frame, a disconnect, or an omitted scope neither arms
+//     nor drops a notice: the caller omits Observe for them. NewNotifier
+//     refuses a NotifyPolicy outside its two declared values with
+//     ErrPolicy, identities keep all 64 bits, the deadline keeps
+//     nanoseconds and is overflow-free, and the steady path allocates
+//     nothing.
 package agent

@@ -1,0 +1,5 @@
+# Source: pi 1.1.0, https://github.com/earendil-works/pi commit e37cdc420669e48b4df4bbce0fb2617fc3c71328.
+# A line that starts with "#" is a comment. Every other line is one test vector. pi writes no newline after a sequence; the newline only separates vectors.
+# Check: on 2026-12-14 each vector was generated again with formatProgramStatus or PROGRAM_STATUS_QUERY from packages/tui/src/program-status.ts (run with bun) and was byte-identical.
+# Origin: PROGRAM_STATUS_QUERY (packages/tui/src/program-status.ts:20), unchanged. pi writes it before its device attributes query (packages/tui/src/terminal.ts:294-298).
+]7501;?\
