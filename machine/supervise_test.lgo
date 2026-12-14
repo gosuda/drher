@@ -449,14 +449,12 @@ func runOwner() error {
 	return err
 }
 
-// endOwnGroup kills the owner's group from its checked leader. Group 0 names
-// the caller's own group, so no stale number can reach another group, and
-// Linux 5.3 supports it.
+// endOwnGroup sends SIGKILL from the isolated group's live leader.
 func endOwnGroup() {
-	if unix.Getpgrp() != os.Getpid() {
+	if os.Getpid() <= 1 || unix.Getpgrp() != os.Getpid() {
 		os.Exit(2)
 	}
-	if err := unix.Kill(0, unix.SIGKILL); err != nil {
+	if err := unix.Kill(-unix.Getpgrp(), unix.SIGKILL); err != nil {
 		os.Exit(2)
 	}
 }
@@ -1053,6 +1051,11 @@ func TestPropertyContainmentAndSentinels(t *testing.T) {
 	t.Run("generated", func(t *testing.T) { generatedTrees(t, s) })
 }
 
+func TestNumericRouteOwnerGroup(t *testing.T) {
+	root := treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeSetsid}, {ID: 3, Kind: nodeDoubleFork}}}
+	stopTree(t, root, "owner-group", newStage(t))
+}
+
 // targetedTrees stops one tree per escape path and stop cause.
 func targetedTrees(t *testing.T, s *stage) {
 	t.Helper()
@@ -1068,7 +1071,6 @@ func targetedTrees(t *testing.T, s *stage) {
 		{"ignores-signals-on-overflow", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeIgnore}}}, "overflow"},
 		{"owner-exit", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeSetsid}, {ID: 3, Kind: nodeDoubleFork}}}, "owner-exit"},
 		{"owner-killed", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeSetsid}}}, "owner-killed"},
-		{"owner-group", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeSetsid}, {ID: 3, Kind: nodeDoubleFork}}}, "owner-group"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stopTree(t, tc.root, tc.cause, s)
