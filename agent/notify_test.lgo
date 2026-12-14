@@ -2,6 +2,7 @@ package agent_test
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -137,6 +138,12 @@ func notifyCoreRules() []notifyRuleCase {
 			{view: done11, vis: hid, at: 40*ms + d},
 			{isTick: true, vis: hid, at: 40*ms + 2*d},
 		}},
+		{name: "overdue_repeat_waits_for_tick", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask11, vis: hid, at: d + 1, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: hid, at: d + 1, wantTold: askNotice(1, 1)},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
 		{name: "repeat_preserves_deadline_and_notifies_once", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
 			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
 			{view: ask11, vis: hid, at: 50 * ms, wantPend: askNotice(1, 1), wantDue: d},
@@ -187,6 +194,10 @@ func notifyEndRules() []notifyRuleCase {
 			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
 			{view: done11, vis: hid, at: d, wantTold: askNotice(1, 1), wantPend: doneNotice(1, 1), wantDue: 2 * d},
 			{isTick: true, vis: hid, at: 2 * d, wantTold: doneNotice(1, 1)},
+		}},
+		{name: "done_preserves_wide_completion", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: authView(1, agent.Done, 0, 1<<32+7), vis: hid, wantPend: doneNotice(1, 1<<32+7), wantDue: d},
+			{isTick: true, vis: hid, at: d, wantTold: doneNotice(1, 1<<32+7)},
 		}},
 		{name: "seen_done_presents_done", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
 			{view: done11, vis: hid, at: 0, wantPend: doneNotice(1, 1), wantDue: d},
@@ -278,6 +289,11 @@ func notifyLocalFocusRules() []notifyRuleCase {
 			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
 			{isTick: true, vis: hid, at: 30 * ms, wantPend: askNotice(1, 1), wantDue: d},
 			{isTick: true, vis: hid, at: d, wantTold: askNotice(1, 1)},
+		}},
+		{name: "earlier_hidden_sample_keeps_deadline", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: time.Second, wantPend: askNotice(1, 1), wantDue: time.Second + d},
+			{isTick: true, vis: hid, at: time.Second - ms, wantPend: askNotice(1, 1), wantDue: time.Second + d},
+			{isTick: true, vis: hid, at: time.Second + d, wantTold: askNotice(1, 1)},
 		}},
 	}
 }
@@ -616,6 +632,7 @@ type obligation struct {
 	notice   agent.Notice
 	event    int
 	cancel   int
+	due      int
 	deadline time.Duration
 }
 
@@ -654,25 +671,18 @@ func newNotifyModel(events []notifyEvent) *notifyModel {
 		}
 		processed[e.frame] = true
 		if e.hidden {
+			o := obligation{notice: e.frame, event: i, cancel: firstShown(events, i+1), deadline: e.at + agent.Dwell}
+			o.due = dueEvent(events, o)
 			m.index[e.frame] = len(m.obligations)
-			m.obligations = append(m.obligations, obligation{notice: e.frame, event: i, cancel: firstShown(events, i+1), deadline: e.at + agent.Dwell})
+			m.obligations = append(m.obligations, o)
 		}
 	}
 	return m
 }
 
-func (m *notifyModel) displacedBy(o obligation, j int) bool {
-	for k := o.event + 1; k <= j; k++ {
-		if !m.events[k].tick && m.events[k].frame != o.notice {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *notifyModel) dueTick(o obligation) int {
+func dueEvent(events []notifyEvent, o obligation) int {
 	for k := o.event + 1; k < o.cancel; k++ {
-		if m.events[k].tick && m.events[k].at >= o.deadline {
+		if e := events[k]; e.tick && e.at >= o.deadline || !e.tick && e.frame != o.notice {
 			return k
 		}
 	}
@@ -687,12 +697,8 @@ func (m *notifyModel) presentationFault(got agent.Notice, j int) string {
 	if _, twice := m.presented[got]; twice {
 		return "presented twice"
 	}
-	o := m.obligations[i]
-	if j >= o.cancel {
-		return "the Pane was shown after confirmation"
-	}
-	if m.events[j].at < o.deadline && !m.displacedBy(o, j) {
-		return "before Dwell, and no later Tree carried another tuple"
+	if due := m.obligations[i].due; j != due {
+		return fmt.Sprintf("due at event %d (-1: the Pane was shown first)", due)
 	}
 	return ""
 }
@@ -746,34 +752,56 @@ func (trc *notifyTrace) record(n *agent.Notifier, e notifyEvent, told agent.Noti
 	trc.after = append(trc.after, *n)
 }
 
-func (m *notifyModel) latePresentation() (obligation, int, bool) {
+func (m *notifyModel) missedPresentation() (obligation, bool) {
 	for _, o := range m.obligations {
-		k := m.dueTick(o)
-		if j, ok := m.presented[o.notice]; k >= 0 && (!ok || j > k) {
-			return o, k, true
+		if _, done := m.presented[o.notice]; o.due >= 0 && !done {
+			return o, true
 		}
 	}
-	return obligation{}, 0, false
+	return obligation{}, false
 }
 
-func (trc *notifyTrace) check(t *testing.T, id trialID) {
-	t.Helper()
+func (trc *notifyTrace) fault() string {
 	m := newNotifyModel(trc.events)
 	for j, got := range trc.told {
 		if got == (agent.Notice{}) {
 			continue
 		}
 		if fault := m.presentationFault(got, j); fault != "" {
-			t.Fatalf("%+v: event %d presented %+v: %s", id, j, got, fault)
+			return fmt.Sprintf("event %d presented %+v: %s", j, got, fault)
 		}
 		m.presented[got] = j
 	}
-	if o, k, late := m.latePresentation(); late {
-		t.Fatalf("%+v: %+v is not presented by the hidden Tick at event %d", id, o, k)
+	if o, missed := m.missedPresentation(); missed {
+		return fmt.Sprintf("%+v is never presented; event %d %+v was due to present it", o.notice, o.due, m.events[o.due])
 	}
 	for k, snap := range trc.after {
 		if fault := m.snapshotFault(k, snap); fault != "" {
-			t.Fatalf("%+v: after event %d (pending %+v): %s", id, k, snap.Pending(), fault)
+			return fmt.Sprintf("after event %d (pending %+v): %s", k, snap.Pending(), fault)
+		}
+	}
+	return ""
+}
+
+func TestNotifierModelRejectsDroppedWithdrawalNotice(t *testing.T) {
+	first := askNotice(7, 3)
+	for _, delay := range []time.Duration{20 * time.Millisecond, 50 * time.Millisecond} {
+		n := newNotifier(t, agent.NotifyNeedsYouOnly)
+		var trace notifyTrace
+		trace.record(&n, notifyEvent{frame: first, hidden: true}, n.Observe(authView(7, agent.NeedsYou, 3, 0), agent.PaneHidden, 0))
+		trace.record(&n, notifyEvent{at: delay, hidden: true}, n.Observe(agent.View{Label: agent.Working}, agent.PaneHidden, agent.Stamp(delay)))
+		show := delay + 10*time.Millisecond
+		trace.record(&n, notifyEvent{tick: true, at: show}, n.Tick(agent.Stamp(show), agent.PaneVisible))
+		trace.record(&n, notifyEvent{tick: true, at: 2 * agent.Dwell, hidden: true}, n.Tick(agent.Stamp(2*agent.Dwell), agent.PaneHidden))
+		if trace.told[1] != first {
+			t.Fatalf("withdrawal at %v presented %+v, want %+v", delay, trace.told[1], first)
+		}
+		if fault := trace.fault(); fault != "" {
+			t.Fatalf("withdrawal at %v: model rejected the Notifier trace: %s", delay, fault)
+		}
+		trace.told[1] = agent.Notice{}
+		if trace.fault() == "" {
+			t.Fatalf("withdrawal at %v: model accepted a trace that drops %+v", delay, first)
 		}
 	}
 }
@@ -923,7 +951,9 @@ func runNotifyOracleTrial(t *testing.T, id trialID) {
 		trial.step(t, nominal)
 	}
 	trial.tick(trial.clock+2*agent.Dwell, agent.PaneHidden)
-	trial.trace.check(t, id)
+	if fault := trial.trace.fault(); fault != "" {
+		t.Fatalf("%+v: %s", id, fault)
+	}
 }
 
 func TestNotifierMatchesPromptsModel(t *testing.T) {

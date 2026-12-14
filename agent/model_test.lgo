@@ -1007,6 +1007,9 @@ func TestSeenPerson63MarksOnly63(t *testing.T) {
 		t.Fatal(err)
 		return
 	}
+	if tr.Seen(63, run, 0) || tr.Seen(63, run, 2) {
+		t.Fatal("Seen accepted a noncurrent completion")
+	}
 	if !tr.Seen(63, run, 1) {
 		t.Fatal("Seen(63) rejected")
 	}
@@ -1044,6 +1047,14 @@ func TestChannelTextRejectsLone0xFF(t *testing.T) {
 	}
 	if v, pub := tr.StartTree(4*time.Millisecond, true, 0); !pub || v.Prompt.Serial != 1 || v.Prompt.Question != "Run?" {
 		t.Fatalf("surviving prompt wrong after rejected question: %+v %v", v, pub)
+	}
+}
+
+func TestChannelQuestionRejectsC1Edges(t *testing.T) {
+	for _, text := range []string{"a\u0080b", "a\u009fb"} {
+		if _, err := agent.NewQuestion(text); !errors.Is(err, agent.ErrQuestion) {
+			t.Errorf("question %q: err %v, want ErrQuestion", text, err)
+		}
 	}
 }
 
