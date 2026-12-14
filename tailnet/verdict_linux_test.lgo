@@ -53,6 +53,8 @@ func TestBoundedFieldStopsAtLimitPlusOne(t *testing.T) {
 	shortEscBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+shortEsc65+`"`, 1)
 	wide66 := strings.Repeat("é", 33)
 	wideBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+wide66+`"`, 1)
+	esc3 := strings.Repeat(`\u0800`, 22)
+	esc3Body := strings.Replace(validStatus, `"OS":""`, `"OS":"`+esc3+`"`, 1)
 	pair68 := strings.Repeat(`\uD83D\uDE00`, 17)
 	pairBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+pair68+`"`, 1)
 	addr46 := strings.Repeat("a", 46)
@@ -82,6 +84,7 @@ func TestBoundedFieldStopsAtLimitPlusOne(t *testing.T) {
 		{"os 65 through escapes", escBody, strings.Index(escBody, esc65) + len(esc65), badName},
 		{"os 65 through short escape", shortEscBody, strings.Index(shortEscBody, shortEsc65) + len(shortEsc65), badName},
 		{"os 66 through utf8", wideBody, strings.Index(wideBody, wide66) + len(wide66), badName},
+		{"os 66 through three-byte escapes", esc3Body, strings.Index(esc3Body, esc3) + len(esc3), badName},
 		{"os 68 through surrogate pairs", pairBody, strings.Index(pairBody, pair68) + len(pair68), badName},
 		{"dns 255", dns255Body, strings.Index(dns255Body, dns255) + 255, badDNS},
 		{"dns 254 without dot", dns254Body, strings.Index(dns254Body, dns254) + 254, badDNS},
@@ -338,6 +341,10 @@ func TestDNSLengthMatchesDotOracle(t *testing.T) {
 	}{
 		{strings.Repeat("a", 40) + "." + strings.Repeat("b", 40) + ".", true},
 		{strings.Repeat("a", 64) + ".ts.net.", false},
+		{"work-box.ts.net.", true},
+		{"workbox-.ts.net.", false},
+		{"workbox.ts-.net", false},
+		{"a-", false},
 		{a63 + "." + a63 + "." + a63 + "." + a63, false},
 		{a63 + "." + a63 + "." + a63 + "." + strings.Repeat("a", 62), false},
 		{a63 + "." + a63 + "." + a63 + "." + strings.Repeat("a", 61), true},

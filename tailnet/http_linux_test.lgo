@@ -59,6 +59,12 @@ func TestReplyGrammar(t *testing.T) {
 		"two lengths":      {okLine + length + strings.ToLower(length) + "\r\n" + wireBody, badFrame},
 		"ambiguous frame":  {okLine + $"Content-Length: {len(chunks)}\r\n" + coded + "\r\n" + chunks, badFrame},
 		"coding then length": {okLine + coded + "Content-Length: 0\r\n\r\n0\r\n\r\n", badFrame},
+		"two codings":      {okLine + coded + coded + "\r\n" + chunks, badFrame},
+		"split length":     {okLine + "Content-Length: 1 2\r\n\r\nxxxxxxxxxxxx", badFrame},
+		"DEL in field":     {okLine + "X-A: \x7f\r\n" + length + "\r\n" + wireBody, badLine},
+		"chunk data without LF": {okLine + coded + "\r\n5\r\nhello\rX0\r\n\r\n", badFrame},
+		"extension without size": {okLine + coded + "\r\n5\r\nhello\r\n;x\r\n\r\n", badFrame},
+		"quote in token extension": {okLine + coded + "\r\n5;n=a\"b\"\r\nhello\r\n0\r\n\r\n", badFrame},
 		"wrong encoding":   {strings.Replace(chunked, "chunked", "gzip, chunked", 1), badFrame},
 		"folded header":    {okLine + "X-Extra: value\r\n continued\r\n" + length + "\r\n" + wireBody, badHeader},
 		"bare newline":     {strings.Replace(fixed, "OK\r\n", "OK\n", 1), badLine},
@@ -92,6 +98,29 @@ func TestFieldSectionBudget(t *testing.T) {
 	field := "X-P:" + strings.Repeat("p", room)
 	checkReply(t, okLine+fill+field+"\r\n"+length+"\r\n"+wireBody, nil)
 	checkReply(t, okLine+fill+field+"p\r\n"+length+"\r\n"+wireBody, headerTooLarge)
+}
+
+// The wire never asks the connection for a byte past the reply cap: each
+// read is cut to the room left, so the cap holds for any buffer size.
+func TestWireNeverTakesPastItsCap(t *testing.T) {
+	const capacity = 5
+	conn := strings.NewReader(strings.Repeat("x", 64))
+	w := &wire{conn: conn, left: capacity}
+	buf := make([]byte, 64)
+	taken := 0
+	for {
+		n, err := w.Read(buf)
+		if err != nil {
+			if !errors.Is(err, replyTooLarge) {
+				t.Fatalf("read after %d bytes ended with %v, want replyTooLarge", taken, err)
+			}
+			break
+		}
+		taken += n
+	}
+	if consumed := 64 - conn.Len(); consumed > capacity || taken > capacity {
+		t.Fatalf("wire with cap %d took %d bytes from the connection and returned %d", capacity, consumed, taken)
+	}
 }
 
 // A final status other than 200 is refused at its status line: its verdict
