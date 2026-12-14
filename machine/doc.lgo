@@ -1,0 +1,94 @@
+// Package machine resolves SSH destinations and verifies host and client keys.
+// Parse requires user@host:port and runs no program. Resolver.Resolve runs the
+// caller's absolute OpenSSH executable twice, with fixed arguments, a closed
+// stdin and only the supplied environment: once with -V to read the release,
+// then with -G -T, the requested destination and the exact remote command. OpenSSH 8.9 is the oldest supported release; an older or
+// non-OpenSSH banner fails before configuration is read. Configuration is
+// trusted code: OpenSSH can follow Include and execute Match exec commands
+// exactly as it would on a normal run. An injected ConfigFile must be trusted
+// too. Its opened descriptor must refer to a regular file owned by root or the
+// real UID, without group or other write bits. OpenSSH reads a private snapshot
+// of those checked bytes. -T describes drher's session: a remote command with no
+// terminal, for which OpenSSH itself turns UpdateHostKeys=ask off.
+//
+// Use Resolver{Program: absoluteSSHPath, ConfigFile: optionalPath, Env: explicitEnv}
+// and call Resolve(ctx, destination, command) for the exec session. Resolve
+// again if the command changes: Match command and Match sessiontype may change
+// any policy. Use Parse for configuration-free targets. Use
+// target.OpenTrust, target.ClientConfig and target.Keys to carry the policy
+// into the handshake. Set ClientConfig.AuthCallback to the Next method of
+// target.Keys(socket).Signers(ctx), one IdentitySet per handshake, and close it
+// after the handshake. A KeyLocked in the handshake error names the identity reached:
+// Unlock it and dial again, or drop it from IdentityFiles to go on without it.
+// Three limits remain. Identities after a lock need that new dial; OpenSSH
+// would go on in the same connection after an empty passphrase. If the server
+// rejects an offered key without a signature and stops listing publickey, Next
+// still offers the rest and reports a pending lock: the library passes on the
+// method list only after a signed attempt.
+// Signers reads the agent and the files before host verification but never
+// asks a person anything; a KeyLocked arrives only during authentication. No credentials are forwarded. A server that requires another
+// authentication method cannot be used with this client. ssh -G resolves one
+// destination; it cannot list configured aliases.
+//
+// Resolve and host key lookup require Linux 5.3 or later, a local procfs
+// with task child lists, and permission to open and signal process descriptors.
+// A separate subreaper proves these operations before launch. Its last
+// owner-link check immediately before ForkExec commits the launch. If the
+// owner dies after this check, the program can start before the supervisor
+// observes the closed link and stops it. Containment requires a living
+// supervisor. The program shares its group: killing that entire group can
+// also kill the supervisor and release detached descendants. Otherwise the
+// supervisor waits for the entire tree, even across session changes. If a
+// stop cannot finish, the caller can return a cleanup error while the
+// supervisor continues to own the tree; drher still reaps the supervisor,
+// also when its process wait fails. A watch of the link or of a process
+// descriptor that stays interrupted for a second is a failure: before launch
+// it refuses, after launch it stops the program. This is not a sandbox.
+//
+// User and system known-hosts files are read through symlinks with the owner
+// and mode checked on each opened descriptor. Each lookup runs the absolute
+// ssh-keygen executable found on PATH with -F and -f on a private snapshot,
+// an empty environment, closed stdin, capped output, and a shared deadline.
+// If ssh-keygen is absent, only the exact-name, private drher store is usable.
+// External store setup fails explicitly. Tests requiring ssh-keygen fail if
+// it is absent unless DRHER_SKIP_SSH_KEYGEN=1 is set to skip those tests.
+//
+// The reader accepts what OpenSSH's dump_client_config prints: one lower-case
+// keyword, one space and a value per line. Only versionaddendum may have an
+// empty value. The required keywords depend on the release: requiredrsasize
+// from 9.1 (default 1024 before), host from 9.2 (the requested name before).
+// All releases must print syslogfacility near the end of the dump. A cut
+// before that field fails. Values expanded before printing are kept
+// verbatim; identityfile is printed raw and expanded here.
+//
+// The policy table below is closed. Keys are case-insensitive. A key not listed
+// here, a missing required value, or an empty algorithm intersection fails
+// resolution. An unsupported path token is refused by name. Path expansion
+// supports ~/, %%, %d, %h (the host name exactly as ssh -G prints it), %i, %j (no jump; OpenSSH 9.6 and later, as its sshconnect.h token table), %k (no alias), %L, %l, %n, %p,
+// %r and %u. The local login and home must be in the real UID's passwd record.
+// Environment substitution, %C, named homes, and relative paths are refused.
+//
+//	Disposition     OpenSSH keys and handling
+//	Honor           host, hostname, user, port: match the request and use the resolved endpoint.
+//	Honor           identityfile: expand the first 100 non-none entries in order, including defaults. Lookup order is OpenSSH's sshkey_load_public: the named file as a public key, whatever its name; then its .pub companion; then the key embedded in the private file. A private key that does not match the selected companion is an IdentityError. Owner-only permissions apply to private keys only. Skip missing files and unmatched public-only identities. A locked file may use its .pub companion to select an agent signer. Refuse an implicit <file>-cert or <file>-cert.pub certificate: no certificate authentication. CertificateFile none turns off the implicit <file>-cert and <file>-cert.pub lookup.
+//	Honor           identity order: agent identities in agent order, first those whose key a configured public lookup named (named public file, .pub companion, or OpenSSH envelope); a traditional PEM with no public lookup is a file identity at its own turn and takes no agent match; other agent identities unless identitiesonly; then file-only identities in configuration order. Outside batch mode, a locked file without a known public key ends that list at its position: Next offers the earlier identities and returns its KeyLocked only after they fail, as OpenSSH asks for that passphrase at that file's turn. The lock survives the algorithm filter even when no earlier identity does. A batch holds at most one RSA signer that may fail algorithm negotiation, meaning its allowed list lacks ssh-rsa: the library moves past only the first failed negotiation of a batch and sends the next signer with no algorithm, which sshd counts as a refusal. Each further such signer waits for the next callback round, and the x/crypto cap of 64 attempts counts those rounds. After a partial success Next starts the next stage after the identity that succeeded, as OpenSSH resets its queue (sshconnect2.c pubkey_reset and userauth_pubkey). Without a pending lock the stage wraps around, as OpenSSH rotates the queue. With a pending lock the queue ends at the lock: a stage never re-offers an identity already tried, and the lock is returned once no identity remains.
+//	Honor           identitiesonly: omit unlisted agent keys. identityagent: none disables it; SSH_AUTH_SOCK uses the caller's socket. Refuse other values.
+//	Honor           userknownhostsfile, globalknownhostsfile: read-only absolute paths, used verbatim. none disables a list. OpenSSH emits single-space separators with no quoting. A quoted filename containing a space before an absolute-looking segment is indistinguishable from two paths; each is checked separately. Each opened file must belong to root or the real UID and must not be group- or other-writable. On a nondefault port with no record of the offered key under its own name (no pinned key for the name, no revocation of this key), the bare host name is looked up in these external files, read-only, before any strict or batch refusal and before any prompt, as OpenSSH's second lookup does (sshconnect.c HOST_NEW). A matching key is accepted. A revocation of the offered key under the bare name refuses the connection by its file and line; OpenSSH prints a revocation warning and then treats the key as new, so drher is the stricter of the two here. Any other miss falls through to the strict or batch refusal, or to the prompt. A pinned key under the port-specific name, matching or changed, is never overridden by the bare name. Nothing is written to the private store. A lookup row whose key is well formed but of a type the library cannot read, such as a legacy ssh-dss pin, refuses the connection by name instead of looking like first use; a row whose key does not decode is skipped with the line, as OpenSSH skips it.
+//	Honor           stricthostkeychecking: yes forbids first use; ask, no and accept-new still require a person's decision. Never replace a changed key.
+//	Honor           batchmode: no first-use decision and no passphrase. Locked identities are skipped; with none left, resolution of signers fails.
+//	Honor           hostkeyalgorithms, kexalgorithms, ciphers, macs, pubkeyacceptedalgorithms: ordered intersection with library support. Pins narrow this further. Even without pins, host-key negotiation excludes certificates and SHA-1 RSA. The library adds a legacy Curve25519 alias; omit the base algorithm if that alias is excluded.
+//	Honor           requiredrsasize: enforce the bit floor on server and client keys.
+//	Honor           pubkeyauthentication true, yes or unbound; preferredauthentications must allow publickey.
+//	Refuse          pubkeyauthentication no or host-bound: this client signs unbound public-key requests only.
+//	Refuse          hostkeyalias: no alias-based trust. proxyjump, proxycommand, pkcs11provider, knownhostscommand, revokedhostkeys, certificatefile, controlpath, bindaddress, bindinterface: none only.
+//	Refuse          securitykeyprovider except internal, none, or $SSH_SK_PROVIDER while that variable is absent from the supplied environment (the unset default of builds without built-in FIDO). A private security-key file is refused when encountered.
+//	Refuse          checkhostip, verifyhostkeydns, gssapikeyexchange when enabled; addressfamily other than any; updatehostkeys ask.
+//	Ignore          updatehostkeys true or false: not implemented. After key rotation the client can report a changed key where OpenSSH would have learned a replacement.
+//	Ignore          ignoreunknown: OpenSSH has applied it while parsing; it never licenses an unknown keyword in this output.
+//	Ignore          canonicalizefallbacklocal, canonicalizehostname, canonicalizemaxdots, canonicaldomains, canonicalizepermittedcnames, tag: OpenSSH has already resolved the destination.
+//	Ignore          hashknownhosts, nohostauthenticationforlocalhost, fingerprinthash, visualhostkey, casignaturealgorithms: drher uses its own store, always verifies, shows SHA-256, and refuses host certificates.
+//	Ignore          hostbasedacceptedalgorithms, hostbasedauthentication, enablesshkeysign, gssapiauthentication, gssapidelegatecredentials, gssapitrustdns, gssapirenewalforcesrekey, gssapikexalgorithms, passwordauthentication, kbdinteractiveauthentication, kbdinteractivedevices, numberofpasswordprompts, addkeystoagent: no alternate auth or agent mutation.
+//	Ignore          clearallforwardings, exitonforwardfailure, gatewayports, forwardx11, forwardx11trusted, forwardx11timeout, xauthlocation, streamlocalbindunlink, streamlocalbindmask, localforward, remoteforward, dynamicforward, permitremoteopen, forwardagent, tunnel, tunneldevice: no forwarding or tunnels.
+//	Ignore          localcommand, permitlocalcommand, remotecommand, sendenv, setenv, requesttty, sessiontype, stdinnull, forkafterauthentication, enableescapecommandline, escapechar, obscurekeystroketiming: no interactive shell or caller commands.
+//	Ignore          compression, controlmaster, controlpersist, proxyusefdpass, tcpkeepalive, connectionattempts, serveralivecountmax, serveraliveinterval, connecttimeout, ipqos, rekeylimit, channeltimeout, loglevel, logverbose, syslogfacility, warnweakcrypto, versionaddendum: drher owns connection lifetime, diagnostics and transport tuning.
+package machine

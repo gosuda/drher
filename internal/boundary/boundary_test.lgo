@@ -78,7 +78,7 @@ func checkFile(tree fs.FS, name string) error {
 	dir := path.Dir(name)
 	rule := importRule{test: strings.HasSuffix(name, "_test.lgo")}
 	switch dir {
-	case "pty", "screen", "session", "tailnet":
+	case "machine", "pty", "screen", "session", "tailnet":
 	case "vt", "wire", "agent":
 		rule.targets = []string{"screen", "session"}
 	case "runtime":

@@ -1,0 +1,415 @@
+package machine
+
+import (
+	"bufio"
+	"crypto/rsa"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type sshPolicy struct {
+	transport ssh.Config
+	hostAlgorithms []string
+	userAlgorithms []string
+	trustPaths []string
+	minimumRSA int
+	identitiesOnly bool
+	noCertificates bool
+	noAgent bool
+	batch bool
+	strict bool
+}
+
+func (t Target) OpenTrust(own string) (*Trust, error) {
+	return OpenTrust(own, nil, t.policy.trustPaths...)
+}
+
+func (t Target) ClientConfig(trust *Trust) (ssh.ClientConfig, error) {
+	callback, algorithms := trust.HostKeys(t)?
+	return ssh.ClientConfig{
+		Config: t.policy.transport,
+		User: t.User,
+		HostKeyCallback: callback,
+		HostKeyAlgorithms: algorithms,
+	}, nil
+}
+
+func (t Target) Keys(agentSocket string?) *Keys {
+	keys := NewKeys(agentSocket, t.IdentityFiles)
+	keys.policy = t.policy
+	if t.policy.noAgent {
+		keys.socket = ""
+	}
+	return keys
+}
+
+var malformed = &ResolutionError{Kind: SSHMalformed, cause: invalidTarget}
+
+type sshOptions struct {
+	values map[string]string
+	identities []string
+	env []string
+}
+
+type sshDump struct {
+	output string
+	release opensshRelease
+	env []string
+}
+
+func resolvedTarget(request Target, dump sshDump) (Target, error) {
+	options := readOptions(dump)?
+	printed := options.values["hostname"] ?? ""
+	host, err := hostName(printed)
+	if err != nil {
+		return Target{}, &ResolutionError{Kind: SSHMalformed, cause: err}
+	}
+	port, err := parsePort(options.values["port"] ?? "")
+	if err != nil {
+		return Target{}, &ResolutionError{Kind: SSHMalformed, cause: err}
+	}
+	login := options.values["user"] ?? ""
+	if !validName(login) || (options.values["host"] ?? request.Name) != request.Name {
+		return Target{}, malformed
+	}
+	if (request.User != "" && request.User != login) || (request.Port != 0 && request.Port != port) {
+		return Target{}, malformed
+	}
+	target := Target{Name: request.Name, User: login, Port: port, Host: host}
+	target.policy = options.policy()?
+	paths := target.pathTokens(dump.release, printed)?
+	target.IdentityFiles = paths.expand(options.identities, "identityfile")?
+	for _, key := range []string{"userknownhostsfile", "globalknownhostsfile"} {
+		files := knownHostsPaths(key, options.values[key] ?? "")?
+		target.policy.trustPaths = append(target.policy.trustPaths, files...)
+	}
+	return target, nil
+}
+
+func readOptions(dump sshDump) (sshOptions, error) {
+	options := sshOptions{values: make(map[string]string), env: dump.env}
+	if !strings.HasSuffix(dump.output, "\n") || !utf8.ValidString(dump.output) {
+		return options, malformed
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(dump.output, "\n"), "\n") {
+		keyword, value := dumpLine(line)?
+		options.record(keyword, value)?
+	}
+	for _, key := range dump.release.requiredOptions() {
+		if _, found := options.values[key]; !found {
+			return options, malformed
+		}
+	}
+	if len(options.identities) == 0 {
+		return options, malformed
+	}
+	if _, found := options.values["requiredrsasize"]; !found {
+		options.values["requiredrsasize"] = "1024"
+	}
+	return options, nil
+}
+
+func dumpLine(line string) (string, string, error) {
+	keyword, value, separated := strings.Cut(line, " ")
+	keyword = strings.ToLower(keyword)
+	if !separated || !validName(keyword) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return "", "", malformed
+	}
+	if value == "" && keyword != "versionaddendum" {
+		return "", "", malformed
+	}
+	return keyword, value, nil
+}
+
+func (r opensshRelease) requiredOptions() []string {
+	keys := []string{"hostname", "port", "user", "batchmode", "identitiesonly", "stricthostkeychecking",
+		"globalknownhostsfile", "userknownhostsfile", "pubkeyauthentication",
+		"hostkeyalgorithms", "kexalgorithms", "ciphers", "macs", "pubkeyacceptedalgorithms", "syslogfacility"}
+	if r.atLeast(9, 1) {
+		keys = append(keys, "requiredrsasize")
+	}
+	if r.atLeast(9, 2) {
+		keys = append(keys, "host")
+	}
+	return keys
+}
+
+func (o *sshOptions) record(key, value string) error {
+	switch key {
+	case "identityfile":
+		o.identities = append(o.identities, value)
+		return nil
+	case "host", "hostname", "port", "user", "identitiesonly", "identityagent", "batchmode",
+		"pubkeyauthentication", "preferredauthentications", "requiredrsasize", "stricthostkeychecking",
+		"globalknownhostsfile", "userknownhostsfile", "hostkeyalgorithms", "kexalgorithms", "ciphers", "macs",
+		"pubkeyacceptedalgorithms", "syslogfacility":
+		if _, duplicate := o.values[key]; duplicate {
+			return malformed
+		}
+		o.values[key] = value
+		return nil
+	}
+	if key == "certificatefile" && value == "none" { o.values[key] = value; return nil }
+	if irrelevantOption(key) || acceptsSetting(key, value) || o.unsetProviderDefault(key, value) {
+		return nil
+	}
+	return &TargetError{key, invalidTarget}
+}
+
+func (o *sshOptions) unsetProviderDefault(key, value string) bool {
+	if key != "securitykeyprovider" || value != "$SSH_SK_PROVIDER" {
+		return false
+	}
+	return !slices.ContainsFunc(o.env, func(entry string) bool { return strings.HasPrefix(entry, "SSH_SK_PROVIDER=") })
+}
+
+func acceptsSetting(key, value string) bool {
+	switch key {
+	case "proxyjump", "proxycommand", "pkcs11provider", "knownhostscommand", "revokedhostkeys",
+		"controlpath", "bindaddress", "bindinterface":
+		return value == "none"
+	case "securitykeyprovider":
+		return value == "internal" || value == "none"
+	case "checkhostip", "verifyhostkeydns", "gssapikeyexchange":
+		return value == "no" || value == "false"
+	case "addressfamily":
+		return value == "any"
+	case "updatehostkeys":
+		return value == "true" || value == "false" || value == "yes" || value == "no"
+	default:
+		return false
+	}
+}
+
+func irrelevantOption(key string) bool {
+	switch key {
+	case "canonicalizefallbacklocal", "canonicalizehostname", "canonicalizemaxdots", "canonicaldomains",
+		"canonicalizepermittedcnames", "tag", "ignoreunknown", "hashknownhosts", "nohostauthenticationforlocalhost",
+		"fingerprinthash", "visualhostkey", "casignaturealgorithms", "hostbasedacceptedalgorithms",
+		"hostbasedauthentication", "enablesshkeysign", "gssapiauthentication", "gssapidelegatecredentials",
+		"gssapitrustdns", "gssapirenewalforcesrekey", "gssapikexalgorithms", "passwordauthentication",
+		"kbdinteractiveauthentication", "kbdinteractivedevices", "numberofpasswordprompts", "addkeystoagent",
+		"clearallforwardings", "exitonforwardfailure", "gatewayports", "forwardx11", "forwardx11trusted",
+		"forwardx11timeout", "xauthlocation", "streamlocalbindunlink", "streamlocalbindmask", "localforward",
+		"remoteforward", "dynamicforward", "permitremoteopen", "forwardagent", "tunnel", "tunneldevice",
+		"localcommand", "permitlocalcommand", "remotecommand", "sendenv", "setenv", "requesttty", "sessiontype",
+		"stdinnull", "forkafterauthentication", "enableescapecommandline", "escapechar", "obscurekeystroketiming",
+		"compression", "controlmaster", "controlpersist", "proxyusefdpass", "tcpkeepalive", "connectionattempts",
+		"serveralivecountmax", "serveraliveinterval", "connecttimeout", "ipqos", "rekeylimit", "channeltimeout",
+		"loglevel", "logverbose", "warnweakcrypto", "versionaddendum":
+		return true
+	}
+	return false
+}
+
+func (o sshOptions) policy() (sshPolicy, error) {
+	var p sshPolicy
+	p.identitiesOnly = o.boolean("identitiesonly")?
+	_, p.noCertificates = o.values["certificatefile"]
+	p.batch = o.boolean("batchmode")?
+	p.strict = o.strictChecking()?
+	p.noAgent = o.disableAgent()?
+	p.minimumRSA = o.rsaBits()?
+	o.checkPublicKeyAuth()?
+	algs := ssh.SupportedAlgorithms()
+	p.hostAlgorithms = o.common("hostkeyalgorithms", algs.HostKeys)?
+	p.userAlgorithms = o.common("pubkeyacceptedalgorithms", algs.PublicKeyAuths)?
+	p.transport.KeyExchanges = o.keyExchanges(algs.KeyExchanges)?
+	p.transport.Ciphers = o.common("ciphers", algs.Ciphers)?
+	p.transport.MACs = o.common("macs", algs.MACs)?
+	return p, nil
+}
+
+func (o sshOptions) boolean(key string) (bool, error) {
+	switch o.values[key] ?? "" {
+	case "true", "yes":
+		return true, nil
+	case "false", "no":
+		return false, nil
+	}
+	return false, &TargetError{key, invalidTarget}
+}
+
+func (o sshOptions) strictChecking() (bool, error) {
+	switch o.values["stricthostkeychecking"] ?? "" {
+	case "true", "yes":
+		return true, nil
+	case "ask", "false", "no", "accept-new":
+		return false, nil
+	}
+	return false, &TargetError{"stricthostkeychecking", invalidTarget}
+}
+
+func (o sshOptions) disableAgent() (bool, error) {
+	switch o.values["identityagent"] ?? "" {
+	case "none":
+		return true, nil
+	case "", "SSH_AUTH_SOCK":
+		return false, nil
+	}
+	return false, &TargetError{"identityagent", invalidTarget}
+}
+
+func (o sshOptions) rsaBits() (int, error) {
+	bits, err := strconv.Atoi(o.values["requiredrsasize"] ?? "")
+	if err != nil || bits < 1024 {
+		return 0, &TargetError{"requiredrsasize", invalidTarget}
+	}
+	return bits, nil
+}
+
+func (o sshOptions) checkPublicKeyAuth() error {
+	switch o.values["pubkeyauthentication"] ?? "" {
+	case "true", "yes", "unbound":
+	case "host-bound":
+		return &TargetError{"pubkeyauthentication host-bound: this client signs only unbound requests", invalidTarget}
+	default:
+		return &TargetError{"pubkeyauthentication: this client only supports public key", invalidTarget}
+	}
+	methods := strings.Split(o.values["preferredauthentications"] ?? "publickey", ",")
+	if !slices.Contains(methods, "publickey") {
+		return &TargetError{"preferredauthentications: this client only supports public key", invalidTarget}
+	}
+	return nil
+}
+
+func (o sshOptions) keyExchanges(supported []string) ([]string, error) {
+	const alias = "curve25519-sha256@libssh.org"
+	supported = append(supported, alias)
+	algorithms := o.common("kexalgorithms", supported)?
+	if !slices.Contains(algorithms, alias) {
+		algorithms = slices.DeleteFunc(algorithms, func(name string) bool { return name == ssh.KeyExchangeCurve25519 })
+	}
+	if len(algorithms) == 0 {
+		return nil, &TargetError{"kexalgorithms", invalidTarget}
+	}
+	return algorithms, nil
+}
+
+func (o sshOptions) common(key string, supported []string) ([]string, error) {
+	var common []string
+	for algo := range strings.SplitSeq(o.values[key] ?? "", ",") {
+		if strings.Contains(algo, "-cert") || !slices.Contains(supported, algo) {
+			continue
+		}
+		common = append(common, algo)
+	}
+	if len(common) == 0 {
+		return nil, &TargetError{key, invalidTarget}
+	}
+	return common, nil
+}
+
+func meetsRSA(key ssh.PublicKey, bits int) bool {
+	if key.Type() != ssh.KeyAlgoRSA || bits == 0 {
+		return true
+	}
+	cryptoKey, ok := key.(ssh.CryptoPublicKey)
+	if !ok {
+		return false
+	}
+	public, ok := cryptoKey.CryptoPublicKey().(*rsa.PublicKey)
+	return ok && public.N.BitLen() >= bits
+}
+
+type pathTokens map[byte]string
+
+func (t Target) pathTokens(release opensshRelease, printedHost string) (pathTokens, error) {
+	file, err := os.Open("/etc/passwd")
+	if err != nil {
+		return nil, &ResolutionError{Kind: SSHAccount, cause: err}
+	}
+	defer file.Close()?
+	uid := strconv.Itoa(os.Getuid())
+	login, home := accountByUID(file, uid)?
+	local, err := os.Hostname()
+	if err != nil {
+		return nil, &ResolutionError{Kind: SSHAccount, cause: err}
+	}
+	short, _, _ := strings.Cut(local, ".")
+	tokens := pathTokens{'%': "%", 'd': home, 'u': login, 'i': uid, 'h': printedHost, 'n': t.Name,
+		'p': strconv.Itoa(int(t.Port)), 'r': t.User, 'k': t.Name, 'l': local, 'L': short}
+	if release.atLeast(9, 6) {
+		tokens['j'] = ""
+	}
+	return tokens, nil
+}
+
+func accountByUID(file io.Reader, uid string) (string, string, error) {
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		fields := strings.SplitN(scanner.Text(), ":", 7)
+		if len(fields) != 7 || fields[2] != uid || !validName(fields[0]) || !filepath.IsAbs(fields[5]) {
+			continue
+		}
+		return fields[0], fields[5], nil
+	}
+	return "", "", &ResolutionError{Kind: SSHAccount, cause: errors.Join(os.ErrNotExist, scanner.Err())}
+}
+
+func knownHostsPaths(key, value string) ([]string, error) {
+	if value == "none" {
+		return nil, nil
+	}
+	files := strings.Split(value, " ")
+	for _, file := range files {
+		if !filepath.IsAbs(file) {
+			return nil, &TargetError{key, invalidTarget}
+		}
+	}
+	return files, nil
+}
+
+func (tokens pathTokens) expand(paths []string, directive string) ([]string, error) {
+	var result []string
+	for _, path := range paths {
+		if strings.EqualFold(path, "none") {
+			continue
+		}
+		if len(result) == 100 {
+			break
+		}
+		file := tokens.expandPath(path, directive)?
+		result = append(result, file)
+	}
+	return result, nil
+}
+
+func (tokens pathTokens) expandPath(path, directive string) (string, error) {
+	if strings.Contains(path, "${") {
+		return "", &TargetError{directive + " environment substitution", invalidTarget}
+	}
+	if strings.HasPrefix(path, "~/") {
+		path = "%d" + path[1:]
+	}
+	var out strings.Builder
+	for {
+		part, tail, found := strings.Cut(path, "%")
+		out.WriteString(part)
+		if !found {
+			break
+		}
+		if tail == "" {
+			return "", &TargetError{directive + " token %", invalidTarget}
+		}
+		expansion, ok := tokens[tail[0]]
+		if !ok {
+			return "", &TargetError{directive + " token %" + tail[:1], invalidTarget}
+		}
+		out.WriteString(expansion)
+		path = tail[1:]
+	}
+	if !filepath.IsAbs(out.String()) {
+		return "", &TargetError{directive, invalidTarget}
+	}
+	return out.String(), nil
+}

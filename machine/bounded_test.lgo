@@ -1,0 +1,202 @@
+package machine
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	maxTestTasks = 2000
+	maxHelperDepth = 9
+	maxTreeProcesses = 20
+	budgetEnv = "DRHER_MACHINE_BUDGET"
+	depthEnv = "DRHER_MACHINE_DEPTH"
+	keygenCheckName = "drher-machine-keygen-check"
+	keygenCheckRun = "-test.run=^TestTrustRequiresDecisionAndPreservesUserFile$"
+)
+
+var keygenCheckArgs = []string{"-test.v", keygenCheckRun, "-test.parallel=1", "-test.count=1"}
+
+// Package variables initialize before either init hook. This includes the
+// real supervisor and probe, which exit without ever reaching TestMain.
+var _ = checkEntry()
+
+func checkEntry() bool {
+	limit, err := taskLimit()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "machine: cannot determine cgroup task limit:", err)
+		os.Exit(2)
+	}
+	if limit > maxTestTasks {
+		fmt.Fprintf(os.Stderr, "machine: need a known cgroup task limit <= %d (got %d); use SLOT_TASKS_MAX=400 SLOT_RUNTIME_MAX=120 /home/alpha/repos-devtool/tmp/locks/slot <test command>\n", maxTestTasks, limit)
+		os.Exit(2)
+	}
+	if len(os.Args) == 0 {
+		os.Exit(2)
+	}
+	switch filepath.Base(os.Args[0]) {
+	case supervisorName, probeName, treeProgName, sentinelProgName, ownerProgName, namespaceProgName, keygenCheckName:
+		if err := enterHelper(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	}
+	startSupervisor = startBudgeted
+	forkProgram = func(path string, argv []string, attr *syscall.ProcAttr) (int, error) {
+		pid := 0
+		err := launch(attr.Env, func() error {
+			var err error
+			pid, err = syscall.ForkExec(path, argv, attr)
+			return err
+		})
+		return pid, err
+	}
+	installFaults()
+	return true
+}
+
+func TestMain(m *testing.M) {
+	if err := testEntry(m); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func testEntry(m *testing.M) error {
+	switch filepath.Base(os.Args[0]) {
+	case treeProgName:
+		return runTree()
+	case sentinelProgName:
+		return runSentinel()
+	case ownerProgName:
+		return runOwner()
+	case namespaceProgName:
+		return runInNamespace()
+	case keygenCheckName:
+		if slices.Equal(os.Args[1:], keygenCheckArgs) {
+			os.Exit(m.Run())
+		}
+		return errors.New("unexpected keygen check")
+	}
+	exe := os.Executable()?
+	if os.Args[0] != exe || len(os.Args) < 2 || !strings.HasPrefix(os.Args[1], "-test.") || os.Getenv(budgetEnv) != "" || os.Getenv(depthEnv) != "" || os.Getenv(treeMarksEnv) != "" {
+		return fmt.Errorf("unrecognized machine helper invocation: %q", os.Args[0])
+	}
+	dir := os.MkdirTemp("", "machine-budget-")?
+	errdefer os.RemoveAll(dir)?
+	defaults := helperEnvironment(dir, 2048)?
+	supervisorEnvironment = func(env []string) []string {
+		for _, pair := range env {
+			if strings.HasPrefix(pair, budgetEnv+"=") {
+				return env
+			}
+		}
+		return append(defaults[:len(defaults):len(defaults)], env...)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)?
+	os.Exit(code)
+	return nil
+}
+
+func helperEnvironment(dir string, count uint32) ([]string, error) {
+	path := filepath.Join(dir, "launches")
+	file := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)?
+	defer file.Close()?
+	var remaining [4]byte
+	binary.LittleEndian.PutUint32(remaining[:], count)
+	_ = file.Write(remaining[:])?
+	return []string{budgetEnv+"="+path, depthEnv+"="+strconv.Itoa(maxHelperDepth), "GOMAXPROCS=4", "GORACE=atexit_sleep_ms=0"}, nil
+}
+
+func fixtureBudget(t *testing.T, dir string) []string {
+	t.Helper()
+	env, err := helperEnvironment(dir, maxTreeProcesses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func enterHelper() error {
+	depth := strconv.Atoi(os.Getenv(depthEnv))?
+	if depth <= 0 || depth > maxHelperDepth {
+		return errors.New("tree depth exhausted")
+	}
+	if os.Getenv(budgetEnv) == "" {
+		return errors.New("missing helper budget")
+	}
+	return os.Setenv(depthEnv, strconv.Itoa(depth-1))
+}
+
+func startBudgeted(cmd *exec.Cmd) error {
+	return launch(cmd.Env, cmd.Start)
+}
+
+// reserveLaunch spends one credit for a start that the caller makes next.
+func reserveLaunch(env []string) error {
+	return launch(env, func() error { return nil })
+}
+
+// launch spends one credit of the shared budget on start while it holds the
+// budget's lock. A start that fails leaves no process running and gets its
+// credit back; a credit that a start used never returns.
+func launch(env []string, start func() error) error {
+	path := ""
+	for _, pair := range env {
+		if name, value, present := strings.Cut(pair, "="); present && name == budgetEnv {
+			path = value
+		}
+	}
+	file := os.OpenFile(path, os.O_RDWR, 0)?
+	defer file.Close()?
+	unix.Flock(int(file.Fd()), unix.LOCK_EX)?
+	var remaining [4]byte
+	_ = io.ReadFull(file, remaining[:])?
+	count := binary.LittleEndian.Uint32(remaining[:])
+	if count == 0 {
+		return fmt.Errorf("tree process budget exhausted: %w", unix.EDQUOT)
+	}
+	binary.LittleEndian.PutUint32(remaining[:], count-1)
+	_ = file.WriteAt(remaining[:], 0)?
+	if err := start(); err != nil {
+		binary.LittleEndian.PutUint32(remaining[:], count)
+		_, refundErr := file.WriteAt(remaining[:], 0)
+		return errors.Join(err, refundErr)
+	}
+	return nil
+}
+
+func taskLimit() (int, error) {
+	data := os.ReadFile("/proc/self/cgroup")?
+	_, path, found := strings.Cut(strings.TrimSpace(string(data)), "::")
+	if !found {
+		return 0, fmt.Errorf("no unified control group in %q", data)
+	}
+	const root = "/sys/fs/cgroup"
+	limit := math.MaxInt
+	for dir := filepath.Join(root, path); strings.HasPrefix(dir, root+"/"); dir = filepath.Dir(dir) {
+		text := os.ReadFile(filepath.Join(dir, "pids.max"))?
+		value := strings.TrimSpace(string(text))
+		if value == "max" {
+			continue
+		}
+		bound := strconv.Atoi(value)?
+		limit = min(limit, bound)
+	}
+	return limit, nil
+}
