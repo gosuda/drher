@@ -1,0 +1,99 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+// The table must cover the whole reference vocabulary: one row per vt.Key
+// member except Unidentified, in order, so a new vt member breaks this
+// test until the CLI names it.
+func TestKeyTableCoversVt(t *testing.T) {
+	if len(keyNames) != int(vt.KeyPaste) {
+		t.Fatalf("keyNames holds %d rows, want %d (every vt.Key but Unidentified)", len(keyNames), int(vt.KeyPaste))
+	}
+	seen := map[vt.Key]string{}
+	seenSnake := map[string]vt.Key{}
+	seenW3C := map[string]vt.Key{}
+	for i, kn := range keyNames {
+		want := vt.Key(i + 1)
+		if kn.key != want {
+			t.Fatalf("row %d names %v, want %v in vt order", i, kn.key, want)
+		}
+		if prev, dup := seen[kn.key]; dup {
+			t.Fatalf("duplicate key %v (also %q)", kn.key, prev)
+		}
+		seen[kn.key] = kn.snake
+		if kn.snake == "" || kn.w3c == "" {
+			t.Fatalf("row %d has an empty spelling", i)
+		}
+		if prev, dup := seenSnake[kn.snake]; dup {
+			t.Fatalf("duplicate snake %q (also for %v)", kn.snake, prev)
+		}
+		seenSnake[kn.snake] = kn.key
+		if prev, dup := seenW3C[kn.w3c]; dup {
+			t.Fatalf("duplicate w3c %q (also for %v)", kn.w3c, prev)
+		}
+		seenW3C[kn.w3c] = kn.key
+	}
+}
+
+func TestParseKeyPressAccepts(t *testing.T) {
+	cases := []struct {
+		in         string
+		mods       KeyMods
+		key        vt.Key
+		text       string
+	}{
+		{"Enter", 0, vt.KeyEnter, ""},
+		{"enter", 0, vt.KeyEnter, ""},
+		{"ENTER", 0, vt.KeyEnter, ""},
+		{"KeyA", 0, vt.KeyA, ""},
+		{"key_a", 0, vt.KeyA, ""},
+		{"ArrowUp", 0, vt.KeyArrowUp, ""},
+		{"arrow_up", 0, vt.KeyArrowUp, ""},
+		{"f5", 0, vt.KeyF5, ""},
+		{"F12", 0, vt.KeyF12, ""},
+		{"NumpadEnter", 0, vt.KeyNumpadEnter, ""},
+		{"tab", 0, vt.KeyTab, ""},
+		{"space", 0, vt.KeySpace, ""},
+		{"escape", 0, vt.KeyEscape, ""},
+		{"Fn", 0, vt.KeyFn, ""},
+		{"c", 0, vt.KeyUnidentified, "c"},
+		{"C", 0, vt.KeyUnidentified, "C"},
+		{"+", 0, vt.KeyUnidentified, "+"},
+		{"ctrl+c", KeyModCtrl, vt.KeyUnidentified, "c"},
+		{"ctrl+C", KeyModCtrl, vt.KeyUnidentified, "C"},
+		{"ctrl++", KeyModCtrl, vt.KeyUnidentified, "+"},
+		{"ctrl+alt+shift+super+F1", KeyModCtrl | KeyModAlt | KeyModShift | KeyModSuper, vt.KeyF1, ""},
+		{"shift+Tab", KeyModShift, vt.KeyTab, ""},
+		{"alt+arrow_up", KeyModAlt, vt.KeyArrowUp, ""},
+		{"super+space", KeyModSuper, vt.KeySpace, ""},
+	}
+	for _, tc := range cases {
+		p, err := ParseKeyPress(tc.in)
+		if err != nil {
+			t.Fatalf("ParseKeyPress(%q): %v", tc.in, err)
+		}
+		if p.Mods != tc.mods || p.Key != tc.key || p.Text != tc.text {
+			t.Fatalf("ParseKeyPress(%q) = %#v, want mods %v key %v text %q", tc.in, p, tc.mods, tc.key, tc.text)
+		}
+	}
+}
+
+func TestParseKeyPressRejects(t *testing.T) {
+	for _, in := range []string{
+		"", "meta+x", "Entr", "NotAKey", "--paste",
+		"ctrl+", "shift", "ctrl", "a+ctrl", "ctrl+ctrl+a",
+		"up", "down", "left", "right", "esc", "del",
+		"unidentified", "Unidentified", "catch_all",
+		"plus", "zero", "kp_0",
+		"\x1b", "ctrl+\x01", "a\tb", "keya",
+		"\u212aey_a", "KEY_\u212b", "KEY_A ",
+	} {
+		if _, err := ParseKeyPress(in); err == nil {
+			t.Fatalf("ParseKeyPress(%q): want error", in)
+		}
+	}
+}

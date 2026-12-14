@@ -143,12 +143,12 @@ var grants = map[string][3][]string{
 		ordinary: {"pty", "internal/sigexec"}, internalTest: {"pty", "internal/sigexec"},
 	},
 	"syscall": {
-		ordinary: {"machine", "pty", "tailnet"}, internalTest: {"machine", "pty", "tailnet", "internal/sigexec"}, externalTest: {"tailnet"},
+		ordinary: {"machine", "pty", "tailnet", "cmd/drher"}, internalTest: {"machine", "pty", "tailnet", "internal/sigexec", "cmd/drher"}, externalTest: {"tailnet"},
 	},
 	"unsafe": {ordinary: {"internal/sigexec"}, internalTest: {"machine"}},
 	"os/exec": {
 		ordinary:     {"machine", "pty", "internal/parity"},
-		internalTest: {"machine", "pty", "internal/parity", "internal/boundary", "internal/sigexec"},
+		internalTest: {"machine", "pty", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"},
 		externalTest: {"vt"},
 	},
 }
@@ -304,7 +304,7 @@ func checkMatrix(ctx context.Context, dir string, roots, extraEnv []string) erro
 }
 
 func TestModuleImports(t *testing.T) {
-	roots := []string{"agent", "machine", "pty", "tailnet", "vt", "internal/parity", "internal/boundary", "internal/sigexec"}
+	roots := []string{"agent", "machine", "pty", "tailnet", "vt", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"}
 	if err := checkMatrix(t.Context(), "../..", roots, nil); err != nil {
 		t.Fatal(err)
 	}

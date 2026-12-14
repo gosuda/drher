@@ -1,0 +1,85 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+// Ghostty src/input/key.zig:134-336 gives the physical codes in wire order,
+// starting at 1 after Unidentified. The second spelling follows Key.w3c.
+var ghosttyCodes = [...]struct{ snake, w3c string }{
+	{"backquote", "Backquote"}, {"backslash", "Backslash"},
+	{"bracket_left", "BracketLeft"}, {"bracket_right", "BracketRight"}, {"comma", "Comma"},
+	{"digit_0", "Digit0"}, {"digit_1", "Digit1"}, {"digit_2", "Digit2"}, {"digit_3", "Digit3"},
+	{"digit_4", "Digit4"}, {"digit_5", "Digit5"}, {"digit_6", "Digit6"}, {"digit_7", "Digit7"},
+	{"digit_8", "Digit8"}, {"digit_9", "Digit9"}, {"equal", "Equal"},
+	{"intl_backslash", "IntlBackslash"}, {"intl_ro", "IntlRo"}, {"intl_yen", "IntlYen"},
+	{"key_a", "KeyA"}, {"key_b", "KeyB"}, {"key_c", "KeyC"}, {"key_d", "KeyD"},
+	{"key_e", "KeyE"}, {"key_f", "KeyF"}, {"key_g", "KeyG"}, {"key_h", "KeyH"},
+	{"key_i", "KeyI"}, {"key_j", "KeyJ"}, {"key_k", "KeyK"}, {"key_l", "KeyL"},
+	{"key_m", "KeyM"}, {"key_n", "KeyN"}, {"key_o", "KeyO"}, {"key_p", "KeyP"},
+	{"key_q", "KeyQ"}, {"key_r", "KeyR"}, {"key_s", "KeyS"}, {"key_t", "KeyT"},
+	{"key_u", "KeyU"}, {"key_v", "KeyV"}, {"key_w", "KeyW"}, {"key_x", "KeyX"},
+	{"key_y", "KeyY"}, {"key_z", "KeyZ"}, {"minus", "Minus"}, {"period", "Period"},
+	{"quote", "Quote"}, {"semicolon", "Semicolon"}, {"slash", "Slash"},
+	{"alt_left", "AltLeft"}, {"alt_right", "AltRight"}, {"backspace", "Backspace"},
+	{"caps_lock", "CapsLock"}, {"context_menu", "ContextMenu"},
+	{"control_left", "ControlLeft"}, {"control_right", "ControlRight"}, {"enter", "Enter"},
+	{"meta_left", "MetaLeft"}, {"meta_right", "MetaRight"},
+	{"shift_left", "ShiftLeft"}, {"shift_right", "ShiftRight"}, {"space", "Space"}, {"tab", "Tab"},
+	{"convert", "Convert"}, {"kana_mode", "KanaMode"}, {"non_convert", "NonConvert"},
+	{"delete", "Delete"}, {"end", "End"}, {"help", "Help"}, {"home", "Home"}, {"insert", "Insert"},
+	{"page_down", "PageDown"}, {"page_up", "PageUp"},
+	{"arrow_down", "ArrowDown"}, {"arrow_left", "ArrowLeft"},
+	{"arrow_right", "ArrowRight"}, {"arrow_up", "ArrowUp"}, {"num_lock", "NumLock"},
+	{"numpad_0", "Numpad0"}, {"numpad_1", "Numpad1"}, {"numpad_2", "Numpad2"},
+	{"numpad_3", "Numpad3"}, {"numpad_4", "Numpad4"}, {"numpad_5", "Numpad5"},
+	{"numpad_6", "Numpad6"}, {"numpad_7", "Numpad7"}, {"numpad_8", "Numpad8"}, {"numpad_9", "Numpad9"},
+	{"numpad_add", "NumpadAdd"}, {"numpad_backspace", "NumpadBackspace"},
+	{"numpad_clear", "NumpadClear"}, {"numpad_clear_entry", "NumpadClearEntry"},
+	{"numpad_comma", "NumpadComma"}, {"numpad_decimal", "NumpadDecimal"},
+	{"numpad_divide", "NumpadDivide"}, {"numpad_enter", "NumpadEnter"}, {"numpad_equal", "NumpadEqual"},
+	{"numpad_memory_add", "NumpadMemoryAdd"}, {"numpad_memory_clear", "NumpadMemoryClear"},
+	{"numpad_memory_recall", "NumpadMemoryRecall"}, {"numpad_memory_store", "NumpadMemoryStore"},
+	{"numpad_memory_subtract", "NumpadMemorySubtract"}, {"numpad_multiply", "NumpadMultiply"},
+	{"numpad_paren_left", "NumpadParenLeft"}, {"numpad_paren_right", "NumpadParenRight"},
+	{"numpad_subtract", "NumpadSubtract"}, {"numpad_separator", "NumpadSeparator"},
+	{"numpad_up", "NumpadUp"}, {"numpad_down", "NumpadDown"}, {"numpad_right", "NumpadRight"},
+	{"numpad_left", "NumpadLeft"}, {"numpad_begin", "NumpadBegin"}, {"numpad_home", "NumpadHome"},
+	{"numpad_end", "NumpadEnd"}, {"numpad_insert", "NumpadInsert"}, {"numpad_delete", "NumpadDelete"},
+	{"numpad_page_up", "NumpadPageUp"}, {"numpad_page_down", "NumpadPageDown"},
+	{"escape", "Escape"}, {"f1", "F1"}, {"f2", "F2"}, {"f3", "F3"}, {"f4", "F4"}, {"f5", "F5"},
+	{"f6", "F6"}, {"f7", "F7"}, {"f8", "F8"}, {"f9", "F9"}, {"f10", "F10"}, {"f11", "F11"},
+	{"f12", "F12"}, {"f13", "F13"}, {"f14", "F14"}, {"f15", "F15"}, {"f16", "F16"},
+	{"f17", "F17"}, {"f18", "F18"}, {"f19", "F19"}, {"f20", "F20"}, {"f21", "F21"},
+	{"f22", "F22"}, {"f23", "F23"}, {"f24", "F24"}, {"f25", "F25"}, {"fn", "Fn"},
+	{"fn_lock", "FnLock"}, {"print_screen", "PrintScreen"}, {"scroll_lock", "ScrollLock"}, {"pause", "Pause"},
+	{"browser_back", "BrowserBack"}, {"browser_favorites", "BrowserFavorites"},
+	{"browser_forward", "BrowserForward"}, {"browser_home", "BrowserHome"},
+	{"browser_refresh", "BrowserRefresh"}, {"browser_search", "BrowserSearch"}, {"browser_stop", "BrowserStop"},
+	{"eject", "Eject"}, {"launch_app_1", "LaunchApp1"}, {"launch_app_2", "LaunchApp2"}, {"launch_mail", "LaunchMail"},
+	{"media_play_pause", "MediaPlayPause"}, {"media_select", "MediaSelect"}, {"media_stop", "MediaStop"},
+	{"media_track_next", "MediaTrackNext"}, {"media_track_previous", "MediaTrackPrevious"},
+	{"power", "Power"}, {"sleep", "Sleep"}, {"audio_volume_down", "AudioVolumeDown"},
+	{"audio_volume_mute", "AudioVolumeMute"}, {"audio_volume_up", "AudioVolumeUp"}, {"wake_up", "WakeUp"},
+	{"copy", "Copy"}, {"cut", "Cut"}, {"paste", "Paste"},
+}
+
+func TestGhosttySpellings(t *testing.T) {
+	if len(ghosttyCodes) != int(vt.KeyPaste) {
+		t.Fatalf("Ghostty ends at %d; vt ends at %d", len(ghosttyCodes), vt.KeyPaste)
+	}
+	for i, names := range ghosttyCodes {
+		want := KeyPress{Key: vt.Key(i + 1)}
+		for _, name := range []string{names.snake, names.w3c} {
+			got, err := ParseKeyPress(name)
+			if err != nil {
+				t.Fatalf("%q: %v", name, err)
+			}
+			if got != want {
+				t.Fatalf("%q: got %+v, want %+v", name, got, want)
+			}
+		}
+	}
+}

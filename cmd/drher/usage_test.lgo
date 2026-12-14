@@ -1,0 +1,43 @@
+package main
+
+import "testing"
+
+func TestSuppliedOperandsBeforeHelp(t *testing.T) {
+	const badPane = `send: bad handle "": want KIND-N.INSTANCE[@TARGET]`
+	checkCLILiteral(t, []cliRow{
+		{[]string{"open", "", "--help"}, 2, "", "drher: open: bad folder \"\"\nusage: drher " + openUsage + "\n"},
+		{[]string{"attach", "-h", "\t"}, 2, "", "drher: attach: bad folder \"\\x09\"\nusage: drher " + attachUsage + "\n"},
+		{[]string{"send", "", "-h"}, 2, "", "drher: " + badPane + "\nusage: drher " + sendUsage + "\n"},
+		{[]string{"send", "", "-h", "--json"}, 2, "", jsonUsage(badPane, sendUsage)},
+		{[]string{"send", "-h", testProj, "--json"}, 2, "", jsonUsage(`send: want a pane handle, got "`+testProj+`"`, sendUsage)},
+		{[]string{"help", "unknown", "-h"}, 2, "", "drher: help: unknown verb \"unknown\"\nusage: drher help [VERB]\n"},
+		{[]string{"list", "--help", "extra"}, 2, "", "drher: list: too many arguments: \"extra\"\nusage: drher " + listUsage + "\n"},
+	})
+}
+
+func TestUsageNamesOffendingWord(t *testing.T) {
+	for _, name := range []string{"-m", "--machine"} {
+		reason := "list: flag " + name + " needs a value"
+		checkCLILiteral(t, []cliRow{
+			{[]string{"list", name}, 2, "", "drher: " + reason + "\nusage: drher " + listUsage + "\n"},
+			{[]string{"list", "--json", name}, 2, "", jsonUsage(reason, listUsage)},
+		})
+	}
+	checkCLILiteral(t, []cliRow{
+		{[]string{"open", "--program"}, 2, "", "drher: open: flag --program needs a value\nusage: drher " + openUsage + "\n"},
+		{[]string{"send", testPane1, "--key"}, 2, "", "drher: send: flag --key needs a value\nusage: drher " + sendUsage + "\n"},
+		{[]string{"send", "--json", testPane1, "--key"}, 2, "", jsonUsage("send: flag --key needs a value", sendUsage)},
+		{[]string{"list", "--json", "extra"}, 2, "", jsonUsage(`list: too many arguments: "extra"`, listUsage)},
+		{[]string{"open", "work", "extra", "last"}, 2, "", "drher: open: too many arguments: \"extra\"\nusage: drher " + openUsage + "\n"},
+	})
+	checkRejection(t, rejected{[]string{"list", "bad\x1b\n\u202e\xff\\arg", "later"}, `list: too many arguments: "bad\x1b\x0a\u{202e}\xff\\arg"`, listUsage})
+	checkRejection(t, rejected{[]string{"send", testPane1 + "@h", "-m", "other"}, `send: handle is for another machine: "` + testPane1 + `@h"`, sendUsage})
+	checkRejection(t, rejected{[]string{"send", testPane1, "secret\nvalue"}, "send: event 1: text contains a control character", sendUsage})
+}
+
+func TestHandleInstanceBoundary(t *testing.T) {
+	checkCLILiteral(t, []cliRow{
+		{[]string{"close", "pane-1.00000000000000000000000000000000"}, 2, "", "drher: close: bad handle \"pane-1.00000000000000000000000000000000\": zero instance\nusage: drher close [-m T] HANDLE\n"},
+		{[]string{"close", "pane-2.00000000000000000000000000000001"}, 5, "", localUnavailable},
+	})
+}

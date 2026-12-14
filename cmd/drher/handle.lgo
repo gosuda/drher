@@ -1,0 +1,245 @@
+package main
+
+import (
+	"encoding/hex"
+	"net/netip"
+	"strconv"
+	"strings"
+)
+
+type HandleKind uint8
+
+const (
+	KindProject HandleKind = iota + 1
+	KindView
+	KindPane
+	KindPark
+)
+
+func (k HandleKind) String() string {
+	switch k {
+	case KindProject:
+		return "project"
+	case KindView:
+		return "view"
+	case KindPane:
+		return "pane"
+	case KindPark:
+		return "park"
+	}
+	return "unknown"
+}
+
+func parseKind(s string) (HandleKind, bool) {
+	switch s {
+	case "project":
+		return KindProject, true
+	case "view":
+		return KindView, true
+	case "pane":
+		return KindPane, true
+	case "park":
+		return KindPark, true
+	}
+	return 0, false
+}
+
+// Destination is one parsed -m value or handle @TARGET: the user, the
+// canonical host and the explicit port. The zero value is absent;
+// Present reports whether a destination was given. Host holds the
+// machine.Target canonical form (lowercased DNS name or normalized IP
+// literal), so binding compares canonical values, never raw strings.
+//
+// The syntax mirrors machine.destination plus machine.hostName
+// (machine/target.lgo): [user@]host[:port] with bracketed IPv6, because
+// -m takes the full C.1 form while machine.Parse additionally requires
+// user and port. The duplication is deliberate: importing machine would
+// drag the SSH transport (os/exec, unix sockets) into the parser. The
+// destination table test replays machine's own accept/reject vectors,
+// so the two syntaxes cannot drift.
+type Destination struct {
+	User    string
+	Host    string
+	Port    uint16
+	HasPort bool
+}
+
+func (d Destination) Present() bool {
+	return d.Host != ""
+}
+
+func (d Destination) String() string {
+	s := d.Host
+	if strings.Contains(s, ":") {
+		s = "[" + s + "]"
+	}
+	if d.User != "" {
+		s = d.User + "@" + s
+	}
+	if d.HasPort {
+		s += ":" + strconv.Itoa(int(d.Port))
+	}
+	return s
+}
+
+// ParseDestination parses one -m value or handle @TARGET. Every rejection
+// is a usage error: the caller never holds an unchecked destination.
+func ParseDestination(s string) (Destination, error) {
+	login, address, found := strings.Cut(s, "@")
+	if !found {
+		login, address = "", s
+	} else if !validDestName(login) {
+		return Destination{}, usageErr("", "bad machine target "+quote(s))
+	}
+	host, port, explicit := destinationAddress(address)
+	if host == "" {
+		return Destination{}, usageErr("", "bad machine target "+quote(s))
+	}
+	var number uint16
+	if explicit {
+		p, ok := parseDestPort(port)
+		if !ok {
+			return Destination{}, usageErr("", "bad machine target "+quote(s))
+		}
+		number = p
+	}
+	return Destination{User: login, Host: host, Port: number, HasPort: explicit}, nil
+}
+
+func destinationAddress(address string) (string, string, bool) {
+	if strings.HasPrefix(address, "[") {
+		name, rest, closed := strings.Cut(address[1:], "]")
+		port, explicit := strings.CutPrefix(rest, ":")
+		ip, err := netip.ParseAddr(name)
+		if err != nil || !closed || !explicit && rest != "" || !ip.Is6() || ip.Zone() != "" {
+			return "", "", false
+		}
+		return ip.String(), port, explicit
+	}
+	name, port, explicit := strings.Cut(address, ":")
+	if addr, err := netip.ParseAddr(name); err == nil {
+		return addr.String(), port, explicit
+	}
+	if !validDestName(name) || looksLegacyIPv4(name) {
+		return "", "", false
+	}
+	return strings.ToLower(name), port, explicit
+}
+
+func validDestName(s string) bool {
+	if len(s) == 0 || len(s) > 253 || s[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func looksLegacyIPv4(name string) bool {
+	for _, part := range strings.Split(name, ".") {
+		digits, base := part, 10
+		if len(part) > 2 && (part[0] == '0' && (part[1] == 'x' || part[1] == 'X')) {
+			digits, base = part[2:], 16
+		}
+		if digits == "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(digits, base, 32); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func parseDestPort(s string) (uint16, bool) {
+	if s == "" {
+		return 0, false
+	}
+	port, err := strconv.ParseUint(s, 10, 16)
+	if err != nil || port == 0 {
+		return 0, false
+	}
+	return uint16(port), true
+}
+
+type Handle struct {
+	Kind      HandleKind
+	ID        uint64
+	Instance  [16]byte
+	Dest      Destination
+	HasTarget bool
+}
+
+func ParseHandle(s string) (Handle, error) {
+	left, target, found := strings.Cut(s, "@")
+	prefix, rest, dash := strings.Cut(left, "-")
+	if !dash {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": want KIND-N.INSTANCE[@TARGET]")
+	}
+	kind, ok := parseKind(prefix)
+	if !ok {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": unknown kind")
+	}
+	num, inst, dot := strings.Cut(rest, ".")
+	if !dot {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": want KIND-N.INSTANCE[@TARGET]")
+	}
+	if num == "" || !allDigits(num) {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": bad numeric id")
+	}
+	id, err := strconv.ParseUint(num, 10, 64)
+	if err != nil || id == 0 {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": id out of range")
+	}
+	if id&((1<<58)-1) == 0 {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": zero serial")
+	}
+	var instance [16]byte
+	if len(inst) != hex.EncodedLen(len(instance)) {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": bad instance hex")
+	}
+	if _, err := hex.Decode(instance[:], []byte(inst)); err != nil {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": bad instance hex")
+	}
+	if instance == [16]byte{} {
+		return Handle{}, usageErr("", "bad handle "+quote(s)+": zero instance")
+	}
+	var dest Destination
+	if found {
+		d, err := ParseDestination(target)
+		if err != nil {
+			return Handle{}, usageErr("", "bad handle "+quote(s)+": bad machine target")
+		}
+		dest = d
+	}
+	return Handle{Kind: kind, ID: id, Instance: instance, Dest: dest, HasTarget: found}, nil
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func CheckTargetBinding(h Handle, flag Destination) error {
+	if flag.Present() != h.HasTarget || h.Dest != flag {
+		return usageErr("", "handle is for another machine")
+	}
+	return nil
+}
+
+// quote wraps a diagnostic argument in double quotes after passing it
+// through the plain-text escaper, so a hostile argument (escape bytes,
+// newlines, BiDi overrides, invalid UTF-8) cannot touch the terminal.
+func quote(s string) string {
+	return "\"" + string(EscapeInto(nil, s)) + "\""
+}
