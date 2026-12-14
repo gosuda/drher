@@ -1,0 +1,25 @@
+package session_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestStartProgramIsAtMost255Bytes takes its bound from the Start record of
+// docs/protocol/records.md: program text is at most 255 bytes, so 255 bytes
+// pass the Start check and 256 bytes are Invalid.
+func TestStartProgramIsAtMost255Bytes(t *testing.T) {
+	w := roomy(t)
+	folder := hostPath("/w/a")
+	for _, c := range []struct {
+		length int
+		want   session.Refusal
+	}{{255, 0}, {256, session.Invalid}} {
+		start := session.Start{Program: strings.Repeat("p", c.length), Size: term.Size}
+		if got := w.refusal(session.Open{Folder: folder, Resolved: folder, Start: start}); got != c.want {
+			t.Errorf("Open with a %d-byte program: %v, want %v", c.length, got, c.want)
+		}
+	}
+}

@@ -1,0 +1,27 @@
+package session_test
+
+import (
+	"strconv"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestViewNumbersStayDistinctPastSixtyFour follows tree-and-layout.md: a new
+// View's name is "View", a space and the lowest unused positive integer in
+// its scope. Seventy Views created in order are numbered 1 through 70.
+func TestViewNumbersStayDistinctPastSixtyFour(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 1, Views: 70, Panes: 70}, session.Counts{})
+	project, pane := w.open(0, hostPath("/w/a"))
+	views := []session.ID{w.viewOf(pane)}
+	for range 69 {
+		view, _ := w.newView(project)
+		views = append(views, view)
+	}
+	for i, id := range views {
+		name := w.Tree().View(id)?.Name ?? ""
+		if want := "View " + strconv.Itoa(i+1); name != want {
+			t.Errorf("View created %d-th is named %q, want %q", i+1, name, want)
+		}
+	}
+}

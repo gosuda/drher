@@ -1,0 +1,32 @@
+package session_test
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestDeadlinesOnBothSidesOfZeroExpireInTimeOrder: a reservation lasts 8000 ms
+// from its Close and expires when the Host time reaches its deadline. Host
+// time is a signed duration, so deadlines of -2 s and +3 s must expire in that
+// order: at -2 s only the first one is due.
+func TestDeadlinesOnBothSidesOfZeroExpireInTimeOrder(t *testing.T) {
+	w := roomy(t)
+	w.now = -20 * time.Second
+	project, a := w.open(0, hostPath("/w/a"))
+	_, b := w.newView(project)
+	first, second := w.viewOf(a), w.viewOf(b)
+	w.now = -10 * time.Second
+	early := w.close(session.ViewKind, first)
+	w.now = -5 * time.Second
+	late := w.close(session.ViewKind, second)
+	fx := w.Expire(-2 * time.Second)
+	if !slices.Equal(fx.Retired, []session.ID{early, first}) {
+		t.Errorf("Expire at -2 s retired %v, want %v", fx.Retired, []session.ID{early, first})
+	}
+	if w.Tree().Park(late) == nil || w.Tree().View(second) == nil {
+		t.Error("the reservation due at +3 s expired at -2 s")
+	}
+}

@@ -1,0 +1,30 @@
+package session_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestCommitDeniesExpiryClaimsBeforeCommandClaims states the rule of doc.lgo:
+// on a Commit Step where expiry runs before the command, expiry denials
+// precede command denials regardless of preparation order. The claim the
+// command denies is prepared first, so a FIFO merge of the two lists gives
+// the opposite order.
+func TestCommitDeniesExpiryClaimsBeforeCommandClaims(t *testing.T) {
+	w := roomy(t)
+	_, far := w.open(1, hostPath("/w/b"))
+	park := w.close(session.ViewKind, w.viewOf(far))
+	_, near := w.open(0, hostPath("/w/a"))
+	divided, byCommand := w.Prepare(session.Divide{Layout: w.serial(near), Pane: near, Start: term}, 0)
+	restored, byExpiry := w.Prepare(session.Restore{Layout: w.serial(park), Park: park}, 0)
+	closed, closing := w.Prepare(session.Close{Layout: w.serial(near), Kind: session.PaneKind, Target: near}, 0)
+	if divided.Refusal != 0 || restored.Refusal != 0 || closed.Refusal != 0 {
+		t.Fatalf("setup: Divide %v, Restore %v, Close %v", divided.Refusal, restored.Refusal, closed.Refusal)
+	}
+	step := w.Commit(closing, parkFor)
+	if step.Refusal != 0 {
+		t.Fatalf("Close of another scope at the deadline: %v", step.Refusal)
+	}
+	assertDeniedClaims(t, step.Effects.Denied, []session.Claim{byExpiry.Claim(), byCommand.Claim()})
+}

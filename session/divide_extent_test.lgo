@@ -1,0 +1,33 @@
+package session_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestDivideRefusesASplitThatCannotFitOnEitherAxis checks the extent limit
+// along both axes. The second child of a split at ratio 9999 gets about one
+// ten-thousandth of the extent, so three nested 9999 splits above a fresh
+// even split need about 10^12 cells along their axis, more than 2^31-1, while
+// the same split across the axis needs 2 cells.
+func TestDivideRefusesASplitThatCannotFitOnEitherAxis(t *testing.T) {
+	for _, axis := range []session.Axis{session.LeftRight, session.TopBottom} {
+		w := roomy(t)
+		_, pane := w.open(0, hostPath("/w/a"))
+		for range 3 {
+			next := w.divide(pane, axis)
+			w.do(session.Proportion{Layout: w.serial(pane), First: pane, Second: next, Ratio: 9999})
+			pane = next
+		}
+		along := session.Divide{Layout: w.serial(pane), Pane: pane, Axis: axis, Start: term}
+		if got := w.refusal(along); got != session.Limit {
+			t.Errorf("Divide along axis %d needing about 10^12 cells: %v, want Limit", axis, got)
+		}
+		across := along
+		across.Axis = session.TopBottom - axis
+		if got := w.refusal(across); got != 0 {
+			t.Errorf("Divide across axis %d needing 2 cells: %v, want success", axis, got)
+		}
+	}
+}

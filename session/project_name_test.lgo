@@ -1,0 +1,21 @@
+package session_test
+
+import (
+	"strings"
+	"testing"
+)
+
+// TestProjectNameIsTheLongestPrefixThatFits follows tree-and-layout.md: a new
+// Project takes the longest complete UTF-8 prefix of the folder's last
+// component that fits the 255-byte name limit. The lengths straddle the limit.
+func TestProjectNameIsTheLongestPrefixThatFits(t *testing.T) {
+	for _, length := range []int{254, 255, 256} {
+		w := roomy(t)
+		component := strings.Repeat("n", length)
+		project, _ := w.open(0, hostPath("/w/"+component))
+		name := w.Tree().Project(project)?.Name ?? ""
+		if want := component[:min(length, 255)]; name != want {
+			t.Errorf("name of a %d-byte component has %d bytes, want %d", length, len(name), len(want))
+		}
+	}
+}

@@ -1,0 +1,22 @@
+package session_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestReadsOutsideTheScopeTableFindNothing: the zero Instance holds no scope,
+// and a scope number outside 0..63 names none. Reads of either answer the
+// empty value instead of failing.
+func TestReadsOutsideTheScopeTableFindNothing(t *testing.T) {
+	var zero session.Instance
+	empty := zero.Tree()
+	if empty.Serial(0) != 0 || empty.Share(0) != (session.Counts{}) || len(empty.AppendViews(nil, 0)) != 0 || empty.Project(1) != nil {
+		t.Error("the zero Instance's tree is not empty")
+	}
+	tree := roomy(t).Tree()
+	if tree.Serial(session.Scopes) != 0 || tree.Share(session.Scopes) != (session.Counts{}) || len(tree.AppendPanes(nil, session.Scopes)) != 0 {
+		t.Error("scope 64 is not empty")
+	}
+}
