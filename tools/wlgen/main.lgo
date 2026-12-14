@@ -1,0 +1,144 @@
+// The wlgen command: verify the pinned protocol XML files and emit the
+// generated protocol tables for internal/wayland/proto.
+//
+// Usage: wlgen -manifest <pins.txt> -out <tables.lgo>
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func applyPinLine(pins []Pin, key, value string) ([]Pin, error) {
+	switch key {
+	case "file":
+		return append(pins, Pin{File: value}), nil
+	case "url":
+		return setPinField(pins, key, value, "url before file")
+	case "version":
+		return setPinField(pins, key, value, "version before file")
+	case "sha256":
+		return setPinField(pins, key, value, "sha256 before file")
+	}
+	return nil, fmt.Errorf("wlgen unknown manifest key: %q", key)
+}
+
+func setPinField(pins []Pin, key, value, missing string) ([]Pin, error) {
+	if len(pins) == 0 {
+		return nil, fmt.Errorf("wlgen manifest %s", missing)
+	}
+	switch key {
+	case "url":
+		pins[len(pins)-1].URL = value
+	case "version":
+		pins[len(pins)-1].Version = value
+	case "sha256":
+		pins[len(pins)-1].SHA256 = value
+	}
+	return pins, nil
+}
+
+func checkPin(pin Pin) error {
+	if pin.URL == "" || pin.Version == "" || len(pin.SHA256) != 64 {
+		return fmt.Errorf("wlgen incomplete pin for %q", pin.File)
+	}
+	if _, err := hex.DecodeString(pin.SHA256); err != nil {
+		return fmt.Errorf("wlgen non-hex sha256 for %q: %w", pin.File, err)
+	}
+	host := strings.TrimPrefix(pin.URL, "https://")
+	if !strings.HasPrefix(host, "gitlab.freedesktop.org/wayland/") {
+		return fmt.Errorf("wlgen pin for %q is not from gitlab.freedesktop.org/wayland: %s", pin.File, pin.URL)
+	}
+	return nil
+}
+
+func parsePins(data []byte) ([]Pin, error) {
+	var pins []Pin
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			return nil, fmt.Errorf("wlgen bad manifest line: %q", line)
+		}
+		next, err := applyPinLine(pins, strings.TrimSpace(key), strings.TrimSpace(value))
+		if err != nil {
+			return nil, err
+		}
+		pins = next
+	}
+	if len(pins) == 0 {
+		return nil, errors.New("wlgen manifest holds no pins")
+	}
+	for _, pin := range pins {
+		if err := checkPin(pin); err != nil {
+			return nil, err
+		}
+	}
+	return pins, nil
+}
+
+func loadInputs(dir string, pins []Pin) ([]Input, error) {
+	inputs := make([]Input, 0, len(pins))
+	for _, pin := range pins {
+		data, err := os.ReadFile(filepath.Join(dir, pin.File))
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != strings.ToLower(pin.SHA256) {
+			return nil, fmt.Errorf("wlgen hash mismatch for %s: want %s", pin.File, pin.SHA256)
+		}
+		protocol, err := ParseProtocol(data)
+		if err != nil {
+			return nil, fmt.Errorf("wlgen parse %s: %w", pin.File, err)
+		}
+		inputs = append(inputs, Input{Pin: pin, Protocol: protocol})
+	}
+	return inputs, nil
+}
+
+func run(manifestPath, outPath string) error {
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return err
+	}
+	pins, err := parsePins(raw)
+	if err != nil {
+		return err
+	}
+	inputs, err := loadInputs(filepath.Dir(manifestPath), pins)
+	if err != nil {
+		return err
+	}
+	text, err := Emit(inputs)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(outPath, []byte(text), 0o644)
+}
+
+func main() {
+	flags := flag.NewFlagSet("wlgen", flag.ContinueOnError)
+	manifestPath := flags.String("manifest", "", "path to pins.txt")
+	outPath := flags.String("out", "", "path to write tables.lgo")
+	if err := flags.Parse(os.Args[1:]); err != nil {
+		os.Exit(2)
+	}
+	if *manifestPath == "" || *outPath == "" {
+		fmt.Fprintln(os.Stderr, "usage: wlgen -manifest <pins.txt> -out <tables.lgo>")
+		os.Exit(2)
+	}
+	if err := run(*manifestPath, *outPath); err != nil {
+		fmt.Fprintln(os.Stderr, $"wlgen: {err}")
+		os.Exit(1)
+	}
+}

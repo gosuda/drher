@@ -127,6 +127,9 @@ var layers = map[string][]string{
 	"agent":   {"screen", "session"},
 	"runtime": {"pty", "vt", "screen", "session", "wire", "agent"},
 	"client":  {"screen", "session", "wire"},
+	"internal/wayland/proto": nil,
+	"internal/wayland/wire":  {"internal/wayland/proto"},
+	"tools/wlgen":            nil,
 }
 
 const (
@@ -173,11 +176,10 @@ func (g *graph) allows(dir string, set int, target string) bool {
 	if set != ordinary || !local && target != module {
 		return true
 	}
-	if strings.HasPrefix(dep, "internal/") {
-		return false
+	if targets, closed := layers[dir]; closed {
+		return slices.Contains(targets, dep)
 	}
-	targets, closed := layers[dir]
-	return !closed || slices.Contains(targets, dep)
+	return !strings.HasPrefix(dep, "internal/")
 }
 
 func (g *graph) checkPackage(p *record) error {

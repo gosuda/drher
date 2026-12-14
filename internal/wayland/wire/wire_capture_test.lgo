@@ -1,0 +1,387 @@
+package wire
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+func capturePath(t *testing.T, fixture string) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller gives no file")
+	}
+	return filepath.Join(filepath.Dir(file), "testdata", fixture)
+}
+
+func appendIovHex(line string, pos int, out []byte) ([]byte, int, error) {
+	i := strings.Index(line[pos:], `iov_base="`)
+	if i < 0 {
+		return out, -1, nil
+	}
+	start := pos + i + len(`iov_base="`)
+	relEnd := strings.Index(line[start:], `"`)
+	if relEnd < 0 {
+		return nil, -1, &strconv.NumError{Func: "iov", Num: line[start:min(start+40, len(line))], Err: strconv.ErrSyntax}
+	}
+	raw := line[start : start+relEnd]
+	if len(raw)%4 != 0 {
+		return nil, -1, &strconv.NumError{Func: "byte", Num: raw, Err: strconv.ErrSyntax}
+	}
+	for j := 0; j < len(raw); j += 4 {
+		if raw[j] != '\\' || raw[j+1] != 'x' {
+			return nil, -1, &strconv.NumError{Func: "byte", Num: raw[j : j+4], Err: strconv.ErrSyntax}
+		}
+		v, err := strconv.ParseUint(raw[j+2:j+4], 16, 8)
+		if err != nil {
+			return nil, -1, err
+		}
+		out = append(out, byte(v))
+	}
+	return out, start + relEnd, nil
+}
+
+func lineDirection(line string) string {
+	switch {
+	case strings.Contains(line, " sendmsg("):
+		return "sendmsg"
+	case strings.Contains(line, " recvmsg("):
+		return "recvmsg"
+	}
+	return ""
+}
+
+func lineResult(line string) (int64, bool) {
+	eq := strings.LastIndex(line, " = ")
+	if eq < 0 {
+		return 0, false
+	}
+	retVal, err := strconv.ParseInt(strings.TrimSpace(line[eq+3:]), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return retVal, true
+}
+
+func iovBytes(line string) ([]byte, error) {
+	var out []byte
+	pos := 0
+	for {
+		next, nextPos, err := appendIovHex(line, pos, out)
+		if err != nil {
+			return nil, err
+		}
+		out = next
+		if nextPos < 0 {
+			return out, nil
+		}
+		pos = nextPos
+	}
+}
+
+type capturedFrame struct {
+	obj       uint32
+	opcode    uint16
+	raw       []byte
+	forward   bool
+}
+
+func splitFrames(t *testing.T, direction string, chunks []byte) []capturedFrame {
+	t.Helper()
+	var frames []capturedFrame
+	off := 0
+	for off < len(chunks) {
+		if len(chunks)-off < headerSize {
+			t.Fatalf("trailing %d bytes after last frame in %s buffer", len(chunks)-off, direction)
+		}
+		obj := binary.NativeEndian.Uint32(chunks[off : off+4])
+		head := binary.NativeEndian.Uint32(chunks[off+4 : off+8])
+		size := int(head >> 16)
+		opcode := uint16(head & 0xffff)
+		if size < headerSize || size%4 != 0 || off+size > len(chunks) {
+			t.Fatalf("bad frame size %d at offset %d in %s buffer obj=%d op=%d", size, off, direction, obj, opcode)
+		}
+		frames = append(frames, capturedFrame{obj: obj, opcode: opcode, raw: chunks[off : off+size : off+size], forward: direction == "sendmsg"})
+		off += size
+	}
+	return frames
+}
+
+func parseOneLine(t *testing.T, line string) []capturedFrame {
+	t.Helper()
+	direction := lineDirection(line)
+	if direction == "" {
+		return nil
+	}
+	retVal, ok := lineResult(line)
+	if !ok || retVal <= 0 {
+		return nil
+	}
+	if !strings.Contains(line, ", msg_controllen=0,") || strings.Contains(line, "msg_control=") || strings.Contains(line, "MSG_CTRUNC") {
+		t.Fatalf("%s: expected a descriptor-free trace, got %s", direction, line)
+	}
+	chunks, err := iovBytes(line)
+	if err != nil {
+		t.Fatalf("iov parse: %v", err)
+	}
+	if int64(len(chunks)) != retVal {
+		t.Fatalf("%s line return %d, iov bytes %d are not the full buffer", direction, retVal, len(chunks))
+	}
+	return splitFrames(t, direction, chunks)
+}
+
+func parseCaptures(t *testing.T, path string) []capturedFrame {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, signed, ok := bytes.Cut(data, []byte("# SHA-256 of the following raw strace bytes: "))
+	if !ok {
+		t.Fatalf("missing capture hash: %s", path)
+	}
+	want, trace, ok := bytes.Cut(signed, []byte("\n"))
+	sum := sha256.Sum256(trace)
+	if !ok || hex.EncodeToString(sum[:]) != string(want) {
+		t.Fatalf("capture hash mismatch: %s", path)
+	}
+	var frames []capturedFrame
+	for line := range strings.SplitSeq(string(trace), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.Contains(line, "+++ exited") {
+			continue
+		}
+		frames = append(frames, parseOneLine(t, line)...)
+	}
+	return frames
+}
+
+func readWiresText(frame []byte, pos int) (string, int, error) {
+	if len(frame) < pos+4 {
+		return "", 0, &SizeError{Size: len(frame)}
+	}
+	ln := int(binary.NativeEndian.Uint32(frame[pos : pos+4]))
+	pos += 4
+	if ln < 1 || pos+ln > len(frame) {
+		return "", 0, &SizeError{Size: len(frame)}
+	}
+	name := string(frame[pos : pos+ln-1])
+	pos += (ln + 3) &^ 3
+	return name, pos, nil
+}
+
+func readGlobalArg(frame []byte) (string, uint32, error) {
+	name, pos, err := readWiresText(frame, headerSize+4)
+	if err != nil {
+		return "", 0, err
+	}
+	if pos < 0 || pos+4 > len(frame) {
+		return "", 0, &SizeError{Size: len(frame)}
+	}
+	return name, binary.NativeEndian.Uint32(frame[pos : pos+4]), nil
+}
+
+func readBindArg(frame []byte) (string, uint32, uint32, error) {
+	name, ver, err := readGlobalArg(frame)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if len(frame) < 4 {
+		return "", 0, 0, &SizeError{Size: len(frame)}
+	}
+	return name, ver, binary.NativeEndian.Uint32(frame[len(frame)-4:]), nil
+}
+
+type capturedState struct {
+	ifaceByObj map[uint32]string
+	globalByID map[uint32]string
+}
+
+func newCapturedState() capturedState {
+	return capturedState{
+		ifaceByObj: map[uint32]string{1: "wl_display", 2: "wl_registry"},
+		globalByID: map[uint32]string{},
+	}
+}
+
+func mustFindInterface(t *testing.T, name string) proto.Interface {
+	t.Helper()
+	iface, err := proto.Find(name)
+	if err != nil {
+		t.Fatalf("interface %q: %v", name, err)
+	}
+	return iface
+}
+
+func (s capturedState) resolveGlobal(fr capturedFrame, t *testing.T) (proto.Interface, bool) {
+	t.Helper()
+	name, _, err := readGlobalArg(fr.raw)
+	if err != nil {
+		t.Fatalf("global frame decode: %v", err)
+	}
+	s.globalByID[binary.NativeEndian.Uint32(fr.raw[8:12])] = name
+	return mustFindInterface(t, "wl_registry"), false
+}
+
+func (s capturedState) resolveBind(fr capturedFrame, t *testing.T) (proto.Interface, bool) {
+	t.Helper()
+	name, _, id, err := readBindArg(fr.raw)
+	if err != nil {
+		t.Fatalf("bind frame decode: %v", err)
+	}
+	if (s.globalByID[binary.NativeEndian.Uint32(fr.raw[8:12])] ?? "") != name {
+		t.Fatalf("bind name does not match earlier global for that id")
+	}
+	s.ifaceByObj[id] = name
+	return mustFindInterface(t, "wl_registry"), false
+}
+
+func (s capturedState) resolve(fr capturedFrame, t *testing.T) (proto.Interface, bool) {
+	t.Helper()
+	if fr.obj == 2 && fr.opcode == 0 {
+		if fr.forward {
+			return s.resolveBind(fr, t)
+		}
+		return s.resolveGlobal(fr, t)
+	}
+	if fr.obj == 1 && fr.forward && fr.opcode == 0 {
+		s.ifaceByObj[binary.NativeEndian.Uint32(fr.raw[8:12])] = "wl_callback"
+	}
+	if fr.obj == 1 && !fr.forward && fr.opcode == 1 {
+		delete(s.ifaceByObj, binary.NativeEndian.Uint32(fr.raw[8:12]))
+	}
+	name, ok := s.ifaceByObj[fr.obj]
+	if !ok {
+		return proto.Interface{}, true
+	}
+	iface, err := proto.Find(name)
+	if err != nil {
+		return proto.Interface{}, true
+	}
+	return iface, false
+}
+
+func messageFor(t *testing.T, iface proto.Interface, fr capturedFrame) proto.Message {
+	t.Helper()
+	var msg proto.Message
+	var err error
+	if fr.forward {
+		msg, err = iface.Request(fr.opcode)
+	} else {
+		msg, err = iface.Event(fr.opcode)
+	}
+	if err != nil {
+		t.Fatalf("%s obj %d opcode %d: %v", iface.Name, fr.obj, fr.opcode, err)
+	}
+	if msg.FdCount() != 0 {
+		t.Fatalf("%s.%s has fds in this capture", iface.Name, msg.Name)
+	}
+	return msg
+}
+
+func checkCapturedGlobal(t *testing.T, vals []Value, raw []byte) {
+	t.Helper()
+	iface, version, err := readGlobalArg(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vals[0].Uint() != binary.LittleEndian.Uint32(raw[8:]) || string(vals[1].Bytes) != iface || vals[2].Uint() != version {
+		t.Fatalf("global %s@%d: %+v", iface, version, vals)
+	}
+}
+
+func checkCaptureValues(t *testing.T, name string, vals []Value, raw []byte) {
+	t.Helper()
+	switch name {
+	case "wl_registry.global":
+		checkCapturedGlobal(t, vals, raw)
+	case "wl_output.mode":
+		if mode := [4]int32{vals[0].Int(), vals[1].Int(), vals[2].Int(), vals[3].Int()}; mode != [4]int32{1, 1280, 720, 0} {
+			t.Fatalf("expected current 1280x720 mode, refresh 0: %+v", vals)
+		}
+	case "wl_output.geometry":
+		for _, i := range []int{0, 1, 2, 3, 4, 7} {
+			if vals[i].Int() != 0 {
+				t.Fatalf("headless geometry field %d: %d, want 0", i, vals[i].Int())
+			}
+		}
+		if string(vals[5].Bytes) != "Unknown" || string(vals[6].Bytes) != "Unknown" {
+			t.Fatalf("headless make/model: %q %q", vals[5].Bytes, vals[6].Bytes)
+		}
+	}
+}
+
+func checkRoundTrip(t *testing.T, iface proto.Interface, msg proto.Message, fr capturedFrame) {
+	t.Helper()
+	vals, err := Decode(msg, fr.raw, nil)
+	if err != nil {
+		t.Fatalf("%s.%s decode: %v frame=%x", iface.Name, msg.Name, err, fr.raw)
+	}
+	checkCaptureValues(t, iface.Name+"."+msg.Name, vals, fr.raw)
+	again, gotFds, err := Encode(msg, fr.obj, vals)
+	if err != nil {
+		t.Fatalf("%s.%s re-encode: %v", iface.Name, msg.Name, err)
+	}
+	if len(gotFds) != 0 || !bytes.Equal(again, canonicalWire(t, msg, fr.raw, vals)) {
+		t.Fatalf("%s.%s round-trip differs", iface.Name, msg.Name)
+	}
+}
+
+func TestLibwaylandCaptureGolden(t *testing.T) {
+	if !isLittleEndianHost() {
+		t.Skip("libwayland captures use little-endian host order")
+	}
+	for _, fixture := range []struct {
+		file    string
+		skipped int
+		output  bool
+	}{
+		{"libwayland-capture-2026-12-14.txt", 12, false},
+		{"libwayland-output-2026-12-14.txt", 2, true},
+	} {
+		t.Run(fixture.file, func(t *testing.T) {
+			counts, skipped := replayCapture(t, capturePath(t, fixture.file))
+			t.Logf("decoded %v; skipped %d unpinned frames", counts, skipped)
+			if skipped != fixture.skipped {
+				t.Fatalf("skipped %d unpinned frames, want %d", skipped, fixture.skipped)
+			}
+			want := []string{"wl_display.get_registry", "wl_display.sync", "wl_registry.bind", "wl_registry.global", "wl_callback.done", "wl_display.delete_id"}
+			if fixture.output {
+				want = append(want, "wl_output.geometry", "wl_output.mode", "wl_output.scale", "wl_output.name", "wl_output.description", "wl_output.done")
+			}
+			for _, key := range want {
+				if (counts[key] ?? 0) == 0 {
+					t.Errorf("no decoded %s", key)
+				}
+			}
+		})
+	}
+}
+
+func replayCapture(t *testing.T, path string) (map[string]int, int) {
+	t.Helper()
+	s := newCapturedState()
+	counts := map[string]int{}
+	skipped := 0
+	for _, fr := range parseCaptures(t, path) {
+		iface, skip := s.resolve(fr, t)
+		if skip {
+			skipped++
+			continue
+		}
+		msg := messageFor(t, iface, fr)
+		checkRoundTrip(t, iface, msg, fr)
+		counts[iface.Name+"."+msg.Name]++
+	}
+	return counts, skipped
+}

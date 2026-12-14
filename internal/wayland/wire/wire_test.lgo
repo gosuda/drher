@@ -1,0 +1,425 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"math/rand/v2"
+	"testing"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+func mustBytes(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustMessage(t *testing.T, iface string, event bool, opcode uint16) proto.Message {
+	t.Helper()
+	found, err := proto.Find(iface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if event {
+		msg, err := found.Event(opcode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return msg
+	}
+	msg, err := found.Request(opcode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func uintArg(v uint32) Value    { return Value{Kind: proto.TUint, Num: uint64(v)} }
+func intArg(v int32) Value      { return Value{Kind: proto.TInt, Num: uint64(uint32(v))} }
+func fixedArg(v Fixed) Value    { return Value{Kind: proto.TFixed, Num: uint64(uint32(v))} }
+func stringArg(s string) Value  { return Value{Kind: proto.TString, Bytes: []byte(s)} }
+func objectArg(id uint32) Value { return Value{Kind: proto.TObject, Num: uint64(id)} }
+func newIDArg(id uint32) Value  { return Value{Kind: proto.TNewID, Num: uint64(id)} }
+func arrayArg(b []byte) Value   { return Value{Kind: proto.TArray, Bytes: b} }
+func fdArg(fd int) Value        { return Value{Kind: proto.TFd, Num: uint64(fd)} }
+
+func genericIDArg(iface string, ver, id uint32) Value {
+	return Value{Kind: proto.TNewID, Bytes: []byte(iface), Ver: ver, Num: uint64(id)}
+}
+
+type golden struct {
+	name  string
+	iface string
+	event bool
+	op    uint16
+	obj   uint32
+	args  []Value
+	fds   []int
+	hex   string
+}
+
+func goldens() []golden {
+	return []golden{
+		{
+			name: "bind", iface: "wl_registry", op: 0, obj: 1,
+			args: []Value{uintArg(5), genericIDArg("wl_compositor", 6, 3)},
+			hex: "01000000" + "00002800" + "05000000" + "0e000000" +
+				"776c5f636f6d706f7369746f72" + "00" + "0000" +
+				"06000000" + "03000000",
+		},
+		{
+			name: "create_pool", iface: "wl_shm", op: 0, obj: 4,
+			args: []Value{newIDArg(7), fdArg(9), intArg(4096)},
+			fds:  []int{9},
+			hex:  "04000000" + "00001000" + "07000000" + "00100000",
+		},
+		{
+			name: "attach", iface: "wl_surface", op: 1, obj: 10,
+			args: []Value{objectArg(0), intArg(-8), intArg(16)},
+			hex:  "0a000000" + "01001400" + "00000000" + "f8ffffff" + "10000000",
+		},
+		{
+			name: "error", iface: "wl_display", event: true, op: 0, obj: 1,
+			args: []Value{objectArg(9), uintArg(7), stringArg("oops")},
+			hex: "01000000" + "00001c00" + "09000000" + "07000000" +
+				"05000000" + "6f6f707300" + "000000",
+		},
+		{
+			name: "motion", iface: "wl_pointer", event: true, op: 2, obj: 6,
+			args: []Value{uintArg(1000), fixedArg(384), fixedArg(-576)},
+			hex:  "06000000" + "02001400" + "e8030000" + "80010000" + "c0fdffff",
+		},
+		{
+			name: "configure", iface: "xdg_toplevel", event: true, op: 0, obj: 20,
+			args: []Value{intArg(800), intArg(600), arrayArg([]byte{4, 0, 0, 0})},
+			hex: "14000000" + "00001800" + "20030000" + "58020000" +
+				"04000000" + "04000000",
+		},
+		{
+			name: "sync", iface: "wl_display", op: 0, obj: 1,
+			args: []Value{newIDArg(11)},
+			hex:  "01000000" + "00000c00" + "0b000000",
+		},
+		{
+			name: "done", iface: "wl_callback", event: true, op: 0, obj: 11,
+			args: []Value{uintArg(45678)},
+			hex:  "0b000000" + "00000c00" + "6eb20000",
+		},
+	}
+}
+
+func isLittleEndianHost() bool {
+	var b [4]byte
+	binary.NativeEndian.PutUint32(b[:], 1)
+	return b[0] == 1
+}
+
+func TestGoldenEncode(t *testing.T) {
+	if !isLittleEndianHost() {
+		t.Skip("hex goldens are little-endian host order")
+	}
+	for _, g := range goldens() {
+		t.Run(g.name, func(t *testing.T) {
+			msg := mustMessage(t, g.iface, g.event, g.op)
+			frame, fds, err := Encode(msg, g.obj, g.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := mustBytes(t, g.hex); !bytes.Equal(frame, want) {
+				t.Fatalf("encode %x, want %x", frame, want)
+			}
+			if !equalInts(fds, g.fds) {
+				t.Fatalf("encode fds %v, want %v", fds, g.fds)
+			}
+		})
+	}
+}
+
+func equalInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func checkEqual(t *testing.T, name string, got, want Value) {
+	t.Helper()
+	if got.Kind != want.Kind {
+		t.Fatalf("%s kind %v, want %v", name, got.Kind, want.Kind)
+	}
+	if got.Num != want.Num || got.Ver != want.Ver {
+		t.Fatalf("%s = %+v, want %+v", name, got, want)
+	}
+	if (got.Bytes == nil) != (want.Bytes == nil) && len(got.Bytes) == 0 && len(want.Bytes) == 0 {
+		if got.Kind == proto.TString {
+			t.Fatalf("%s string nullness mismatch: got %v, want %v", name, got.Bytes == nil, want.Bytes == nil)
+		}
+	}
+	if !bytes.Equal(got.Bytes, want.Bytes) {
+		t.Fatalf("%s bytes %x, want %x", name, got.Bytes, want.Bytes)
+	}
+}
+
+func TestGoldenDecode(t *testing.T) {
+	if !isLittleEndianHost() {
+		t.Skip("hex goldens are little-endian host order")
+	}
+	for _, g := range goldens() {
+		t.Run(g.name, func(t *testing.T) {
+			msg := mustMessage(t, g.iface, g.event, g.op)
+			frame := mustBytes(t, g.hex)
+			obj, opcode, err := DecodeHeader(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if obj != g.obj || opcode != g.op {
+				t.Fatalf("header obj %d opcode %d, want %d %d", obj, opcode, g.obj, g.op)
+			}
+			got, err := Decode(msg, frame, g.fds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(g.args) {
+				t.Fatalf("decoded %d args, want %d", len(got), len(g.args))
+			}
+			for i := range g.args {
+				checkEqual(t, g.name, got[i], g.args[i])
+			}
+			again, _, err := Encode(msg, obj, got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(again, frame) {
+				t.Fatalf("re-encode %x, want %x", again, frame)
+			}
+		})
+	}
+}
+
+func TestNullString(t *testing.T) {
+	commit := mustMessage(t, "zwp_text_input_v3", true, 3)
+	frame := makeRawFrame(5, 3, putNative32(nil, 0))
+	obj, opcode, err := DecodeHeader(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj != 5 || opcode != 3 {
+		t.Fatalf("header obj %d opcode %d, want 5 and 3", obj, opcode)
+	}
+	vals, err := Decode(commit, frame, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vals) != 1 || vals[0].Kind != proto.TString || vals[0].Bytes != nil {
+		t.Fatalf("null string decodes as %+v", vals)
+	}
+	again, _, err := Encode(commit, obj, vals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(again, frame) {
+		t.Fatalf("null string re-encodes as %x", again)
+	}
+	empty, _, err := Encode(commit, obj, []Value{{Kind: proto.TString, Bytes: []byte{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(empty, frame) {
+		t.Fatal("empty string encodes as the wire null")
+	}
+	title := mustMessage(t, "xdg_toplevel", false, 2)
+	if _, _, err := Encode(title, 7, []Value{{Kind: proto.TString}}); err == nil {
+		t.Fatal("null of a non-nullable string encodes clean")
+	} else if _, ok := errors.AsType[*NullError](err); !ok {
+		t.Fatalf("null string encodes with %T, want *NullError", err)
+	}
+	strict := makeRawFrame(7, 2, putNative32(nil, 0))
+	if _, err := Decode(title, strict, nil); err == nil {
+		t.Fatal("wire null of a non-nullable string decodes clean")
+	} else if _, ok := errors.AsType[*StringError](err); !ok {
+		t.Fatalf("wire null decodes with %T, want *StringError", err)
+	}
+}
+
+func TestFixedConversions(t *testing.T) {
+	for _, tc := range []struct {
+		f    float64
+		raw  Fixed
+		back float64
+	}{
+		{0, 0, 0}, {1.5, 384, 1.5}, {-2.25, -576, -2.25}, {100, 25600, 100},
+		{0x1.fffffffffffffp-10, 0, 0}, {-0x1.fffffffffffffp-10, 0, 0},
+		{0x1p-9, 1, 0x1p-8}, {-0x1p-9, -1, -0x1p-8},
+	} {
+		if got := FixedFromFloat(tc.f); got != tc.raw {
+			t.Fatalf("FixedFromFloat(%v) = %d, want %d", tc.f, int32(got), int32(tc.raw))
+		}
+		if got := tc.raw.Float(); got != tc.back {
+			t.Fatalf("Fixed(%d).Float() = %v, want %v", int32(tc.raw), got, tc.back)
+		}
+	}
+}
+
+var validStringAlphabet = []string{"a", "Z", "9", " ", "한", "界", "\U00010437", "-"}
+var arrayAlphabet = []byte{0, 1, 0x7f, 0x80, 0xc0, 0xfe, 0xff, 'A'}
+
+func randValue(r *rand.Rand, typ proto.Type) Value {
+	switch typ {
+	case proto.TInt, proto.TUint, proto.TObject, proto.TFixed:
+		return Value{Kind: typ, Num: uint64(r.Uint32())}
+	case proto.TString:
+		return Value{Kind: typ, Bytes: randValidUTF8(r, r.IntN(24))}
+	case proto.TArray:
+		n := r.IntN(24)
+		out := make([]byte, n)
+		for i := range out {
+			out[i] = arrayAlphabet[r.IntN(len(arrayAlphabet))]
+		}
+		return Value{Kind: typ, Bytes: out}
+	case proto.TNewID:
+		return Value{Kind: typ, Num: uint64(1 + r.Uint32()&0xffffff)}
+	case proto.TFd:
+		return Value{Kind: typ, Num: uint64(r.IntN(100))}
+	}
+	return Value{Kind: typ}
+}
+
+func randValidUTF8(r *rand.Rand, maxLen int) []byte {
+	out := []byte{}
+	for len(out) < maxLen {
+		s := validStringAlphabet[r.IntN(len(validStringAlphabet))]
+		if len(out)+len(s) > maxLen {
+			break
+		}
+		out = append(out, s...)
+	}
+	return out
+}
+
+func TestRoundTrip(t *testing.T) {
+	r := rand.New(rand.NewPCG(71, 152))
+	descs := []proto.Message{mustMessage(t, "zwp_text_input_v3", true, 3)}
+	for _, g := range goldens() {
+		descs = append(descs, mustMessage(t, g.iface, g.event, g.op))
+	}
+	for range 512 {
+		msg := descs[r.IntN(len(descs))]
+		roundTripOnce(t, msg, r)
+	}
+}
+
+func roundTripOnce(t *testing.T, msg proto.Message, r *rand.Rand) {
+	t.Helper()
+	args, fds := randomArgs(r, msg)
+	obj := 1 + r.Uint32()&0xffffff
+	frame, gotFds, err := Encode(msg, obj, args)
+	if err != nil {
+		t.Fatalf("encode %s: %v", msg.Name, err)
+	}
+	if !equalInts(gotFds, fds) {
+		t.Fatalf("encode %s fds %v, want %v", msg.Name, gotFds, fds)
+	}
+	got, err := Decode(msg, frame, fds)
+	if err != nil {
+		t.Fatalf("decode %s %x: %v", msg.Name, frame, err)
+	}
+	for i := range args {
+		checkEqual(t, msg.Name, got[i], args[i])
+	}
+	again, _, err := Encode(msg, obj, got)
+	if err != nil {
+		t.Fatalf("re-encode %s: %v", msg.Name, err)
+	}
+	if !bytes.Equal(again, frame) {
+		t.Fatalf("re-encode %s differs", msg.Name)
+	}
+}
+
+func randomArgs(r *rand.Rand, msg proto.Message) ([]Value, []int) {
+	args := make([]Value, len(msg.Args))
+	fds := []int{}
+	for i, a := range msg.Args {
+		args[i] = randValue(r, a.Type)
+		if a.Type == proto.TString && a.Nullable && r.IntN(4) == 0 {
+			args[i].Bytes = nil
+		}
+		if a.Generic() {
+			args[i].Bytes = []byte(validStringAlphabet[r.IntN(len(validStringAlphabet))])
+			args[i].Ver = r.Uint32()
+		}
+		if a.Type == proto.TFd {
+			fds = append(fds, int(args[i].Num))
+		}
+		if !a.Nullable && (a.Type == proto.TObject || a.Type == proto.TNewID) && args[i].Num == 0 {
+			args[i].Num = 1
+		}
+	}
+	return args, fds
+}
+
+func TestPrefixRejected(t *testing.T) {
+	if !isLittleEndianHost() {
+		t.Skip("hex goldens are little-endian host order")
+	}
+	for _, g := range goldens() {
+		msg := mustMessage(t, g.iface, g.event, g.op)
+		checkPrefixes(t, g, msg, mustBytes(t, g.hex))
+	}
+}
+
+func checkPrefixes(t *testing.T, g golden, msg proto.Message, frame []byte) {
+	t.Helper()
+	for cut := 0; cut < len(frame); cut++ {
+		if _, err := Decode(msg, frame[:cut], g.fds); err == nil {
+			t.Fatalf("%s prefix %d decodes", g.name, cut)
+		} else if _, ok := errors.AsType[*SizeError](err); !ok {
+			t.Fatalf("%s prefix %d fails with %T, want *SizeError", g.name, cut, err)
+		}
+		if _, _, err := Split(frame[:cut]); err == nil {
+			t.Fatalf("%s split prefix %d carves", g.name, cut)
+		} else {
+			checkSplitPrefix(t, g.name, cut, err)
+		}
+	}
+}
+
+func checkSplitPrefix(t *testing.T, name string, cut int, err error) {
+	t.Helper()
+	if _, ok := errors.AsType[*NeedMoreError](err); ok {
+		return
+	}
+	if _, ok := errors.AsType[*SizeError](err); !ok {
+		t.Fatalf("%s split prefix %d fails with %T", name, cut, err)
+	}
+}
+
+func TestDecodeIntoZeroAlloc(t *testing.T) {
+	for _, g := range goldens() {
+		msg := mustMessage(t, g.iface, g.event, g.op)
+		frame, fds, err := Encode(msg, g.obj, g.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]Value, len(msg.Args))
+		var decErr error
+		if n := testing.AllocsPerRun(200, func() {
+			_, decErr = DecodeInto(msg, frame, fds, out)
+		}); n != 0 {
+			t.Fatalf("DecodeInto(%s) allocates %v per run", g.name, n)
+		}
+		if decErr != nil {
+			t.Fatalf("DecodeInto(%s): %v", g.name, decErr)
+		}
+	}
+}

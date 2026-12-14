@@ -1,0 +1,280 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+func putNative32(dst []byte, v uint32) []byte {
+	var w [4]byte
+	binary.NativeEndian.PutUint32(w[:], v)
+	return append(dst, w[:]...)
+}
+
+func makeRawFrame(obj uint32, opcode uint16, payload []byte) []byte {
+	size := uint32(headerSize + len(payload))
+	out := make([]byte, 0, size)
+	out = putNative32(out, obj)
+	out = putNative32(out, size<<16|uint32(opcode))
+	return append(out, payload...)
+}
+
+func makeStringPayload(raw []byte) []byte {
+	out := putNative32(nil, uint32(len(raw)+1))
+	out = append(out, raw...)
+	out = append(out, 0)
+	for len(out)%4 != 0 {
+		out = append(out, 0)
+	}
+	return out
+}
+
+func makeArrayPayload(raw []byte) []byte {
+	out := putNative32(nil, uint32(len(raw)))
+	out = append(out, raw...)
+	for len(out)%4 != 0 {
+		out = append(out, 0)
+	}
+	return out
+}
+
+// TestFrameConsumedExactly pins C1: every declared byte of a decoded frame
+// must be consumed by the descriptor arguments; extra words fail with *SizeError.
+func TestFrameConsumedExactly(t *testing.T) {
+	commit := mustMessage(t, "wl_surface", false, 6)
+	extra := makeRawFrame(13, 6, []byte{0xef, 0xbe, 0xad, 0xde})
+	if _, err := Decode(commit, extra, nil); !isSize(err) {
+		t.Fatalf("wl_surface.commit trailing word failed with %v, want *SizeError", err)
+	}
+	for _, g := range goldens() {
+		msg := mustMessage(t, g.iface, g.event, g.op)
+		base, fds, err := Encode(msg, g.obj, g.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grown := append(bytes.Clone(base), 0, 0, 0, 0)
+		head := binary.NativeEndian.Uint32(grown[4:8])
+		binary.NativeEndian.PutUint32(grown[4:8], uint32(len(grown))<<16|(head&0xffff))
+		if _, err := Decode(msg, grown, fds); !isSize(err) {
+			t.Fatalf("%s with trailing word failed with %v, want *SizeError", g.name, err)
+		}
+	}
+}
+
+// TestUnsignedLengthBounds pins C2: string and array lengths with bit 31 set
+// are compared unsigned against remaining bytes before any int conversion.
+func TestUnsignedLengthBounds(t *testing.T) {
+	commit := mustMessage(t, "zwp_text_input_v3", true, 3)
+	for _, badLen := range []uint32{0x80000000, 0x80000001, 0xfffffffe, 0xffffffff} {
+		frame := makeRawFrame(5, 3, putNative32(nil, badLen))
+		if _, err := Decode(commit, frame, nil); !isString(err) {
+			t.Fatalf("string length %#x failed with %v, want *StringError", badLen, err)
+		}
+	}
+	configure := mustMessage(t, "xdg_toplevel", true, 0)
+	for _, badLen := range []uint32{0x80000000, 0x80000001, 0xfffffffe, 0xffffffff} {
+		payload := putNative32(putNative32(putNative32(nil, 800), 600), badLen)
+		frame := makeRawFrame(20, 0, payload)
+		if _, err := Decode(configure, frame, nil); !isArray(err) {
+			t.Fatalf("array length %#x failed with %v, want *ArrayError", badLen, err)
+		}
+	}
+}
+
+// TestStringWireContract pins C3: strings and generic new_id interface names
+// require valid UTF-8 without interior NUL in both directions, while arrays
+// carry unrestricted bytes.
+func TestStringWireContract(t *testing.T) {
+	commit := mustMessage(t, "zwp_text_input_v3", true, 3)
+	badCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"interiorNul", []byte("a\x00b")},
+		{"trailingExtraNul", []byte("a\x00")},
+		{"invalidUtf8", []byte("a\xffb")},
+		{"truncatedUtf8", []byte{0xe2, 0x82}},
+		{"surrogate", []byte{0xed, 0xa0, 0x80}},
+		{"overlong", []byte{0xc0, 0x80}},
+	}
+	for _, tc := range badCases {
+		if utf8.Valid(tc.raw) && bytes.IndexByte(tc.raw, 0) < 0 {
+			t.Fatalf("bad case %s is valid UTF-8 without NUL", tc.name)
+		}
+		frame := makeRawFrame(5, 3, makeStringPayload(tc.raw))
+		if _, err := Decode(commit, frame, nil); !isString(err) {
+			t.Fatalf("decode %s failed with %v, want *StringError", tc.name, err)
+		}
+		if _, _, err := Encode(commit, 5, []Value{{Kind: proto.TString, Bytes: tc.raw}}); !isString(err) {
+			t.Fatalf("encode %s failed with %v, want *StringError", tc.name, err)
+		}
+	}
+	checkGenericStringRejections(t)
+	checkArrayArbitraryBytes(t)
+}
+
+func checkGenericStringRejections(t *testing.T) {
+	t.Helper()
+	bind := mustMessage(t, "wl_registry", false, 0)
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"interiorNul", []byte("wl_\x00shm")},
+		{"invalidUtf8", []byte("wl_\xffshm")},
+	} {
+		payload := putNative32(nil, 1)
+		payload = append(payload, makeStringPayload(tc.raw)...)
+		payload = putNative32(payload, 1)
+		payload = putNative32(payload, 4)
+		frame := makeRawFrame(2, 0, payload)
+		if _, err := Decode(bind, frame, nil); !isString(err) {
+			t.Fatalf("decode generic %s failed with %v, want *StringError", tc.name, err)
+		}
+		args := []Value{uintArg(1), {Kind: proto.TNewID, Bytes: tc.raw, Ver: 1, Num: 4}}
+		if _, _, err := Encode(bind, 2, args); !isString(err) {
+			t.Fatalf("encode generic %s failed with %v, want *StringError", tc.name, err)
+		}
+	}
+}
+
+func checkArrayArbitraryBytes(t *testing.T) {
+	t.Helper()
+	configure := mustMessage(t, "xdg_toplevel", true, 0)
+	rawArr := []byte{0x00, 0xff, 0xc0, 0x80, 0x00}
+	arrPayload := putNative32(putNative32(nil, 800), 600)
+	arrPayload = append(arrPayload, makeArrayPayload(rawArr)...)
+	vals, err := Decode(configure, makeRawFrame(20, 0, arrPayload), nil)
+	if err != nil {
+		t.Fatalf("array with arbitrary bytes rejected: %v", err)
+	}
+	if !bytes.Equal(vals[2].Bytes, rawArr) {
+		t.Fatalf("array payload %x, want %x", vals[2].Bytes, rawArr)
+	}
+}
+
+// TestIdWidthAndHeaderZero pins C4: 32-bit range checks before narrowing and
+// rejection of sender object ID 0 in Encode, DecodeHeader and Decode.
+func TestIdWidthAndHeaderZero(t *testing.T) {
+	sync := mustMessage(t, "wl_display", false, 0)
+	if _, _, err := Encode(sync, 1, []Value{{Kind: proto.TNewID, Num: 1 << 32}}); !isRange(err) {
+		t.Fatalf("new_id 1<<32 failed with %v, want *RangeError", err)
+	}
+	attach := mustMessage(t, "wl_surface", false, 1)
+	if _, _, err := Encode(attach, 4, []Value{{Kind: proto.TObject, Num: 1 << 32}, intArg(0), intArg(0)}); !isRange(err) {
+		t.Fatalf("object 1<<32 failed with %v, want *RangeError", err)
+	}
+	bind := mustMessage(t, "wl_registry", false, 0)
+	if _, _, err := Encode(bind, 2, []Value{
+		uintArg(1), {Kind: proto.TNewID, Bytes: []byte("wl_shm"), Ver: 1, Num: 1 << 32},
+	}); !isRange(err) {
+		t.Fatalf("generic new_id 1<<32 failed with %v, want *RangeError", err)
+	}
+	if _, _, err := Encode(sync, 0, []Value{newIDArg(3)}); !isNull(err) {
+		t.Fatalf("header obj 0 encode failed with %v, want *NullError", err)
+	}
+	zeroFrame := makeRawFrame(0, 0, putNative32(nil, 3))
+	if _, _, err := DecodeHeader(zeroFrame); !isNull(err) {
+		t.Fatalf("header obj 0 DecodeHeader failed with %v, want *NullError", err)
+	}
+	if _, err := Decode(sync, zeroFrame, nil); !isNull(err) {
+		t.Fatalf("header obj 0 Decode failed with %v, want *NullError", err)
+	}
+}
+
+func assertZeroAllocBorrow(t *testing.T, label string, msg proto.Message, frame []byte) []Value {
+	t.Helper()
+	out := make([]Value, len(msg.Args))
+	var decErr error
+	if n := testing.AllocsPerRun(100, func() {
+		_, decErr = DecodeInto(msg, frame, nil, out)
+	}); n != 0 {
+		t.Fatalf("DecodeInto(%s) allocated %v per run", label, n)
+	}
+	if decErr != nil {
+		t.Fatalf("DecodeInto(%s): %v", label, decErr)
+	}
+	return out
+}
+
+func TestDecodeIntoLargePayloadsZeroAlloc(t *testing.T) {
+	bigName := bytes.Repeat([]byte("a"), 4096-12-1)
+
+	bind := mustMessage(t, "wl_registry", false, 0)
+	bindFrame, _, err := Encode(bind, 2, []Value{
+		uintArg(1), {Kind: proto.TNewID, Bytes: bigName[:4096-24-1], Ver: 1, Num: 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := assertZeroAllocBorrow(t, "4096-byte frame: generic new_id", bind, bindFrame); &out[1].Bytes[0] != &bindFrame[16] {
+		t.Fatal("generic new_id interface name did not borrow frame")
+	}
+
+	commit := mustMessage(t, "zwp_text_input_v3", true, 3)
+	strFrame, _, err := Encode(commit, 5, []Value{{Kind: proto.TString, Bytes: bigName}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := assertZeroAllocBorrow(t, "4096-byte frame: string", commit, strFrame); &out[0].Bytes[0] != &strFrame[12] {
+		t.Fatal("string payload did not borrow frame")
+	}
+
+	configure := mustMessage(t, "xdg_toplevel", true, 0)
+	arrFrame, _, err := Encode(configure, 20, []Value{intArg(800), intArg(600), arrayArg(bigName[:4096-20])})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := assertZeroAllocBorrow(t, "4096-byte frame: array", configure, arrFrame); &out[2].Bytes[0] != &arrFrame[20] {
+		t.Fatal("array payload did not borrow frame")
+	}
+}
+
+func makeStringPayloadSlots(raw []byte, term byte, pad []byte) []byte {
+	out := putNative32(nil, uint32(len(raw)+1))
+	out = append(out, raw...)
+	out = append(out, term)
+	out = append(out, pad...)
+	for len(out)%4 != 0 {
+		out = append(out, 0)
+	}
+	return out
+}
+
+// TestNullableStringTerminatorAndSliceCaps pins original NUL checking
+// independently of zero padding and capacity-capped borrowed slices.
+func TestNullableStringTerminatorAndSliceCaps(t *testing.T) {
+	commit := mustMessage(t, "zwp_text_input_v3", true, 3)
+	badTerm := makeRawFrame(5, 3, makeStringPayloadSlots([]byte("a"), 0x58, []byte{0x00, 0x00}))
+	if _, err := Decode(commit, badTerm, nil); !isString(err) {
+		t.Fatalf("nullable string without NUL before zero padding gave %v, want *StringError", err)
+	}
+	goodPad := makeRawFrame(5, 3, makeStringPayloadSlots([]byte("a"), 0x00, []byte{0xde, 0xad}))
+	vals, err := Decode(commit, goodPad, nil)
+	if err != nil {
+		t.Fatalf("nullable string with nonzero padding failed: %v", err)
+	}
+	if string(vals[0].Bytes) != "a" || cap(vals[0].Bytes) != len(vals[0].Bytes) {
+		t.Fatalf("decoded string %q cap=%d len=%d", vals[0].Bytes, cap(vals[0].Bytes), len(vals[0].Bytes))
+	}
+	again, _, encodeErr := Encode(commit, 5, vals)
+	if encodeErr != nil {
+		t.Fatal(encodeErr)
+	}
+	want := makeRawFrame(5, 3, makeStringPayload([]byte("a")))
+	if !bytes.Equal(again, want) {
+		t.Fatalf("canonical C1: re-encoded %x, want %x", again, want)
+	}
+	pair := append(bytes.Clone(goodPad), goodPad...)
+	first, rest, err := Split(pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap(first) != len(first) || len(rest) != len(goodPad) {
+		t.Fatalf("Split frame cap=%d len=%d rest=%d", cap(first), len(first), len(rest))
+	}
+}

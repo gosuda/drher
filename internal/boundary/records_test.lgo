@@ -8,55 +8,63 @@ import (
 	"testing"
 )
 
+const pty = module + "/pty"
+const agent = module + "/agent"
+const helper = module + "/internal/probe"
+
+var directImportCases = []struct {
+	name string
+	dir  string
+	pkg  record
+	want error
+}{
+	{"acyclic", "screen", record{Imports: []string{pty}}, errForbidden},
+	{"clientParser", "client", record{Imports: []string{"os", module + "/vt"}}, errForbidden},
+	{"parserScreen", "vt", record{Imports: []string{module + "/screen"}}, nil},
+	{"unlisted", "screen/extra", record{}, errUnlisted},
+	{"nestedTools", "runtime/tools", record{}, errUnlisted},
+	{"nestedDocs", "vt/docs", record{}, errUnlisted},
+	{"nestedHidden", "screen/.extra", record{}, errUnlisted},
+	{"nestedOracle", "screen/oracle", record{}, errUnlisted},
+	{"nestedModel", "vt/model", record{}, errUnlisted},
+	{"goConstrained", "screen", record{IgnoredGoFiles: []string{"x_windows.go"}}, errGoSource},
+	{"goSource", "screen", record{GoFiles: []string{"x.go"}}, errGoSource},
+	{"goTest", "screen", record{TestGoFiles: []string{"x_test.go"}}, errGoSource},
+	{"goExternal", "screen", record{XTestGoFiles: []string{"x_test.go"}}, errGoSource},
+	{"cgo", "pty", record{CgoFiles: []string{"x.lgo"}}, errGoSource},
+	{"asm", "pty", record{SFiles: []string{"x.s"}}, errGoSource},
+	{"object", "pty", record{SysoFiles: []string{"x.syso"}}, errGoSource},
+	{"httpChildProduct", "wire", record{Imports: []string{"net/http/httptest"}}, errForbidden},
+	{"httpChildTest", "wire", record{XTestImports: []string{"net/http/httptest"}}, errForbidden},
+	{"httpOtherChild", "wire", record{Imports: []string{"net/http/pprof"}}, errForbidden},
+	{"httpProduct", "wire", record{Imports: []string{"net/http"}}, errForbidden},
+	{"httpTest", "wire", record{TestImports: []string{"net/http"}}, errForbidden},
+	{"testDependency", "screen", record{TestImports: []string{pty}}, nil},
+	{"command", "cmd/drher", record{Imports: []string{pty}}, nil},
+	{"internalSource", "internal/probe", record{Imports: []string{module + "/vt"}}, nil},
+	{"internalTarget", "cmd/drher", record{Imports: []string{helper}}, errForbidden},
+	{"waylandCodec", "internal/wayland/wire", record{Imports: []string{module + "/internal/wayland/proto"}}, nil},
+	{"waylandOther", "internal/wayland/wire", record{Imports: []string{helper}}, errForbidden},
+	{"waylandTables", "internal/wayland/proto", record{Imports: []string{pty}}, errForbidden},
+	{"waylandCaller", "cmd/drher", record{Imports: []string{module + "/internal/wayland/proto"}}, errForbidden},
+	{"wlgen", "tools/wlgen", record{Name: "main", Imports: []string{"encoding/xml"}}, nil},
+	{"wlgenLocal", "tools/wlgen", record{Name: "main", Imports: []string{pty}}, errForbidden},
+	{"testHelper", "pty", record{XTestImports: []string{helper}}, nil},
+	{"noUnsafeTest", "internal/sigexec", record{TestImports: []string{"unsafe"}}, errForbidden},
+	{"noExecProduct", "internal/boundary", record{Imports: []string{"os/exec"}}, errForbidden},
+	{"noExecExternal", "pty", record{XTestImports: []string{"os/exec"}}, errForbidden},
+	{"noRawExternal", "pty", record{XTestImports: []string{"golang.org/x/sys/unix"}}, errForbidden},
+	{"noRawTest", "screen", record{TestImports: []string{"syscall"}}, errForbidden},
+	{"noRawOrdinary", "internal/sigexec", record{Imports: []string{"syscall"}}, errForbidden},
+	{"agentInternal", "agent", record{TestImports: []string{agent}}, errForbidden},
+	{"agentExternal", "agent", record{XTestImports: []string{agent, "testing"}}, nil},
+	{"agentOther", "agent", record{XTestImports: []string{pty}}, errForbidden},
+	{"agentUnsafe", "agent", record{Imports: []string{"unsafe"}}, errForbidden},
+}
+
 func TestDirectImports(t *testing.T) {
-	const pty = module + "/pty"
-	const agent = module + "/agent"
-	const helper = module + "/internal/probe"
-	cases := []struct {
-		name string
-		dir  string
-		pkg  record
-		want error
-	}{
-		{"acyclic", "screen", record{Imports: []string{pty}}, errForbidden},
-		{"clientParser", "client", record{Imports: []string{"os", module + "/vt"}}, errForbidden},
-		{"parserScreen", "vt", record{Imports: []string{module + "/screen"}}, nil},
-		{"unlisted", "screen/extra", record{}, errUnlisted},
-		{"nestedTools", "runtime/tools", record{}, errUnlisted},
-		{"nestedDocs", "vt/docs", record{}, errUnlisted},
-		{"nestedHidden", "screen/.extra", record{}, errUnlisted},
-		{"nestedOracle", "screen/oracle", record{}, errUnlisted},
-		{"nestedModel", "vt/model", record{}, errUnlisted},
-		{"goConstrained", "screen", record{IgnoredGoFiles: []string{"x_windows.go"}}, errGoSource},
-		{"goSource", "screen", record{GoFiles: []string{"x.go"}}, errGoSource},
-		{"goTest", "screen", record{TestGoFiles: []string{"x_test.go"}}, errGoSource},
-		{"goExternal", "screen", record{XTestGoFiles: []string{"x_test.go"}}, errGoSource},
-		{"cgo", "pty", record{CgoFiles: []string{"x.lgo"}}, errGoSource},
-		{"asm", "pty", record{SFiles: []string{"x.s"}}, errGoSource},
-		{"object", "pty", record{SysoFiles: []string{"x.syso"}}, errGoSource},
-		{"httpChildProduct", "wire", record{Imports: []string{"net/http/httptest"}}, errForbidden},
-		{"httpChildTest", "wire", record{XTestImports: []string{"net/http/httptest"}}, errForbidden},
-		{"httpOtherChild", "wire", record{Imports: []string{"net/http/pprof"}}, errForbidden},
-		{"httpProduct", "wire", record{Imports: []string{"net/http"}}, errForbidden},
-		{"httpTest", "wire", record{TestImports: []string{"net/http"}}, errForbidden},
-		{"testDependency", "screen", record{TestImports: []string{pty}}, nil},
-		{"command", "cmd/drher", record{Imports: []string{pty}}, nil},
-		{"internalSource", "internal/probe", record{Imports: []string{module + "/vt"}}, nil},
-		{"internalTarget", "cmd/drher", record{Imports: []string{helper}}, errForbidden},
-		{"testHelper", "pty", record{XTestImports: []string{helper}}, nil},
-		{"noUnsafeTest", "internal/sigexec", record{TestImports: []string{"unsafe"}}, errForbidden},
-		{"noExecProduct", "internal/boundary", record{Imports: []string{"os/exec"}}, errForbidden},
-		{"noExecExternal", "pty", record{XTestImports: []string{"os/exec"}}, errForbidden},
-		{"noRawExternal", "pty", record{XTestImports: []string{"golang.org/x/sys/unix"}}, errForbidden},
-		{"noRawTest", "screen", record{TestImports: []string{"syscall"}}, errForbidden},
-		{"noRawOrdinary", "internal/sigexec", record{Imports: []string{"syscall"}}, errForbidden},
-		{"agentInternal", "agent", record{TestImports: []string{agent}}, errForbidden},
-		{"agentExternal", "agent", record{XTestImports: []string{agent, "testing"}}, nil},
-		{"agentOther", "agent", record{XTestImports: []string{pty}}, errForbidden},
-		{"agentUnsafe", "agent", record{Imports: []string{"unsafe"}}, errForbidden},
-	}
 	g := graph{standard: map[string]bool{"unsafe": true, "testing": true}}
-	for _, tc := range cases {
+	for _, tc := range directImportCases {
 		tc.pkg.ImportPath = module + "/" + tc.dir
 		if err := g.checkPackage(&tc.pkg); !errors.Is(err, tc.want) || err != nil && !strings.Contains(err.Error(), tc.dir) {
 			t.Errorf("%s: %s got %v, want %v", tc.name, tc.dir, err, tc.want)

@@ -1,0 +1,262 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+func fuzzCandidates(t *testing.T) []proto.Message {
+	t.Helper()
+	out := []proto.Message{
+		mustMessage(t, "wl_surface", false, 6),
+		mustMessage(t, "zwp_text_input_v3", true, 3),
+	}
+	for _, g := range goldens() {
+		out = append(out, mustMessage(t, g.iface, g.event, g.op))
+	}
+	return out
+}
+
+func assertTyped(t *testing.T, err error) {
+	t.Helper()
+	switch err.(type) {
+	case nil,
+		*NeedMoreError, *SizeError, *CountError, *KindError,
+		*StringError, *ArrayError, *FdError, *NullError, *RangeError, *OpcodeError:
+	default:
+		t.Fatalf("untyped failure %T (%v)", err, err)
+	}
+}
+
+func borrowsFrame(frame, sub []byte) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	for i := headerSize; i+len(sub) <= len(frame); i += 4 {
+		if &frame[i] == &sub[0] {
+			return true
+		}
+	}
+	return false
+}
+
+// FuzzDecode pins the decode invariants over arbitrary peer bytes:
+// no panic, typed errors only, no allocation proportional to peer length
+// (every string/array/generic name borrows frame), valid UTF-8 without
+// interior NUL for strings, original wire NUL terminators intact, and
+// exact re-encoding after zeroing only the wire's undefined padding.
+func FuzzDecode(f *testing.F) {
+	addFuzzSeeds(f)
+	f.Fuzz(func(t *testing.T, b []byte) {
+		frame, _, err := Split(b)
+		if err != nil {
+			assertTyped(t, err)
+			return
+		}
+		obj, _, err := DecodeHeader(frame)
+		if err != nil {
+			assertTyped(t, err)
+			return
+		}
+		dummyFds := []int{3, 4, 5, 6}
+		out := make([]Value, 8)
+		for _, msg := range fuzzCandidates(t) {
+			fds := dummyFds[:msg.FdCount()]
+			vals, err := DecodeInto(msg, frame, fds, out)
+			if err != nil {
+				assertTyped(t, err)
+				continue
+			}
+			checkDecodedInvariants(t, decodedCheck{msg: msg, obj: obj, frame: frame, fds: fds, vals: vals})
+		}
+	})
+}
+
+type decodedCheck struct {
+	msg   proto.Message
+	obj   uint32
+	frame []byte
+	fds   []int
+	vals  []Value
+}
+
+func addFuzzSeeds(f *testing.F) {
+	f.Helper()
+	for _, g := range goldens() {
+		raw := buildGoldenSeed(f, g)
+		f.Add(raw)
+		for cut := 0; cut < len(raw); cut += len(raw)/4 + 1 {
+			f.Add(raw[:cut])
+		}
+		grown := append(bytes.Clone(raw), 0xde, 0xad, 0xbe, 0xef)
+		head := binary.NativeEndian.Uint32(grown[4:8])
+		binary.NativeEndian.PutUint32(grown[4:8], uint32(len(grown))<<16|(head&0xffff))
+		f.Add(grown)
+	}
+	f.Add(makeRawFrame(13, 6, []byte{1, 2, 3, 4}))
+	f.Add(makeRawFrame(5, 3, putNative32(nil, 0)))
+	f.Add(makeRawFrame(5, 3, putNative32(nil, 0x80000000)))
+	f.Add(makeRawFrame(0, 0, putNative32(nil, 2)))
+	f.Add(makeRawFrame(5, 3, makeStringPayload([]byte("a\x00b"))))
+	f.Add(makeRawFrame(5, 3, makeStringPayload([]byte{0xff, 0xfe})))
+	f.Add(makeRawFrame(5, 3, makeStringPayloadSlots([]byte("a"), 0x58, []byte{0x00, 0x00})))
+	f.Add(makeRawFrame(5, 3, makeStringPayloadSlots([]byte("a"), 0, []byte{0xde, 0xad})))
+	arr := putNative32(putNative32(putNative32(nil, 800), 600), 1)
+	f.Add(makeRawFrame(20, 0, append(arr, 0x85, 0xff, 0x31, 0xaf)))
+	bind := append(putNative32(nil, 7), makeStringPayloadSlots([]byte("wl_output"), 0, []byte{0xfa, 0xce})...)
+	f.Add(makeRawFrame(2, 0, putNative32(putNative32(bind, 4), 3)))
+}
+
+func buildGoldenSeed(f *testing.F, g golden) []byte {
+	f.Helper()
+	iface, err := proto.Find(g.iface)
+	if err != nil {
+		f.Fatal(err)
+	}
+	var msg proto.Message
+	if g.event {
+		msg, err = iface.Event(g.op)
+	} else {
+		msg, err = iface.Request(g.op)
+	}
+	if err != nil {
+		f.Fatal(err)
+	}
+	raw, _, err := Encode(msg, g.obj, g.args)
+	if err != nil {
+		f.Fatal(err)
+	}
+	return raw
+}
+
+func checkBorrowedStrings(t *testing.T, msg proto.Message, frame []byte, vals []Value) {
+	t.Helper()
+	for i, a := range msg.Args {
+		v := vals[i]
+		if (a.Type == proto.TString || a.Type == proto.TArray || a.Generic()) && !borrowsFrame(frame, v.Bytes) {
+			t.Fatalf("%s arg %d did not borrow frame", msg.Name, i)
+		}
+		if (a.Type == proto.TString || a.Generic()) && v.Bytes != nil && (!utf8.Valid(v.Bytes) || bytes.IndexByte(v.Bytes, 0) >= 0) {
+			t.Fatalf("%s arg %d decoded invalid string %x", msg.Name, i, v.Bytes)
+		}
+	}
+}
+
+// wireWalk canonicalizes a private copy using the original wire lengths.
+type wireWalk struct {
+	frame []byte
+	off   int
+}
+
+func (w *wireWalk) word(t *testing.T, label string) uint32 {
+	t.Helper()
+	if len(w.frame)-w.off < 4 {
+		t.Fatalf("%s: wire walk ran past the frame at %d", label, w.off)
+	}
+	v := binary.NativeEndian.Uint32(w.frame[w.off : w.off+4])
+	w.off += 4
+	return v
+}
+
+func (w *wireWalk) payload(n int) {
+	w.off += n
+	for w.off%4 != 0 {
+		w.frame[w.off] = 0
+		w.off++
+	}
+}
+
+// stringSlot checks the original wire slot holding decoded string want (nil
+// for the wire null): its length word, its bytes and its own NUL terminator,
+// ignoring padding only.
+func (w *wireWalk) stringSlot(t *testing.T, label string, want []byte) {
+	t.Helper()
+	rawLen := w.word(t, label)
+	if want == nil {
+		if rawLen != 0 {
+			t.Fatalf("%s: wire length %d under a decoded null", label, rawLen)
+		}
+		return
+	}
+	if int(rawLen) != len(want)+1 {
+		t.Fatalf("%s: wire length %d, want %d", label, rawLen, len(want)+1)
+	}
+	n := int(rawLen)
+	if w.frame[w.off+n-1] != 0 {
+		t.Fatalf("%s: original wire terminator at %d is %#x, want 0x00", label, w.off+n-1, w.frame[w.off+n-1])
+	}
+	if !bytes.Equal(w.frame[w.off:w.off+n-1], want) {
+		t.Fatalf("%s: wire bytes %x differ from the decoded %x", label, w.frame[w.off:w.off+n-1], want)
+	}
+	w.payload(n)
+}
+
+func (w *wireWalk) arraySlot(t *testing.T, label string, want []byte) {
+	t.Helper()
+	n := int(w.word(t, label))
+	if n != len(want) || !bytes.Equal(w.frame[w.off:w.off+n], want) {
+		t.Fatalf("%s: wire array of %d bytes differs from the decoded %x", label, n, want)
+	}
+	w.payload(n)
+}
+
+func (w *wireWalk) arg(t *testing.T, a *proto.Arg, v *Value) {
+	t.Helper()
+	switch a.Type {
+	case proto.TInt, proto.TUint, proto.TFixed, proto.TObject:
+		w.word(t, a.Name)
+	case proto.TNewID:
+		if a.Generic() {
+			w.stringSlot(t, a.Name, v.Bytes)
+			w.word(t, a.Name)
+		}
+		w.word(t, a.Name)
+	case proto.TString:
+		w.stringSlot(t, a.Name, v.Bytes)
+	case proto.TArray:
+		w.arraySlot(t, a.Name, v.Bytes)
+	}
+}
+
+// canonicalWire re-walks the frame with the argument layout (an fd
+// argument takes no wire bytes) and compares the untouched wire bytes against
+// the decoded values, so a decoder that ignored or repaired a string
+// terminator cannot pass by re-encoding.
+func canonicalWire(t *testing.T, msg proto.Message, frame []byte, vals []Value) []byte {
+	t.Helper()
+	w := wireWalk{frame: bytes.Clone(frame), off: 8}
+	for i := range msg.Args {
+		w.arg(t, &msg.Args[i], &vals[i])
+	}
+	if w.off != len(frame) {
+		t.Fatalf("%s: original wire walk ended at %d, frame len %d", msg.Name, w.off, len(frame))
+	}
+	return w.frame
+}
+
+func checkDecodedInvariants(t *testing.T, dc decodedCheck) {
+	t.Helper()
+	checkBorrowedStrings(t, dc.msg, dc.frame, dc.vals)
+	want := canonicalWire(t, dc.msg, dc.frame, dc.vals)
+	again, gotFds, err := Encode(dc.msg, dc.obj, dc.vals)
+	if err != nil {
+		t.Fatalf("encode of decoded %s failed: %v", dc.msg.Name, err)
+	}
+	if !bytes.Equal(again, want) {
+		t.Fatalf("%s re-encoded %x, want canonical bytes %x", dc.msg.Name, again, want)
+	}
+	if !equalInts(gotFds, dc.fds) {
+		t.Fatalf("%s fds %v, want %v", dc.msg.Name, gotFds, dc.fds)
+	}
+	round, err := Decode(dc.msg, again, gotFds)
+	if err != nil {
+		t.Fatalf("re-decode of %s failed: %v", dc.msg.Name, err)
+	}
+	for i := range dc.vals {
+		checkEqual(t, dc.msg.Name, round[i], dc.vals[i])
+	}
+}

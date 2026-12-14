@@ -1,0 +1,381 @@
+package main
+
+import (
+	"bytes"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+var protocolAttributes = map[string][]string{
+	"protocol":    {"name"},
+	"copyright":   {},
+	"description": {"summary"},
+	"interface":   {"name", "version"},
+	"request":     {"name", "type", "since", "deprecated-since"},
+	"event":       {"name", "type", "since", "deprecated-since"},
+	"arg":         {"name", "type", "summary", "interface", "allow-null", "enum"},
+	"enum":        {"name", "since", "bitfield"},
+	"entry":       {"name", "value", "summary", "since", "deprecated-since"},
+}
+
+type signedEnum struct {
+	name         string
+	line, column int
+}
+
+type protocolReader struct {
+	decoder      *xml.Decoder
+	tag          string
+	attrs        map[string]string
+	line, column int
+	iface        string
+	bitfields    map[string]bool
+	signed       []signedEnum
+}
+
+func (p *protocolReader) invalid(reason string) error {
+	return fmt.Errorf("%d:%d: %s", p.line, p.column, reason)
+}
+
+func (p *protocolReader) whitespace(text xml.CharData) error {
+	for _, b := range text {
+		switch b {
+		case '\n':
+			p.line++
+			p.column = 1
+		case ' ', '\t', '\r':
+			p.column++
+		default:
+			return p.invalid("unexpected text outside a description")
+		}
+	}
+	return nil
+}
+
+func (p *protocolReader) open(t xml.StartElement) (string, error) {
+	p.tag = t.Name.Local
+	allowed, known := protocolAttributes[p.tag]
+	if !known || t.Name.Space != "" {
+		return "", p.invalid($"unexpected element {p.tag}")
+	}
+	clear(p.attrs)
+	for _, a := range t.Attr {
+		key := a.Name.Local
+		if a.Name.Space != "" || !slices.Contains(allowed, key) {
+			return "", p.invalid($"unexpected {p.tag} attribute {key}")
+		}
+		if _, exists := p.attrs[key]; exists {
+			return "", p.invalid($"duplicate attribute {key}")
+		}
+		p.attrs[key] = a.Value
+	}
+	if _, ok := p.attrs["summary"]; p.tag == "description" && !ok {
+		return "", p.invalid("missing description summary")
+	}
+	return p.tag, nil
+}
+
+func (p *protocolReader) token() (xml.Token, error) {
+	for {
+		p.line, p.column = p.decoder.InputPos()
+		token, err := p.decoder.Token()
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%d:%d: %w", p.line, p.column, err)
+		}
+		switch token.(type) {
+		case xml.Comment, xml.ProcInst:
+			continue
+		case xml.Directive:
+			return nil, p.invalid("unexpected XML directive")
+		}
+		return token, nil
+	}
+}
+
+func (p *protocolReader) next() (string, error) {
+	for {
+		token := p.token()?
+		switch t := token.(type) {
+		case xml.StartElement:
+			return p.open(t)
+		case xml.CharData:
+			p.whitespace(t)?
+		default:
+			return "", nil
+		}
+	}
+}
+
+func (p *protocolReader) afterText() (string, error) {
+	for {
+		token := p.token()?
+		switch token.(type) {
+		case xml.CharData:
+			continue
+		case xml.EndElement:
+			return p.next()
+		default:
+			return "", p.invalid($"expected only text in {p.tag}")
+		}
+	}
+}
+
+func (p *protocolReader) firstChild() (string, error) {
+	parent := p.tag
+	tag := p.next()?
+	if parent == "protocol" && tag == "copyright" {
+		tag = p.afterText()?
+	}
+	if tag == "description" {
+		return p.afterText()
+	}
+	return tag, nil
+}
+
+func (p *protocolReader) endLeaf() error {
+	tag := p.firstChild()?
+	if tag != "" {
+		return p.invalid($"unexpected nested element {tag}")
+	}
+	return nil
+}
+
+func identifier(name, role string) bool {
+	for i := range len(name) {
+		c := name[i]
+		switch {
+		case c == '_', c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9' && (i > 0 || role == "enum" || role == "entry"):
+		default:
+			return false
+		}
+	}
+	return name != ""
+}
+
+func (p *protocolReader) name(seen map[string]bool) (string, error) {
+	name := p.attrs["name"] ?? ""
+	if !identifier(name, p.tag) {
+		return "", p.invalid($"invalid {p.tag} name {name}")
+	}
+	if seen != nil {
+		if seen[name] ?? false {
+			return "", p.invalid($"duplicate {p.tag} {name}")
+		}
+		seen[name] = true
+	}
+	return name, nil
+}
+
+func (p *protocolReader) flag(key string) (bool, error) {
+	switch p.attrs[key] ?? "false" {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, p.invalid($"invalid {key} boolean")
+}
+
+func (p *protocolReader) version(key string, fallback uint32) (uint32, error) {
+	raw, exists := p.attrs[key]
+	if !exists {
+		return fallback, nil
+	}
+	n, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || n == 0 {
+		return 0, p.invalid($"invalid {key} {raw}")
+	}
+	return uint32(n), nil
+}
+
+func (p *protocolReader) bounds(base, previous, version uint32) (uint32, uint32, error) {
+	since := p.version("since", base)?
+	if since < previous || since > version {
+		return 0, 0, p.invalid($"since {since} outside {previous}..{version}")
+	}
+	dep := p.version("deprecated-since", 0)?
+	if dep != 0 && (dep <= since || dep > version) {
+		return 0, 0, p.invalid($"deprecated-since {dep} outside ({since}, {version}]")
+	}
+	return since, dep, nil
+}
+
+// ParseProtocol parses one complete Wayland protocol XML document.
+func ParseProtocol(data []byte) (xmlProtocol, error) {
+	p := protocolReader{
+		decoder: xml.NewDecoder(bytes.NewReader(data)),
+		attrs: map[string]string{}, bitfields: map[string]bool{},
+	}
+	root := p.next()?
+	if root != "protocol" {
+		return xmlProtocol{}, p.invalid("expected protocol root")
+	}
+	name := p.name(nil)?
+	protocol := xmlProtocol{Name: name}
+	seen := map[string]bool{}
+	tag := p.firstChild()?
+	if tag == "" {
+		return xmlProtocol{}, p.invalid("expected interface")
+	}
+	for tag != "" {
+		if tag != "interface" {
+			return xmlProtocol{}, p.invalid($"unexpected protocol element {tag}")
+		}
+		iface := p.readInterface(seen)?
+		protocol.Interfaces = append(protocol.Interfaces, iface)
+		tag = p.next()?
+	}
+	trailing := p.next()?
+	if trailing != "" {
+		return xmlProtocol{}, p.invalid($"unexpected {trailing} after protocol")
+	}
+	for _, ref := range p.signed {
+		if p.bitfields[ref.name] ?? false {
+			return xmlProtocol{}, fmt.Errorf("%d:%d: bitfield %s requires uint", ref.line, ref.column, ref.name)
+		}
+	}
+	return protocol, nil
+}
+
+func (p *protocolReader) readInterface(seen map[string]bool) (xmlInterface, error) {
+	name := p.name(seen)?
+	version := p.version("version", 0)?
+	if version == 0 {
+		return xmlInterface{}, p.invalid("missing interface version")
+	}
+	p.iface = name
+	iface := xmlInterface{Name: name, Version: version, Line: p.line, Column: p.column}
+	messages := map[string]bool{}
+	enums := map[string]bool{}
+	tag := p.firstChild()?
+	if tag == "" {
+		return xmlInterface{}, p.invalid("expected request, event or enum")
+	}
+	for tag != "" {
+		switch tag {
+		case "request":
+			msg := p.message(messages, iface.Requests, version)?
+			iface.Requests = append(iface.Requests, msg)
+		case "event":
+			msg := p.message(messages, iface.Events, version)?
+			iface.Events = append(iface.Events, msg)
+		case "enum":
+			en := p.enumeration(enums, version)?
+			iface.Enums = append(iface.Enums, en)
+		default:
+			return xmlInterface{}, p.invalid($"unexpected interface element {tag}")
+		}
+		tag = p.next()?
+	}
+	return iface, nil
+}
+
+func (p *protocolReader) message(seen map[string]bool, prior []outMessage, version uint32) (outMessage, error) {
+	name := p.name(seen)?
+	if len(prior) > math.MaxUint16 {
+		return outMessage{}, p.invalid("opcode exceeds wire width")
+	}
+	previous := uint32(1)
+	if len(prior) > 0 {
+		previous = prior[len(prior)-1].Since
+	}
+	since, dep := p.bounds(1, previous, version)?
+	kind, typed := p.attrs["type"]
+	if typed && kind != "destructor" {
+		return outMessage{}, p.invalid($"unknown message type {kind}")
+	}
+	if name == "destroy" && !typed {
+		return outMessage{}, p.invalid("destroy must be a destructor")
+	}
+	msg := outMessage{Name: name, Opcode: uint16(len(prior)), Since: since, DeprecatedSince: dep, Destructor: typed}
+	args := map[string]bool{}
+	tag := p.firstChild()?
+	for tag != "" {
+		if tag != "arg" {
+			return outMessage{}, p.invalid($"unexpected message element {tag}")
+		}
+		arg := p.argument(args)?
+		msg.Args = append(msg.Args, arg)
+		tag = p.next()?
+	}
+	return msg, nil
+}
+
+func (p *protocolReader) argument(seen map[string]bool) (outArg, error) {
+	name := p.name(seen)?
+	kind := p.attrs["type"] ?? ""
+	symbol, err := kindSymbol(kind)
+	if err != nil {
+		return outArg{}, fmt.Errorf("%d:%d: %w", p.line, p.column, err)
+	}
+	if _, set := p.attrs["allow-null"]; set && kind != "object" && kind != "string" && kind != "array" {
+		return outArg{}, p.invalid($"allow-null invalid on {kind}")
+	}
+	nullable := p.flag("allow-null")?
+	iface, set := p.attrs["interface"]
+	if set && ((kind != "object" && kind != "new_id") || !identifier(iface, "interface")) {
+		return outArg{}, p.invalid($"invalid interface {iface} on {kind}")
+	}
+	enum, named := p.attrs["enum"]
+	if named {
+		p.checkEnumRef(kind, enum)?
+	}
+	p.endLeaf()?
+	return outArg{Name: name, Symbol: symbol, Iface: iface, Nullable: nullable, Enum: enum}, nil
+}
+
+func (p *protocolReader) checkEnumRef(kind, ref string) error {
+	if kind != "int" && kind != "uint" {
+		return p.invalid($"enum invalid on {kind}")
+	}
+	iface, name, qualified := strings.Cut(ref, ".")
+	if !qualified {
+		iface, name = p.iface, ref
+	}
+	if !identifier(iface, "interface") || !identifier(name, "enum") {
+		return p.invalid($"invalid enum reference {ref}")
+	}
+	if kind == "int" {
+		p.signed = append(p.signed, signedEnum{iface + "." + name, p.line, p.column})
+	}
+	return nil
+}
+
+func (p *protocolReader) enumeration(seen map[string]bool, version uint32) (outEnum, error) {
+	name := p.name(seen)?
+	since, _ := p.bounds(1, 1, version)?
+	bitfield := p.flag("bitfield")?
+	if bitfield {
+		p.bitfields[p.iface+"."+name] = true
+	}
+	en := outEnum{Name: name, Since: since, Bitfield: bitfield}
+	entries := map[string]bool{}
+	previous := since
+	tag := p.firstChild()?
+	for tag != "" {
+		if tag != "entry" {
+			return outEnum{}, p.invalid($"unexpected enum element {tag}")
+		}
+		entry := p.name(entries)?
+		value, err := strconv.ParseUint(p.attrs["value"] ?? "", 0, 32)
+		if err != nil {
+			return outEnum{}, fmt.Errorf("%d:%d: invalid enum value: %w", p.line, p.column, err)
+		}
+		start, dep := p.bounds(since, previous, version)?
+		en.Entries = append(en.Entries, outEntry{Name: entry, Value: uint32(value), Since: start, DeprecatedSince: dep})
+		previous = start
+		p.endLeaf()?
+		tag = p.next()?
+	}
+	return en, nil
+}

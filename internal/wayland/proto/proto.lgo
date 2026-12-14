@@ -1,0 +1,302 @@
+// Package proto describes Wayland protocol interfaces as data.
+//
+// I1. Every interface, request, event, enum and entry in the pinned protocol
+// XML files has one record in document order, with its positional opcode,
+// wire signature, destructor flag, enum values, bitfield flag, and version
+// and deprecation bounds. The generated tables.lgo holds the data; this file
+// holds the types and lookups. Nothing here reads the peer.
+//
+// I2. Request and event opcodes live in separate namespaces per interface.
+// Lookups name the direction they want and fail with a typed error when
+// absent.
+package proto
+
+import "strconv"
+
+// Type is one Wayland wire argument kind: i, u, f, s, o, n, a, h.
+type Type uint8
+
+const (
+	TInt Type = iota
+	TUint
+	TFixed
+	TString
+	TObject
+	TNewID
+	TArray
+	TFd
+)
+
+// Letter returns the scanner signature letter for the kind.
+func (t Type) Letter() byte {
+	switch t {
+	case TInt:
+		return 'i'
+	case TUint:
+		return 'u'
+	case TFixed:
+		return 'f'
+	case TString:
+		return 's'
+	case TObject:
+		return 'o'
+	case TNewID:
+		return 'n'
+	case TArray:
+		return 'a'
+	case TFd:
+		return 'h'
+	}
+	return '?'
+}
+
+// ParseType maps an XML type name to its kind.
+func ParseType(name string) (Type, error) {
+	switch name {
+	case "int":
+		return TInt, nil
+	case "uint":
+		return TUint, nil
+	case "fixed":
+		return TFixed, nil
+	case "string":
+		return TString, nil
+	case "object":
+		return TObject, nil
+	case "new_id":
+		return TNewID, nil
+	case "array":
+		return TArray, nil
+	case "fd":
+		return TFd, nil
+	}
+	return TInt, &UnknownTypeError{Name: name}
+}
+
+// UnknownTypeError names an XML argument type the generator does not know.
+type UnknownTypeError struct {
+	Name string
+}
+
+func (e *UnknownTypeError) Error() string {
+	return $"proto unknown argument type: {e.Name}"
+}
+
+// Arg is one message argument. Iface names the object interface for TObject
+// and for a statically typed TNewID; it is empty for a generic TNewID such
+// as wl_registry.bind, whose interface travels on the wire.
+type Arg struct {
+	Name     string
+	Type     Type
+	Iface    string
+	Nullable bool
+	Enum     string
+}
+
+// Generic reports whether the argument is a generic new_id, occupying three
+// wire items: interface name, version and id.
+func (a Arg) Generic() bool {
+	return a.Type == TNewID && a.Iface == ""
+}
+
+// WireLen returns how many wire items the argument occupies.
+func (a Arg) WireLen() int {
+	if a.Generic() {
+		return 3
+	}
+	if a.Type == TFd {
+		return 0
+	}
+	return 1
+}
+
+// FdCount returns 1 for an fd argument and 0 otherwise.
+func (a Arg) FdCount() int {
+	if a.Type == TFd {
+		return 1
+	}
+	return 0
+}
+
+// Message is one request or event. Opcode is the zero-based index within
+// its direction, matching XML document order. DeprecatedSince is 0 when the
+// message is not deprecated.
+type Message struct {
+	Name            string
+	Opcode          uint16
+	Since           uint32
+	DeprecatedSince uint32
+	Destructor      bool
+	Args            []Arg
+}
+
+// Signature returns the scanner wire signature; wl_registry.bind is "usun".
+func (m *Message) Signature() string {
+	out := []byte{}
+	if m.Since > 1 {
+		out = strconv.AppendUint(out, uint64(m.Since), 10)
+	}
+	for _, a := range m.Args {
+		if a.Nullable {
+			out = append(out, '?')
+		}
+		if a.Generic() {
+			out = append(out, 's', 'u', 'n')
+			continue
+		}
+		out = append(out, a.Type.Letter())
+	}
+	return string(out)
+}
+
+// FdCount returns how many file descriptors the message carries.
+func (m *Message) FdCount() int {
+	n := 0
+	for _, a := range m.Args {
+		n += a.FdCount()
+	}
+	return n
+}
+
+// EnumEntry is one named value in a protocol enumeration or bitfield.
+// DeprecatedSince is 0 when the entry is not deprecated.
+type EnumEntry struct {
+	Name            string
+	Value           uint32
+	Since           uint32
+	DeprecatedSince uint32
+}
+
+// Enum is one protocol enumeration or bitfield in XML order.
+type Enum struct {
+	Name     string
+	Since    uint32
+	Bitfield bool
+	Entries  []EnumEntry
+}
+
+// Entry returns the named entry of the enum.
+func (e *Enum) Entry(name string) (EnumEntry, error) {
+	for _, entry := range e.Entries {
+		if entry.Name == name {
+			return entry, nil
+		}
+	}
+	return EnumEntry{}, &UnknownEnumEntryError{Enum: e.Name, Name: name}
+}
+
+// DestroyedArg returns the index of the object argument the named request
+// destroys besides its target, or -1. The XML states this effect in prose
+// only: wl_fixes.destroy_registry names the registry it ends.
+func DestroyedArg(iface, request string) int {
+	if iface == "wl_fixes" && request == "destroy_registry" {
+		return 0
+	}
+	return -1
+}
+
+// Interface is one protocol interface with its requests, events and enums in
+// XML order. Opcodes are positional: Requests[i].Opcode == i.
+type Interface struct {
+	Name     string
+	Version  uint32
+	Requests []Message
+	Events   []Message
+	Enums    []Enum
+}
+
+// Request returns the request with the given opcode.
+func (iface *Interface) Request(opcode uint16) (Message, error) {
+	if int(opcode) < len(iface.Requests) {
+		return iface.Requests[opcode], nil
+	}
+	return Message{}, &UnknownOpcodeError{Interface: iface.Name, Opcode: opcode}
+}
+
+// Event returns the event with the given opcode.
+func (iface *Interface) Event(opcode uint16) (Message, error) {
+	if int(opcode) < len(iface.Events) {
+		return iface.Events[opcode], nil
+	}
+	return Message{}, &UnknownOpcodeError{Interface: iface.Name, Opcode: opcode, Event: true}
+}
+
+// Enum returns the named enum of the interface.
+func (iface *Interface) Enum(name string) (Enum, error) {
+	for _, en := range iface.Enums {
+		if en.Name == name {
+			return en, nil
+		}
+	}
+	return Enum{}, &UnknownEnumError{Interface: iface.Name, Name: name}
+}
+
+// Find returns the interface with the given name.
+func Find(name string) (Interface, error) {
+	for i := range Interfaces {
+		if Interfaces[i].Name == name {
+			return Interfaces[i], nil
+		}
+	}
+	return Interface{}, &UnknownInterfaceError{Name: name}
+}
+
+// FindBytes returns the interface matching name without allocating. A miss
+// reports only the name length, so peer bytes are never copied into the error.
+func FindBytes(name []byte) (Interface, error) {
+	for i := range Interfaces {
+		if len(name) == len(Interfaces[i].Name) && string(name) == Interfaces[i].Name {
+			return Interfaces[i], nil
+		}
+	}
+	return Interface{}, &UnknownInterfaceError{Length: len(name)}
+}
+
+// UnknownInterfaceError reports an interface absent from the pinned tables,
+// by name or, for a borrowed name, by its byte length.
+type UnknownInterfaceError struct {
+	Name   string
+	Length int
+}
+
+func (e *UnknownInterfaceError) Error() string {
+	if e.Name == "" {
+		return $"proto unknown interface name of {e.Length} bytes"
+	}
+	return $"proto unknown interface: {e.Name}"
+}
+
+// UnknownOpcodeError names an opcode outside the interface direction table.
+type UnknownOpcodeError struct {
+	Interface string
+	Opcode    uint16
+	Event     bool
+}
+
+func (e *UnknownOpcodeError) Error() string {
+	kind := "request"
+	if e.Event {
+		kind = "event"
+	}
+	return $"proto unknown {kind} opcode {strconv.Itoa(int(e.Opcode))} on {e.Interface}"
+}
+
+// UnknownEnumError names an enum absent from an interface.
+type UnknownEnumError struct {
+	Interface string
+	Name      string
+}
+
+func (e *UnknownEnumError) Error() string {
+	return $"proto unknown enum {e.Name} on {e.Interface}"
+}
+
+// UnknownEnumEntryError names an entry absent from an enum.
+type UnknownEnumEntryError struct {
+	Enum string
+	Name string
+}
+
+func (e *UnknownEnumEntryError) Error() string {
+	return $"proto unknown enum entry {e.Name} on {e.Enum}"
+}

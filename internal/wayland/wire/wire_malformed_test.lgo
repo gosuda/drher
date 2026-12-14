@@ -1,0 +1,333 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"testing"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+func malformedFrame(t *testing.T, g golden, at int, b byte) []byte {
+	t.Helper()
+	msg := mustMessage(t, g.iface, g.event, g.op)
+	frame, _, err := Encode(msg, g.obj, g.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at < 0 || at >= len(frame) {
+		t.Fatalf("golden %s has no byte %d", g.name, at)
+	}
+	out := bytes.Clone(frame)
+	out[at] = b
+	return out
+}
+
+func malformedSize(t *testing.T, g golden, size uint16) []byte {
+	t.Helper()
+	msg := mustMessage(t, g.iface, g.event, g.op)
+	frame, _, err := Encode(msg, g.obj, g.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := bytes.Clone(frame)
+	head := binary.NativeEndian.Uint32(out[4:8])
+	binary.NativeEndian.PutUint32(out[4:8], uint32(size)<<16|(head&0xffff))
+	return out
+}
+
+func goldensByName(t *testing.T, name string) golden {
+	t.Helper()
+	for _, g := range goldens() {
+		if g.name == name {
+			return g
+		}
+	}
+	t.Fatalf("no golden %q", name)
+	return golden{}
+}
+
+func TestSizeRule(t *testing.T) {
+	bind := goldensByName(t, "bind")
+	msg := mustMessage(t, bind.iface, bind.event, bind.op)
+	if _, err := Decode(msg, []byte{1, 2, 3}, nil); !isSize(err) {
+		t.Fatalf("short frame fails with %v, want *SizeError", err)
+	}
+	for _, size := range []uint16{0, 4, 7, 36, 39, 41, 44, 65535} {
+		if _, err := Decode(msg, malformedSize(t, bind, size), nil); !isSize(err) {
+			t.Fatalf("size %d fails with %v, want *SizeError", size, err)
+		}
+	}
+	frame, _, err := Encode(msg, bind.obj, bind.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Split(frame); err != nil {
+		t.Fatalf("whole frame does not split: %v", err)
+	}
+	rest := append(bytes.Clone(frame), 0xff)
+	carved, left, err := Split(rest)
+	if err != nil {
+		t.Fatalf("split with trailing byte: %v", err)
+	}
+	if !bytes.Equal(carved, frame) || len(left) != 1 {
+		t.Fatal("split mis-carves a frame with trailing bytes")
+	}
+}
+
+func isSize(err error) bool {
+	_, ok := errors.AsType[*SizeError](err)
+	return ok
+}
+
+func TestCountRule(t *testing.T) {
+	bind := goldensByName(t, "bind")
+	msg := mustMessage(t, bind.iface, bind.event, bind.op)
+	if _, _, err := Encode(msg, bind.obj, bind.args[:1]); !isCount(err) {
+		t.Fatalf("short args fail with %v, want *CountError", err)
+	}
+	frame, _, err := Encode(msg, bind.obj, bind.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeInto(msg, frame, nil, make([]Value, 0)); !isCount(err) {
+		t.Fatalf("short out fails with %v, want *CountError", err)
+	}
+}
+
+func isCount(err error) bool {
+	_, ok := errors.AsType[*CountError](err)
+	return ok
+}
+
+func TestKindRule(t *testing.T) {
+	bind := goldensByName(t, "bind")
+	msg := mustMessage(t, bind.iface, bind.event, bind.op)
+	bad := make([]Value, len(bind.args))
+	copy(bad, bind.args)
+	bad[0] = stringArg("5")
+	if _, _, err := Encode(msg, bind.obj, bad); !isKind(err) {
+		t.Fatalf("wrong kind fails with %v, want *KindError", err)
+	}
+}
+
+func isKind(err error) bool {
+	_, ok := errors.AsType[*KindError](err)
+	return ok
+}
+
+func TestStringRule(t *testing.T) {
+	bind := goldensByName(t, "bind")
+	msg := mustMessage(t, bind.iface, bind.event, bind.op)
+	frame := malformedFrame(t, bind, 8+4+4+13, 'X')
+	if _, err := Decode(msg, frame, nil); !isString(err) {
+		t.Fatalf("missing NUL fails with %v, want *StringError", err)
+	}
+	huge := malformedFrame(t, bind, 12, 0xff)
+	huge[13], huge[14], huge[15] = 0xff, 0xff, 0xff
+	if _, err := Decode(msg, huge, nil); !isString(err) {
+		t.Fatalf("overlong string fails with %v, want *StringError", err)
+	}
+	bad := make([]Value, len(bind.args))
+	copy(bad, bind.args)
+	bad[1] = Value{Kind: proto.TNewID, Ver: 6, Num: 3}
+	if _, _, err := Encode(msg, bind.obj, bad); !isString(err) {
+		t.Fatalf("empty interface fails with %v, want *StringError", err)
+	}
+}
+
+func isString(err error) bool {
+	_, ok := errors.AsType[*StringError](err)
+	return ok
+}
+
+func TestArrayRule(t *testing.T) {
+	configure := goldensByName(t, "configure")
+	msg := mustMessage(t, configure.iface, configure.event, configure.op)
+	frame := malformedFrame(t, configure, 16, 0xff)
+	frame[17], frame[18], frame[19] = 0xff, 0xff, 0xff
+	if _, err := Decode(msg, frame, nil); !isArray(err) {
+		t.Fatalf("overlong array fails with %v, want *ArrayError", err)
+	}
+}
+
+func isArray(err error) bool {
+	_, ok := errors.AsType[*ArrayError](err)
+	return ok
+}
+
+func TestNullRule(t *testing.T) {
+	surface := mustMessage(t, "wl_surface", false, 3)
+	if _, _, err := Encode(surface, 10, []Value{newIDArg(0)}); !isNull(err) {
+		t.Fatalf("null callback fails with %v, want *NullError", err)
+	}
+	sync := goldensByName(t, "sync")
+	syncMsg := mustMessage(t, sync.iface, sync.event, sync.op)
+	frame := makeRawFrame(sync.obj, sync.op, putNative32(nil, 0))
+	if _, err := Decode(syncMsg, frame, nil); !isNull(err) {
+		t.Fatalf("null new_id fails with %v, want *NullError", err)
+	}
+}
+
+func isNull(err error) bool {
+	_, ok := errors.AsType[*NullError](err)
+	return ok
+}
+
+func isRange(err error) bool {
+	_, ok := errors.AsType[*RangeError](err)
+	return ok
+}
+
+func TestOpcodeRule(t *testing.T) {
+	sync := goldensByName(t, "sync")
+	syncMsg := mustMessage(t, sync.iface, sync.event, sync.op)
+	getRegistry := mustMessage(t, "wl_display", false, 1)
+	frame, _, err := Encode(syncMsg, sync.obj, sync.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(getRegistry, frame, nil); !isOpcode(err) {
+		t.Fatalf("wrong opcode fails with %v, want *OpcodeError", err)
+	}
+}
+
+func isOpcode(err error) bool {
+	_, ok := errors.AsType[*OpcodeError](err)
+	return ok
+}
+
+func TestFdRule(t *testing.T) {
+	pool := goldensByName(t, "create_pool")
+	msg := mustMessage(t, pool.iface, pool.event, pool.op)
+	frame, _, err := Encode(msg, pool.obj, pool.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(msg, frame, nil); !isFd(err) {
+		t.Fatalf("missing fd fails with %v, want *FdError", err)
+	}
+	if _, err := Decode(msg, frame, []int{9, 10}); !isFd(err) {
+		t.Fatalf("extra fd fails with %v, want *FdError", err)
+	}
+	many := make([]int, MaxFdsPerMessage+1)
+	for i := range many {
+		many[i] = i + 3
+	}
+	if _, err := Decode(msg, frame, many); !isFd(err) {
+		t.Fatalf("over-cap fds fail with %v, want *FdError", err)
+	}
+	keymap := mustMessage(t, "wl_keyboard", true, 0)
+	keyFrame := makeRawFrame(7, 0, putNative32(putNative32(nil, 1), 100))
+	for _, fd := range []int64{-1, 0, 0x7fffffff, 0x80000000} {
+		if int64(int(fd)) != fd {
+			continue
+		}
+		out := make([]Value, 3)
+		_, err := DecodeInto(keymap, keyFrame, []int{int(fd)}, out)
+		if fd == -1 || fd == 0x80000000 {
+			if !isRange(err) || out[1].Num == uint64(fd) {
+				t.Fatalf("invalid fd %d stored or not rejected: %v, %v", fd, out[1], err)
+			}
+		} else if err != nil || out[1].Fd() != int(fd) {
+			t.Fatalf("valid fd %d: %v, %v", fd, out[1], err)
+		}
+	}
+}
+
+func isFd(err error) bool {
+	_, ok := errors.AsType[*FdError](err)
+	return ok
+}
+
+func TestStreamRule(t *testing.T) {
+	bind := goldensByName(t, "bind")
+	msg := mustMessage(t, bind.iface, bind.event, bind.op)
+	frame, _, err := Encode(msg, bind.obj, bind.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Split(frame[:3]); !isNeedMore(err) {
+		t.Fatalf("short header fails with %v, want *NeedMoreError", err)
+	}
+	if _, _, err := Split(malformedSize(t, bind, 4)); err == nil {
+		t.Fatal("size 4 splits clean")
+	} else if !isSize(err) {
+		t.Fatalf("size 4 fails with %T, want *SizeError", err)
+	}
+}
+
+func isNeedMore(err error) bool {
+	_, ok := errors.AsType[*NeedMoreError](err)
+	return ok
+}
+
+func TestLibwaylandMessageLimit(t *testing.T) {
+	configure := mustMessage(t, "xdg_toplevel", true, 0)
+	args := []Value{intArg(1), intArg(1), arrayArg(make([]byte, 4097))}
+	_, _, limitErr := Encode(configure, 9, args)
+	if size, ok := errors.AsType[*SizeError](limitErr); !ok || size.Size != 4097 {
+		t.Fatalf("4097-byte array must fail at its unpadded length: %v", limitErr)
+	}
+	title := mustMessage(t, "xdg_toplevel", false, 2)
+	description := mustMessage(t, "wl_output", true, 5)
+	h := newHarness(t)
+	h.mustRequest(1, 1, []Value{newIDArg(2)})
+	h.bind(2, 1, "xdg_toplevel", 1)
+	for _, n := range []int{4083, 4084, 4100} {
+		data := bytes.Repeat([]byte{'a'}, n)
+		args := []Value{{Kind: proto.TString, Bytes: data}}
+		raw := makeRawFrame(9, 2, makeStringPayload(data))
+		frame, _, err := Encode(title, 9, args)
+		_, _, requestErr := h.m.Request(3, 2, args)
+		event := makeRawFrame(9, 5, makeStringPayload(data))
+		_, decodeErr := Decode(description, event, nil)
+		_, _, splitErr := Split(event)
+		if n == 4083 {
+			if err != nil || requestErr != nil || decodeErr != nil || splitErr != nil {
+				t.Fatalf("4096-byte frame: %v %v %v %v", err, requestErr, decodeErr, splitErr)
+			}
+			if !bytes.Equal(frame, raw) {
+				t.Fatal("changed maximum-length title")
+			}
+			continue
+		}
+		_, _, headerErr := Split(event[:8])
+		for op, got := range map[string]error{"encode": err, "request": requestErr, "decode": decodeErr, "split": splitErr, "header": headerErr} {
+			if !isSize(got) {
+				t.Errorf("%s %d-byte title, header %x: want SizeError, got %v", op, n, raw[:12], got)
+			}
+		}
+	}
+}
+
+func TestOutputDescriptionRequiresUTF8(t *testing.T) {
+	description := mustMessage(t, "wl_output", true, 5)
+	frame := makeRawFrame(5, 5, makeStringPayload([]byte("Caf\xe9")))
+	if _, err := Decode(description, frame, nil); !isString(err) {
+		t.Fatalf("Latin-1 EDID description %x: %v", frame, err)
+	}
+}
+
+func TestEncodeBounds(t *testing.T) {
+	configure := goldensByName(t, "configure")
+	msg := mustMessage(t, configure.iface, configure.event, configure.op)
+	huge := make([]byte, MaxMessageBytes)
+	args := []Value{intArg(800), intArg(600), arrayArg(huge)}
+	if _, _, err := Encode(msg, configure.obj, args); !isSize(err) {
+		t.Fatalf("oversize frame fails with %v, want *SizeError", err)
+	}
+	bind := goldensByName(t, "bind")
+	bindMsg := mustMessage(t, bind.iface, bind.event, bind.op)
+	big := make([]byte, MaxMessageBytes+1)
+	for i := range big {
+		big[i] = 'a'
+	}
+	bad := make([]Value, len(bind.args))
+	copy(bad, bind.args)
+	bad[1] = Value{Kind: proto.TNewID, Bytes: big, Ver: 6, Num: 3}
+	if _, _, err := Encode(bindMsg, bind.obj, bad); !isString(err) {
+		t.Fatalf("oversize interface fails with %v, want *StringError", err)
+	}
+}
