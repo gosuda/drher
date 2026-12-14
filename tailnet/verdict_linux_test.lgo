@@ -1,0 +1,728 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type splitWant struct {
+	kind  Kind
+	cause error
+}
+
+// checkSplitVerdict serves body[:cut] then stalls. The verdict must already
+// be known at byte cut: the decoder returns want without another read.
+func checkSplitVerdict(t *testing.T, body string, cut int, want splitWant) {
+	t.Helper()
+	if cut < 0 || cut > len(body) {
+		t.Fatalf("cut %d outside body of %d bytes", cut, len(body))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	deadline := effectiveDeadline(ctx, time.Now())
+	reader := &stalledReader{prefix: body[:cut], ctx: ctx, stallBudget: 200 * time.Millisecond}
+	_, err := decodeStatus(func() error { return callEnded(ctx, deadline) }, reader)
+	failure := classify(err)
+	if reader.stalled.Load() {
+		t.Fatalf("decoder asked for bytes past the verdict point and got %v (cause %v)", failure, errors.Unwrap(failure))
+	}
+	if failure.Kind != want.kind || !errors.Is(failure, want.cause) {
+		t.Fatalf("reply cut at its verdict point gave %v (cause %v), want %v/%v", failure, errors.Unwrap(failure), want.kind, want.cause)
+	}
+}
+
+func TestBoundedFieldStopsAtLimitPlusOne(t *testing.T) {
+	name257 := strings.Repeat("x", 257)
+	nameBody := strings.Replace(validStatus, `"workbox"`, `"`+name257+`"`, 1)
+	os65 := strings.Repeat("x", 65)
+	osBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+os65+`"`, 1)
+	esc65 := strings.Repeat(`\u0041`, 65)
+	escBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+esc65+`"`, 1)
+	shortEsc65 := strings.Repeat("x", 64) + `\t`
+	shortEscBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+shortEsc65+`"`, 1)
+	wide66 := strings.Repeat("é", 33)
+	wideBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+wide66+`"`, 1)
+	pair68 := strings.Repeat(`\uD83D\uDE00`, 17)
+	pairBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+pair68+`"`, 1)
+	addr46 := strings.Repeat("a", 46)
+	addrBody := strings.Replace(validStatus, `"TailscaleIPs":null`, `"TailscaleIPs":["`+addr46+`"]`, 1)
+	dns255 := strings.Repeat("a", 63) + "." + strings.Repeat("a", 63) + "." + strings.Repeat("a", 63) + "." + strings.Repeat("a", 63)
+	dns255Body := strings.Replace(validStatus, "workbox.ts.net.", dns255, 1)
+	dns254 := strings.Repeat("a", 63) + "." + strings.Repeat("a", 63) + "." + strings.Repeat("a", 63) + "." + strings.Repeat("a", 62)
+	dns254Body := strings.Replace(validStatus, "workbox.ts.net.", dns254, 1)
+	dnsLabel64 := strings.Repeat("a", 64)
+	dnsLabel64Body := strings.Replace(validStatus, "workbox.ts.net.", dnsLabel64, 1)
+	dnsEscLabel64 := strings.Repeat("a", 63) + `\u0061`
+	dnsEscLabel64Body := strings.Replace(validStatus, "workbox.ts.net.", dnsEscLabel64, 1)
+	lowSur := `\uDC00`
+	lowSurBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+lowSur+`"`, 1)
+	highQuote := `\uD800"`
+	highQuoteBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+highQuote, 1)
+	highNonLow := `\uD800\u0041`
+	highNonLowBody := strings.Replace(validStatus, `"OS":""`, `"OS":"`+highNonLow+`"`, 1)
+	for _, tc := range []struct {
+		name string
+		body string
+		cut  int
+		want error
+	}{
+		{"name 257", nameBody, strings.Index(nameBody, name257) + 257, badName},
+		{"os 65", osBody, strings.Index(osBody, os65) + 65, badName},
+		{"os 65 through escapes", escBody, strings.Index(escBody, esc65) + len(esc65), badName},
+		{"os 65 through short escape", shortEscBody, strings.Index(shortEscBody, shortEsc65) + len(shortEsc65), badName},
+		{"os 66 through utf8", wideBody, strings.Index(wideBody, wide66) + len(wide66), badName},
+		{"os 68 through surrogate pairs", pairBody, strings.Index(pairBody, pair68) + len(pair68), badName},
+		{"dns 255", dns255Body, strings.Index(dns255Body, dns255) + 255, badDNS},
+		{"dns 254 without dot", dns254Body, strings.Index(dns254Body, dns254) + 254, badDNS},
+		{"address 46", addrBody, strings.Index(addrBody, addr46) + 46, badAddress},
+		{"dns label 64", dnsLabel64Body, strings.Index(dnsLabel64Body, dnsLabel64) + len(dnsLabel64), badDNS},
+		{"dns label 64 through escaped letter", dnsEscLabel64Body, strings.Index(dnsEscLabel64Body, dnsEscLabel64) + len(dnsEscLabel64), badDNS},
+		{"lone low surrogate", lowSurBody, strings.Index(lowSurBody, lowSur) + len(lowSur), badJSON},
+		{"high surrogate before quote", highQuoteBody, strings.Index(highQuoteBody, highQuote) + len(highQuote), badJSON},
+		{"high surrogate before non-low", highNonLowBody, strings.Index(highNonLowBody, highNonLow) + len(highNonLow), badJSON},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkSplitVerdict(t, tc.body, tc.cut, splitWant{Malformed, tc.want})
+		})
+	}
+}
+
+func TestBufferedOverlengthFieldRejectedBeforeMaterializing(t *testing.T) {
+	pad := strings.Repeat("p", 4096)
+	osEsc := strings.Repeat(`\u0041`, 100)
+	body := `{"Pad":"` + pad + `",` + strings.TrimPrefix(strings.Replace(validStatus, `"OS":""`, `"OS":"`+osEsc+`"`, 1), "{")
+	counter := &decodeCounter{r: strings.NewReader(body), limit: unboundedText}
+	s := &statusReader{ended: func() error { return nil }, json: jsontext.NewDecoder(counter), counter: counter}
+	_, _, _, err := s.document()
+	if !errors.Is(err, badName) {
+		t.Fatalf("buffered overlength OS gave %v, want badName", err)
+	}
+	unread := bytes.TrimLeft(s.json.UnreadBuffer(), " \t\r\n:,")
+	if !bytes.HasPrefix(unread, []byte(`"`+osEsc)) {
+		t.Fatalf("buffered overlength OS was consumed before check: unread=%q", unread[:min(len(unread), 32)])
+	}
+}
+
+func TestWrongKindRefusedFromPeek(t *testing.T) {
+	belowCapPeer := buildPeerDocument(0, false, true) + "1"
+	atCapPeer := buildPeerDocument(10000, false, true) + ",1"
+	peerVal := buildPeerDocument(0, false, true) + `"k":1`
+	addrFull := strings.Replace(validStatus, `"TailscaleIPs":null`, `"TailscaleIPs":[123]`, 1)
+	atCapFull := strings.Replace(validStatus, `"TailscaleIPs":null`, `"TailscaleIPs":[`+strings.Repeat(`"::",`, 64)+`123]`, 1)
+	hostFull := strings.Replace(validStatus, `"workbox"`, `123`, 1)
+	dnsFull := strings.Replace(validStatus, `"workbox.ts.net."`, `123`, 1)
+	osFull := strings.Replace(validStatus, `"OS":""`, `"OS":123`, 1)
+	onlineFull := strings.Replace(validStatus, `"Online":false`, `"Online":123`, 1)
+	ipsFull := strings.Replace(validStatus, `"TailscaleIPs":null`, `"TailscaleIPs":123`, 1)
+	mappedFull := strings.Replace(validStatus, `"InNetworkMap":true`, `"InNetworkMap":123`, 1)
+	expiredFull := strings.Replace(validStatus, `"OS":""`, `"OS":"","Expired":123`, 1)
+	shareeFull := strings.Replace(validStatus, `"OS":""`, `"OS":"","ShareeNode":123`, 1)
+	peerFull := strings.Replace(validStatus, `"Peer":null`, `"Peer":123`, 1)
+	cutAt1 := func(s string) string { return s[:strings.Index(s, "123")+1] }
+	bodies := map[string]string{
+		"root":                    "1",
+		"root key":                "{1",
+		"BackendState":            `{"BackendState":1`,
+		"Self":                    `{"BackendState":"Running","Self":1`,
+		"Peer":                    cutAt1(peerFull),
+		"peer key below cap":      belowCapPeer,
+		"peer key at cap":         atCapPeer,
+		"peer value":              peerVal,
+		"machine key":             `{"BackendState":"Running","Self":{1`,
+		"HostName":                cutAt1(hostFull),
+		"DNSName":                 cutAt1(dnsFull),
+		"OS":                      cutAt1(osFull),
+		"Online":                  cutAt1(onlineFull),
+		"TailscaleIPs":            cutAt1(ipsFull),
+		"address below cap":       addrFull[:strings.Index(addrFull, "[123")+2],
+		"address at cap":          cutAt1(atCapFull),
+		"InNetworkMap":            cutAt1(mappedFull),
+		"Expired":                 cutAt1(expiredFull),
+		"ShareeNode":              cutAt1(shareeFull),
+		"skipped object key":      `{"Extra":{1`,
+		"trailing scalar":         validStatus + "1",
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			checkSplitVerdict(t, body, len(body), splitWant{Malformed, badJSON})
+		})
+	}
+}
+
+// transportThenEOF serves prefix, fails its next read with err, then ends.
+type transportThenEOF struct {
+	prefix string
+	err    error
+	failed bool
+}
+
+func (r *transportThenEOF) Read(p []byte) (int, error) {
+	if r.prefix != "" {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	if !r.failed {
+		r.failed = true
+		return 0, r.err
+	}
+	return 0, io.EOF
+}
+
+// A failed peek is cached for one read only. The verdict must be that
+// failure: a second peek reads again and can report a later answer in its
+// place, as malformed text or as a time-out.
+func TestFailedObjectPeekKeepsTransportError(t *testing.T) {
+	for site, prefix := range map[string]string{
+		"document key": `{"BackendState":"Running",`,
+		"machine key":  `{"BackendState":"Running","Self":{`,
+		"peer key":     strings.TrimSuffix(validStatus, `,"Peer":null}`) + `,"Peer":{`,
+	} {
+		t.Run(site, func(t *testing.T) {
+			_, err := decodeStatus(context.Background().Err, &transportThenEOF{prefix: prefix, err: syscall.ECONNRESET})
+			if !errors.Is(err, syscall.ECONNRESET) {
+				t.Fatalf("read failure at the %s gave %v, want the transport error", site, err)
+			}
+			if kind := classify(err).Kind; kind != IO {
+				t.Fatalf("read failure at the %s classified as %q, want %q", site, kind, IO)
+			}
+		})
+	}
+}
+
+func TestDepthRefusesContainerFromPeek(t *testing.T) {
+	prefix := strings.TrimSuffix(validStatus, "}") + `,"Extra":` + strings.Repeat("[", depthLimit)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	deadline := effectiveDeadline(ctx, time.Now())
+	reader := &stalledReader{prefix: prefix, ctx: ctx, stallBudget: 200 * time.Millisecond}
+	counter := &decodeCounter{r: reader, limit: unboundedText}
+	s := &statusReader{ended: func() error { return callEnded(ctx, deadline) }, json: jsontext.NewDecoder(counter), counter: counter}
+	_, _, _, err := s.document()
+	if reader.stalled.Load() {
+		t.Fatalf("decoder asked for bytes past depth %d and got %v", depthLimit, err)
+	}
+	if !errors.Is(err, deepJSON) {
+		t.Fatalf("depth %d opener gave %v, want deepJSON", depthLimit+1, err)
+	}
+	if depth := s.json.StackDepth(); depth != depthLimit {
+		t.Fatalf("depth %d opener was pushed before refusal: StackDepth=%d, want %d", depthLimit+1, depth, depthLimit)
+	}
+}
+
+func checkHeaderVerdict(t *testing.T, prefix string, want error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	reader := &stalledReader{prefix: prefix, ctx: ctx, stallBudget: 200 * time.Millisecond}
+	var frame bodyFrame
+	err := readHeaders(bufio.NewReader(reader), &frame)
+	if reader.stalled.Load() {
+		t.Fatalf("header reader asked for bytes past the verdict point and got %v", err)
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("header cut at its verdict point gave %v, want %v", err, want)
+	}
+}
+
+func headerPad(name string, total int) string {
+	return name + ":" + strings.Repeat("p", total-len(name)-1-2) + "\r\n"
+}
+
+func TestHeaderSectionBudgetStopsAtVerdict(t *testing.T) {
+	t.Run("blank line that no longer fits", func(t *testing.T) {
+		prefix := strings.Repeat(headerPad("X-P", 4000), 4) + headerPad("X-Q", 383)
+		if len(prefix) != headerLimit-1 {
+			t.Fatalf("prefix is %d bytes, want %d", len(prefix), headerLimit-1)
+		}
+		checkHeaderVerdict(t, prefix, headerTooLarge)
+	})
+	t.Run("line longer than the remaining budget", func(t *testing.T) {
+		framed := strings.Repeat(headerPad("X-P", 4000), 4) + headerPad("X-Q", 284)
+		if headerLimit-len(framed) != 100 {
+			t.Fatalf("framed leaves %d bytes, want %d", headerLimit-len(framed), 100)
+		}
+		prefix := framed + "X-R:" + strings.Repeat("r", 93)
+		checkHeaderVerdict(t, prefix, headerTooLarge)
+	})
+}
+
+func openChunkedBody(t *testing.T, conn io.Reader, left int) io.Reader {
+	t.Helper()
+	w := &wire{conn: conn, left: left}
+	r := bufio.NewReaderSize(w, lineLimit)
+	if _, err := readFinalCode(r); err != nil {
+		t.Fatal(err)
+	}
+	var frame bodyFrame
+	if err := readHeaders(r, &frame); err != nil {
+		t.Fatal(err)
+	}
+	body, err := frame.body(r, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestChunkFramingBudgetStopsAtVerdict(t *testing.T) {
+	const head = okLine + "Transfer-Encoding: chunked\r\n\r\n"
+	t.Run("nonzero chunk missing mandatory framing", func(t *testing.T) {
+		for _, slack := range []int{0, 6} {
+			sizeLine := "10\r\n"
+			sr := &stalledReader{prefix: head + sizeLine, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+			body := openChunkedBody(t, sr, len(head)+len(sizeLine)+0x10+slack)
+			_, err := body.Read(make([]byte, 16))
+			if sr.stalled.Load() || !errors.Is(err, replyTooLarge) {
+				t.Fatalf("slack=%d: stalled=%v err=%v, want replyTooLarge without stall", slack, sr.stalled.Load(), err)
+			}
+		}
+	})
+	t.Run("zero chunk missing trailer terminator", func(t *testing.T) {
+		sizeLine := "0\r\n"
+		sr := &stalledReader{prefix: head + sizeLine, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+		body := openChunkedBody(t, sr, len(head)+len(sizeLine)+1)
+		_, err := body.Read(make([]byte, 16))
+		if sr.stalled.Load() || !errors.Is(err, replyTooLarge) {
+			t.Fatalf("zero chunk: stalled=%v err=%v, want replyTooLarge without stall", sr.stalled.Load(), err)
+		}
+	})
+	t.Run("exact framing fits", func(t *testing.T) {
+		payload := strings.Repeat("a", 16)
+		wireText := head + "10\r\n" + payload + "\r\n0\r\n\r\n"
+		got, err := io.ReadAll(openChunkedBody(t, strings.NewReader(wireText), len(wireText)))
+		if err != nil || string(got) != payload {
+			t.Fatalf("exact fit: got %q err=%v, want %q", got, err, payload)
+		}
+	})
+}
+
+// checkLineVerdict serves prefix, then stalls. The status-line scanner must
+// return want without asking for the byte after the one that decided.
+func checkLineVerdict(t *testing.T, prefix string, want error) {
+	t.Helper()
+	reader := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+	var status statusLine
+	_, err := scanLine(bufio.NewReaderSize(reader, lineLimit), standaloneLine(), &status)
+	if reader.stalled.Load() {
+		t.Fatalf("line reader asked for bytes past %q and got %v", prefix, err)
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("line %q gave %v, want %v", prefix, err, want)
+	}
+}
+
+// The grammar of a line is decided as its bytes arrive. A control byte, a CR
+// that is not followed by LF, and a wrong chunk-seam byte are each refused
+// at that byte, never after the rest of the line or after a stall.
+func TestLineGrammarDecidedAsRead(t *testing.T) {
+	t.Run("status line control byte", func(t *testing.T) {
+		checkLineVerdict(t, strings.TrimSuffix(okLine, "\r\n")+"\x00", badLine)
+	})
+	t.Run("status line stray CR", func(t *testing.T) {
+		checkLineVerdict(t, strings.TrimSuffix(okLine, "\n")+"X", badLine)
+	})
+	t.Run("status line wrong code digit", func(t *testing.T) {
+		checkLineVerdict(t, "HTTP/1.1 2X", badStatus)
+	})
+	t.Run("status line wrong version", func(t *testing.T) {
+		checkLineVerdict(t, "HTTP/1.X 400", badStatus)
+	})
+	t.Run("header control byte", func(t *testing.T) {
+		checkHeaderVerdict(t, "X-Extra: a\x00", badLine)
+	})
+	t.Run("header control byte inside a tight budget", func(t *testing.T) {
+		checkHeaderVerdict(t, strings.Repeat(headerPad("X-P", 4000), 4)+"X-Q: a\x00", badLine)
+	})
+	t.Run("chunk seam first byte", func(t *testing.T) {
+		prefix := okLine + "Transfer-Encoding: chunked\r\n\r\n10\r\n" + strings.Repeat("a", 16) + "X"
+		reader := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+		body := openChunkedBody(t, reader, len(prefix)+8)
+		if n, err := body.Read(make([]byte, 16)); err != nil || n != 16 {
+			t.Fatalf("first chunk gave %d bytes, %v, want 16 bytes", n, err)
+		}
+		_, err := body.Read(make([]byte, 16))
+		if reader.stalled.Load() || !errors.Is(err, badFrame) {
+			t.Fatalf("chunk seam: stalled=%v err=%v, want badFrame without a stall", reader.stalled.Load(), err)
+		}
+	})
+}
+
+func headerSectionLeaving(remaining int) string {
+	need := headerLimit - remaining
+	var b strings.Builder
+	for need >= 4000 {
+		b.WriteString(headerPad("X-P", 4000))
+		need -= 4000
+	}
+	if need >= 8 {
+		b.WriteString(headerPad("X-Q", need))
+	} else if need > 0 {
+		panic("unconstructible remainder")
+	}
+	return b.String()
+}
+
+func checkAnswerStall(t *testing.T, prefix string, want error) {
+	t.Helper()
+	reader := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+	_, err := readAnswer(reader)
+	if reader.stalled.Load() {
+		t.Fatalf("readAnswer asked for bytes past verdict point and got %v", err)
+	}
+	if classify(err).Kind != Malformed || !errors.Is(err, want) {
+		t.Fatalf("readAnswer gave %v (cause %v), want Malformed/%v", err, errors.Unwrap(err), want)
+	}
+}
+
+func TestLineLimitIndependentOfSectionBudget(t *testing.T) {
+	const denyLine = "HTTP/1.1 403 Forbidden\r\n"
+	t.Run("4098-byte field with 4100 remaining", func(t *testing.T) {
+		reply := denyLine + headerPad("X-A", 4096) + headerPad("X-B", 4096) + headerPad("X-C", 4092) + headerPad("X-D", 4098) + "\r\n"
+		_, err := readAnswer(strings.NewReader(reply))
+		if classify(err).Kind != Malformed || !errors.Is(err, lineTooLong) {
+			t.Fatalf("4098-byte field with 4100 remaining gave %v (cause %v), want Malformed/lineTooLong", err, errors.Unwrap(err))
+		}
+	})
+	for _, remaining := range []int{2, 3, 4, 100, 4096, 4097, 4098, 4099, 4100, 4105, 8192, 16384} {
+		t.Run("remaining "+strconv.Itoa(remaining), func(t *testing.T) {
+			prefix := denyLine + headerSectionLeaving(remaining)
+			if remaining <= 4 {
+				if _, err := readAnswer(strings.NewReader(prefix + "\r\n")); !errors.Is(err, Denied) {
+					t.Fatalf("blank line with %d remaining gave %v, want Denied", remaining, err)
+				}
+				checkAnswerStall(t, prefix+"X", headerTooLarge)
+				return
+			}
+			maxData := min(lineLimit-2, remaining-4)
+			fit := prefix + "X-A:" + strings.Repeat("a", maxData-4) + "\r\n\r\n"
+			if _, err := readAnswer(strings.NewReader(fit)); !errors.Is(err, Denied) {
+				t.Fatalf("max legal data %d with %d remaining gave %v, want Denied", maxData, remaining, err)
+			}
+			want := headerTooLarge
+			if maxData+1+2 > lineLimit {
+				want = lineTooLong
+			}
+			over := prefix + "X-A:" + strings.Repeat("a", maxData+1-4)
+			checkAnswerStall(t, over, want)
+		})
+	}
+}
+
+func TestImpossibleLineRejectedBeforeNextRead(t *testing.T) {
+	const denyLine = "HTTP/1.1 403 Forbidden\r\n"
+	field4095 := "X-A:" + strings.Repeat("a", 4091)
+	field4094 := "X-A:" + strings.Repeat("a", 4090)
+	t.Run("4095-byte header stalls", func(t *testing.T) {
+		checkAnswerStall(t, okLine+field4095, lineTooLong)
+	})
+	t.Run("4095th header byte is data, no next read", func(t *testing.T) {
+		_, err := readAnswer(strings.NewReader(okLine + field4095 + "\r"))
+		if classify(err).Kind != Malformed || !errors.Is(err, lineTooLong) {
+			t.Fatalf("4095-byte header + CR + EOF gave %v (cause %v), want Malformed/lineTooLong", err, errors.Unwrap(err))
+		}
+	})
+	t.Run("4094-byte header plus CRLF legal", func(t *testing.T) {
+		if _, err := readAnswer(strings.NewReader(denyLine + field4094 + "\r\n\r\n")); !errors.Is(err, Denied) {
+			t.Fatalf("4094-byte header + CRLF gave %v, want Denied", err)
+		}
+	})
+	t.Run("4095-byte status stalls", func(t *testing.T) {
+		checkAnswerStall(t, "HTTP/1.1 403 "+strings.Repeat("a", 4082), lineTooLong)
+	})
+	t.Run("4094-byte status plus CRLF legal", func(t *testing.T) {
+		if _, err := readAnswer(strings.NewReader("HTTP/1.1 403 " + strings.Repeat("a", 4081) + "\r\n\r\n")); !errors.Is(err, Denied) {
+			t.Fatalf("4094-byte status + CRLF gave %v, want Denied", err)
+		}
+	})
+	t.Run("4095-byte chunk size stalls", func(t *testing.T) {
+		head := okLine + "Transfer-Encoding: chunked\r\n\r\n"
+		prefix := head + "0;" + strings.Repeat("a", 4093)
+		reader := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+		body := openChunkedBody(t, reader, len(prefix)+16)
+		_, err := body.Read(make([]byte, 16))
+		if reader.stalled.Load() || !errors.Is(err, lineTooLong) {
+			t.Fatalf("4095-byte chunk line: stalled=%v err=%v, want lineTooLong without stall", reader.stalled.Load(), err)
+		}
+	})
+}
+
+type unquoteField struct {
+	name    string
+	limit   int
+	body    string
+	decoded string
+	host    bool
+}
+
+// textField replaces the value of the string member in validStatus with
+// literal, a JSON string body without its quotes.
+func textField(member, oldValue, literal string) string {
+	return strings.Replace(validStatus, `"`+member+`":"`+oldValue+`"`, `"`+member+`":"`+literal+`"`, 1)
+}
+
+func checkUnquoteField(t *testing.T, round int, field unquoteField) {
+	t.Helper()
+	status, err := decodeText(field.body)
+	if len(field.decoded) <= field.limit {
+		if err != nil {
+			t.Fatalf("round %d %s: %d decoded bytes rejected: %v", round, field.name, len(field.decoded), err)
+		}
+		got := status.Self().OS().Raw()
+		if field.host {
+			got = status.Self().Name().Raw()
+		}
+		if got != field.decoded {
+			t.Fatalf("round %d %s: raw %q became %q", round, field.name, field.decoded, got)
+		}
+		return
+	}
+	if !errors.Is(err, badName) {
+		t.Fatalf("round %d %s: %d decoded bytes gave %v (cause %v), want badName", round, field.name, len(field.decoded), err, errors.Unwrap(err))
+	}
+}
+
+// The length budget counts decoded bytes. The generator pairs each wire
+// piece with its decoded text by construction, so no decoder of this
+// toolchain fixes the expected value.
+func TestBoundedTextMatchesDecodeOracle(t *testing.T) {
+	pair := strings.Repeat(`\uD83D\uDE00`, 16)
+	faces := strings.Repeat("😀", 16)
+	for _, field := range []unquoteField{
+		{"os at cap through escaped pairs", osLimit, textField("OS", "", pair), faces, false},
+		{"os one over cap through escaped pairs", osLimit, textField("OS", "", pair+"x"), faces + "x", false},
+		{"name at cap through escaped pairs", nameLimit, textField("HostName", "workbox", strings.Repeat(`\uD83D\uDE00`, 64)), strings.Repeat("😀", 64), true},
+		{"name one over cap through escaped pairs", nameLimit, textField("HostName", "workbox", strings.Repeat(`\uD83D\uDE00`, 64)+"x"), strings.Repeat("😀", 64) + "x", true},
+	} {
+		checkUnquoteField(t, 0, field)
+	}
+	rng := rand.New(rand.NewPCG(9, 7))
+	pieces := [][2]string{
+		{"a", "a"}, {"Z", "Z"}, {"0", "0"}, {"-", "-"}, {" ", " "}, {"é", "é"}, {"한", "한"}, {"🚀", "🚀"},
+		{`\n`, "\n"}, {`\t`, "\t"}, {`\"`, `"`}, {`\\`, `\`}, {`\u00e9`, "é"}, {`\u0041`, "A"}, {`\u0000`, "\x00"},
+		{`\uD83D\uDE00`, "😀"}, {`\ud83d\ude01`, "😁"}, {`\uD800\uDC00`, "\U00010000"},
+	}
+	for round := range 200 {
+		target := 1 + rng.IntN(70)
+		if round%2 == 1 {
+			target = 60 + rng.IntN(260)
+		}
+		var literal, decoded strings.Builder
+		for literal.Len() < target {
+			piece := pieces[rng.IntN(len(pieces))]
+			literal.WriteString(piece[0])
+			decoded.WriteString(piece[1])
+		}
+		checkUnquoteField(t, round, unquoteField{"name", nameLimit, textField("HostName", "workbox", literal.String()), decoded.String(), true})
+		checkUnquoteField(t, round, unquoteField{"os", osLimit, textField("OS", "", literal.String()), decoded.String(), false})
+	}
+}
+
+type dnsCase struct {
+	body  string
+	name  string
+	valid bool
+}
+
+func checkDNSOracle(t *testing.T, round int, tc dnsCase) {
+	t.Helper()
+	status, err := decodeText(tc.body)
+	if tc.valid {
+		if err != nil {
+			t.Fatalf("round %d: name %q rejected: %v", round, tc.name, err)
+		}
+		if status.Self().DNSName() != tc.name {
+			t.Fatalf("round %d: DNSName %q became %q", round, tc.name, status.Self().DNSName())
+		}
+		return
+	}
+	if !errors.Is(err, badDNS) {
+		t.Fatalf("round %d: name %q gave %v (cause %v), want badDNS", round, tc.name, err, errors.Unwrap(err))
+	}
+}
+
+// jsonEscaped writes every byte of an ASCII name as an upper-case \u escape,
+// separators included, so no byte of the name is literal on the wire.
+func jsonEscaped(name string) string {
+	const hex = "0123456789ABCDEF"
+	var out strings.Builder
+	for i := range len(name) {
+		out.WriteString(`\u00`)
+		out.WriteByte(hex[name[i]>>4])
+		out.WriteByte(hex[name[i]&0xf])
+	}
+	return out.String()
+}
+
+// One name has three spellings on the wire: literal, with every separator
+// written as \u002e, and with every byte escaped. All three must decode to
+// the same name and reach the same verdict, which the table or the
+// generator fixes independently of the spelling.
+func TestDNSLengthMatchesDotOracle(t *testing.T) {
+	type spelling struct {
+		form  string
+		spell func(string) string
+	}
+	spellings := []spelling{
+		{"literal", func(name string) string { return name }},
+		{"escaped dots", func(name string) string { return strings.ReplaceAll(name, ".", `\u002e`) }},
+		{"all escaped", jsonEscaped},
+	}
+	a63 := strings.Repeat("a", 63)
+	for _, row := range []struct {
+		name  string
+		valid bool
+	}{
+		{strings.Repeat("a", 40) + "." + strings.Repeat("b", 40) + ".", true},
+		{strings.Repeat("a", 64) + ".ts.net.", false},
+		{a63 + "." + a63 + "." + a63 + "." + a63, false},
+		{a63 + "." + a63 + "." + a63 + "." + strings.Repeat("a", 62), false},
+		{a63 + "." + a63 + "." + a63 + "." + strings.Repeat("a", 61), true},
+		{a63 + "." + a63 + "." + a63 + "." + strings.Repeat("a", 62) + ".", false},
+	} {
+		for _, form := range spellings {
+			t.Run(form.form+" "+strconv.Itoa(len(row.name)), func(t *testing.T) {
+				checkDNSOracle(t, 0, dnsCase{textField("DNSName", "workbox.ts.net.", form.spell(row.name)), row.name, row.valid})
+			})
+		}
+	}
+	rng := rand.New(rand.NewPCG(11, 3))
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+	for round := range 300 {
+		labels := 1 + rng.IntN(6)
+		var domain strings.Builder
+		for i := range labels {
+			if i > 0 {
+				domain.WriteByte('.')
+			}
+			for range 1 + rng.IntN(63) {
+				domain.WriteByte(alphabet[rng.IntN(len(alphabet))])
+			}
+		}
+		if round%2 == 0 {
+			domain.WriteByte('.')
+		}
+		name := domain.String()
+		checkDNSOracle(t, round, dnsCase{textField("DNSName", "workbox.ts.net.", spellings[round%3].spell(name)), name, len(strings.TrimSuffix(name, ".")) <= dnsLimit})
+	}
+}
+
+func TestAddressLengthMatchesParseOracle(t *testing.T) {
+	candidates := []string{
+		"100.64.0.1",
+		"::",
+		"::1",
+		"fd7a:115c:a1e0:0001:0002:0003:0004:0005",
+		"1111:2222:3333:4444:5555:6666:255.255.255.255",
+		"100.64.0.256",
+		"user@host",
+		"1.2.3.4.5",
+		"fe80::1%eth0",
+		strings.Repeat("a", 46),
+		strings.Repeat("1", 45),
+		strings.Repeat("f", 44),
+	}
+	for _, candidate := range candidates {
+		t.Run(strconv.Quote(candidate), func(t *testing.T) {
+			body := strings.Replace(validStatus, `"TailscaleIPs":null`, `"TailscaleIPs":["`+candidate+`"]`, 1)
+			status, err := decodeText(body)
+			parsed, parseErr := netip.ParseAddr(candidate)
+			if len(candidate) > addrLimit || strings.Contains(candidate, "%") || parseErr != nil {
+				if !errors.Is(err, badAddress) {
+					t.Fatalf("%q gave %v (cause %v), want badAddress", candidate, err, errors.Unwrap(err))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("%q rejected: %v", candidate, err)
+			}
+			var addresses []netip.Addr
+			for addr := range status.Self().Addresses() {
+				addresses = append(addresses, addr)
+			}
+			if len(addresses) != 1 || addresses[0] != parsed {
+				t.Fatalf("%q decoded as %v, want exactly [%v]", candidate, addresses, parsed)
+			}
+		})
+	}
+}
+
+func TestPeerDeniedErrorMessage(t *testing.T) {
+	err := newError(Denied, peerDenied)
+	if err.Kind != Denied {
+		t.Fatalf("peer refusal kind is %q, want %q", err.Kind, Denied)
+	}
+	const want = "drher refused the socket peer"
+	if err.Error() != want {
+		t.Fatalf("peer refusal message is %q, want %q", err.Error(), want)
+	}
+	if err.Error() == string(Denied) {
+		t.Fatalf("peer refusal reuses the daemon message %q", string(Denied))
+	}
+	if !errors.Is(err, Denied) {
+		t.Fatalf("peer refusal %v no longer matches its kind", err)
+	}
+}
+
+func TestReadPeerCredentialsDefaultSlot(t *testing.T) {
+	previous := peerCredLookup.Load()
+	peerCredLookup.Store(nil)
+	t.Cleanup(func() {
+		if previous == nil {
+			peerCredLookup.Store(nil)
+		} else {
+			peerCredLookup.Store(previous)
+		}
+	})
+	if peerCredLookup.Load() != nil {
+		t.Fatal("lookup slot did not clear to the default")
+	}
+	path := tempSocket(t)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, listener)
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, conn)
+	cred, err := readPeerCredentials(conn)
+	if err != nil {
+		t.Fatalf("default slot lookup on a connected socket failed: %v", err)
+	}
+	if cred.Uid != uint32(os.Geteuid()) || cred.Pid != int32(os.Getpid()) {
+		t.Fatalf("default slot gave %+v, want uid=%d pid=%d", cred, os.Geteuid(), os.Getpid())
+	}
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "unconnected")
+	defer closeChecked(t, file)
+	fileConn, err := net.FileConn(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, fileConn)
+	cred, err = readPeerCredentials(fileConn.(*net.UnixConn))
+	if err == nil && (trustedPeer(cred, 0) || trustedPeer(cred, uint32(os.Geteuid()))) {
+		t.Fatalf("default slot trusted unconnected credential %+v", cred)
+	}
+}

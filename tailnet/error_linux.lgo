@@ -43,6 +43,9 @@ type Error struct {
 }
 
 func (e *Error) Error() string {
+	if e.cause == peerDenied {
+		return "drher refused the socket peer"
+	}
 	return string(e.Kind)
 }
 
@@ -69,8 +72,11 @@ const (
 	badHeader
 	badFrame
 	replyTooLarge
+	tooManyPeers
+	tooManyAddresses
 	replyTruncated
 	httpDenied
+	peerDenied
 	httpUpgrade
 	httpRejected
 	badJSON
@@ -102,8 +108,11 @@ const causeMessages = [...]string{
 	badHeader:         "invalid HTTP header",
 	badFrame:          "invalid HTTP body framing",
 	replyTooLarge:     "reply exceeds the size cap",
+	tooManyPeers:      "reply exceeds the peer cap",
+	tooManyAddresses:  "machine exceeds the address cap",
 	replyTruncated:    "the endpoint closed the connection before the reply ended",
 	httpDenied:        "access to the status endpoint was refused",
+	peerDenied:        "the socket peer is not authorized",
 	httpUpgrade:       "protocol switch is unsupported",
 	httpRejected:      "unexpected final status from the endpoint",
 	badJSON:           "invalid JSON document",
@@ -164,7 +173,7 @@ func classify(err error) *Error {
 
 func replyKind(cause flaw) Kind {
 	switch cause {
-	case replyTooLarge:
+	case replyTooLarge, tooManyPeers, tooManyAddresses:
 		return TooLarge
 	case replyTruncated:
 		return IO
@@ -180,7 +189,7 @@ func systemFailure(err error) *Error {
 		return newError(NotListening, socketRefused)
 	case errors.Is(err, fs.ErrPermission):
 		return newError(SocketForbidden, socketDenied)
-	case errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENAMETOOLONG):
+	case errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.EPROTOTYPE):
 		return newError(BadSocketPath, socketPathInvalid)
 	}
 	return newError(IO, operationFailed)

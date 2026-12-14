@@ -11,8 +11,8 @@
 //	SocketForbidden   the system refused this user the socket: fix the socket's
 //	                  permissions or run as a user that may open it
 //	BadSocketPath     the path cannot name a socket: fix the configured path
-//	Denied            tailscaled refused this user: check daemon access with the
-//	                  administrator
+//	Denied            tailscaled or the socket peer was refused: check daemon
+//	                  access and peer identity with the administrator
 //	Loading           tailscaled is starting: retry shortly
 //	Stopped           Tailscale is off: offer to turn it on
 //	SignedOut         offer to sign in
@@ -23,12 +23,21 @@
 //	TooLarge          the list exceeds the reply cap: retrying does not help
 //	Malformed         an answer drher cannot use: report it
 //
-// Read refuses a reply over 128 MiB, a reply line over 4 KiB and a header
-// section over 16 KiB. It gives up after 5 seconds, or at the caller's deadline
-// when that comes first, and it returns no Status once the caller's context has
-// ended. 128 MiB holds the indented status of a tailnet of 10,000 machines at
-// about 13,000 bytes per machine including its user profile. Larger records
-// reach the cap with fewer machines.
+// Read dials only an absolute filesystem socket path (rejecting abstract
+// sockets, relative paths, and embedded NUL bytes with BadSocketPath). After
+// connecting it reads SO_PEERCRED and accepts only peer UID 0 or the caller's
+// effective UID, rejecting any other peer with Denied before sending a
+// request. Ancestor directories are not walked because SO_PEERCRED
+// authenticates the connected peer directly.
+//
+// Read refuses a reply over 128 MiB, a fixed Content-Length exceeding the
+// remaining reply cap, a reply line over 4 KiB, a header section over 16 KiB,
+// more than 10,000 peer entries, and more than 64 addresses per machine. It
+// gives up after 5 seconds, or at the caller's deadline when that comes first,
+// and it returns no Status once the caller's context has ended. 128 MiB holds
+// the indented status of a tailnet of 10,000 machines at about 13,000 bytes
+// per machine including its user profile. Larger records reach the cap with
+// fewer machines.
 //
 // Read decodes while it reads and keeps only the fields it returns. While it
 // reads it also holds the JSON token or whitespace run it is reading and the
@@ -37,9 +46,11 @@
 //
 // A Machine's Name holds at most 256 bytes, its OS at most 64 bytes and its
 // DNSName at most 253 bytes before the final dot; a longer value makes the
-// reply Malformed. Name and OS are text that the remote machine chose: they
-// can hold any character, control characters included. Escape them before
-// display.
+// reply Malformed. Name and OS are returned as DisplayText: untrusted text
+// chosen by the remote machine for human display only. They may begin with '-'
+// or contain control characters, and must never be used as a dial target or
+// command argument; dial only Addresses or a non-empty DNSName through package
+// machine's target parser.
 package tailnet
 
 import (
@@ -50,33 +61,107 @@ import (
 	"iter"
 	"net"
 	"net/netip"
+	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	Socket      = "/var/run/tailscale/tailscaled.sock"
 	readCeiling = 5 * time.Second
+	invalidUID  = ^uint32(0)
 )
 
+// DisplayText holds untrusted text chosen by a remote machine for human
+// display only, such as a Machine's Name or OS. It is distinct from string so
+// callers cannot pass it directly where a dial target or command argument is
+// expected; pass only Addresses or a non-empty DNSName through package
+// machine's target parser.
+type DisplayText struct {
+	raw string
+}
+
+// Raw returns the exact bytes sent by tailscaled without stripping any
+// characters. Treat it as untrusted data: it may start with '-' or contain
+// control characters and Unicode bidirectional controls. Never display it
+// unescaped or pass it as a dial target or command argument.
+func (t DisplayText) Raw() string {
+	return t.raw
+}
+
+// String returns a display-safe representation of the remote text. Control
+// characters (C0, DEL, C1), Unicode bidirectional format controls, and
+// line/paragraph separators are escaped as \uXXXX rather than stripped; all
+// other runes, including a leading '-', are kept verbatim. Still display-only:
+// never pass the result as a dial target or command argument.
+func (t DisplayText) String() string {
+	if strings.IndexFunc(t.raw, isUnsafeDisplayRune) < 0 {
+		return t.raw
+	}
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, 0, len(t.raw)+8)
+	for _, r := range t.raw {
+		if !isUnsafeDisplayRune(r) {
+			out = utf8.AppendRune(out, r)
+			continue
+		}
+		out = append(out,
+			'\\', 'u',
+			hexDigits[(r>>12)&0xf],
+			hexDigits[(r>>8)&0xf],
+			hexDigits[(r>>4)&0xf],
+			hexDigits[r&0xf],
+		)
+	}
+	return string(out)
+}
+
+func isUnsafeDisplayRune(r rune) bool {
+	if unicode.IsControl(r) {
+		return true
+	}
+	switch r {
+	case 0x061c, 0x200e, 0x200f, 0x2028, 0x2029:
+		return true
+	}
+	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
+}
+
 type Machine struct {
-	name      string
+	name      DisplayText
 	dnsName   string
-	os        string
+	os        DisplayText
 	addresses []netip.Addr
 	online    bool
 	expired   bool
 }
 
-func (m Machine) Name() string {
+// Name returns the machine's untrusted display name. It is display-only, may
+// start with '-', and must never be used as a dial target or command argument;
+// dial only Addresses or a non-empty DNSName through package machine.
+func (m Machine) Name() DisplayText {
 	return m.name
 }
 
+// DNSName returns the DNS name tailscaled supplied for the machine, validated
+// and at most 253 bytes before its final dot, or "" when it supplied none.
+// This package does not expose TailnetStatus.MagicDNSEnabled from the LocalAPI
+// reply, so a non-empty DNSName alone does not establish that the name
+// resolves. When non-empty, pass it (or one of Addresses) through package
+// machine's target parser to build a dial destination.
 func (m Machine) DNSName() string {
 	return m.dnsName
 }
 
-func (m Machine) OS() string {
+// OS returns the remote-reported operating system label as untrusted display
+// text. It is display-only and must never be used as a dial target or command
+// argument.
+func (m Machine) OS() DisplayText {
 	return m.os
 }
 
@@ -132,9 +217,63 @@ func (s Status) Peers() iter.Seq[Machine] {
 func Read(ctx context.Context, socket string) (Status, error) {
 	path := cmp.Or(socket, Socket)
 	return readWith(ctx, effectiveDeadline(ctx, time.Now()), func(dialCtx context.Context) (net.Conn, error) {
-		var dialer net.Dialer
-		return dialer.DialContext(dialCtx, "unix", path)
+		return dialUnix(dialCtx, path)
 	})
+}
+
+type peerCredFunc func(*net.UnixConn) (syscall.Ucred, error)
+
+var peerCredLookup atomic.Pointer[peerCredFunc]
+
+func validSocketPath(path string) bool {
+	return len(path) > 1 && path[0] == '/' && path[len(path)-1] != '/' && strings.IndexByte(path, 0) < 0
+}
+
+func trustedPeer(cred syscall.Ucred, callerUID uint32) bool {
+	return cred.Uid != invalidUID && (cred.Uid == 0 || cred.Uid == callerUID)
+}
+
+func peerCredentials(conn *net.UnixConn) (syscall.Ucred, error) {
+	raw := conn.SyscallConn()?
+	var cred syscall.Ucred
+	var getErr error
+	raw.Control(func(fd uintptr) {
+		peer, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+		if err != nil {
+			getErr = err
+			return
+		}
+		cred = *peer
+	})?
+	return cred, getErr
+}
+
+func readPeerCredentials(conn *net.UnixConn) (syscall.Ucred, error) {
+	if lookup := peerCredLookup.Load(); lookup != nil {
+		return (*lookup)(conn)
+	}
+	return peerCredentials(conn)
+}
+
+func dialUnix(dialCtx context.Context, path string) (net.Conn, error) {
+	if !validSocketPath(path) {
+		return nil, newError(BadSocketPath, socketPathInvalid)
+	}
+	var dialer net.Dialer
+	conn := dialer.DialContext(dialCtx, "unix", path)?
+	errdefer conn.Close()?
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return nil, newError(Denied, peerDenied)
+	}
+	cred, err := readPeerCredentials(unixConn)
+	if err != nil {
+		return nil, newError(IO, operationFailed)
+	}
+	if !trustedPeer(cred, uint32(os.Geteuid())) {
+		return nil, newError(Denied, peerDenied)
+	}
+	return conn, nil
 }
 
 func effectiveDeadline(ctx context.Context, now time.Time) time.Time {

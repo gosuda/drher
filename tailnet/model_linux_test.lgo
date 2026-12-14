@@ -303,7 +303,7 @@ func expectedKind(doc modelDocument) Kind {
 }
 
 func sameMachine(got Machine, want modelMachine) bool {
-	return got.Name() == want.name && got.DNSName() == want.dnsName && got.OS() == want.os &&
+	return got.Name().Raw() == want.name && got.DNSName() == want.dnsName && got.OS().Raw() == want.os &&
 		got.Online() == want.online && got.Expired() == want.expired &&
 		slices.Equal(slices.Collect(got.Addresses()), want.addresses)
 }

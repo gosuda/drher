@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,33 +52,33 @@ func withPeers(entries string) string {
 
 func invalidDocuments() map[string]string {
 	return map[string]string{
-		"UTF-8":           strings.Replace(validStatus, "workbox", "\xff", 1),
-		"UTF-8 unknown":   `{"unknown":"\u0022` + "\xff" + `",` + validStatus[1:],
-		"lone surrogate":  strings.Replace(validStatus, "workbox", `\ud800`, 1),
-		"long name":       strings.Replace(validStatus, "workbox", strings.Repeat("a", 257), 1),
-		"invalid DNS":     strings.Replace(validStatus, "workbox.ts.net.", "user@host.ts.net.", 1),
-		"DNS label size":  strings.Replace(validStatus, "workbox.ts.net.", strings.Repeat("x", 64)+".ts.net.", 1),
-		"invalid address": withAddress("100.64.0.256"),
-		"prefix":          withAddress("100.64.0.1/32"),
-		"zone":            withAddress("fe80::1%eth0"),
-		"missing state":   strings.Replace(validStatus, `"BackendState":"Running",`, "", 1),
-		"missing self":    `{"BackendState":"Running","Peer":null}`,
-		"missing peers":   strings.Replace(validStatus, `,"Peer":null`, "", 1),
-		"unknown state":   strings.Replace(validStatus, "Running", "Sleeping", 1),
-		"in use state":    strings.Replace(validStatus, "Running", "InUseOtherUser", 1),
-		"null self":       `{"BackendState":"Running","Self":null,"Peer":null}`,
-		"null peer":       withPeers(`"nodekey:1":null`),
-		"untyped state":   strings.Replace(validStatus, `"Running"`, "true", 1),
-		"untyped flag":    strings.Replace(validStatus, `"InNetworkMap":true`, `"InNetworkMap":"true"`, 1),
-		"duplicate state": addMember(validStatus, `"Backend\u0053tate":"Running"`),
-		"duplicate peer":  withPeers(`"x":` + fixtureMachine() + `,"x":` + fixtureMachine()),
+		"UTF-8":                    strings.Replace(validStatus, "workbox", "\xff", 1),
+		"UTF-8 unknown":            `{"unknown":"\u0022` + "\xff" + `",` + validStatus[1:],
+		"lone surrogate":           strings.Replace(validStatus, "workbox", `\ud800`, 1),
+		"long name":                strings.Replace(validStatus, "workbox", strings.Repeat("a", 257), 1),
+		"invalid DNS":              strings.Replace(validStatus, "workbox.ts.net.", "user@host.ts.net.", 1),
+		"DNS label size":           strings.Replace(validStatus, "workbox.ts.net.", strings.Repeat("x", 64)+".ts.net.", 1),
+		"invalid address":          withAddress("100.64.0.256"),
+		"prefix":                   withAddress("100.64.0.1/32"),
+		"zone":                     withAddress("fe80::1%eth0"),
+		"missing state":            strings.Replace(validStatus, `"BackendState":"Running",`, "", 1),
+		"missing self":             `{"BackendState":"Running","Peer":null}`,
+		"missing peers":            strings.Replace(validStatus, `,"Peer":null`, "", 1),
+		"unknown state":            strings.Replace(validStatus, "Running", "Sleeping", 1),
+		"in use state":             strings.Replace(validStatus, "Running", "InUseOtherUser", 1),
+		"null self":                `{"BackendState":"Running","Self":null,"Peer":null}`,
+		"null peer":                withPeers(`"nodekey:1":null`),
+		"untyped state":            strings.Replace(validStatus, `"Running"`, "true", 1),
+		"untyped flag":             strings.Replace(validStatus, `"InNetworkMap":true`, `"InNetworkMap":"true"`, 1),
+		"duplicate state":          addMember(validStatus, `"Backend\u0053tate":"Running"`),
+		"duplicate peer":           withPeers(`"x":` + fixtureMachine() + `,"x":` + fixtureMachine()),
 		"duplicate ignored member": addMember(validStatus, `"Extra":[{"x":1,"x":2}]`),
-		"depth":           addMember(validStatus, `"Extra":`+strings.Repeat("[", 64)+"null"+strings.Repeat("]", 64)),
-		"unclosed":        validStatus[:len(validStatus)-1],
-		"trailing data":   validStatus + "\x00",
-		"second object":   validStatus + "{}",
-		"byte order mark": "\ufeff" + validStatus,
-		"untyped sharee":  withPeers(`"x":` + addMember(fixtureMachine(), `"ShareeNode":1`)),
+		"depth":                    addMember(validStatus, `"Extra":`+strings.Repeat("[", 64)+"null"+strings.Repeat("]", 64)),
+		"unclosed":                 validStatus[:len(validStatus)-1],
+		"trailing data":            validStatus + "\x00",
+		"second object":            validStatus + "{}",
+		"byte order mark":          "\ufeff" + validStatus,
+		"untyped sharee":           withPeers(`"x":` + addMember(fixtureMachine(), `"ShareeNode":1`)),
 	}
 }
 
@@ -111,18 +112,60 @@ func checkMissingMember(t *testing.T, body string) {
 }
 
 func TestHostNameIsData(t *testing.T) {
-	for _, name := range []string{"box\tlab", "room/box @ lab", "\u001b[5;1H", "\u0000", "\u212a\u00e9"} {
+	for _, name := range []string{"box\tlab", "room/box @ lab", "\u001b[5;1H", "\u0000", "\u212a\u00e9", "-oProxyCommand=id"} {
 		encoded, err := json.Marshal(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		status, failure := decodeText(strings.Replace(validStatus, `"workbox"`, string(encoded), 1))
+		body := strings.Replace(validStatus, `"workbox"`, string(encoded), 1)
+		body = strings.Replace(body, `"OS":""`, `"OS":`+string(encoded), 1)
+		status, failure := decodeText(body)
 		if failure != nil {
-			t.Fatalf("hostname %q rejected: %v", name, failure)
+			t.Fatalf("value %q rejected: %v", name, failure)
 		}
-		if status.Self().Name() != name {
-			t.Fatalf("want hostname %q unchanged, got %q", name, status.Self().Name())
+		if status.Self().Name().Raw() != name || status.Self().OS().Raw() != name {
+			t.Fatalf("want raw %q unchanged, got name=%q os=%q", name, status.Self().Name().Raw(), status.Self().OS().Raw())
 		}
+	}
+}
+
+func forbiddenDisplayRune(r rune) bool {
+	return (r >= 0x00 && r <= 0x1f) ||
+		(r >= 0x7f && r <= 0x9f) ||
+		r == 0x061c ||
+		(r >= 0x200e && r <= 0x200f) ||
+		(r >= 0x2028 && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069)
+}
+
+func checkDisplayField(t *testing.T, field, raw string, value any) {
+	t.Helper()
+	if _, ok := value.(string); ok {
+		t.Fatalf("value %q: %s passed as a plain string", raw, field)
+	}
+	text := value.(interface{ String() string }).String()
+	if strings.IndexFunc(text, forbiddenDisplayRune) >= 0 {
+		t.Fatalf("value %q: %s %q contains a forbidden rune", raw, field, text)
+	}
+	if raw == "-oProxyCommand=id" && !strings.HasPrefix(text, "-oProxyCommand=id") {
+		t.Fatalf("value %q: %s %q does not start with %q", raw, field, text, "-oProxyCommand=id")
+	}
+}
+
+func TestDisplayTextCannotPassAsStringAndEscapesControls(t *testing.T) {
+	for _, value := range []string{"\x1b]52;c;ZGF0YQ==\x07", "\x1b[2K\x1b[1Gprod-db", "\u009b31mred", "\u202eprod-db", "\x00\r\n\t\x7f", "-oProxyCommand=id"} {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := strings.Replace(validStatus, `"workbox"`, string(encoded), 1)
+		body = strings.Replace(body, `"OS":""`, `"OS":`+string(encoded), 1)
+		status, failure := decodeText(body)
+		if failure != nil {
+			t.Fatalf("value %q rejected: %v", value, failure)
+		}
+		checkDisplayField(t, "HostName", value, status.Self().Name())
+		checkDisplayField(t, "OS", value, status.Self().OS())
 	}
 }
 
@@ -135,6 +178,8 @@ type documentLimitCase struct {
 func documentLimits() []documentLimitCase {
 	label := strings.Repeat("a", 63)
 	prefix := strings.Repeat(label+".", 3)
+	atAddrCap := `"TailscaleIPs":[` + strings.Repeat(`"100.64.0.1",`, 63) + `"100.64.0.2"]`
+	overAddrCap := `"TailscaleIPs":[` + strings.Repeat(`"100.64.0.1",`, 64) + `"100.64.0.2"]`
 	return []documentLimitCase{
 		{"skipped value with high surrogate", addMember(validStatus, `"Extra":{"inner":["\ud800"]}`), badJSON},
 		{"skipped value with low surrogate", addMember(validStatus, `"Extra":["\udc00"]`), badJSON},
@@ -147,6 +192,9 @@ func documentLimits() []documentLimitCase {
 		{"name one over cap", strings.Replace(validStatus, "workbox", strings.Repeat("é", 128)+"x", 1), badName},
 		{"OS at cap", strings.Replace(validStatus, `"OS":""`, `"OS":"`+strings.Repeat("é", 32)+`"`, 1), nil},
 		{"OS one over cap", strings.Replace(validStatus, `"OS":""`, `"OS":"`+strings.Repeat("é", 32)+`x"`, 1), badName},
+		{"addresses at cap", strings.Replace(validStatus, `"TailscaleIPs":null`, atAddrCap, 1), nil},
+		{"addresses one over cap", strings.Replace(validStatus, `"TailscaleIPs":null`, overAddrCap, 1), tooManyAddresses},
+		{"peer addresses one over cap", withPeers(`"x":` + strings.Replace(fixtureMachine(), `"TailscaleIPs":null`, overAddrCap, 1)), tooManyAddresses},
 	}
 }
 
@@ -181,7 +229,7 @@ func (r *cancelingReader) Read(p []byte) (int, error) {
 }
 
 func cancellationDocument() (string, map[string]int) {
-	peer := strings.Replace(fixtureMachine(), `"TailscaleIPs":null`, `"TailscaleIPs":[`+strings.Repeat(`"100.64.0.1",`, 3000)+`"100.64.0.2"]`, 1)
+	peer := strings.Replace(fixtureMachine(), `"TailscaleIPs":null`, `"TailscaleIPs":[`+strings.Repeat(`"fd7a:115c:a1e0:0001:0002:0003:0004:0005",`, 63)+`"fd7a:115c:a1e0:0001:0002:0003:0004:0006"]`, 1)
 	var entries strings.Builder
 	for i := range 40 {
 		entries.WriteString(`"peer-` + strings.Repeat("k", i) + `":` + fixtureMachine() + ",")
@@ -189,9 +237,9 @@ func cancellationDocument() (string, map[string]int) {
 	entries.WriteString(`"addresses":` + peer)
 	body := addMember(withPeers(entries.String()), `"Extra":[`+strings.Repeat("0,", 20000)+"0]")
 	return body, map[string]int{
-		"in ignored tokens":   strings.Index(body, `"Extra"`) + 20000,
-		"in the peer table":   strings.Index(body, `"peer-kkkkkkkkkk"`),
-		"in an address list":  strings.Index(body, `"TailscaleIPs":["100.64.0.1"`) + 9000,
+		"in ignored tokens":  strings.Index(body, `"Extra"`) + 20000,
+		"in the peer table":  strings.Index(body, `"peer-kkkkkkkkkk"`),
+		"in an address list": strings.Index(body, `"TailscaleIPs":["fd7a:115c:`) + 600,
 	}
 }
 
@@ -302,8 +350,8 @@ func TestIgnoredMembersTakeAnyJSONValue(t *testing.T) {
 			t.Errorf("ignored member %s: %v", value, err)
 			continue
 		}
-		if status.Self().Name() != "workbox" {
-			t.Errorf("ignored member %s: self is %q", value, status.Self().Name())
+		if status.Self().Name().Raw() != "workbox" {
+			t.Errorf("ignored member %s: self is %q", value, status.Self().Name().Raw())
 		}
 	}
 }
@@ -331,11 +379,20 @@ type fakeConn struct {
 	ctx              context.Context
 	readEntered      chan struct{}
 	readUnblock      chan struct{}
+	unblockOnce      sync.Once
 	interruptEntered chan struct{}
 	releaseInterrupt chan struct{}
 	inInterrupt      atomic.Int32
 	closed           atomic.Bool
 	racedClose       atomic.Bool
+}
+
+func (c *fakeConn) unblockRead() {
+	c.unblockOnce.Do(func() {
+		if c.readUnblock != nil {
+			close(c.readUnblock)
+		}
+	})
 }
 
 func (c *fakeConn) Read([]byte) (int, error) {
@@ -382,7 +439,7 @@ func (c *fakeConn) SetDeadline(t time.Time) error {
 	if c.closed.Load() {
 		c.racedClose.Store(true)
 	}
-	close(c.readUnblock)
+	c.unblockRead()
 	close(c.interruptEntered)
 	select {
 	case <-c.releaseInterrupt:
@@ -415,7 +472,48 @@ func TestExchangeTransportDeadlineWithoutExpiryIsIO(t *testing.T) {
 	}
 }
 
+func waitSignal(ch <-chan struct{}, limit time.Duration) bool {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func waitResult(done <-chan error, limit time.Duration) (error, bool) {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err, true
+	case <-timer.C:
+		return nil, false
+	}
+}
+
+func verifyJoinOutcome(t *testing.T, conn *fakeConn, err error) {
+	t.Helper()
+	if conn.inInterrupt.Load() != 0 {
+		t.Errorf("interrupt still running after readWith returned: %d", conn.inInterrupt.Load())
+	}
+	if !conn.closed.Load() {
+		t.Errorf("conn was not closed after readWith returned")
+	}
+	if conn.racedClose.Load() {
+		t.Errorf("conn was closed while the interrupt was running")
+	}
+	if kindOf(err) != Canceled {
+		t.Errorf("want kind %v, got %v (%v)", Canceled, kindOf(err), err)
+	}
+}
+
+type joinHarness struct { conn *fakeConn; cancel context.CancelFunc; release func(); done <-chan error; limit time.Duration }
+
 func runJoinTest(t *testing.T) error {
+	const handshakeLimit = 2 * time.Second
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	conn := &fakeConn{
@@ -426,47 +524,58 @@ func runJoinTest(t *testing.T) error {
 		interruptEntered: make(chan struct{}),
 		releaseInterrupt: make(chan struct{}),
 	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(conn.releaseInterrupt) }) }
+	defer func() {
+		conn.unblockRead()
+		release()
+	}()
 	done := make(chan error, 1)
 	go group (t.Context()) {
 		go { _, err := readWith(ctx, time.Now().Add(5*time.Second), func(context.Context) (net.Conn, error) { return conn, nil }); done <- err }
-		select {
-		case <-conn.readEntered:
-		case <-t.Context().Done():
-			close(conn.releaseInterrupt)
-			t.Fatal(t.Context().Err())
-		}
-		cancel()
-		select {
-		case <-conn.interruptEntered:
-		case <-t.Context().Done():
-			close(conn.releaseInterrupt)
-			t.Fatal(t.Context().Err())
-		}
-		time.Sleep(25 * time.Millisecond)
-		select {
-		case err := <-done:
-			t.Errorf("readWith returned %v before the interrupt finished", err)
-		default:
-		}
-		if conn.closed.Load() {
-			t.Errorf("conn was closed before the interrupt finished")
-		}
-		close(conn.releaseInterrupt)
-		err := <-done
-		if conn.inInterrupt.Load() != 0 {
-			t.Errorf("interrupt still running after readWith returned: %d", conn.inInterrupt.Load())
-		}
-		if !conn.closed.Load() {
-			t.Errorf("conn was not closed after readWith returned")
-		}
-		if conn.racedClose.Load() {
-			t.Errorf("conn was closed while the interrupt was running")
-		}
-		if kindOf(err) != Canceled {
-			t.Errorf("want kind %v, got %v (%v)", Canceled, kindOf(err), err)
-		}
+		driveJoinTest(t, joinHarness{conn, cancel, release, done, handshakeLimit})
 	}
 	return nil
+}
+
+func driveJoinTest(t *testing.T, h joinHarness) {
+	t.Helper()
+	if !waitSignal(h.conn.readEntered, h.limit) {
+		h.conn.unblockRead()
+		h.release()
+		t.Errorf("read did not start within %v", h.limit)
+		return
+	}
+	h.cancel()
+	if !waitSignal(h.conn.interruptEntered, h.limit) {
+		h.conn.unblockRead()
+		h.release()
+		t.Errorf("watcher did not interrupt within %v", h.limit)
+		return
+	}
+	time.Sleep(25 * time.Millisecond)
+	var readErr error
+	returned := false
+	select {
+	case readErr = <-h.done:
+		returned = true
+		t.Errorf("readWith returned %v before the interrupt finished", readErr)
+	default:
+	}
+	if h.conn.closed.Load() {
+		t.Errorf("conn was closed before the interrupt finished")
+	}
+	h.release()
+	if !returned {
+		var ok bool
+		readErr, ok = waitResult(h.done, h.limit)
+		if !ok {
+			h.conn.unblockRead()
+			t.Errorf("readWith did not return within %v after interrupt release", h.limit)
+			return
+		}
+	}
+	verifyJoinOutcome(t, h.conn, readErr)
 }
 
 func TestExchangeJoinsWatcherAndInterruptBeforeReturn(t *testing.T) {

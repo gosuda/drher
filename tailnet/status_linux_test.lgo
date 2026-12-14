@@ -137,7 +137,7 @@ func zeroStatus(status tailnet.Status) bool {
 	for range self.Addresses() {
 		return false
 	}
-	return self.Name() == "" && self.DNSName() == "" && self.OS() == "" && !self.Online() && !self.Expired()
+	return self.Name().Raw() == "" && self.DNSName() == "" && self.OS().Raw() == "" && !self.Online() && !self.Expired()
 }
 
 func ask(t *testing.T, reply string) (tailnet.Status, error) {

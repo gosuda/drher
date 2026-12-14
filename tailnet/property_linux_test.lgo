@@ -118,9 +118,9 @@ func chunkResponse(rng *rand.Rand, body string) string {
 
 func verifyNode(t *testing.T, m tailnet.Machine, want node) {
 	t.Helper()
-	if m.Name() != want.name || m.DNSName() != want.dnsName || m.OS() != want.os || m.Online() != want.online || m.Expired() != want.expired {
+	if m.Name().Raw() != want.name || m.DNSName() != want.dnsName || m.OS().Raw() != want.os || m.Online() != want.online || m.Expired() != want.expired {
 		t.Fatalf("want machine %q %q %q online=%t expired=%t, got %q %q %q online=%t expired=%t",
-			want.name, want.dnsName, want.os, want.online, want.expired, m.Name(), m.DNSName(), m.OS(), m.Online(), m.Expired())
+			want.name, want.dnsName, want.os, want.online, want.expired, m.Name().Raw(), m.DNSName(), m.OS().Raw(), m.Online(), m.Expired())
 	}
 	if got := slices.Collect(m.Addresses()); !slices.Equal(got, want.addresses) {
 		t.Fatalf("addresses for %q: got %v, want %v", want.dnsName, got, want.addresses)
@@ -283,7 +283,7 @@ func retainedEstimate(status tailnet.Status) int {
 	const machineHeader = 80
 	total := 0
 	for machine := range status.Peers() {
-		total += machineHeader + len(machine.Name()) + len(machine.DNSName()) + len(machine.OS())
+		total += machineHeader + len(machine.Name().Raw()) + len(machine.DNSName()) + len(machine.OS().Raw())
 		for range machine.Addresses() {
 			total += 24
 		}
@@ -311,12 +311,12 @@ func TestThousandsOfMachinesStream(t *testing.T) {
 	i := 0
 	for machine := range result.status.Peers() {
 		address := netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)})
-		if machine.Name() != "host-"+strconv.Itoa(i) || machine.DNSName() != "host-"+strconv.Itoa(i)+".example.ts.net." || !slices.Equal(slices.Collect(machine.Addresses()), []netip.Addr{address}) {
-			t.Fatalf("peer %d came back as %q %q", i, machine.Name(), machine.DNSName())
+		if machine.Name().Raw() != "host-"+strconv.Itoa(i) || machine.DNSName() != "host-"+strconv.Itoa(i)+".example.ts.net." || !slices.Equal(slices.Collect(machine.Addresses()), []netip.Addr{address}) {
+			t.Fatalf("peer %d came back as %q %q", i, machine.Name().Raw(), machine.DNSName())
 		}
 		i++
 	}
-	if i != streamedMachines || result.status.Self().Name() != "host-"+strconv.Itoa(streamedMachines) {
+	if i != streamedMachines || result.status.Self().Name().Raw() != "host-"+strconv.Itoa(streamedMachines) {
 		t.Fatalf("got %d of %d peers", i, streamedMachines)
 	}
 	runtime.GC()

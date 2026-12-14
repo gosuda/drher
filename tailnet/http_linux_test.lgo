@@ -71,6 +71,8 @@ func TestReplyGrammar(t *testing.T) {
 		"long s name":      {strings.Replace(chunked, "Transfer", "Tran\u017ffer", 1), badHeader},
 		"short body":       {strings.TrimSuffix(fixed, "}"), replyTruncated},
 		"short chunk":      {strings.TrimSuffix(chunked, "0\r\n\r\n"), replyTruncated},
+		"cut after status CR":   {strings.TrimSuffix(okLine, "\n"), replyTruncated},
+		"cut after header CR":   {okLine + "X-Extra: v\r", replyTruncated},
 		"ASCII coding":     {strings.Replace(chunked, coded, "tRaNsFeR-eNcOdInG:\t ChUnKeD\t\r\n", 1), nil},
 		"Unicode value":    {okLine + "X-Extra: \xc3\xa9\xff\r\n" + length + "\r\n" + wireBody, nil},
 	} {
@@ -136,14 +138,16 @@ func chunkedReply(total int) (*repeatedReply, int) {
 	return reply, full*4096 + size
 }
 
+type replyCapCase struct {
+	name  string
+	total int
+	extra int
+	want  error
+	kind  Kind
+}
+
 func TestReplyCap(t *testing.T) {
-	for _, sample := range []struct {
-		name  string
-		total int
-		extra int
-		want  error
-		kind  Kind
-	}{
+	for _, sample := range []replyCapCase{
 		{"fixed at cap", replyCap, 0, nil, ""},
 		{"fixed over cap", replyCap + 1, 0, replyTooLarge, TooLarge},
 		{"fixed short at cap", replyCap, -1, replyTruncated, IO},
@@ -151,29 +155,66 @@ func TestReplyCap(t *testing.T) {
 		{"chunked at cap", replyCap, 0, nil, ""},
 		{"chunked over cap", replyCap + 1, 0, replyTooLarge, TooLarge},
 	} {
-		reply, declared := fixedReply(sample.total, sample.extra)
-		if strings.HasPrefix(sample.name, "chunked") {
-			reply, declared = chunkedReply(sample.total)
-		}
-		body, err := readAnswer(reply)
-		if err != nil {
-			t.Fatal(err)
-		}
-		n, err := io.Copy(io.Discard, body)
-		if !errors.Is(err, sample.want) || err == nil && n != int64(declared) {
-			t.Fatalf("%s (%d bytes): copied %d of %d, got %v, want %v", sample.name, sample.total, n, declared, err, sample.want)
-		}
-		if err != nil && classify(err).Kind != sample.kind {
-			t.Fatalf("%s: %v classified as %q, want %q", sample.name, err, classify(err).Kind, sample.kind)
-		}
+		checkReplyCapCase(t, sample)
+	}
+	checkOversizedChunkHeader(t)
+}
+
+func checkReplyCapCase(t *testing.T, sample replyCapCase) {
+	t.Helper()
+	reply, declared := fixedReply(sample.total, sample.extra)
+	if strings.HasPrefix(sample.name, "chunked") {
+		reply, declared = chunkedReply(sample.total)
+	}
+	if sample.name == "fixed over cap" {
+		checkImmediateReplyCap(t, reply)
+		return
+	}
+	body, err := readAnswer(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := io.Copy(io.Discard, body)
+	if !errors.Is(err, sample.want) || err == nil && n != int64(declared) {
+		t.Fatalf("%s (%d bytes): copied %d of %d, got %v, want %v", sample.name, sample.total, n, declared, err, sample.want)
+	}
+	if err != nil && classify(err).Kind != sample.kind {
+		t.Fatalf("%s: %v classified as %q, want %q", sample.name, err, classify(err).Kind, sample.kind)
+	}
+}
+
+func checkImmediateReplyCap(t *testing.T, reply io.Reader) {
+	t.Helper()
+	_, err := readAnswer(reply)
+	if !errors.Is(err, replyTooLarge) {
+		t.Fatalf("fixed over cap: readAnswer got %v, want %v", err, replyTooLarge)
+	}
+	if classify(err).Kind != TooLarge {
+		t.Fatalf("fixed over cap: %v classified as %q, want %q", err, classify(err).Kind, TooLarge)
+	}
+}
+
+func checkOversizedChunkHeader(t *testing.T) {
+	t.Helper()
+	reply := okLine + "Transfer-Encoding: chunked\r\n\r\n8000001\r\n"
+	body, err := readAnswer(strings.NewReader(reply))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	_, err = body.Read(buf)
+	if !errors.Is(err, replyTooLarge) {
+		t.Fatalf("oversized chunk header: first Read got %v, want %v", err, replyTooLarge)
+	}
+	if classify(err).Kind != TooLarge {
+		t.Fatalf("oversized chunk header: %v classified as %q, want %q", err, classify(err).Kind, TooLarge)
 	}
 }
 
 func ReadBefore(ctx context.Context, socket string, deadline time.Time) (Status, error) {
 	path := cmp.Or(socket, Socket)
 	return readWith(ctx, deadline, func(dialCtx context.Context) (net.Conn, error) {
-		var dialer net.Dialer
-		return dialer.DialContext(dialCtx, "unix", path)
+		return dialUnix(dialCtx, path)
 	})
 }
 

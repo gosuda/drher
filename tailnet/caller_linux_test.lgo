@@ -290,7 +290,7 @@ func TestShareesAreNotTargets(t *testing.T) {
 	}
 	var names []string
 	for peer := range status.Peers() {
-		names = append(names, peer.Name())
+		names = append(names, peer.Name().Raw())
 	}
 	if !slices.Equal(names, []string{"builder"}) {
 		t.Fatalf("want only the tailnet's own machine, got %q", names)
@@ -379,7 +379,7 @@ func TestReplyCapThroughDecoder(t *testing.T) {
 					t.Fatal(err)
 				}
 				if size == limit {
-					if result.err != nil || result.status.Self().Name() != "workbox" {
+					if result.err != nil || result.status.Self().Name().Raw() != "workbox" {
 						t.Fatalf("at %d bytes: no complete snapshot, %v", size, result.err)
 					}
 				} else if failureKind(t, result.err) != tailnet.TooLarge {
