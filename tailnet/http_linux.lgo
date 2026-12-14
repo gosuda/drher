@@ -23,6 +23,7 @@ const (
 type wire struct {
 	conn io.Reader
 	left int
+	one  [1]byte
 }
 
 func (w *wire) Read(p []byte) (int, error) {
@@ -37,34 +38,53 @@ func (w *wire) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// ReadByte asks the socket for exactly one byte, so a line read through it
+// ends at its LF with nothing read past it.
+func (w *wire) ReadByte() (byte, error) {
+	n := w.Read(w.one[:])?
+	if n == 0 {
+		return 0, io.ErrNoProgress
+	}
+	return w.one[0], nil
+}
+
 func (w *wire) remaining(r *bufio.Reader) int64 {
 	return int64(w.left) + int64(r.Buffered())
 }
 
 func readAnswer(conn io.Reader) (io.Reader, error) {
 	w := &wire{conn: conn, left: answerLimit}
+	readFinalStatus(w)?
 	r := bufio.NewReaderSize(w, lineLimit)
-	code := readFinalCode(r)?
 	var frame bodyFrame
 	readHeaders(r, &frame)?
-	switch code {
-	case 200:
-		return frame.body(r, w)
-	case 401, 403:
-		return nil, newError(Denied, httpDenied)
-	case 101:
-		return nil, newError(Malformed, httpUpgrade)
-	default:
-		return nil, newError(Malformed, httpRejected)
-	}
+	return frame.body(r, w)
 }
 
-func readFinalCode(r *bufio.Reader) (int, error) {
-	for {
+const interimLimit = 5
+
+// readFinalStatus passes at most interimLimit interim answers and refuses a
+// final status other than 200 at its status line, before any byte of its
+// header section. Given the wire, this phase costs one read per byte, for at
+// most interimLimit+1 status lines and interimLimit header sections, and
+// nothing past the deciding byte is asked of the socket.
+func readFinalStatus(r io.ByteReader) error {
+	for interim := 0; ; interim++ {
 		var status statusLine
 		_ = scanLine(r, standaloneLine(), &status)?
-		if status.code < 100 || status.code >= 200 || status.code == 101 {
-			return status.code, nil
+		switch status.code {
+		case 200:
+			return nil
+		case 401, 403:
+			return newError(Denied, httpDenied)
+		case 101:
+			return newError(Malformed, httpUpgrade)
+		}
+		if status.code < 100 || status.code >= 200 {
+			return newError(Malformed, httpRejected)
+		}
+		if interim == interimLimit {
+			return newError(Malformed, tooManyInterim)
 		}
 		readHeaders(r, nil)?
 	}
@@ -105,7 +125,7 @@ func (b lineBudget) dataCap() (int, flaw) {
 // content byte is validated by g as it arrives, so framing, length, and
 // caller grammar verdicts are reached at the first deciding byte without
 // asking for the next byte.
-func scanLine(r *bufio.Reader, budget lineBudget, g lineGrammar) (int, error) {
+func scanLine(r io.ByteReader, budget lineBudget, g lineGrammar) (int, error) {
 	if budget.inSection && budget.sectionLeft < 2 {
 		return 0, headerTooLarge
 	}
@@ -131,7 +151,7 @@ func scanLine(r *bufio.Reader, budget lineBudget, g lineGrammar) (int, error) {
 	}
 }
 
-func readLF(r *bufio.Reader, g lineGrammar) error {
+func readLF(r io.ByteReader, g lineGrammar) error {
 	g.finish()?
 	next := r.ReadByte()?
 	if next != '\n' {
@@ -359,7 +379,7 @@ func (h *headerLine) commit() {
 	}
 }
 
-func readHeaders(r *bufio.Reader, frame *bodyFrame?) error {
+func readHeaders(r io.ByteReader, frame *bodyFrame?) error {
 	remaining := headerLimit
 	for {
 		field := headerLine{frame: frame}

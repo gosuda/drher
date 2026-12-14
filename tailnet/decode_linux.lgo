@@ -16,28 +16,45 @@ const (
 	osLimit      = 64
 	dnsLimit     = 253
 	addrLimit    = 45
+	stateLimit   = len("NeedsMachineAuth")
 	peerLimit    = 10_000
 	addressLimit = 64
 )
 
-func availability(state string, mapped bool) error {
+type backendState uint8
+
+const (
+	backendRunning backendState = iota
+	backendNoState
+	backendStopped
+	backendNeedsLogin
+	backendNeedsMachineAuth
+)
+
+const backendStates = map[string]backendState{
+	"Running":          backendRunning,
+	"Starting":         backendRunning,
+	"NoState":          backendNoState,
+	"Stopped":          backendStopped,
+	"NeedsLogin":       backendNeedsLogin,
+	"NeedsMachineAuth": backendNeedsMachineAuth,
+}
+
+func availability(state backendState, mapped bool) error {
 	switch state {
-	case "Running", "Starting":
-		if !mapped {
-			return newError(Loading, networkMapPending)
-		}
-		return nil
-	case "NoState":
+	case backendNoState:
 		return newError(Loading, daemonLoading)
-	case "Stopped":
+	case backendStopped:
 		return newError(Stopped, daemonStopped)
-	case "NeedsLogin":
+	case backendNeedsLogin:
 		return newError(SignedOut, loginRequired)
-	case "NeedsMachineAuth":
+	case backendNeedsMachineAuth:
 		return newError(AwaitingApproval, approvalRequired)
-	default:
-		return newError(Malformed, badState)
 	}
+	if !mapped {
+		return newError(Loading, networkMapPending)
+	}
+	return nil
 }
 
 type statusReader struct {
@@ -112,10 +129,10 @@ func (s *statusReader) end() error {
 	return badJSON
 }
 
-func (s *statusReader) document() (Status, string, bool, error) {
+func (s *statusReader) document() (Status, backendState, bool, error) {
 	s.expect('{')?
 	var status Status
-	var state string
+	var state backendState
 	var mapped bool
 	var presence uint8
 	const (
@@ -126,14 +143,14 @@ func (s *statusReader) document() (Status, string, bool, error) {
 	for {
 		key, open, err := s.objectKey()
 		if err != nil {
-			return Status{}, "", false, err
+			return Status{}, 0, false, err
 		}
 		if !open {
 			break
 		}
 		switch key {
 		case "BackendState":
-			state = s.text()?
+			state = s.state()?
 			presence |= hasState
 		case "Self":
 			self := s.machine()?
@@ -148,7 +165,7 @@ func (s *statusReader) document() (Status, string, bool, error) {
 	}
 	s.expect('}')?
 	if presence != hasState|hasSelf|hasPeers {
-		return Status{}, "", false, missingJSON
+		return Status{}, 0, false, missingJSON
 	}
 	return status, state, mapped, nil
 }
@@ -347,6 +364,18 @@ func (s *statusReader) boundedText(limit int, over flaw, dot bool) (string, erro
 		return "", over
 	}
 	return value, nil
+}
+
+// state reads BackendState and refuses a name drher does not know at that
+// token; a name longer than every known name is refused at its first excess
+// byte.
+func (s *statusReader) state() (backendState, error) {
+	name := s.boundedText(stateLimit, badState, false)?
+	state, known := backendStates[name]
+	if !known {
+		return 0, badState
+	}
+	return state, nil
 }
 
 func (s *statusReader) boundedDisplayText(limit int) (DisplayText, error) {

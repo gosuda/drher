@@ -3,6 +3,7 @@
 package tailnet
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -47,16 +48,17 @@ func TestReplyGrammar(t *testing.T) {
 	chunks := fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", len(wireBody), wireBody)
 	coded := "Transfer-Encoding: chunked\r\n"
 	chunked := okLine + coded + "\r\n" + chunks
+	size := fmt.Sprintf("%x", len(wireBody))
+	longest := okLine + coded + "\r\n" + size + ";" + strings.Repeat("e", 4094-len(size)-1) + "\r\n" + wireBody + "\r\n0\r\n\r\n"
 	for name, fault := range map[string]struct{ reply string; cause error }{
 		"switching":        {strings.Replace(fixed, "200 OK", "101 Switching Protocols", 1), httpUpgrade},
 		"redirect":         {strings.Replace(fixed, "200 OK", "302 Found", 1), httpRejected},
 		"server error":     {strings.Replace(fixed, "200 OK", "503 Unavailable", 1), httpRejected},
-		"bad server head":  {"HTTP/1.1 503 Unavailable\r\nBad Header: value\r\n\r\n", badHeader},
-		"bad upgrade head": {"HTTP/1.1 101 Switching Protocols\r\nContent-Length: -1\r\n\r\n", badFrame},
 		"no framing":       {okLine + "\r\n" + wireBody, badFrame},
 		"signed length":    {strings.Replace(fixed, ": ", ": +", 1), badFrame},
 		"two lengths":      {okLine + length + strings.ToLower(length) + "\r\n" + wireBody, badFrame},
 		"ambiguous frame":  {okLine + $"Content-Length: {len(chunks)}\r\n" + coded + "\r\n" + chunks, badFrame},
+		"coding then length": {okLine + coded + "Content-Length: 0\r\n\r\n0\r\n\r\n", badFrame},
 		"wrong encoding":   {strings.Replace(chunked, "chunked", "gzip, chunked", 1), badFrame},
 		"folded header":    {okLine + "X-Extra: value\r\n continued\r\n" + length + "\r\n" + wireBody, badHeader},
 		"bare newline":     {strings.Replace(fixed, "OK\r\n", "OK\n", 1), badLine},
@@ -75,6 +77,9 @@ func TestReplyGrammar(t *testing.T) {
 		"cut after header CR":   {okLine + "X-Extra: v\r", replyTruncated},
 		"ASCII coding":     {strings.Replace(chunked, coded, "tRaNsFeR-eNcOdInG:\t ChUnKeD\t\r\n", 1), nil},
 		"Unicode value":    {okLine + "X-Extra: \xc3\xa9\xff\r\n" + length + "\r\n" + wireBody, nil},
+		"longest chunk line": {longest, nil},
+		"five interim answers": {strings.Repeat("HTTP/1.1 100 Continue\r\n\r\n", 5) + fixed, nil},
+		"six interim answers":  {strings.Repeat("HTTP/1.1 100 Continue\r\n\r\n", 6) + fixed, tooManyInterim},
 	} {
 		t.Run(name, func(t *testing.T) { checkReply(t, fault.reply, fault.cause) })
 	}
@@ -87,6 +92,65 @@ func TestFieldSectionBudget(t *testing.T) {
 	field := "X-P:" + strings.Repeat("p", room)
 	checkReply(t, okLine+fill+field+"\r\n"+length+"\r\n"+wireBody, nil)
 	checkReply(t, okLine+fill+field+"p\r\n"+length+"\r\n"+wireBody, headerTooLarge)
+}
+
+// A final status other than 200 is refused at its status line: its verdict
+// needs no byte of the header section, so none is read.
+func TestFinalStatusRefusedAtStatusLine(t *testing.T) {
+	for prefix, want := range map[string]struct {
+		kind  Kind
+		cause flaw
+	}{
+		"HTTP/1.1 401 X\r\n":                              {Denied, httpDenied},
+		"HTTP/1.1 403 Forbidden\r\n":                      {Denied, httpDenied},
+		"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 403 X\r\n": {Denied, httpDenied},
+		"HTTP/1.1 101 Switching Protocols\r\n":            {Malformed, httpUpgrade},
+		"HTTP/1.1 099 X\r\n":                              {Malformed, httpRejected},
+		"HTTP/1.1 302 Found\r\n":                          {Malformed, httpRejected},
+		"HTTP/1.1 500 X\r\n":                              {Malformed, httpRejected},
+	} {
+		reader := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+		_, err := readAnswer(reader)
+		if reader.stalled.Load() || classify(err).Kind != want.kind || !errors.Is(err, want.cause) {
+			t.Errorf("%q: stalled=%t, got %v (cause %v), want %v/%v", prefix, reader.stalled.Load(), err, errors.Unwrap(err), want.kind, want.cause)
+		}
+	}
+}
+
+// A refused final status leaves the bytes after its line unread even when
+// they already sit in the reader's buffer: the head of a refused answer is
+// never judged, so its faults cannot replace the status verdict.
+func TestRefusedStatusLeavesBufferedHeadUnread(t *testing.T) {
+	for _, row := range []struct {
+		line  string
+		head  string
+		cause flaw
+	}{
+		{"HTTP/1.1 503 Unavailable\r\n", "Bad Header: value\r\n\r\n", httpRejected},
+		{"HTTP/1.1 101 Switching Protocols\r\n", "Content-Length: -1\r\n\r\n", httpUpgrade},
+	} {
+		reader := bufio.NewReader(strings.NewReader(row.line + row.head))
+		if _, err := reader.Peek(len(row.line + row.head)); err != nil {
+			t.Fatal(err)
+		}
+		err := readFinalStatus(reader)
+		if !errors.Is(err, row.cause) || reader.Buffered() != len(row.head) {
+			t.Errorf("%q: got %v with %d bytes left buffered, want %v with the %d-byte head untouched", row.line, err, reader.Buffered(), row.cause, len(row.head))
+		}
+	}
+}
+
+// A line whose grammar is already impossible at the line cap is refused at
+// its last legal byte, without the read that would show its CR.
+func TestImpossibleLineAtCapRefusedWithoutNextRead(t *testing.T) {
+	checkAnswerStall(t, okLine+strings.Repeat("N", 4094), badHeader)
+	checkAnswerStall(t, okLine+"Content-Length:"+strings.Repeat(" ", 4079), badFrame)
+	prefix := okLine + "Transfer-Encoding: chunked\r\n\r\n5" + strings.Repeat(" ", 4093)
+	reader := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+	_, err := openChunkedBody(t, reader, len(prefix)+16).Read(make([]byte, 16))
+	if reader.stalled.Load() || !errors.Is(err, badFrame) {
+		t.Fatalf("chunk size line impossible at the cap: stalled=%t err=%v, want badFrame without stall", reader.stalled.Load(), err)
+	}
 }
 
 type repeatedReply struct {
@@ -301,8 +365,12 @@ func fitsInt63(digits string) bool {
 	return len(significant) < len(largest) || significant <= largest
 }
 
-func validDenialHead(status, field string, terminated bool) bool {
-	if !terminated || len(status)+2 > 4096 || !denialStatusPattern.MatchString(status) {
+func validDenialStatus(status string) bool {
+	return len(status)+2 <= 4096 && denialStatusPattern.MatchString(status)
+}
+
+func validHead(field string, terminated bool) bool {
+	if !terminated {
 		return false
 	}
 	if field == "" {
@@ -333,6 +401,8 @@ func asciiLowerTest(text string) string {
 	return string(lower)
 }
 
+// The status line alone decides a denial; the head that follows is judged by
+// its own grammar.
 func FuzzHTTPHead(f *testing.F) {
 	f.Add("HTTP/1.1 401 Unauthorized", "", true)
 	f.Add("HTTP/1.1 403 Forbidden", "Content-Length: -1", true)
@@ -347,16 +417,21 @@ func FuzzHTTPHead(f *testing.F) {
 		if strings.Contains(status, "\n") || strings.Contains(field, "\n") {
 			return
 		}
-		reply := status + "\r\n"
+		head := ""
 		if field != "" {
-			reply += field + "\r\n"
+			head = field + "\r\n"
 		}
 		if terminated {
-			reply += "\r\n"
+			head += "\r\n"
 		}
-		_, err := readAnswer(strings.NewReader(reply))
-		if want := validDenialHead(status, field, terminated); errors.Is(err, Denied) != want {
-			t.Fatalf("raw reply %q: denial want %t, got %v", reply, want, err)
+		_, err := readAnswer(strings.NewReader(status + "\r\n" + head))
+		if want := validDenialStatus(status); errors.Is(err, Denied) != want {
+			t.Fatalf("raw status %q: denial want %t, got %v", status, want, err)
+		}
+		var frame bodyFrame
+		err = readHeaders(bufio.NewReader(strings.NewReader(head)), &frame)
+		if want := validHead(field, terminated); (err == nil) != want {
+			t.Fatalf("raw head %q: acceptance want %t, got %v", head, want, err)
 		}
 	})
 }

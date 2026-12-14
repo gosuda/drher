@@ -315,25 +315,6 @@ func TestLocalSituationsHaveTheirOwnKinds(t *testing.T) {
 	}
 }
 
-func sendChunkedStatus(conn *net.UnixConn, total int) error {
-	conn.SetDeadline(time.Now().Add(replyBudget))?
-	const start = "HTTP/1.1 103 Early Hints\r\nX-P: "
-	const end = "\r\n\r\n"
-	const sectionSize = 4096
-	const overhead = len(start) + len(end)
-	final := fmt.Sprintf("%s%x\r\n%s\r\n0\r\n\r\n", chunkedHead, len(running), running)
-	section := start + strings.Repeat("p", sectionSize-overhead) + end
-	block := []byte(strings.Repeat(section, 64))
-	padding := total - len(final)
-	for padding >= len(block) {
-		conn.Write(block)?
-		padding -= len(block)
-	}
-	conn.Write(block[:padding/sectionSize*sectionSize])?
-	writeResponse(conn, start+strings.Repeat("p", padding%sectionSize-overhead)+end+final)?
-	return conn.CloseWrite()
-}
-
 func sendLargeJSONStatus(conn *net.UnixConn, total int) error {
 	conn.SetDeadline(time.Now().Add(replyBudget))?
 	bodyLen := total - len(okHead) - len("Content-Length: \r\n\r\n")
@@ -369,7 +350,6 @@ func TestReplyCapThroughDecoder(t *testing.T) {
 		name string
 		send func(conn *net.UnixConn, total int) error
 	}{
-		{"interim headers", sendChunkedStatus},
 		{"large json", sendLargeJSONStatus},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

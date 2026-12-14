@@ -107,37 +107,6 @@ func TestCancelBeforeSiblingPropagation(t *testing.T) {
 	}
 }
 
-func TestFinalStatusRequiresValidHead(t *testing.T) {
-	const denied = "HTTP/1.1 403 Forbidden\r\n"
-	for _, sample := range []struct {
-		fields string
-		want   tailnet.Kind
-	}{
-		{"\r\n", tailnet.Denied},
-		{"Content-Length: 0\r\n\r\n", tailnet.Denied},
-		{"Transfer-Encoding: chunked\r\n\r\n", tailnet.Denied},
-		{"", tailnet.IO},
-		{"X-A: value\r\n", tailnet.IO},
-		{"Bad Field: value\r\n\r\n", tailnet.Malformed},
-		{"Content-Length: -1\r\n\r\n", tailnet.Malformed},
-		{"Content-Length: 1\r\nContent-Length: 1\r\n\r\n", tailnet.Malformed},
-		{"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", tailnet.Malformed},
-		{"Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n", tailnet.Malformed},
-		{"Transfer-Encoding: gzip\r\n\r\n", tailnet.Malformed},
-		{"X-Long: " + strings.Repeat("p", 4096) + "\r\n\r\n", tailnet.Malformed},
-		{strings.Repeat("X-P: " + strings.Repeat("p", 3400) + "\r\n", 5) + "\r\n", tailnet.Malformed},
-	} {
-		_, err := ask(t, denied+sample.fields)
-		if failureKind(t, err) != sample.want {
-			t.Errorf("denial with %q (%d bytes): got %v, want %v", sample.fields[:min(len(sample.fields), 64)], len(sample.fields), err, sample.want)
-		}
-	}
-	_, err := ask(t, "HTTP/1.1 401 Unauthorized\r\n")
-	if failureKind(t, err) != tailnet.IO {
-		t.Errorf("401 truncated after its status line: got %v", err)
-	}
-}
-
 func errorText(err error) string {
 	if err == nil {
 		return ""

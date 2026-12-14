@@ -469,3 +469,68 @@ func TestExcessElementRejectedAtOpeningQuote(t *testing.T) {
 		})
 	}
 }
+
+func TestPeerDeniedErrorMessage(t *testing.T) {
+	err := newError(Denied, peerDenied)
+	if err.Kind != Denied {
+		t.Fatalf("peer refusal kind is %q, want %q", err.Kind, Denied)
+	}
+	const want = "drher refused the socket peer"
+	if err.Error() != want {
+		t.Fatalf("peer refusal message is %q, want %q", err.Error(), want)
+	}
+	if err.Error() == string(Denied) {
+		t.Fatalf("peer refusal reuses the daemon message %q", string(Denied))
+	}
+	if !errors.Is(err, Denied) {
+		t.Fatalf("peer refusal %v no longer matches its kind", err)
+	}
+}
+
+func TestReadPeerCredentialsDefaultSlot(t *testing.T) {
+	previous := peerCredLookup.Load()
+	peerCredLookup.Store(nil)
+	t.Cleanup(func() {
+		if previous == nil {
+			peerCredLookup.Store(nil)
+		} else {
+			peerCredLookup.Store(previous)
+		}
+	})
+	if peerCredLookup.Load() != nil {
+		t.Fatal("lookup slot did not clear to the default")
+	}
+	path := tempSocket(t)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, listener)
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, conn)
+	cred, err := readPeerCredentials(conn)
+	if err != nil {
+		t.Fatalf("default slot lookup on a connected socket failed: %v", err)
+	}
+	if cred.Uid != uint32(os.Geteuid()) || cred.Pid != int32(os.Getpid()) {
+		t.Fatalf("default slot gave %+v, want uid=%d pid=%d", cred, os.Geteuid(), os.Getpid())
+	}
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "unconnected")
+	defer closeChecked(t, file)
+	fileConn, err := net.FileConn(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, fileConn)
+	cred, err = readPeerCredentials(fileConn.(*net.UnixConn))
+	if err == nil && (trustedPeer(cred, 0) || trustedPeer(cred, uint32(os.Geteuid()))) {
+		t.Fatalf("default slot trusted unconnected credential %+v", cred)
+	}
+}

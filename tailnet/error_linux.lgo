@@ -79,6 +79,7 @@ const (
 	peerDenied
 	httpUpgrade
 	httpRejected
+	tooManyInterim
 	badJSON
 	deepJSON
 	missingJSON
@@ -115,6 +116,7 @@ const causeMessages = [...]string{
 	peerDenied:        "the socket peer is not authorized",
 	httpUpgrade:       "protocol switch is unsupported",
 	httpRejected:      "unexpected final status from the endpoint",
+	tooManyInterim:    "too many interim answers from the endpoint",
 	badJSON:           "invalid JSON document",
 	deepJSON:          "JSON exceeds its nesting budget",
 	missingJSON:       "status is missing a required member",

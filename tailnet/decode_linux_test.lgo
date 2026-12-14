@@ -583,3 +583,15 @@ func TestExchangeJoinsWatcherAndInterruptBeforeReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An unknown BackendState is refused at the token that carries it: at its
+// closing quote, or at its first byte past the longest known state name.
+func TestUnknownBackendStateRefusedAtItsToken(t *testing.T) {
+	for _, state := range []string{"Bogus", "InUseOtherUser", "NeedsMachineAuthX"} {
+		t.Run(state, func(t *testing.T) {
+			body := strings.Replace(validStatus, "Running", state, 1)
+			cut := strings.Index(body, state) + min(len(state)+1, len("NeedsMachineAuth")+1)
+			checkSplitVerdict(t, body, cut, splitWant{Malformed, badState})
+		})
+	}
+}

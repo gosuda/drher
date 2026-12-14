@@ -266,7 +266,7 @@ func sendPeerAmplification(conn *net.UnixConn, targetWire int) error {
 func checkHostileRetained(t *testing.T, send func(*net.UnixConn, int) error) {
 	t.Helper()
 	const hostileWireCap = (128 << 20) - 1024
-	const peakAllocCeiling = 32 << 20
+	const allocatedCeiling = 32 << 20
 	const retainedCeiling = 64 << 20
 	var before, during, after runtime.MemStats
 	runtime.GC()
@@ -283,9 +283,9 @@ func checkHostileRetained(t *testing.T, send func(*net.UnixConn, int) error) {
 	runtime.KeepAlive(result.status)
 	allocated := during.TotalAlloc - before.TotalAlloc
 	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-	t.Logf("wire=%d peak_alloc=%d retained=%d err=%v", hostileWireCap, allocated, retained, result.err)
-	if allocated > peakAllocCeiling {
-		t.Fatalf("hostile reply under %d-byte wire cap allocated %d bytes during decode (limit %d)", hostileWireCap, allocated, peakAllocCeiling)
+	t.Logf("wire=%d cumulative_alloc=%d retained=%d err=%v", hostileWireCap, allocated, retained, result.err)
+	if allocated > allocatedCeiling {
+		t.Fatalf("hostile reply under %d-byte wire cap allocated %d bytes during decode (limit %d)", hostileWireCap, allocated, allocatedCeiling)
 	}
 	if retained > retainedCeiling {
 		t.Fatalf("hostile reply under %d-byte wire cap retained %d bytes (limit %d)", hostileWireCap, retained, retainedCeiling)
@@ -336,7 +336,7 @@ func sendMaxEnvelope(conn *net.UnixConn) error {
 }
 
 func TestMaxEnvelopeRetainedMemoryBounded(t *testing.T) {
-	const peakAllocCeiling = 128 << 20
+	const allocatedCeiling = 128 << 20
 	const retainedCeiling = 64 << 20
 	var before, during, after runtime.MemStats
 	runtime.GC()
@@ -368,9 +368,9 @@ func TestMaxEnvelopeRetainedMemoryBounded(t *testing.T) {
 	runtime.KeepAlive(result.status)
 	allocated := during.TotalAlloc - before.TotalAlloc
 	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-	t.Logf("max envelope (10000 peers x 64 addrs): peak_alloc=%d retained=%d", allocated, retained)
-	if allocated > peakAllocCeiling {
-		t.Fatalf("maximum valid envelope allocated %d bytes during decode (limit %d)", allocated, peakAllocCeiling)
+	t.Logf("max envelope (10000 peers x 64 addrs): cumulative_alloc=%d retained=%d", allocated, retained)
+	if allocated > allocatedCeiling {
+		t.Fatalf("maximum valid envelope allocated %d bytes during decode (limit %d)", allocated, allocatedCeiling)
 	}
 	if retained > retainedCeiling {
 		t.Fatalf("maximum valid envelope retained %d bytes (limit %d)", retained, retainedCeiling)
