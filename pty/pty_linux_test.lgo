@@ -269,12 +269,17 @@ func TestStartFailureClosesFDs(t *testing.T) {
 	}
 }
 
-func startSleeper(t *testing.T) *Session {
+func startSleeper(t *testing.T, flag int, wantClose error) *Session {
 	t.Helper()
-	sess, err := startChild(t, "/bin/sh", []string{"-c", "trap '' HUP; printf 'ready\\n'; exec sleep 600"})
+	sess, err := start("/bin/sh", []string{"-c", "trap '' HUP; printf 'ready\\n'; exec sleep 600"}, nil, flag)
 	if err != nil {
 		t.Fatalf("Start sleeper: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := sess.Close(); !errors.Is(err, wantClose) {
+			t.Errorf("cleanup Close = %v, want %v", err, wantClose)
+		}
+	})
 	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
 		t.Fatalf("wait for HUP trap: %v", err)
 	}
@@ -294,8 +299,6 @@ func killedStatus(code int, err error) error {
 }
 
 func closeWithin(ctx context.Context, sess *Session) error {
-	child := os.FindProcess(sess.Pid())?
-	defer child.Release()?
 	done := make(chan error, 1)
 	go group (ctx) {
 		go { done <- sess.Close() }
@@ -303,7 +306,7 @@ func closeWithin(ctx context.Context, sess *Session) error {
 		case err := <-done:
 			return err
 		case <-time.After(5 * time.Second):
-			child.Kill()?
+			sess.cmd.Process.Kill()?
 			return errors.New("Close did not return within 5s")
 		}
 	}
@@ -332,7 +335,7 @@ func TestCloseAllowsHangupTrapToExit(t *testing.T) {
 }
 
 func TestCloseReapsHangupResistantChild(t *testing.T) {
-	sess := startSleeper(t)
+	sess := startSleeper(t, unix.PIDFD_SIGNAL_PROCESS_GROUP, nil)
 	if err := closeWithin(t.Context(), sess); err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +366,9 @@ func processStart(t *testing.T, pid int) string {
 	return fields[19]
 }
 
-func startGroup(t *testing.T, wantClose error) (*Session, int, string, *os.File) {
+type sessionStarter func(string, []string, []string) (*Session, error)
+
+func startGroup(t *testing.T, open sessionStarter, wantClose error) (*Session, int, string, *os.File) {
 	t.Helper()
 	path := t.TempDir() + "/release"
 	if err := unix.Mkfifo(path, 0600); err != nil {
@@ -379,7 +384,7 @@ func startGroup(t *testing.T, wantClose error) (*Session, int, string, *os.File)
 		}
 	})
 	script := `trap '' HUP; exec 3<"$1"; (read stop <&3 && : >"$1.done") & printf '%s\n' "$!"; read quit; exit 19`
-	sess, err := Start("/bin/sh", []string{"-c", script, "sh", path}, nil)
+	sess, err := open("/bin/sh", []string{"-c", script, "sh", path}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +419,11 @@ func startGroup(t *testing.T, wantClose error) (*Session, int, string, *os.File)
 }
 
 func TestCloseKillsGroupAfterLeaderExits(t *testing.T) {
-	sess, pid, born, _ := startGroup(t, nil)
+	checkGroupShutdown(t, Start)
+}
+
+func checkExitedLeader(t *testing.T, sess *Session, pid int, born string) {
+	t.Helper()
 	var info unix.Siginfo
 	var usage unix.Rusage
 	for {
@@ -430,6 +439,12 @@ func TestCloseKillsGroupAfterLeaderExits(t *testing.T) {
 	if processStart(t, pid) != born {
 		t.Fatalf("grandchild %d exited before Close", pid)
 	}
+}
+
+func checkGroupShutdown(t *testing.T, open sessionStarter) {
+	t.Helper()
+	sess, pid, born, _ := startGroup(t, open, nil)
+	checkExitedLeader(t, sess, pid, born)
 	if err := sess.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +465,12 @@ func TestCloseKillsGroupAfterLeaderExits(t *testing.T) {
 }
 
 func TestCloseAfterExternalReap(t *testing.T) {
-	sess, pid, born, gate := startGroup(t, unix.ECHILD)
+	checkExternalReap(t, Start)
+}
+
+func checkExternalReap(t *testing.T, open sessionStarter) {
+	t.Helper()
+	sess, pid, born, gate := startGroup(t, open, unix.ECHILD)
 	var status unix.WaitStatus
 	var usage unix.Rusage
 	for {
@@ -474,8 +494,12 @@ func TestCloseAfterExternalReap(t *testing.T) {
 	if err := sess.Close(); err != closeErr {
 		t.Fatalf("second Close = %v, want same error as first Close", err)
 	}
-	if _, err := sess.Wait(); !errors.Is(err, unix.ECHILD) {
-		t.Fatalf("Wait = %v, want ECHILD", err)
+	_, waitErr := sess.Wait()
+	if _, ok := errors.AsType[*ReapedError](waitErr); !ok || !errors.Is(waitErr, unix.ECHILD) {
+		t.Fatalf("Wait = %v, want *ReapedError wrapping ECHILD", waitErr)
+	}
+	if processStart(t, pid) != born {
+		t.Fatalf("grandchild %d did not survive external reap", pid)
 	}
 	checkGroupResponsive(t, gate, sess.Pid())
 }
@@ -521,7 +545,7 @@ func TestConcurrentCloseAndWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess := startSleeper(t)
+	sess := startSleeper(t, unix.PIDFD_SIGNAL_PROCESS_GROUP, nil)
 	if err := raceCloseAndWait(t.Context(), sess); err != nil {
 		t.Fatal(err)
 	}
@@ -626,7 +650,7 @@ func interruptRead(ctx context.Context, sess *Session) error {
 }
 
 func TestCloseInterruptsBlockedRead(t *testing.T) {
-	sess := startSleeper(t)
+	sess := startSleeper(t, unix.PIDFD_SIGNAL_PROCESS_GROUP, nil)
 	if err := interruptRead(t.Context(), sess); err != nil {
 		t.Fatal(err)
 	}
