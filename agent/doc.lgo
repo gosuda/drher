@@ -39,18 +39,26 @@
 //     4087 bytes.
 //   - Query: exact body "?" returns ErrQuery; caller replies with QueryReply.
 //   - Report:
-//       body     = pair *( ":" pair )
-//       pair     = ws key ws "=" ws value ws    (segments without "=" ignored)
+//       body     = segment *( ":" segment )
+//       segment  = pair / bare
+//       pair     = ws key ws "=" ws value ws
+//       bare     = *<byte other than ":" / "=">
 //       ws       = *( SP / HTAB / LF / VT / FF / CR )
-//       key      = *16<byte other than ":" / "=" / ws>
+//       key      = *16keychar
+//       keychar  = <byte other than ":" / "=" / SP / HTAB / LF / VT / FF / CR>
 //       value    = *valchar
 //       valchar  = ALPHA / DIGIT / "_" / "." / "+" / "-" / "," / "/" / "="
 //       name     = 1*namechar
 //       namechar = ALPHA / DIGIT / "_" / "." / "+" / "-"
-//   - Any key > 16 bytes discards the whole report; unknown keys <= 16 bytes
-//     and segments without "=" are ignored. Every occurrence of every known
-//     field is validated when it is read, so any invalid occurrence discards
-//     the whole report with ErrReport and, among valid occurrences, the last wins.
+//   - A body that does not match this grammar is discarded whole with
+//     ErrReport. The parser checks the key and the value of every pair before
+//     it looks up the key: a key of more than 16 bytes, whitespace inside a
+//     key, or a value byte that is not a valchar discards the report, also
+//     when the key is not a field below. After that check, a pair with an
+//     unknown key is ignored, and a bare segment is ignored.
+//   - Every occurrence of every known field is also validated against its
+//     field rule when it is read, so any invalid occurrence discards the
+//     whole report with ErrReport and, among valid occurrences, the last wins.
 //   - Field rules:
 //       state    (required): "idle" | "working" | "done" | "blocked" | "error"
 //                | "clear"; every occurrence must name a listed state and any

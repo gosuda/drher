@@ -46,24 +46,33 @@ const QueryReply = "?:states=idle,working,done,blocked,error:kinds=permission,qu
 
 const (
 	className  uint8 = 1 << 0
+	classValue uint8 = 1 << 1
 	classBlank uint8 = 1 << 2
+	classKey   uint8 = 1 << 3
 )
 
 const func buildCharClass() [256]uint8 {
 	var t [256]uint8
+	for i := range 256 {
+		t[i] = classKey
+	}
 	for c := byte('A'); c <= 'Z'; c++ {
-		t[c] = className
+		t[c] |= className | classValue
 	}
 	for c := byte('a'); c <= 'z'; c++ {
-		t[c] = className
+		t[c] |= className | classValue
 	}
 	for c := byte('0'); c <= '9'; c++ {
-		t[c] = className
+		t[c] |= className | classValue
 	}
-	t['_'] = className
-	t['.'] = className
-	t['+'] = className
-	t['-'] = className
+	t['_'] |= className | classValue
+	t['.'] |= className | classValue
+	t['+'] |= className | classValue
+	t['-'] |= className | classValue
+	t[','] |= classValue
+	t['/'] |= classValue
+	t['='] = classValue
+	t[':'] = 0
 	t[' '] = classBlank
 	t['\t'] = classBlank
 	t['\n'] = classBlank
@@ -143,16 +152,17 @@ func trimASCII(s string) string {
 	return s[lo:hi]
 }
 
-func isName(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
+func onlyClass(s string, class uint8) bool {
 	for i := range len(s) {
-		if charClass[s[i]]&className == 0 {
+		if charClass[s[i]]&class == 0 {
 			return false
 		}
 	}
 	return true
+}
+
+func isName(s string) bool {
+	return len(s) > 0 && onlyClass(s, className)
 }
 
 func safeUTF8Bytes(b []byte) bool {
@@ -285,15 +295,15 @@ func scanOSC7501(body string) (rawFields, error) {
 	for len(body) > 0 {
 		var pair string
 		pair, body, _ = strings.Cut(body, ":")
-		key, rawVal, hasEq := strings.Cut(pair, "=")
+		rawKey, rawVal, hasEq := strings.Cut(pair, "=")
 		if !hasEq {
 			continue
 		}
-		key = trimASCII(key)
-		if len(key) > maxKey {
+		key, value := trimASCII(rawKey), trimASCII(rawVal)
+		if len(key) > maxKey || !onlyClass(key, classKey) || !onlyClass(value, classValue) {
 			return rawFields{}, ErrReport
 		}
-		assignField(&f, key, trimASCII(rawVal))?
+		assignField(&f, key, value)?
 	}
 	return f, nil
 }

@@ -13,11 +13,13 @@ import (
 )
 
 const (
-	refNameChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+-"
+	refNameChars  = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+-"
+	refValueChars = refNameChars + ",/="
+	refBlank      = " \t\n\r\v\f"
 )
 
 func refTrim(s string) string {
-	return strings.Trim(s, " \t\n\r\v\f")
+	return strings.Trim(s, refBlank)
 }
 
 func refOnly(set, s string) bool {
@@ -150,7 +152,7 @@ func refApplyPair(last map[string]string, pair string) (bool, error) {
 	}
 	k := refTrim(pair[:eq])
 	v := refTrim(pair[eq+1:])
-	if len(k) > 16 {
+	if len(k) > 16 || strings.ContainsAny(k, refBlank) || !refOnly(refValueChars, v) {
 		return false, agent.ErrReport
 	}
 	if k == "id" {
@@ -290,7 +292,7 @@ func randOSCValue(rng *rand.Rand, k string) string {
 	case "title", "msg":
 		return b64s[rng.IntN(len(b64s))]
 	}
-	return "val"
+	return []string{"val", "", "ok==", "b@d", "two words"}[rng.IntN(5)]
 }
 
 func randOSCBody(rng *rand.Rand) string {
@@ -468,6 +470,57 @@ func TestOSC7501RepeatedFieldStrictness(t *testing.T) {
 	}
 }
 
+func TestOSC7501StrictGrammar(t *testing.T) {
+	idle := agent.Report{State: agent.StateIdle, Root: true}
+	working := agent.Report{State: agent.StateWorking, Progress: 7, HasProgress: true, Root: true}
+	for _, tc := range []strictCase{
+		{"state=idle: \t" + strings.Repeat("k", 16) + "\t =1", idle, nil},
+		{"state=idle:" + strings.Repeat("k", 17) + "=1", agent.Report{}, agent.ErrReport},
+		{"state=idle:bad key=ok", agent.Report{}, agent.ErrReport},
+		{"a\tb=ok:state=idle", agent.Report{}, agent.ErrReport},
+		{"state=idle:x=two words", agent.Report{}, agent.ErrReport},
+		{"state=idle:x=\x00", agent.Report{}, agent.ErrReport},
+		{"state=idle:x=\xff", agent.Report{}, agent.ErrReport},
+		{"x=bad!:x=good:state=idle", agent.Report{}, agent.ErrReport},
+		{"state=idle:x=", idle, nil},
+		{"state=idle:=", idle, nil},
+		{"=", agent.Report{}, agent.ErrReport},
+		{"state=idle: \tx-A\t = tag,v_1./+-= \r:no-equals", idle, nil},
+		{"\vstate\f=\nworking\r:\tprogress =\v7\f", working, nil},
+		{"state=working:progress=65636", agent.Report{}, agent.ErrReport},
+		{"state=working:progress=18446744073709551716", agent.Report{}, agent.ErrReport},
+	} {
+		for i, parse := range []func(string) (agent.Report, error){agent.ParseOSC7501, refParseOSC7501} {
+			got, err := parse(tc.body)
+			if !errors.Is(err, tc.err) {
+				t.Errorf("parser %d, %q: err %v, want %v", i, tc.body, err, tc.err)
+			} else if err == nil && got != tc.want {
+				t.Errorf("parser %d, %q: got %+v, want %+v", i, tc.body, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestOSC7501DecodedTextControlBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		r    rune
+		want error
+	}{
+		{0x1f, agent.ErrReport}, {0x20, nil}, {0x7e, nil}, {0x7f, agent.ErrReport},
+		{0x80, agent.ErrReport}, {0x9f, agent.ErrReport}, {0xa0, nil},
+	} {
+		encoded := base64.StdEncoding.EncodeToString([]byte("a" + string(tc.r) + "b"))
+		for _, key := range []string{"msg", "title"} {
+			body := "state=done:" + key + "=" + encoded
+			_, err := agent.ParseOSC7501(body)
+			_, refErr := refParseOSC7501(body)
+			if !errors.Is(err, tc.want) || !errors.Is(refErr, tc.want) {
+				t.Errorf("%s holding U+%04X: err %v, oracle %v, want %v", key, tc.r, err, refErr, tc.want)
+			}
+		}
+	}
+}
+
 func TestOSC7501LimitsAndBoundaryOracle(t *testing.T) {
 	maxTitleB64 := strings.Repeat("QUFB", 64)
 	maxMsgMain := strings.Repeat("QUFB", 682)
@@ -484,8 +537,6 @@ func TestOSC7501LimitsAndBoundaryOracle(t *testing.T) {
 		{"empty", "", agent.ErrReport},
 		{"maxBody", "state=idle:" + strings.Repeat("x", fill), nil},
 		{"overBody", "state=idle:" + strings.Repeat("x", fill+1), agent.ErrReport},
-		{"maxKey", "state=idle:" + strings.Repeat("a", 16) + "=1", nil},
-		{"overKey", "state=idle:" + strings.Repeat("a", 17) + "=1", agent.ErrReport},
 		{"maxApp", "state=idle:app=" + strings.Repeat("a", 32), nil},
 		{"overAppOverridden", "state=idle:app=" + strings.Repeat("a", 33) + ":app=ok", agent.ErrReport},
 		{"overAppBadByte", "state=idle:app=@" + strings.Repeat("a", 32), agent.ErrReport},
@@ -573,6 +624,7 @@ func TestOSC7501ZeroAlloc(t *testing.T) {
 		{"query", "?", agent.ErrQuery},
 		{"withTitle", "state=working:app=omp:title=UGxhbg==", nil},
 		{"malformed", "state=clear:id=bad//id", agent.ErrReport},
+		{"lateExtension", "state=idle:msg=QQ==:x=" + p64 + "!", agent.ErrReport},
 		{"badBytesMsg", "state=done:msg=!!!", agent.ErrReport},
 		{"oversized", strings.Repeat("x", 4088), agent.ErrReport},
 		{"lateTruncB64", "state=done:msg=" + p64 + "Q", agent.ErrReport},
