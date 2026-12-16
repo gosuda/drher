@@ -499,9 +499,8 @@ func awaitNoChildren(bound time.Duration) error {
 		if err != nil || len(children) == 0 {
 			return err
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("children remain unreaped: %v", children)
+		for _, child := range children {
+			child.requireGone(deadline)?
 		}
-		_ = children[0].survivesUntil(deadline)?
 	}
 }
