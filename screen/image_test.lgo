@@ -136,6 +136,44 @@ func TestCompositePreservesDefaultChannelsThroughTransparentHalves(t *testing.T)
 	p.check(t, composite(t, base, prior, overlay))
 }
 
+func TestCompositeConcealedHalfBlocksDoNotRevealHiddenUpperInk(t *testing.T) {
+	red, magenta, blue := rgb(255, 0, 0), rgb(255, 0, 255), rgb(0, 0, 255)
+	p := empty(screen.Size{Columns: 5, Rows: 1})
+	p.rows[0][0] = screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: rgb(9, 8, 7), Background: rgb(1, 2, 3), Attributes: screen.Invisible}}
+	p.rows[0][1] = screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: rgb(40, 50, 60), Background: rgb(70, 80, 90), Attributes: screen.Invisible | screen.Inverse}}
+	p.rows[0][2] = block(rgb(11, 22, 33), rgb(44, 55, 66))
+	p.rows[0][3] = screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: rgb(98, 87, 76), Attributes: screen.Invisible}}
+	p.rows[0][4] = screen.Cell{Cluster: "▀", Style: screen.Style{Background: rgb(77, 88, 99), Attributes: screen.Invisible | screen.Inverse}}
+	base := p.state(t)
+	const clearPixel = "\x11\x22\x33\x00"
+	img := screen.NewImage(5, 2, clearPixel+"\x00\x00\xff\x80"+clearPixel+clearPixel+clearPixel+
+		"\xff\x00\x00\xff"+"\xff\x00\xff\xff"+"\xff\x00\x00\xff"+"\xff\x00\x00\xff"+"\x00\x00\xff\xff")
+	got := composite(t, base, screen.Placement{Image: img, Columns: 5, Rows: 1, ID: 1})
+	p.check(t, base)
+	p.rows[0][0] = block(rgb(1, 2, 3), red)
+	p.rows[0][1] = block(rgb(20, 25, 158), magenta)
+	p.rows[0][2] = block(rgb(11, 22, 33), red)
+	p.rows[0][3] = screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: red, Attributes: screen.Inverse}}
+	p.rows[0][4] = block(screen.Color{}, blue)
+	p.check(t, got)
+	for x, want := range []struct{ upper, lower screen.Color }{
+		{rgb(1, 2, 3), red},
+		{rgb(20, 25, 158), magenta},
+		{rgb(11, 22, 33), red},
+		{screen.Color{}, red},
+		{screen.Color{}, blue},
+	} {
+		cell := got.Row(0)[x]
+		upper, lower := cell.Style.Foreground, cell.Style.Background
+		if cell.Style.Attributes&screen.Inverse != 0 {
+			upper, lower = lower, upper
+		}
+		if cell.Cluster != "▀" || upper != want.upper || lower != want.lower {
+			t.Fatalf("column %d: concealed half-block revealed hidden upper ink: %v", x, cell)
+		}
+	}
+}
+
 func TestCompositeRoundsStraightAlphaOverUnknownBackgrounds(t *testing.T) {
 	p := empty(screen.Size{Columns: 2, Rows: 1})
 	p.rows[0][1].Style.Background = screen.Color{Kind: screen.Palette, RedOrIndex: 200}
