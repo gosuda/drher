@@ -48,6 +48,8 @@ func installSupervisorFault(mode string) {
 	switch mode {
 	case "deny-link", "interrupted-link", "deny-watch", "no-readiness":
 		pollDescriptors = faultyPoll
+	case "cancel-preparing":
+		openProbePipe = heldProbePipe
 	case "wrong-status":
 		waitChild = func(pid int) (int, int32, error) {
 			child, _, err := waitReady(pid)
@@ -60,13 +62,15 @@ func installSupervisorFault(mode string) {
 	case "deny-wait":
 		waitChild = func(int) (int, int32, error) { return -1, 0, unix.EPERM }
 		proveStop = checkProbeExhaustion
+	case "interrupted-wait":
+		wait4 = func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) { return -1, unix.EINTR }
+		proveStop = checkProbeExhaustion
 	case "probe-hidden", "cancel-probe":
 		scanChildren = omitProbe
 		proveStop = checkProbeExhaustion
-	case "post-wait":
-		proveStop = failProgramWait
-	case "late-eintr", "watch-denied":
-		proveStop = faultWatchAfterProof
+	case "cancel-preflight":
+		waitChild = holdPreflightWait
+		proveStop = checkProbeExhaustion
 	case "probe-exits", "probe-esrch":
 		openChild = func(int, int) (int, error) { return -1, unix.ESRCH }
 	case "unrecorded-send":
@@ -74,10 +78,25 @@ func installSupervisorFault(mode string) {
 			sendKill(d, c)
 			d.sent = false
 		}
-	case "before-launch":
-		proveStop = pauseBeforeLaunch
+	default:
+		installAfterProbeFault(mode)
+	}
+}
+
+func installAfterProbeFault(mode string) {
+	switch mode {
+	case "post-wait":
+		proveStop = failProgramWait
+	case "late-eintr", "watch-denied":
+		proveStop = faultWatchAfterProof
+	case "delayed-program-reap":
+		proveStop = delayedProgramReapAfterProof
+	case "deny-program-signal":
+		proveStop = denyProgramSignalAfterProof
 	case "drain-misses=6":
 		proveStop = missKillsAfterProof
+	case "before-launch":
+		proveStop = pauseBeforeLaunch
 	}
 }
 
@@ -153,6 +172,48 @@ func awaitLinkEnd() error {
 	return errors.New("the owner kept the link")
 }
 
+func holdPreflightWait(pid int) (int, int32, error) {
+	if pid != -1 {
+		return waitReady(pid)
+	}
+	if err := markPreflightAndAwaitLink(); err != nil {
+		waitChild = waitReady
+		return -1, 0, err
+	}
+	waitChild = waitReady
+	return waitReady(pid)
+}
+
+func markPreflightAndAwaitLink() error {
+	writeMark(filepath.Join(os.Getenv(treeMarksEnv), "preflight"), 1)?
+	return awaitLinkEnd()
+}
+
+func delayedProgramReapAfterProof(view *os.Root) outcome {
+	result := probeStop(view)
+	if result.err == nil {
+		endChild = denyOnlyProgramSignal
+		scanChildren = func(d *drain, root *os.Root) {
+			scanChildren = (*drain).scan
+			waitChild = func(pid int) (int, int32, error) {
+				waitChild = waitReady
+				return 0, 0, nil
+			}
+			d.candidate(strconv.Itoa(d.program))
+			d.scan(root)
+		}
+	}
+	return result
+}
+
+func denyOnlyProgramSignal(d *drain, c child) {
+	if c.pid == d.program {
+		d.fail(refuseDescriptorSignal, unix.EPERM)
+		return
+	}
+	sendKill(d, c)
+}
+
 func failProgramWait(view *os.Root) outcome {
 	result := probeStop(view)
 	waitChild = func(pid int) (int, int32, error) {
@@ -181,6 +242,14 @@ func checkProbeExhaustion(view *os.Root) outcome {
 	return outcome{status: notRun, refusal: refuseWait, err: unix.EBUSY}
 }
 
+func heldProbePipe(pipe []int, flags int) error {
+	unix.Pipe2(pipe, flags)?
+	errdefer unix.Close(pipe[0])?
+	errdefer unix.Close(pipe[1])?
+	writeMark(filepath.Join(os.Getenv(treeMarksEnv), "preparing"), 1)?
+	return awaitLinkEnd()
+}
+
 func faultyPoll(events []unix.PollFd, timeout int) (int, error) {
 	mode := os.Getenv(faultEnv)
 	if len(events) == 1 && events[0].Fd == 0 {
@@ -206,6 +275,16 @@ func faultyPoll(events []unix.PollFd, timeout int) (int, error) {
 func faultWatchAfterProof(view *os.Root) outcome {
 	result := probeStop(view)
 	pollDescriptors = programWatchFault
+	return result
+}
+
+// denyProgramSignalAfterProof keeps the probe proof intact and refuses
+// every signal after it, so only the program watch can still signal.
+func denyProgramSignalAfterProof(view *os.Root) outcome {
+	result := probeStop(view)
+	if result.err == nil {
+		endChild = func(d *drain, c child) { d.fail(refuseDescriptorSignal, unix.EPERM) }
+	}
 	return result
 }
 

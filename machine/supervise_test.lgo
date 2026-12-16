@@ -1119,23 +1119,27 @@ func TestProcessListOfAnotherNamespaceIsRefused(t *testing.T) {
 
 // TestRefusedStopOperationStartsNothing injects each failure of the proof.
 // The program never starts.
+// A wait refused before the first fork also spends no probe credit.
 func TestRefusedStopOperationStartsNothing(t *testing.T) {
 	tree := symlinkTestBinary(t, treeProgName)
 	for _, tc := range []struct {
-		injected   string
-		capability string
-		errno      error
+		injected    string
+		capability  string
+		errno       error
+		bounded     bool
+		beforeProbe bool
 	}{
-		{"deny-open", "process descriptor open", unix.EPERM},
-		{"deny-signal", "SIGKILL through a descriptor", unix.EPERM},
-		{"deny-wait", "waiting for ended children", unix.EPERM},
-		{"deny-link", "process descriptor polling", unix.EPERM},
-		{"interrupted-link", "process descriptor polling", unix.EINTR},
-		{"deny-watch", "process descriptor polling", unix.EACCES},
-		{"no-readiness", "process descriptor polling", unix.EAGAIN},
-		{"wrong-status", "SIGKILL through a descriptor", unix.EIO},
-		{"probe-exits", "SIGKILL through a descriptor", unix.EIO},
-		{"unrecorded-send", "SIGKILL through a descriptor", unix.EIO},
+		{"deny-open", "process descriptor open", unix.EPERM, false, false},
+		{"deny-signal", "SIGKILL through a descriptor", unix.EPERM, false, false},
+		{"deny-wait", "waiting for ended children", unix.EPERM, false, true},
+		{"interrupted-wait", "waiting for ended children", unix.EINTR, true, true},
+		{"deny-link", "process descriptor polling", unix.EPERM, false, false},
+		{"interrupted-link", "process descriptor polling", unix.EINTR, false, false},
+		{"deny-watch", "process descriptor polling", unix.EACCES, false, false},
+		{"no-readiness", "process descriptor polling", unix.EAGAIN, false, false},
+		{"wrong-status", "SIGKILL through a descriptor", unix.EIO, false, false},
+		{"probe-exits", "SIGKILL through a descriptor", unix.EIO, false, false},
+		{"unrecorded-send", "SIGKILL through a descriptor", unix.EIO, false, false},
 	} {
 		t.Run(tc.injected, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1145,10 +1149,19 @@ func TestRefusedStopOperationStartsNothing(t *testing.T) {
 			started := time.Now()
 			_, _, err := Resolver{Program: tree, Env: env}.run(ctx, []string{"root"})
 			assertRefusal(t, err, tc.capability, tc.errno)
-			if elapsed := time.Since(started); elapsed >= cleanupTimeout {
+			elapsed := time.Since(started)
+			if elapsed >= cleanupTimeout {
 				t.Fatalf("the proof was not bounded: %v", elapsed)
 			}
+			if tc.bounded && elapsed < proofBound {
+				t.Fatalf("interrupted waits escaped the proof bound: %v", elapsed)
+			}
 			assertNoMark(t, dir)
+			if tc.beforeProbe {
+				if left := credits(t, dir); left != maxTreeProcesses-1 {
+					t.Fatalf("the refusal spent a probe credit: %d left, want %d", left, maxTreeProcesses-1)
+				}
+			}
 		})
 	}
 }
@@ -1195,6 +1208,48 @@ func TestUnprovedStopRefusesTheLaunch(t *testing.T) {
 	}
 	assertNoMarkAlive(t, probe, 0)
 	assertNoMark(t, dir)
+}
+
+// TestPreflightCancellationSpendsNoProbeCredit cancels the run during the
+// preflight, before the probe is launched. The program never starts and no
+// probe credit is spent.
+func TestPreflightCancellationSpendsNoProbeCredit(t *testing.T) {
+	tree := symlinkTestBinary(t, treeProgName)
+	dir := t.TempDir()
+	preflight := filepath.Join(dir, "preflight")
+	if err := os.Mkdir(preflight, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(treeEnv(t, dir, treeNode{ID: 1}), faultEnv+"=cancel-preflight")
+	err := cancelAtMarks(tree, env, preflight, 1)
+	if kind, ok := failureKind(err); !ok || kind != SSHDeadline || !errors.Is(err, context.Canceled) {
+		t.Fatalf("preflight cancellation: want %s, got %v", SSHDeadline, err)
+	}
+	assertNoMark(t, dir)
+	if left := credits(t, dir); left != maxTreeProcesses-1 {
+		t.Fatalf("preflight cancellation spent a probe credit: %d left, want %d", left, maxTreeProcesses-1)
+	}
+}
+
+// TestPreparingProbeCancellationSpendsNoProbeCredit ends the link while probe
+// launch arguments are being prepared, before the final pre-fork check. The
+// program never starts and no probe credit is spent.
+func TestPreparingProbeCancellationSpendsNoProbeCredit(t *testing.T) {
+	tree := symlinkTestBinary(t, treeProgName)
+	dir := t.TempDir()
+	preparing := filepath.Join(dir, "preparing")
+	if err := os.Mkdir(preparing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(treeEnv(t, dir, treeNode{ID: 1}), faultEnv+"=cancel-preparing")
+	err := cancelAtMarks(tree, env, preparing, 1)
+	if kind, ok := failureKind(err); !ok || kind != SSHDeadline || !errors.Is(err, context.Canceled) {
+		t.Fatalf("preparing cancellation: want %s, got %v", SSHDeadline, err)
+	}
+	assertNoMark(t, dir)
+	if left := credits(t, dir); left != maxTreeProcesses-1 {
+		t.Fatalf("preparing cancellation spent a probe credit: %d left, want %d", left, maxTreeProcesses-1)
+	}
 }
 
 // TestOwnerDeathBeforeLaunchStartsNothing ends the owner while the supervisor
@@ -1365,6 +1420,34 @@ func TestProgramWatchFaultsAfterProof(t *testing.T) {
 		}
 		assertNoMarkAlive(t, dir, 0)
 	})
+}
+
+// TestProgramExitNeedsNoSignalAfterProof denies every signal after the
+// probe proof. A program that ends itself still succeeds, because the
+// confirmed exit closes its descriptor without signaling it.
+func TestProgramExitNeedsNoSignalAfterProof(t *testing.T) {
+	dir := t.TempDir()
+	tree := symlinkTestBinary(t, treeProgName)
+	env := append(treeEnv(t, dir, treeNode{ID: 1, Kind: nodeExitEarly}), faultEnv+"=deny-program-signal")
+	resolver := Resolver{Program: tree, Env: env}
+	if _, _, err := resolver.run(t.Context(), []string{"root"}); err != nil {
+		t.Fatalf("a program that ended itself needed a signal to succeed: %v", err)
+	}
+	assertNoMarkAlive(t, dir, 0)
+}
+
+// TestDelayedProgramReapNeedsNoSignal delays the reap of a program that
+// ended itself. The confirmed exit still succeeds without signaling it, and
+// its adopted plain child is ended too.
+func TestDelayedProgramReapNeedsNoSignal(t *testing.T) {
+	dir := t.TempDir()
+	tree := symlinkTestBinary(t, treeProgName)
+	env := append(treeEnv(t, dir, treeNode{ID: 1, Kind: nodeExitEarly, Children: []treeNode{{ID: 2, Kind: nodePlain}}}), faultEnv+"=delayed-program-reap")
+	resolver := Resolver{Program: tree, Env: env}
+	if _, _, err := resolver.run(t.Context(), []string{"root"}); err != nil {
+		t.Fatalf("a confirmed exit with delayed reap needed a signal to succeed: %v", err)
+	}
+	assertNoMarkAlive(t, dir, 0)
 }
 
 // TestProcessOracleRefusesUnreadableProcfs takes away every free descriptor

@@ -122,15 +122,25 @@ func checkTreeView(view *os.Root) error {
 }
 
 // The probe must be visible, receive our signal, die of that signal, and
-// leave no child. A refused or interrupted proof releases the probe and
-// keeps its outcome: the program never starts after it.
+// leave no child; a failed proof releases the probe, is kept, and the program never starts.
 var proveStop = probeStop
 
 func probeStop(view *os.Root) outcome {
 	d := drain{outcome: outcome{status: notRun}}
+	// Require ECHILD before the first fork: proves this subreaper has no child yet.
+	if _, _, err := waitChild(-1); !errors.Is(err, unix.ECHILD) {
+		if err == nil {
+			err = unix.EIO
+		}
+		return outcome{status: notRun, refusal: refuseWait, err: err}
+	}
 	hold, err := d.startProbe()
 	if err != nil {
 		return outcome{status: notRun, err: err}
+	}
+	if d.program == 0 {
+		d.fail(refuseWait, unix.Close(hold))
+		return d.outcome
 	}
 	d.deadline = time.Now().Add(proofBound)
 	if !d.untilEmpty(view) {
@@ -190,18 +200,20 @@ func (d *drain) reapReleased() bool {
 }
 
 var forkProgram = syscall.ForkExec
+var openProbePipe = unix.Pipe2
 
 func (d *drain) startProbe() (int, error) {
 	null := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0)?
 	defer func() { d.fail(refuseWait, unix.Close(null)) }()
 	var pipe [2]int
-	unix.Pipe2(pipe[:], unix.O_CLOEXEC)?
+	openProbePipe(pipe[:], unix.O_CLOEXEC)?
 	errdefer unix.Close(pipe[1])?
 	defer func() { d.fail(refuseWait, unix.Close(pipe[0])) }()
-	d.program = forkProgram(supervisorProgram, []string{probeName}, &syscall.ProcAttr{
-		Env:   os.Environ(),
-		Files: []uintptr{uintptr(pipe[0]), uintptr(null), uintptr(null)},
-	})?
+	argv := []string{probeName}
+	attr := &syscall.ProcAttr{Env: os.Environ(), Files: []uintptr{uintptr(pipe[0]), uintptr(null), uintptr(null)}}
+	if !d.stopRequested() {
+		d.program = forkProgram(supervisorProgram, argv, attr)?
+	}
 	return pipe[1], nil
 }
 
@@ -227,9 +239,15 @@ func watchProgram(view *os.Root, argv []string) outcome {
 	if err != nil {
 		d.fail(0, err)
 	} else {
-		_, watchErr := watch(fd, time.Time{})
+		ownerEnded, watchErr := watch(fd, time.Time{})
 		d.fail(0, watchErr)
-		d.end(child{pid: pid, fd: fd})
+		if watchErr == nil && !ownerEnded {
+			// Confirmed exit: close without signaling.
+			d.exitedUnreaped = pid
+			d.fail(refuseDescriptorSignal, unix.Close(fd))
+		} else {
+			d.end(child{pid: pid, fd: fd})
+		}
 	}
 	d.untilEmpty(view)
 	d.refusal = 0
@@ -242,9 +260,8 @@ func watchProgram(view *os.Root, argv []string) outcome {
 
 var pollDescriptors = unix.Poll
 
-// poll waits for an event until the deadline and reports false when the
-// deadline passes without one. An interruption is retried; interruptions
-// that last proofBound without one completed call are the error EINTR.
+// poll waits for an event until the deadline, then reports false. Only
+// interruptions lasting proofBound without a completed call report EINTR.
 func poll(events []unix.PollFd, deadline time.Time) (bool, error) {
 	var interrupted time.Time
 	for {
@@ -290,9 +307,8 @@ func (o *outcome) stopRequested() bool {
 	return ended
 }
 
-// watch waits until the owner ends the link (true) or the child's descriptor
-// is readable (false). A probe watch ends at its deadline with EAGAIN; the
-// program watch has none and restarts at each internal tick.
+// watch waits for the owner to end the link (true) or the child descriptor
+// to read (false): a probe watch ends there with EAGAIN, the program watch restarts.
 func watch(fd int, deadline time.Time) (bool, error) {
 	events := []unix.PollFd{{Fd: 0, Events: unix.POLLIN}, {Fd: int32(fd), Events: unix.POLLIN}}
 	for {
@@ -319,9 +335,10 @@ func watch(fd int, deadline time.Time) (bool, error) {
 
 type drain struct {
 	outcome
-	program  int
-	sent     bool
-	deadline time.Time
+	program        int
+	sent           bool
+	deadline       time.Time
+	exitedUnreaped int
 }
 
 func (d *drain) proofFailed() bool {
@@ -402,6 +419,9 @@ func (d *drain) candidate(field string) {
 		d.recordExit(pid, status)
 		return
 	}
+	if pid == d.exitedUnreaped {
+		return
+	}
 	fd, err := openChild(pid, 0)
 	if err != nil {
 		if !errors.Is(err, unix.ESRCH) {
@@ -475,17 +495,25 @@ func (d *drain) recordExit(pid int, status int32) {
 	if pid == d.program && d.status == notRun {
 		d.status = status
 	}
+	if pid == d.exitedUnreaped {
+		d.exitedUnreaped = 0
+	}
 }
 
 var waitChild = waitReady
 
+var wait4 = unix.Wait4
+
 func waitReady(pid int) (int, int32, error) {
+	var interrupted time.Time
 	for {
 		var status unix.WaitStatus
-		wpid, err := unix.Wait4(pid, &status, unix.WNOHANG|unix.WALL, nil)
-		if !errors.Is(err, unix.EINTR) {
-			return wpid, int32(status), err
+		var rusage unix.Rusage
+		wpid, err := wait4(pid, &status, unix.WNOHANG|unix.WALL, &rusage)
+		if errors.Is(err, unix.EINTR) && keepRetrying(&interrupted) {
+			continue
 		}
+		return wpid, int32(status), err
 	}
 }
 
