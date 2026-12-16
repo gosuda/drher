@@ -91,6 +91,88 @@ func TestReplyGrammar(t *testing.T) {
 	}
 }
 
+// A reader can return (0, nil) transiently. The wire's one-byte reads retry
+// those empty reads, but only up to a fixed limit: a reader that never
+// makes progress is refused with io.ErrNoProgress instead of spinning.
+type emptyReadsReader struct {
+	empties int
+	calls   int
+	widest  int
+	next    io.Reader
+}
+
+func (r *emptyReadsReader) Read(p []byte) (int, error) {
+	r.calls++
+	if len(p) > r.widest {
+		r.widest = len(p)
+	}
+	if r.empties > 0 {
+		r.empties--
+		return 0, nil
+	}
+	return r.next.Read(p)
+}
+
+func TestWireReadByteHandlesTemporaryEmptyReads(t *testing.T) {
+	length := "Content-Length: " + strconv.Itoa(len(wireBody)) + "\r\n"
+	fixed := okLine + length + "\r\n" + wireBody
+	chunked := okLine + "Transfer-Encoding: chunked\r\n\r\n" + fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", len(wireBody), wireBody)
+	t.Run("temporary empty before fixed response", func(t *testing.T) {
+		reader := &emptyReadsReader{empties: 3, next: strings.NewReader(fixed)}
+		body, err := readReply(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != wireBody {
+			t.Fatalf("wrong body: %q", body)
+		}
+	})
+	t.Run("temporary empty before chunked response", func(t *testing.T) {
+		reader := &emptyReadsReader{empties: 3, next: strings.NewReader(chunked)}
+		body, err := readReply(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != wireBody {
+			t.Fatalf("wrong body: %q", body)
+		}
+	})
+	t.Run("temporary empty after final status before header", func(t *testing.T) {
+		reader := io.MultiReader(strings.NewReader(okLine), &emptyReadsReader{empties: 3, next: strings.NewReader(length + "\r\n" + wireBody)})
+		body, err := readReply(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != wireBody {
+			t.Fatalf("wrong body: %q", body)
+		}
+	})
+	t.Run("temporary empty before chunk size", func(t *testing.T) {
+		chunks := fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", len(wireBody), wireBody)
+		reader := io.MultiReader(strings.NewReader(okLine+"Transfer-Encoding: chunked\r\n\r\n"), &emptyReadsReader{empties: 3, next: strings.NewReader(chunks)})
+		body, err := readReply(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != wireBody {
+			t.Fatalf("wrong body: %q", body)
+		}
+	})
+	t.Run("always empty stops at limit", func(t *testing.T) {
+		reader := &emptyReadsReader{empties: 1000, next: strings.NewReader(fixed)}
+		_, err := readReply(reader)
+		if !errors.Is(err, io.ErrNoProgress) {
+			t.Fatalf("always empty: got %v, want %v", err, io.ErrNoProgress)
+		}
+		if reader.calls != 100 {
+			t.Fatalf("always empty: calls = %d, want 100", reader.calls)
+		}
+		if reader.widest != 1 {
+			t.Fatalf("always empty: widest read = %d bytes, want 1", reader.widest)
+		}
+	})
+}
+
 func TestFieldSectionBudget(t *testing.T) {
 	length := $"Content-Length: {len(wireBody)}\r\n"
 	fill := strings.Repeat("X-P:" + strings.Repeat("p", 3994) + "\r\n", 4)
@@ -121,6 +203,52 @@ func TestWireNeverTakesPastItsCap(t *testing.T) {
 	if consumed := 64 - conn.Len(); consumed > capacity || taken > capacity {
 		t.Fatalf("wire with cap %d took %d bytes from the connection and returned %d", capacity, consumed, taken)
 	}
+}
+
+func checkAnswerTooLargeStall(t *testing.T, prefix string) {
+	t.Helper()
+	reader := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+	_, err := readAnswer(reader)
+	if reader.stalled.Load() {
+		t.Fatalf("oversized answer %q: stalled waiting past prefix, got %v, want unstalled replyTooLarge", prefix, err)
+	}
+	if !errors.Is(err, replyTooLarge) {
+		t.Fatalf("oversized answer %q: got %v, want replyTooLarge", prefix, err)
+	}
+	if classify(err).Kind != TooLarge {
+		t.Fatalf("oversized answer %q: %v classified as %q, want %q", prefix, err, classify(err).Kind, TooLarge)
+	}
+}
+
+func TestOversizedLengthRefusedBeforeBlankLine(t *testing.T) {
+	oversize := okLine + "Content-Length: " + strconv.Itoa(replyCap+1) + "\r\n"
+	t.Run("field stalls", func(t *testing.T) {
+		checkAnswerTooLargeStall(t, oversize)
+	})
+	t.Run("field then close", func(t *testing.T) {
+		_, err := readAnswer(strings.NewReader(oversize))
+		if !errors.Is(err, replyTooLarge) {
+			t.Fatalf("oversized field then close: got %v, want replyTooLarge", err)
+		}
+		if classify(err).Kind != TooLarge {
+			t.Fatalf("oversized field then close: %v classified as %q, want %q", err, classify(err).Kind, TooLarge)
+		}
+	})
+	t.Run("later header stalls", func(t *testing.T) {
+		later := "X-A: 1\r\n"
+		length := 0
+		cl := ""
+		for digits := 1; digits <= 19 && cl == ""; digits++ {
+			length = replyCap + 1 - len(okLine) - len(later) - 2 - len("Content-Length: ") - digits - len("\r\n")
+			if len(strconv.Itoa(length)) == digits {
+				cl = "Content-Length: " + strconv.Itoa(length) + "\r\n"
+			}
+		}
+		if cl == "" {
+			t.Fatal("no digit count yields an oversized Content-Length")
+		}
+		checkAnswerTooLargeStall(t, okLine+cl+later)
+	})
 }
 
 // A final status other than 200 is refused at its status line: its verdict
@@ -162,7 +290,7 @@ func TestRefusedStatusLeavesBufferedHeadUnread(t *testing.T) {
 		if _, err := reader.Peek(len(row.line + row.head)); err != nil {
 			t.Fatal(err)
 		}
-		err := readFinalStatus(reader)
+		err := readFinalStatus(&wire{conn: reader, left: answerLimit})
 		if !errors.Is(err, row.cause) || reader.Buffered() != len(row.head) {
 			t.Errorf("%q: got %v with %d bytes left buffered, want %v with the %d-byte head untouched", row.line, err, reader.Buffered(), row.cause, len(row.head))
 		}
@@ -412,7 +540,14 @@ func validHead(field string, terminated bool) bool {
 	value = strings.Trim(value, " \t")
 	switch asciiLowerTest(name) {
 	case "content-length":
-		return fitsInt63(value)
+		if !fitsInt63(value) {
+			return false
+		}
+		length, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return false
+		}
+		return length <= int64(answerLimit)-int64(len(field))-4
 	case "transfer-encoding":
 		return chunkedPattern.MatchString(value)
 	default:
@@ -458,7 +593,7 @@ func FuzzHTTPHead(f *testing.F) {
 			t.Fatalf("raw status %q: denial want %t, got %v", status, want, err)
 		}
 		var frame bodyFrame
-		err = readHeaders(bufio.NewReader(strings.NewReader(head)), &frame)
+		err = readHeaders(&wire{conn: strings.NewReader(head), left: answerLimit}, &frame)
 		if want := validHead(field, terminated); (err == nil) != want {
 			t.Fatalf("raw head %q: acceptance want %t, got %v", head, want, err)
 		}

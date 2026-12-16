@@ -141,3 +141,68 @@ func TestBoundedStringRequestsStopAtLongestSpelling(t *testing.T) {
 		})
 	}
 }
+
+// framedReply returns the complete wire bytes for payload under the named
+// framing and the offset at which the payload starts in those bytes. For
+// "fixed" the head carries a Content-Length and the payload ends the reply;
+// for "chunked" the head carries Transfer-Encoding and a single hex size
+// line, and the payload is followed by CRLF, a zero chunk and a blank line.
+func framedReply(mode string, payload string) (string, int) {
+	switch mode {
+	case "fixed":
+		head := okLine + fmt.Sprintf("Content-Length: %d\r\n\r\n", len(payload))
+		return head + payload, len(head)
+	case "chunked":
+		head := okLine + "Transfer-Encoding: chunked\r\n\r\n" + fmt.Sprintf("%x\r\n", len(payload))
+		return head + payload + "\r\n0\r\n\r\n", len(head)
+	default:
+		panic(fmt.Sprintf("framedReply: unknown mode %q", mode))
+	}
+}
+
+// TestFullResponseBoundedStringStopsAtLongestSpelling mirrors the
+// BackendState row of TestBoundedStringRequestsStopAtLongestSpelling, but
+// with the JSON carried as a full fixed-length or chunked response read
+// through readAnswer. The framing reader must not ask the socket for more
+// than decodeStatus asks of it, and a peer that stalls right after the byte
+// that decides the value leaves no read pending, in either framing.
+func TestFullResponseBoundedStringStopsAtLongestSpelling(t *testing.T) {
+	const marker = "\x00"
+	pad := `{"Pad":"` + strings.Repeat("p", 16<<10) + `",`
+	field := func(v string) string { return strings.Replace(validStatus, `"Running"`, `"`+v+`"`, 1) }
+	opened := pad + field(marker)[1:]
+	opened = opened[:strings.Index(opened, marker)]
+	quote := len(opened) - 1
+	spelling := `"` + jsonEscaped("NeedsMachineAuth") + `"`
+	for _, mode := range []string{"fixed", "chunked"} {
+		t.Run(mode, func(t *testing.T) {
+			endlessPayload := opened + strings.Repeat("x", 64<<10)
+			wire, start := framedReply(mode, endlessPayload)
+			metered := &meteredReader{data: wire}
+			body, err := readAnswer(metered)
+			if err != nil {
+				t.Fatalf("readAnswer gave %v, want a body reader", err)
+			}
+			_, err = decodeStatus(func() error { return nil }, body)
+			if !errors.Is(err, badState) || metered.asked-(start+quote) > len(spelling) {
+				t.Fatalf("endless value gave %v and asked for %d bytes from its opening quote, longest legal spelling %d", err, metered.asked-(start+quote), len(spelling))
+			}
+
+			cutPayload := opened + strings.Repeat("x", 17)
+			wire, start = framedReply(mode, cutPayload)
+			// Trim the chunked seam so the wire ends at the payload
+			// end (for fixed there is nothing past the payload): any
+			// read past the deciding byte would stall.
+			wire = wire[:start+len(cutPayload)]
+			cut := &meteredReader{data: wire}
+			body, err = readAnswer(cut)
+			if err != nil {
+				t.Fatalf("readAnswer gave %v, want a body reader", err)
+			}
+			_, err = decodeStatus(func() error { return nil }, body)
+			if cut.stalled || !errors.Is(err, badState) {
+				t.Fatalf("value cut after its deciding byte: stalled=%t, got %v, want %v", cut.stalled, err, badState)
+			}
+		})
+	}
+}

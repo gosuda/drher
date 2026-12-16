@@ -3,7 +3,6 @@
 package tailnet
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -19,7 +18,7 @@ func checkHeaderVerdict(t *testing.T, prefix string, want error) {
 	defer cancel()
 	reader := &stalledReader{prefix: prefix, ctx: ctx, stallBudget: 200 * time.Millisecond}
 	var frame bodyFrame
-	err := readHeaders(bufio.NewReader(reader), &frame)
+	err := readHeaders(&wire{conn: reader, left: answerLimit}, &frame)
 	if reader.stalled.Load() {
 		t.Fatalf("header reader asked for bytes past the verdict point and got %v", err)
 	}
@@ -56,16 +55,170 @@ func openChunkedBody(t *testing.T, conn io.Reader, left int) io.Reader {
 	if err := readFinalStatus(w); err != nil {
 		t.Fatal(err)
 	}
-	r := bufio.NewReaderSize(w, lineLimit)
 	var frame bodyFrame
-	if err := readHeaders(r, &frame); err != nil {
+	if err := readHeaders(w, &frame); err != nil {
 		t.Fatal(err)
 	}
-	body, err := frame.body(r, w)
+	body, err := frame.body(w)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return body
+}
+
+func openFixedBody(t *testing.T, conn io.Reader, left int) (io.Reader, error) {
+	t.Helper()
+	w := &wire{conn: conn, left: left}
+	if err := readFinalStatus(w); err != nil {
+		return nil, err
+	}
+	var frame bodyFrame
+	if err := readHeaders(w, &frame); err != nil {
+		return nil, err
+	}
+	return frame.body(w)
+}
+
+func TestFixedWireBudgetExactFitAndLaterHeaderOver(t *testing.T) {
+	payload := "abc"
+	later := "X-A: 1\r\n"
+	contentLength := "Content-Length: " + strconv.Itoa(len(payload)) + "\r\n"
+	wireText := okLine + contentLength + later + "\r\n" + payload
+	t.Run("exact fit", func(t *testing.T) {
+		body, err := openFixedBody(t, strings.NewReader(wireText), len(wireText))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		if err != nil || string(got) != payload {
+			t.Fatalf("exact fit: got %q err=%v, want %q", got, err, payload)
+		}
+	})
+	t.Run("later header over", func(t *testing.T) {
+		_, err := openFixedBody(t, strings.NewReader(wireText), len(wireText)-1)
+		if classify(err).Kind != TooLarge || !errors.Is(err, replyTooLarge) {
+			t.Fatalf("later header over: err=%v (cause %v), want TooLarge/replyTooLarge", err, errors.Unwrap(err))
+		}
+	})
+}
+
+type eofBundledReader struct {
+	data string
+}
+
+func (r *eofBundledReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestWireDefersBundledTruncation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		left int
+	}{
+		{name: "capacity remaining", left: 10},
+		{name: "exact cap", left: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &wire{conn: &eofBundledReader{data: "abc"}, left: tc.left}
+			buf := make([]byte, 4)
+			n, err := w.Read(buf)
+			if err != nil {
+				t.Fatalf("%s: first read got %v, want nil", tc.name, err)
+			}
+			if n != 3 {
+				t.Fatalf("%s: first read got %d bytes, want 3 bytes", tc.name, n)
+			}
+			if got := string(buf[:n]); got != "abc" {
+				t.Fatalf("%s: first read got %q, want %q", tc.name, got, "abc")
+			}
+			_, err = w.Read(buf)
+			if !errors.Is(err, replyTruncated) || errors.Is(err, replyTooLarge) {
+				t.Fatalf("%s: second read got %v, want replyTruncated, not replyTooLarge", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestBundledEOFPreservesFixedBytes(t *testing.T) {
+	t.Run("exact length succeeds", func(t *testing.T) {
+		wireText := okLine + "Content-Length: 3\r\n\r\n" + "abc"
+		body, err := openFixedBody(t, &eofBundledReader{data: wireText}, len(wireText))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		if err != nil || string(got) != "abc" {
+			t.Fatalf("exact length: got %q err=%v, want %q, nil", got, err, "abc")
+		}
+	})
+	t.Run("short body truncates", func(t *testing.T) {
+		wireText := okLine + "Content-Length: 4\r\n\r\n" + "abc"
+		body, err := openFixedBody(t, &eofBundledReader{data: wireText}, answerLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		if string(got) != "abc" || !errors.Is(err, replyTruncated) {
+			t.Fatalf("short body: got %q err=%v, want %q, replyTruncated", got, err, "abc")
+		}
+	})
+}
+
+func TestBundledEOFPreservesChunkedBytes(t *testing.T) {
+	t.Run("exact framing succeeds", func(t *testing.T) {
+		wireText := okLine + "Transfer-Encoding: chunked\r\n\r\n" + "3\r\nabc\r\n0\r\n\r\n"
+		body := openChunkedBody(t, &eofBundledReader{data: wireText}, len(wireText))
+		got, err := io.ReadAll(body)
+		if err != nil || string(got) != "abc" {
+			t.Fatalf("exact framing: got %q err=%v, want %q, nil", got, err, "abc")
+		}
+	})
+	t.Run("short chunk truncates", func(t *testing.T) {
+		wireText := okLine + "Transfer-Encoding: chunked\r\n\r\n" + "4\r\nabc"
+		body := openChunkedBody(t, &eofBundledReader{data: wireText}, answerLimit)
+		got, err := io.ReadAll(body)
+		if string(got) != "abc" || !errors.Is(err, replyTruncated) {
+			t.Fatalf("short chunk: got %q err=%v, want %q, replyTruncated", got, err, "abc")
+		}
+	})
+}
+
+func TestFixedWireBudgetLaterHeaderNameReserve(t *testing.T) {
+	payload := "abc"
+	contentLength := "Content-Length: " + strconv.Itoa(len(payload)) + "\r\n"
+	prefix := okLine + contentLength + "X"
+	// Spare after X at exact fit: colon 1 + current CRLF 2 + blank CRLF 2,
+	// plus the fixed payload.
+	exactLeft := len(prefix) + 1 + 2 + 2 + len(payload)
+	t.Run("stall after first name byte over budget", func(t *testing.T) {
+		sr := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
+		_, err := openFixedBody(t, sr, exactLeft-1)
+		if sr.stalled.Load() || err == nil || classify(err).Kind != TooLarge || !errors.Is(err, replyTooLarge) {
+			t.Fatalf("stall after first name byte: stalled=%v err=%v (cause %v), want unstalled TooLarge/replyTooLarge", sr.stalled.Load(), err, errors.Unwrap(err))
+		}
+	})
+	t.Run("exact fit releases colon reserve", func(t *testing.T) {
+		wireText := prefix + ":\r\n\r\n" + payload
+		if len(wireText) != exactLeft {
+			t.Fatalf("wireText is %d bytes, want exactLeft %d", len(wireText), exactLeft)
+		}
+		body, err := openFixedBody(t, strings.NewReader(wireText), exactLeft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		if err != nil || string(got) != payload {
+			t.Fatalf("exact fit: got %q err=%v, want %q, nil", got, err, payload)
+		}
+	})
 }
 
 func TestChunkFramingBudgetStopsAtVerdict(t *testing.T) {
@@ -106,7 +259,7 @@ func checkLineVerdict(t *testing.T, prefix string, want error) {
 	t.Helper()
 	reader := &stalledReader{prefix: prefix, ctx: t.Context(), stallBudget: 200 * time.Millisecond}
 	var status statusLine
-	_, err := scanLine(bufio.NewReaderSize(reader, lineLimit), standaloneLine(), &status)
+	_, err := scanLine(&wire{conn: reader, left: answerLimit}, standaloneLine(), &status)
 	if reader.stalled.Load() {
 		t.Fatalf("line reader asked for bytes past %q and got %v", prefix, err)
 	}

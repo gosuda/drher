@@ -3,12 +3,11 @@
 package tailnet
 
 import (
-	"bufio"
 	"io"
 )
 
 type fixedBody struct {
-	r    *bufio.Reader
+	w    *wire
 	left int64
 }
 
@@ -16,13 +15,12 @@ func (b *fixedBody) Read(p []byte) (int, error) {
 	if b.left == 0 {
 		return 0, io.EOF
 	}
-	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	n := b.w.Read(p[:min(int64(len(p)), b.left)])?
 	b.left -= int64(n)
-	return n, err
+	return n, nil
 }
 
 type chunkedBody struct {
-	r       *bufio.Reader
 	w       *wire
 	left    int64
 	started bool
@@ -36,27 +34,27 @@ func (b *chunkedBody) Read(p []byte) (int, error) {
 		}
 		b.nextChunk()?
 	}
-	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	n := b.w.Read(p[:min(int64(len(p)), b.left)])?
 	b.left -= int64(n)
-	return n, err
+	return n, nil
 }
 
 func (b *chunkedBody) nextChunk() error {
 	if b.started {
-		end := b.r.ReadByte()?
+		end := b.w.ReadByte()?
 		if end != '\r' {
 			return badFrame
 		}
-		end = b.r.ReadByte()?
+		end = b.w.ReadByte()?
 		if end != '\n' {
 			return badFrame
 		}
 	}
 	b.started = true
 	var chunk chunkSizeLine
-	_ = scanLine(b.r, standaloneLine(), &chunk)?
+	_ = scanLine(b.w, standaloneLine(), &chunk)?
 	b.left = int64(chunk.size)
-	rem := b.w.remaining(b.r)
+	rem := int64(b.w.left)
 	if b.left > 0 {
 		if rem < 7 || b.left > rem-7 {
 			return replyTooLarge
@@ -66,7 +64,7 @@ func (b *chunkedBody) nextChunk() error {
 	if rem < 2 {
 		return replyTooLarge
 	}
-	readHeaders(b.r, nil)?
+	readHeaders(b.w, nil)?
 	b.done = true
 	return nil
 }

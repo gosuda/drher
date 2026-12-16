@@ -3,37 +3,45 @@
 package tailnet
 
 import (
-	"bufio"
 	"errors"
 	"io"
 	"strings"
 )
 
 const (
-	request     = "GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
-	answerLimit = 128 << 20
-	lineLimit   = 4096
-	headerLimit = 16 << 10
-	maxInt64    = 1<<63 - 1
-	httpToken   = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	statusHead  = "HTTP/1.1 "
-	chunkedWord = "chunked"
+	request        = "GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+	answerLimit    = 128 << 20
+	lineLimit      = 4096
+	headerLimit    = 16 << 10
+	emptyReadLimit = 100
+	maxInt64       = 1<<63 - 1
+	httpToken      = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	statusHead     = "HTTP/1.1 "
+	chunkedWord    = "chunked"
 )
 
 type wire struct {
 	conn io.Reader
 	left int
 	one  [1]byte
+	pending error
 }
 
 func (w *wire) Read(p []byte) (int, error) {
+	if w.pending != nil {
+		return 0, w.pending
+	}
 	if w.left == 0 {
 		return 0, replyTooLarge
 	}
 	n, err := w.conn.Read(p[:min(len(p), w.left)])
 	w.left -= n
 	if errors.Is(err, io.EOF) {
-		return n, replyTruncated
+		err = replyTruncated
+	}
+	if n > 0 {
+		w.pending = err
+		return n, nil
 	}
 	return n, err
 }
@@ -41,24 +49,21 @@ func (w *wire) Read(p []byte) (int, error) {
 // ReadByte asks the socket for exactly one byte, so a line read through it
 // ends at its LF with nothing read past it.
 func (w *wire) ReadByte() (byte, error) {
-	n := w.Read(w.one[:])?
-	if n == 0 {
-		return 0, io.ErrNoProgress
+	for range emptyReadLimit {
+		n := w.Read(w.one[:])?
+		if n > 0 {
+			return w.one[0], nil
+		}
 	}
-	return w.one[0], nil
-}
-
-func (w *wire) remaining(r *bufio.Reader) int64 {
-	return int64(w.left) + int64(r.Buffered())
+	return 0, io.ErrNoProgress
 }
 
 func readAnswer(conn io.Reader) (io.Reader, error) {
 	w := &wire{conn: conn, left: answerLimit}
 	readFinalStatus(w)?
-	r := bufio.NewReaderSize(w, lineLimit)
 	var frame bodyFrame
-	readHeaders(r, &frame)?
-	return frame.body(r, w)
+	readHeaders(w, &frame)?
+	return frame.body(w)
 }
 
 const interimLimit = 5
@@ -68,10 +73,10 @@ const interimLimit = 5
 // header section. Given the wire, this phase costs one read per byte, for at
 // most interimLimit+1 status lines and interimLimit header sections, and
 // nothing past the deciding byte is asked of the socket.
-func readFinalStatus(r io.ByteReader) error {
+func readFinalStatus(w *wire) error {
 	for interim := 0; ; interim++ {
 		var status statusLine
-		_ = scanLine(r, standaloneLine(), &status)?
+		_ = scanLine(w, standaloneLine(), &status)?
 		switch status.code {
 		case 200:
 			return nil
@@ -86,7 +91,7 @@ func readFinalStatus(r io.ByteReader) error {
 		if interim == interimLimit {
 			return newError(Malformed, tooManyInterim)
 		}
-		readHeaders(r, nil)?
+		readHeaders(w, nil)?
 	}
 }
 
@@ -217,15 +222,15 @@ type bodyFrame struct {
 	chunked bool
 }
 
-func (f bodyFrame) body(r *bufio.Reader, w *wire) (io.Reader, error) {
+func (f bodyFrame) body(w *wire) (io.Reader, error) {
 	switch {
 	case f.chunked:
-		return &chunkedBody{r: r, w: w}, nil
+		return &chunkedBody{w: w}, nil
 	case f.fixed:
-		if f.length > w.remaining(r) {
+		if f.length > int64(w.left) {
 			return nil, replyTooLarge
 		}
-		return &fixedBody{r: r, left: f.length}, nil
+		return &fixedBody{w: w, left: f.length}, nil
 	default:
 		return nil, badFrame
 	}
@@ -245,6 +250,7 @@ const (
 
 type headerLine struct {
 	frame   *bodyFrame?
+	wire    *wire
 	state   uint8
 	nameLen uint8
 	name    [18]byte
@@ -253,6 +259,11 @@ type headerLine struct {
 }
 
 func (h *headerLine) step(c byte) error {
+	h.stepByState(c)?
+	return h.checkWire()
+}
+
+func (h *headerLine) stepByState(c byte) error {
 	switch h.state {
 	case hdrStart, hdrName:
 		return h.stepName(c)
@@ -263,6 +274,24 @@ func (h *headerLine) step(c byte) error {
 	default:
 		return h.stepTransferEncoding(c)
 	}
+}
+
+func (h *headerLine) checkWire() error {
+	frame := h.frame
+	if frame == nil {
+		return nil
+	}
+	if !frame.fixed {
+		return nil
+	}
+	reserve := 4
+	if h.state == hdrName {
+		reserve = 5
+	}
+	if frame.length > int64(h.wire.left)-int64(reserve) {
+		return replyTooLarge
+	}
+	return nil
 }
 
 func (h *headerLine) stepName(c byte) error {
@@ -379,15 +408,21 @@ func (h *headerLine) commit() {
 	}
 }
 
-func readHeaders(r io.ByteReader, frame *bodyFrame?) error {
+func readHeaders(w *wire, frame *bodyFrame?) error {
 	remaining := headerLimit
 	for {
-		field := headerLine{frame: frame}
-		n := scanLine(r, sectionLine(remaining), &field)?
+		field := headerLine{frame: frame, wire: w}
+		n := scanLine(w, sectionLine(remaining), &field)?
 		remaining -= n
 		if field.state == hdrStart {
 			return nil
 		}
 		field.commit()
+		committed := frame
+		if committed != nil && committed.fixed {
+			if committed.length > int64(w.left)-2 {
+				return replyTooLarge
+			}
+		}
 	}
 }
