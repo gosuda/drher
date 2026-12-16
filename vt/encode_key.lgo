@@ -358,7 +358,7 @@ const keySpecs = [KeyPaste + 1]keySpec{
 
 // encodeKey appends the bytes that input/key_encode.zig encode writes for e under m. An event the reference encodes to nothing appends nothing.
 func encodeKey(dst []byte, m InputModes, e KeyEvent) ([]byte, error) {
-	if m.KittyFlags > kittyFlagsAll {
+	if m.KittyFlags > kittyFlagsAll || m.ModifyOtherKeys > 2 {
 		return dst, ErrInputModes
 	}
 	if e.Action > KeyRepeat || e.Key > KeyPaste || (e.Mods|e.Consumed)&^allMods != 0 || e.Unshifted < 0 || e.Unshifted > maxCodepoint {

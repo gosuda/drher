@@ -63,10 +63,11 @@ type rejectedCase struct {
 func rejectedState(t *testing.T, m vt.InputModes, in vt.PointerState, c rejectedCase) vt.PointerState {
 	t.Helper()
 	var dst [64]byte
+	dst[0], dst[1], dst[2] = 0xfd, 0x5a, 0xa5
 	var next vt.PointerState
 	slot := &next
 	var err error
-	_, *slot, err = vt.Encode(dst[:0], m, in, c.event)
+	_, *slot, err = vt.Encode(dst[:3], m, in, c.event)
 	if err == nil {
 		t.Fatalf("%#v: accepted, want typed %v", c.event, c.want)
 		return in
@@ -74,7 +75,7 @@ func rejectedState(t *testing.T, m vt.InputModes, in vt.PointerState, c rejected
 	if !errors.Is(err, c.want) {
 		t.Fatalf("%#v: got %v, want typed %v", c.event, err, c.want)
 	}
-	if dst != ([64]byte{}) {
+	if dst != ([64]byte{0xfd, 0x5a, 0xa5}) {
 		t.Fatalf("%#v: rejected event wrote into the caller's buffer", c.event)
 	}
 	if next != in {
@@ -116,6 +117,25 @@ func TestEncodeRejectsOnlyValuesOutsideTheMirroredTypes(t *testing.T) {
 		bad = m
 		bad.HeldButtons = mask
 		checkRejected(t, bad, vt.Pointer{}, vt.ErrInputModes)
+	}
+}
+
+func TestEncodeRejectsModifyOtherKeysAboveTwo(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	pointerModes := m
+	pointerModes.MouseReporting, pointerModes.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	pointerModes.HeldButtons = vt.HeldLeft
+	_, atCell := encodeWith(t, pointerModes, vt.PointerState{}, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5})
+	plain := vt.KeyEvent{Key: vt.KeyA, Unshifted: 'a', Text: "a", Action: vt.KeyPress}
+	kitty := m
+	kitty.KittyFlags = vt.KittyDisambiguate
+	for _, modes := range []vt.InputModes{m, kitty} {
+		modes.ModifyOtherKeys = 2
+		if got := encode(t, modes, plain); got != "a" {
+			t.Fatalf("ModifyOtherKeys 2 with KittyFlags %#x sent %q, want %q", modes.KittyFlags, got, "a")
+		}
+		modes.ModifyOtherKeys = 3
+		rejectedState(t, modes, atCell, rejectedCase{event: plain, want: vt.ErrInputModes})
 	}
 }
 
