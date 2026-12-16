@@ -1,0 +1,33 @@
+package vt_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+func TestPasteReplacesXtermUnsafeBytesAndMapsLineFeedOnlyWhenUnbracketed(t *testing.T) {
+	const reference = "Ghostty paste.zig: bytes always replaced by a space (per xterm's behavior), regardless of bracketed paste mode; non-bracketed paste replaces newline with CR"
+	unsafe := []byte{0x00, 0x08, 0x05, 0x04, 0x1b, 0x7f, 0x03, 0x1c, 0x15, 0x1a, 0x11, 0x13, 0x17, 0x16, 0x12, 0x0f}
+	plain := vt.NewInputModes(pane)
+	bracketed := plain
+	bracketed.BracketedPaste = true
+	for b := range 256 {
+		c := byte(b)
+		kept := c
+		if slices.Contains(unsafe, c) {
+			kept = ' '
+		}
+		body := vt.Paste("x" + string([]byte{c}) + "y")
+		if got, want := encode(t, bracketed, body), "\x1b[200~x"+string([]byte{kept})+"y\x1b[201~"; got != want {
+			t.Errorf("%s: bracketed paste of %#x sent %q, want %q", reference, c, got, want)
+		}
+		if c == '\n' {
+			kept = '\r'
+		}
+		if got, want := encode(t, plain, body), "x"+string([]byte{kept})+"y"; got != want {
+			t.Errorf("%s: paste of %#x sent %q, want %q", reference, c, got, want)
+		}
+	}
+}

@@ -1,0 +1,5 @@
+package vt
+
+func StreamBudget(p *Tokenizer) int {
+	return p.stream.remaining
+}

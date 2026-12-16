@@ -1,0 +1,117 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+type pointerCase struct {
+	reference string
+	modes     vt.InputModes
+	steps     []pointerStep
+}
+
+func tracking(size screen.Size, reporting screen.MouseReporting, format screen.MouseEncoding) vt.InputModes {
+	m := vt.NewInputModes(size)
+	m.MouseReporting, m.MouseEncoding = reporting, format
+	return m
+}
+
+func at(action vt.PointerAction, button vt.MouseButton, x, y float32) vt.Pointer {
+	return vt.Pointer{Action: action, Button: button, X: x, Y: y}
+}
+
+func checkPointers(t *testing.T, cases []pointerCase) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.reference, func(t *testing.T) { pointerSequence(t, c.modes, c.steps) })
+	}
+}
+
+func TestPointerReportsFollowTheTrackingMode(t *testing.T) {
+	const x10 = "Ghostty mouse_encode.zig shouldReport: X10 only reports button presses of left, middle, and right"
+	x10Modes := tracking(pane, screen.MouseX10, screen.EncodingX10)
+	normal := tracking(pane, screen.MouseNormal, screen.EncodingSGR)
+	button := tracking(pane, screen.MouseButtonMotion, screen.EncodingSGR)
+	checkPointers(t, []pointerCase{
+		{x10 + ", middle", x10Modes, []pointerStep{{at(vt.PointerPress, vt.ButtonMiddle, 5, 5), "\x1b[M!&&"}}},
+		{x10 + ", right", x10Modes, []pointerStep{{at(vt.PointerPress, vt.ButtonRight, 5, 5), "\x1b[M\"&&"}}},
+		{x10 + ", no release", x10Modes, []pointerStep{{at(vt.PointerRelease, vt.ButtonLeft, 5, 5), ""}}},
+		{x10 + ", no wheel", x10Modes, []pointerStep{{at(vt.PointerPress, vt.ButtonFour, 5, 5), ""}}},
+		{"shouldReport: normal mode does not report motion; buttonCode: SGR releases keep the button", normal, []pointerStep{
+			{at(vt.PointerRelease, vt.ButtonLeft, 5, 5), "\x1b[<0;6;6m"},
+			{at(vt.PointerMotion, vt.ButtonLeft, 6, 5), ""},
+		}},
+		{"shouldReport: button mode requires an active button for motion events", button, []pointerStep{
+			{at(vt.PointerMotion, vt.NoButton, 5, 5), ""},
+			{at(vt.PointerMotion, vt.ButtonLeft, 5, 5), "\x1b[<32;6;6M"},
+		}},
+	})
+}
+
+func TestPointerButtonCodeCarriesShiftMetaAndControl(t *testing.T) {
+	const reference = "xterm ctlseqs, mouse tracking: the modifiers are added to the button code, 4=Shift, 8=Meta, 16=Control; Ghostty encodes no Super bit"
+	var cases []pointerCase
+	for _, c := range []struct {
+		mods vt.Mods
+		want string
+	}{
+		{vt.Shift, "\x1b[<4;6;6M"}, {vt.Alt, "\x1b[<8;6;6M"}, {vt.Ctrl, "\x1b[<16;6;6M"},
+		{vt.Shift | vt.Alt | vt.Ctrl, "\x1b[<28;6;6M"}, {vt.Super, "\x1b[<0;6;6M"},
+	} {
+		p := at(vt.PointerPress, vt.ButtonLeft, 5, 5)
+		p.Modifiers = c.mods
+		cases = append(cases, pointerCase{reference, tracking(pane, screen.MouseNormal, screen.EncodingSGR), []pointerStep{{p, c.want}}})
+	}
+	checkPointers(t, cases)
+}
+
+func TestPointerCoordinateFormats(t *testing.T) {
+	wide := screen.Size{Columns: 400, Rows: 24}
+	checkPointers(t, []pointerCase{
+		{"Ghostty mouse_encode.zig: X10 mouse format can only encode X and Y up to 223, column 223", tracking(wide, screen.MouseNormal, screen.EncodingX10), []pointerStep{
+			{at(vt.PointerPress, vt.ButtonLeft, 222, 5), "\x1b[M \xff&"},
+		}},
+		{"Ghostty mouse_encode.zig: X10 mouse format can only encode X and Y up to 223, column 224", tracking(wide, screen.MouseNormal, screen.EncodingX10), []pointerStep{
+			{at(vt.PointerPress, vt.ButtonLeft, 223, 5), ""},
+		}},
+		{"Ghostty mouse_encode.zig: UTF-8 coordinates are the zero-based cell plus 33, column 6", tracking(wide, screen.MouseNormal, screen.EncodingUTF8), []pointerStep{
+			{at(vt.PointerPress, vt.ButtonLeft, 5, 5), "\x1b[M &&"},
+		}},
+		{"Ghostty mouse_encode.zig: UTF-8 coordinates are the zero-based cell plus 33, column 301", tracking(wide, screen.MouseNormal, screen.EncodingUTF8), []pointerStep{
+			{at(vt.PointerPress, vt.ButtonLeft, 300, 5), "\x1b[M \u014d&"},
+		}},
+		{"Ghostty mouse_encode.zig: SGR pixels round X and Y separately, keep the button on release, and report motion inside one cell", tracking(pane, screen.MouseAnyMotion, screen.EncodingSGRPixels), []pointerStep{
+			{at(vt.PointerPress, vt.ButtonLeft, 7.4, 5.6), "\x1b[<0;7;6M"},
+			{at(vt.PointerRelease, vt.ButtonLeft, 7, 5), "\x1b[<0;7;5m"},
+			{at(vt.PointerMotion, vt.NoButton, 5.1, 5), "\x1b[<35;5;5M"},
+			{at(vt.PointerMotion, vt.NoButton, 5.6, 5), "\x1b[<35;6;5M"},
+		}},
+	})
+}
+
+func TestPointerCellsClampToTheGrid(t *testing.T) {
+	const clamp = "Ghostty mouse_encode.zig posToCell: out-of-bounds values are clamped to the valid grid range 0 to columns or rows - 1"
+	largest := tracking(screen.Size{Columns: 1024, Rows: 512}, screen.MouseNormal, screen.EncodingSGR)
+	cases := []pointerCase{
+		{"screen.Size admits 1024 columns by 512 rows; the last cell is column 1024, row 512", largest, []pointerStep{
+			{at(vt.PointerPress, vt.ButtonLeft, 1023, 511), "\x1b[<0;1024;512M"},
+		}},
+		{"posOutOfViewport: x equal to the width is inside; " + clamp, tracking(pane, screen.MouseAnyMotion, screen.EncodingSGR), []pointerStep{
+			{at(vt.PointerMotion, vt.NoButton, 80, 24), "\x1b[<35;80;24M"},
+		}},
+		{"a drag out of the pane reports the nearest edge cell; " + clamp, tracking(pane, screen.MouseButtonMotion, screen.EncodingSGR), []pointerStep{
+			{at(vt.PointerPress, vt.ButtonLeft, 5, 5), "\x1b[<0;6;6M"},
+			{at(vt.PointerMotion, vt.ButtonLeft, -5, 5), "\x1b[<32;1;6M"},
+			{at(vt.PointerMotion, vt.ButtonLeft, 5, -3), "\x1b[<32;6;1M"},
+		}},
+	}
+	for _, x := range []float32{65535, -65535} {
+		for _, p := range []vt.Pointer{at(vt.PointerPress, vt.ButtonLeft, x, 0), at(vt.PointerPress, vt.ButtonLeft, 0, x)} {
+			cases = append(cases, pointerCase{"Ghostty probe admits positions -65535 to 65535; a press outside the viewport is not reported in normal mode", largest, []pointerStep{{p, ""}}})
+		}
+	}
+	checkPointers(t, cases)
+}
