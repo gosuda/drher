@@ -19,3 +19,24 @@ func TestProjectNameIsTheLongestPrefixThatFits(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectDisplaySeparatorsPreserveFolder(t *testing.T) {
+	prefix := strings.Repeat("n", 254)
+	cases := []struct{ folder, name string }{
+		{hostPath(`/w/team\api`), "api"},
+		{hostPath(`/w/team\` + prefix + "가"), prefix},
+		{hostPath(`/w/team\` + prefix + "n"), prefix + "n"},
+	}
+	if !onWindows {
+		cases = append(cases, struct{ folder, name string }{`/w/team\`, "team"})
+	}
+	for _, tc := range cases {
+		w := roomy(t)
+		id, _ := w.open(0, tc.folder)
+		project := w.Tree().Project(id)
+		name, folder := project?.Name ?? "", project?.Folder ?? ""
+		if name != tc.name || folder != tc.folder {
+			t.Errorf("Open(%q) gave name %q and folder %q, want name %q and the original folder", tc.folder, name, folder, tc.name)
+		}
+	}
+}

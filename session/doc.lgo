@@ -78,6 +78,12 @@
 // Open also carries the scope in the high six bits. Only Open accepts zero
 // to omit the client's revision precondition.
 //
+// A new Project takes its display name from the last nonempty component of
+// the supplied folder. Both slash and backslash separate display components
+// on every host. If there is no such component, the name is "/".
+// Use the longest complete UTF-8 prefix that fits in 255 bytes.
+// These display rules do not change the resolved folder used for launch.
+//
 // First applicable failure wins. A check needs its operands: an invalid
 // leaf relationship defines no Move or Proportion geometry, Divide's depth is
 // independent of its axis, and Move checks destination depth after source
