@@ -281,17 +281,13 @@ func (q *InQueue) classifyEnd() error {
 	return nil
 }
 
-// OutQueue holds unsent request bytes and descriptors. Each send works on one
-// offer: Offer snapshots every unsent byte and descriptor, Sent(n) with n > 0
-// acknowledges at most that byte span and consumes exactly those descriptors.
-// Push or a positive send ends the offer, so no acknowledgement crosses a
-// descriptor that the sender was not given.
+// OutQueue owns descriptors from Push until it closes them on failure or
+// hands them to the sender on the first successful positive Sent.
 type OutQueue struct {
 	buf        []byte
 	off        int
 	fds        []int
 	offerBytes int
-	offerFds   int
 	maxBytes   int
 	maxFds     int
 	closer     FdCloser
@@ -328,7 +324,6 @@ func (q *OutQueue) failWith(err error) error {
 	fireClose(q.closer, q.fds)
 	q.fds = nil
 	q.offerBytes = 0
-	q.offerFds = 0
 	q.buf = nil
 	q.off = 0
 	return q.latched
@@ -358,20 +353,20 @@ func (q *OutQueue) Push(frame []byte, fds []int) error {
 	q.buf = append(q.buf, frame...)
 	q.fds = append(q.fds, fds...)
 	q.offerBytes = 0
-	q.offerFds = 0
 	return nil
 }
 
-// Offer returns views of every unsent byte and descriptor. The views stay
-// valid until the next Push or positive Sent.
+// Offer lends the unsent bytes and descriptors for one send. Push invalidates
+// the offer. Sent(0) leaves the offer and its ownership unchanged.
 func (q *OutQueue) Offer() ([]byte, []int) {
 	q.offerBytes = len(q.buf) - q.off
-	q.offerFds = len(q.fds)
-	return q.buf[q.off:], q.fds[:q.offerFds:q.offerFds]
+	return q.buf[q.off:], slices.Clip(q.fds)
 }
 
-// Sent records a send of n bytes from the current offer. Zero keeps the offer;
-// a count outside the offer is fatal and closes every queued descriptor.
+// Sent acknowledges bytes from the current offer. On success with n > 0,
+// the sender owns the entire offered descriptor slice and must close each
+// local descriptor, even after a short write. An invalid count fails the
+// queue and closes all descriptors it still owns.
 func (q *OutQueue) Sent(n int) error {
 	if q.latched != nil {
 		return q.latched
@@ -383,9 +378,8 @@ func (q *OutQueue) Sent(n int) error {
 		return q.failWith(&SizeError{Size: n})
 	}
 	q.off += n
-	q.fds = q.fds[q.offerFds:]
+	q.fds = nil
 	q.offerBytes = 0
-	q.offerFds = 0
 	if q.off == len(q.buf) {
 		q.buf = q.buf[:0]
 		q.off = 0
