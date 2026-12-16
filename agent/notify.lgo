@@ -53,15 +53,28 @@ type Notice struct {
 //     clock, or by the Observe that confirms another tuple, before that
 //     Observe arms its successor. So a successor never loses a confirmed
 //     tuple.
+//   - Confirmation is monotone for this Pane: one run high water and, in
+//     that run, a separate serial high water for prompts and for Done
+//     completions, kept across withdrawals and presentations. Advancing to
+//     a newer authenticated run resets both serials. A tuple from an older
+//     run, or at or below its kind's serial high water in the current run,
+//     is a replay; likewise a withdrawal identifying an older run. A replay
+//     never displaces an armed tuple: a hidden Observe ignores it and a
+//     non-hidden Observe only drops the armed tuple. A tuple above its
+//     kind's high water is new work, including serial 1 of a new run and a
+//     small serial in the other kind's space.
 //   - Any Visibility other than PaneHidden, in Observe or Tick, drops the
 //     armed tuple without presenting it. Hiding the Pane again never rearms
 //     a tuple that is still confirmed.
 type Notifier struct {
-	current Notice
-	since   Stamp
-	policy  NotifyPolicy
-	armed   bool
-	refuse  bool
+	current      Notice
+	run          uint64
+	promptSerial uint64
+	doneSerial   uint64
+	since        Stamp
+	policy       NotifyPolicy
+	armed        bool
+	refuse       bool
 }
 
 func NewNotifier(policy NotifyPolicy) (Notifier, error) {
@@ -84,13 +97,48 @@ func (n *Notifier) noticeFor(v View) Notice {
 	return Notice{}
 }
 
+func (n *Notifier) beginRun(run uint64) {
+	n.run, n.promptSerial, n.doneSerial = run, 0, 0
+}
+
+func (n *Notifier) advance(next Notice) bool {
+	if next.Run < n.run {
+		return false
+	}
+	if next.Run > n.run {
+		n.beginRun(next.Run)
+	}
+	seen := &n.promptSerial
+	if next.Kind == NoticeDone {
+		seen = &n.doneSerial
+	}
+	if next.Serial <= *seen {
+		return false
+	}
+	*seen = next.Serial
+	return true
+}
+
 func (n *Notifier) Observe(v View, vis Visibility, now Stamp) Notice {
 	next := n.noticeFor(v)
-	if vis != PaneHidden {
-		n.current, n.armed = next, false
+	stale := false
+	if next != (Notice{}) {
+		stale = !n.advance(next)
+	} else if !n.refuse && v.Authenticated && v.Run != 0 {
+		if v.Run < n.run {
+			stale = true
+		} else if v.Run > n.run {
+			n.beginRun(v.Run)
+		}
+	}
+	if stale {
+		if vis != PaneHidden {
+			n.armed = false
+		}
 		return Notice{}
 	}
-	if next == n.current {
+	if vis != PaneHidden {
+		n.current, n.armed = next, false
 		return Notice{}
 	}
 	displaced := n.Pending()

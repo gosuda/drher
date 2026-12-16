@@ -184,6 +184,34 @@ func notifySuccessorRules() []notifyRuleCase {
 	}
 }
 
+func notifyReplayRules() []notifyRuleCase {
+	d, ms, hid, shown := agent.Dwell, time.Millisecond, agent.PaneHidden, agent.PaneVisible
+	ask73 := authView(7, agent.NeedsYou, 3, 0)
+	ask74 := authView(7, agent.NeedsYou, 4, 0)
+	ask81 := authView(8, agent.NeedsYou, 1, 0)
+	done71 := authView(7, agent.Done, 0, 1)
+	done81 := authView(8, agent.Done, 0, 1)
+	withdrawn7 := authView(7, agent.NeedsYou, 0, 0)
+	return []notifyRuleCase{
+		{name: "replay_timeline_stale_prior_run_and_new_run", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: ask73, vis: hid, at: 0, wantPend: askNotice(7, 3), wantDue: d},
+			{view: withdrawn7, vis: hid, at: 10 * ms, wantTold: askNotice(7, 3)},
+			{view: ask73, vis: hid, at: 20 * ms},
+			{view: ask74, vis: hid, at: 30 * ms, wantPend: askNotice(7, 4), wantDue: 30*ms + d},
+			{view: ask73, vis: hid, at: 40 * ms, wantPend: askNotice(7, 4), wantDue: 30*ms + d},
+			{view: ask73, vis: shown, at: 50 * ms},
+			{view: ask74, vis: hid, at: 60 * ms},
+			{view: ask81, vis: hid, at: 70 * ms, wantPend: askNotice(8, 1), wantDue: 70*ms + d},
+			{view: done71, vis: hid, at: 80 * ms, wantPend: askNotice(8, 1), wantDue: 70*ms + d},
+			{view: withdrawn7, vis: hid, at: 90 * ms, wantPend: askNotice(8, 1), wantDue: 70*ms + d},
+			{isTick: true, vis: hid, at: 70*ms + d, wantTold: askNotice(8, 1)},
+			{view: done81, vis: hid, at: 70*ms + d, wantPend: doneNotice(8, 1), wantDue: 70*ms + 2*d},
+			{view: ask81, vis: hid, at: 80*ms + d, wantPend: doneNotice(8, 1), wantDue: 70*ms + 2*d},
+			{isTick: true, vis: hid, at: 70*ms + 2*d, wantTold: doneNotice(8, 1)},
+		}},
+	}
+}
+
 func notifyEndRules() []notifyRuleCase {
 	d, ms, hid := agent.Dwell, time.Millisecond, agent.PaneHidden
 	ask11 := authView(1, agent.NeedsYou, 1, 0)
@@ -337,6 +365,7 @@ func runRuleCases(t *testing.T, cases []notifyRuleCase) {
 func TestNotifierRuleTable(t *testing.T) {
 	runRuleCases(t, notifyCoreRules())
 	runRuleCases(t, notifySuccessorRules())
+	runRuleCases(t, notifyReplayRules())
 	runRuleCases(t, notifyEndRules())
 	runRuleCases(t, notifyTreeVisibilityRules())
 	runRuleCases(t, notifyLocalFocusRules())
