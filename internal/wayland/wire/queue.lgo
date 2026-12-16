@@ -235,11 +235,11 @@ func (q *InQueue) Next() ([]byte, error) {
 }
 
 func (q *InQueue) TakeFds(n int) ([]int, error) {
-	if n == 0 {
-		return nil, nil
-	}
 	if q.state != queueOpen {
 		return nil, q.terminal("take")
+	}
+	if n == 0 {
+		return nil, nil
 	}
 	if n < 0 || len(q.fds) < n {
 		return nil, &NeedMoreError{Want: n, Have: len(q.fds)}

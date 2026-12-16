@@ -553,7 +553,7 @@ func (c *inCase) next() {
 }
 
 func (c *inCase) take() {
-	n := 1 + c.r.IntN(2)
+	n := c.r.IntN(3)
 	want, wantKind := c.expectTake(n)
 	got, err := c.q.TakeFds(n)
 	if err != nil {
