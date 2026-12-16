@@ -1,0 +1,30 @@
+package screen_test
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func TestResizeRejectsEveryIncompleteGrid(t *testing.T) {
+	base := blank(t, screen.Size{Columns: 3, Rows: 3})
+	full := []screen.Cell{{Cluster: "a"}, {Cluster: "b"}, {Cluster: "c"}, {Cluster: "d"}}
+	for _, present := range [][]int{{}, {0}, {1}} {
+		edit := base.Edit()
+		edit.Size = screen.Size{Columns: 4, Rows: 2}
+		for _, y := range present {
+			edit.Spans = append(edit.Spans, screen.Span{Row: y, Cells: full})
+		}
+		checkIncompleteResize(t, base, present)(screen.Apply(base, edit))
+	}
+}
+
+func checkIncompleteResize(t *testing.T, base screen.State, present []int) func(screen.State, error) {
+	return func(returned screen.State, err error) {
+		t.Helper()
+		if !errors.Is(err, screen.ErrResize) || !screen.Equal(returned, base) {
+			t.Fatalf("resize with rows %v of 2: got %v, want the resize error and the old picture", present, err)
+		}
+	}
+}
