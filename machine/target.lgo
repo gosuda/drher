@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -347,6 +348,9 @@ type linkPipes struct {
 
 var startSupervisor = (*exec.Cmd).Start
 
+// shutdownLink ends the owner side of a link; tests replace it to inject a result.
+var shutdownLink = unix.Shutdown
+
 // settle starts a supervisor on the link, waits for its end, and maps its
 // record. drher sends no signal: a stop is the end of its side of the link.
 func (r Resolver) settle(parent context.Context, args []string, fds [2]int) (string, string, error) {
@@ -357,19 +361,50 @@ func (r Resolver) settle(parent context.Context, args []string, fds [2]int) (str
 	stderr := cappedOutput{limit: diagnosticLimit}
 	pipes := linkPipes{peer: peer, stdout: &stdout, stderr: &stderr}
 	cmd := supervisorCommand(r, args, pipes)
+	// Arm the shutdown before the supervisor starts, so a cancellation
+	// during the start still ends the owner link. Every return below
+	// joins the one callback before the deferred close runs, so no
+	// callback can race the closed descriptor.
+	var shutdownWG sync.WaitGroup
+	var shutdownErr error
+	shutdownWG.Add(1)
+	stopShutdown := context.AfterFunc(ctx, func() {
+		shutdownErr = shutdownLink(link, unix.SHUT_WR)
+		shutdownWG.Done()
+	})
+	joinShutdown := func() {
+		if stopShutdown() {
+			shutdownWG.Done()
+		}
+		shutdownWG.Wait()
+	}
+	defer unix.Close(link)?
 	startErr := startSupervisor(cmd)
 	peerErr := peer.Close()
 	if startErr != nil {
-		return "", "", startFailure(errors.Join(startErr, peerErr, unix.Close(link)))
+		joinShutdown()
+		return "", "", startFailure(errors.Join(startErr, peerErr, shutdownErr))
 	}
-	defer unix.Close(link)?
-	end := awaitSupervisor(ctx, link, cmd)
+	end := awaitSupervisor(ctx, cmd, shutdownWG.Wait)
+	// The waiter has returned. Disarm if possible, balance Done only
+	// on a successful disarm, and join once before reading the result.
+	joinShutdown()
+	// A failed or incomplete wait or a failed peer close reports all
+	// causes at once and reads no record. Only a successfully waited
+	// child with a closed peer contributes its record, with the
+	// shutdown failure primary.
 	if end.stopped || end.failure != nil || peerErr != nil {
-		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(end.failure, peerErr)}
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, end.failure, peerErr)}
 	}
 	rec, recordErr := readRecord(link)
 	if recordErr != nil {
-		return "", "", &ResolutionError{Kind: SSHCleanup, cause: recordErr}
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, recordErr)}
+	}
+	if shutdownErr != nil {
+		if rec.errno == 0 {
+			return "", "", &ResolutionError{Kind: SSHCleanup, cause: shutdownErr}
+		}
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, failureCause(rec.errno))}
 	}
 	out := childOutput{stdout: stdout.data.String(), stderr: stderr.data.String(), overflow: stdout.overflow}
 	return settled(parent, rec, &out)
@@ -404,11 +439,12 @@ type awaited struct {
 }
 
 // awaitSupervisor waits for the end of the supervisor. When the context ends
-// first, it ends its side of the link and waits at most cleanupTimeout. The
-// link stays open, so the record can still arrive. The waiter is the only
-// reaper and outlives this call: it reaps the supervisor when it ends, also
-// when Cmd.Wait fails without reaping it.
-func awaitSupervisor(ctx context.Context, link int, cmd *exec.Cmd) awaited {
+// first, awaitStopped joins the armed owner shutdown through shutdownWait
+// before the cleanup bound starts and waits at most cleanupTimeout after
+// it. The link stays open, so the record can still arrive.
+// The waiter is the only reaper and outlives this call: it reaps the supervisor
+// when it ends, also when Cmd.Wait fails without reaping it.
+func awaitSupervisor(ctx context.Context, cmd *exec.Cmd, shutdownWait func()) awaited {
 	done := make(chan struct{})
 	var waitErr error
 	pid := cmd.Process.Pid
@@ -424,7 +460,7 @@ func awaitSupervisor(ctx context.Context, link int, cmd *exec.Cmd) awaited {
 	case <-done:
 		return awaited{failure: waitErr}
 	case <-ctx.Done():
-		return awaitStopped(ctx, link, done, &waitErr)
+		return awaitStopped(ctx, done, &waitErr, shutdownWait)
 	}
 }
 
@@ -446,13 +482,18 @@ func reapSupervisor(pid int) {
 	}
 }
 
-// awaitStopped ends the drher side of the link and waits for the supervisor.
-func awaitStopped(ctx context.Context, link int, done chan struct{}, waitErr *error) awaited {
-	stopErr := unix.Shutdown(link, unix.SHUT_WR)
+// awaitStopped waits bounded for the supervisor after the context ended.
+// It joins the already armed shutdown through the completion callback
+// first and never disarms it, so the cleanup bound starts only after the
+// shutdown completes. The bounded wait runs even when the shutdown
+// failed; settle then reports that failure once, as SSHCleanup, before
+// any record is read. It starts no second shutdown.
+func awaitStopped(ctx context.Context, done chan struct{}, waitErr *error, shutdownWait func()) awaited {
+	shutdownWait()
 	if !endedInTime(done) {
-		return awaited{failure: errors.Join(ctx.Err(), stopErr), stopped: true}
+		return awaited{failure: ctx.Err(), stopped: true}
 	}
-	return awaited{failure: errors.Join(*waitErr, stopErr)}
+	return awaited{failure: *waitErr}
 }
 
 // endedInTime waits for the end of a stopped supervisor until the bound.

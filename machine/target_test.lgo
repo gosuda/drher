@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -14,10 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 func TestExplicitTargetDoesNotUseSSHOrGuessMissingFields(t *testing.T) {
@@ -735,4 +738,156 @@ func TestOnlyFirstHundredNonNoneIdentitiesAreExpanded(t *testing.T) {
 	}
 }
 
+// observePeerEOF polls peer (package `poll` retries interruptions) until
+// readable or timeout expires and reports whether a read then returns
+// EOF.
+func observePeerEOF(peer *os.File, timeout time.Duration) (bool, error) {
+	events := []unix.PollFd{{Fd: int32(peer.Fd()), Events: unix.POLLIN}}
+	ready, err := poll(events, time.Now().Add(timeout))
+	if err != nil {
+		return false, err
+	}
+	if !ready || events[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
+		return false, nil
+	}
+	var buf [1]byte
+	_, err = peer.Read(buf[:])
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
 
+// heldStartRun holds the supervisor start inside the startSupervisor seam.
+// When cancelDuring is set it cancels the parent context from inside the
+// held start and observes the peer end with the cleanup bound: the relay
+// must end the owner link so the peer observes EOF before the start
+// returns and settle releases the peer. Otherwise it observes the peer
+// with a zero bound and expects no EOF. The held start then fails with
+// the held sentinel either way, so settle reaches it through the
+// start-error path and waits for no process.
+func heldStartRun(t *testing.T, cancelDuring bool) error {
+	t.Helper()
+	original := startSupervisor
+	t.Cleanup(func() { startSupervisor = original })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	held := errors.New("supervisor start held")
+	var readErr error
+	peerEOF := false
+	startSupervisor = func(cmd *exec.Cmd) error {
+		peer, ok := cmd.Stdin.(*os.File)
+		if !ok {
+			readErr = fmt.Errorf("supervisor stdin is %T, want the owner peer file", cmd.Stdin)
+			return held
+		}
+		timeout := time.Duration(0)
+		if cancelDuring {
+			cancel()
+			timeout = cleanupTimeout
+		}
+		observed, err := observePeerEOF(peer, timeout)
+		if err != nil {
+			readErr = err
+			return held
+		}
+		peerEOF = observed
+		return held
+	}
+	// The held start never runs this program.
+	_, _, err := Resolver{Program: "/nonexistent/ssh"}.run(ctx, []string{"-V"})
+	if readErr != nil {
+		return fmt.Errorf("holding start: %w", readErr)
+	}
+	if cancelDuring && !peerEOF {
+		return fmt.Errorf("peer observed no EOF during held start after cancellation")
+	}
+	if !cancelDuring && peerEOF {
+		return fmt.Errorf("peer observed EOF during held start without cancellation")
+	}
+	if !errors.Is(err, held) {
+		return fmt.Errorf("settle error does not wrap the held start: %w", err)
+	}
+	return nil
+}
+
+func TestCancellationReachesOwnerLinkDuringStart(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancelDuring bool
+	}{
+		{"cancelled during start", true},
+		{"not cancelled", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := heldStartRun(t, tc.cancelDuring); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestCancelledAwaitStartsCleanupBoundAfterShutdownJoin proves the bound
+// starts after the shutdown join: in virtual time the supervisor ends
+// just past cleanupTimeout, inside the full cleanupTimeout that follows
+// a controlled shutdown join, so only a bound started after the join sees it
+// in time.
+func TestCancelledAwaitStartsCleanupBoundAfterShutdownJoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		done := make(chan struct{})
+		time.AfterFunc(cleanupTimeout+cleanupTimeout/4, func() { close(done) })
+		waitErr := errors.New("supervisor wait finished")
+		end := awaitStopped(ctx, done, &waitErr, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout/2)
+			defer cancel()
+			<-ctx.Done()
+		})
+		if !errors.Is(end.failure, waitErr) {
+			t.Fatalf("cleanup bound started before the shutdown join: %v", end.failure)
+		}
+	})
+}
+
+// shutdownFailureRun cancels a real supervised program whose owner
+// shutdown ends the link for real and then fails with a sentinel. The
+// cancelled run must report that failure as SSHCleanup, ahead of the
+// deadline the cancellation also produced. With the post-wait fault
+// the supervisor record also carries EPERM and both causes must survive.
+func shutdownFailureRun(t *testing.T) error {
+	t.Helper()
+	original := shutdownLink
+	defer func() { shutdownLink = original }()
+	sentinel := errors.New("link shutdown failed")
+	shutdownLink = func(link, how int) error {
+		return errors.Join(unix.Shutdown(link, how), sentinel)
+	}
+	tree := symlinkTestBinary(t, treeProgName)
+	dir := t.TempDir()
+	env := treeEnv(t, dir, treeNode{ID: 1, Kind: nodePlain})
+	err := cancelAtMarks(tree, env, dir, 1)
+	assertNoMarkAlive(t, dir, 0)
+	failure, ok := errors.AsType[*ResolutionError](err)
+	if !ok || failure.Kind != SSHCleanup || !errors.Is(err, sentinel) || errors.Is(err, context.Canceled) {
+		return fmt.Errorf("shutdown failure did not lead as %s: %w", SSHCleanup, err)
+	}
+	faultDir := t.TempDir()
+	faultRunEnv := append(treeEnv(t, faultDir, treeNode{ID: 1, Kind: nodePlain}), faultEnv+"=post-wait")
+	faultErr := cancelAtMarks(tree, faultRunEnv, faultDir, 1)
+	assertNoMarkAlive(t, faultDir, 0)
+	faultFailure, ok := errors.AsType[*ResolutionError](faultErr)
+	if !ok || faultFailure.Kind != SSHCleanup || !errors.Is(faultErr, sentinel) || !errors.Is(faultErr, unix.EPERM) || errors.Is(faultErr, context.Canceled) {
+		return fmt.Errorf("post-wait shutdown failure did not lead as %s: %w", SSHCleanup, faultErr)
+	}
+	return nil
+}
+
+func TestShutdownFailureDuringCancellationReportsSSHCleanup(t *testing.T) {
+	if err := shutdownFailureRun(t); err != nil {
+		t.Fatal(err)
+	}
+}
