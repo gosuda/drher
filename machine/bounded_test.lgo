@@ -41,7 +41,7 @@ func checkEntry() bool {
 		os.Exit(2)
 	}
 	if limit > maxTestTasks {
-		fmt.Fprintf(os.Stderr, "machine: need a known cgroup task limit <= %d (got %d); use SLOT_TASKS_MAX=400 SLOT_RUNTIME_MAX=120 /home/alpha/repos-devtool/tmp/locks/slot <test command>\n", maxTestTasks, limit)
+		fmt.Fprintf(os.Stderr, "machine: need a known cgroup task limit <= %d (got %d); run the test in a cgroup with TasksMax=%d or lower\n", maxTestTasks, limit, maxTestTasks)
 		os.Exit(2)
 	}
 	if len(os.Args) == 0 {
@@ -152,9 +152,11 @@ func reserveLaunch(env []string) error {
 	return launch(env, func() error { return nil })
 }
 
-// launch spends one credit of the shared budget on start while it holds the
-// budget's lock. A start that fails leaves no process running and gets its
-// credit back; a credit that a start used never returns.
+// launch spends one credit of the shared budget on start. The spending
+// transaction ends (lock released, file closed) before start runs, so no
+// post-start close can turn a live process into a start error. A failed
+// start leaves no process running and refunds through a separate refund
+// transaction; a credit that a start used never returns.
 func launch(env []string, start func() error) error {
 	path := ""
 	for _, pair := range env {
@@ -162,23 +164,76 @@ func launch(env []string, start func() error) error {
 			path = value
 		}
 	}
+	if err := spendBudgetCredit(path); err != nil {
+		return err
+	}
+	if err := start(); err != nil {
+		return errors.Join(err, refundBudgetCredit(path))
+	}
+	return nil
+}
+
+// spendBudgetCredit decrements the budget count by one under the lock and
+// ends the transaction before returning. If closing the file fails after
+// the decremented count reached it, spendBudgetCredit refunds the credit
+// in a separate transaction and joins both failures, so the refund stays
+// visible and no start follows a failed transaction end.
+func spendBudgetCredit(path string) error {
+	file, count, err := lockBudgetFile(path)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return errors.Join(fmt.Errorf("tree process budget exhausted: %w", unix.EDQUOT), unlockBudgetFile(file))
+	}
+	var remaining [4]byte
+	binary.LittleEndian.PutUint32(remaining[:], count-1)
+	if _, err := file.WriteAt(remaining[:], 0); err != nil {
+		return errors.Join(err, unlockBudgetFile(file))
+	}
+	if err := unlockBudgetFile(file); err != nil {
+		return errors.Join(err, refundBudgetCredit(path))
+	}
+	return nil
+}
+
+// refundBudgetCredit returns one credit to the shared budget. It re-reads
+// the count under the lock rather than restoring a remembered value, so
+// credits spent or refunded by other launches in between survive.
+func refundBudgetCredit(path string) error {
+	file, count, err := lockBudgetFile(path)
+	if err != nil {
+		return err
+	}
+	var remaining [4]byte
+	binary.LittleEndian.PutUint32(remaining[:], count+1)
+	if _, err := file.WriteAt(remaining[:], 0); err != nil {
+		return errors.Join(err, unlockBudgetFile(file))
+	}
+	return unlockBudgetFile(file)
+}
+
+// lockBudgetFile opens the budget file, takes its exclusive lock, and
+// reads the count. On every error path it closes the file through
+// closeBudgetFile (defined in tree_test.lgo), which releases any lock
+// taken, and the caller must check the error before reading the file
+// or the count.
+func lockBudgetFile(path string) (*os.File, uint32, error) {
 	file := os.OpenFile(path, os.O_RDWR, 0)?
-	defer file.Close()?
+	errdefer closeBudgetFile(file)?
 	unix.Flock(int(file.Fd()), unix.LOCK_EX)?
 	var remaining [4]byte
 	_ = io.ReadFull(file, remaining[:])?
-	count := binary.LittleEndian.Uint32(remaining[:])
-	if count == 0 {
-		return fmt.Errorf("tree process budget exhausted: %w", unix.EDQUOT)
-	}
-	binary.LittleEndian.PutUint32(remaining[:], count-1)
-	_ = file.WriteAt(remaining[:], 0)?
-	if err := start(); err != nil {
-		binary.LittleEndian.PutUint32(remaining[:], count)
-		_, refundErr := file.WriteAt(remaining[:], 0)
-		return errors.Join(err, refundErr)
-	}
-	return nil
+	return file, binary.LittleEndian.Uint32(remaining[:]), nil
+}
+
+// unlockBudgetFile releases the budget lock and closes the file through
+// closeBudgetFile, joining both failures when both happen. The file is
+// closed through closeBudgetFile (defined in tree_test.lgo) before
+// returning, so a test can report a close error after a real close,
+// which releases the lock.
+func unlockBudgetFile(file *os.File) error {
+	return errors.Join(unix.Flock(int(file.Fd()), unix.LOCK_UN), closeBudgetFile(file))
 }
 
 func taskLimit() (int, error) {

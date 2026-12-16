@@ -150,6 +150,69 @@ func TestFailedProgramLaunchReturnsOnlyItsCredit(t *testing.T) {
 	}
 }
 
+// closeBudgetFile closes the budget file at transaction end, like
+// forkProgram. A test can install a seam that closes the real file and
+// then reports an error, without touching descriptor numbers.
+var closeBudgetFile = func(file *os.File) error { return file.Close() }
+
+// TestBudgetCloseFailurePreventsStartAndRefundsCredit checks that the
+// budget transaction must end before any start: if closing the budget
+// file fails, launch must not start the child at all, and it must refund
+// the credit. The seam reports a spend sentinel on the first close (the
+// spend unlock) and a distinct refund sentinel on the second close (the
+// refund unlock, after the refunded count is already written). Both
+// sentinels must reach the launch error, so neither phase can swallow
+// its close failure. Against the old launch the seam is never consulted,
+// so the child runs and launch reports success.
+func TestBudgetCloseFailurePreventsStartAndRefundsCredit(t *testing.T) {
+	dir := t.TempDir()
+	env, err := helperEnvironment(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spendCloseErr := errors.New("simulated spend budget close failure")
+	refundCloseErr := errors.New("simulated refund budget close failure")
+	previous := closeBudgetFile
+	defer func() { closeBudgetFile = previous }()
+	closes := 0
+	closeBudgetFile = func(file *os.File) error {
+		closes++
+		err := file.Close()
+		switch closes {
+		case 1:
+			return errors.Join(err, spendCloseErr)
+		case 2:
+			return errors.Join(err, refundCloseErr)
+		default:
+			return err
+		}
+	}
+	marker := dir + "/launched"
+	cmd := exec.Command("/bin/sh", "-c", `: > "$1"`, "sh", marker)
+	cmd.Env = env
+	launchErr := launch(env, cmd.Start)
+	if cmd.Process != nil {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("started child did not exit cleanly: %v", err)
+		}
+	}
+	if !errors.Is(launchErr, spendCloseErr) {
+		t.Fatalf("want launch to report the spend budget close failure, got %v", launchErr)
+	}
+	if !errors.Is(launchErr, refundCloseErr) {
+		t.Fatalf("want launch to report the refund budget close failure, got %v", launchErr)
+	}
+	if cmd.Process != nil {
+		t.Fatalf("child started despite the budget close failure")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("target started despite the budget close failure: %v", err)
+	}
+	if got := credits(t, dir); got != 1 {
+		t.Fatalf("want 1 credit refunded after the budget close failure, got %d", got)
+	}
+}
+
 func TestTreeLaunchBudgetIsSharedAndFinite(t *testing.T) {
 	dir := t.TempDir()
 	tree := symlinkTestBinary(t, treeProgName)
