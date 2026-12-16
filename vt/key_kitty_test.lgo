@@ -33,12 +33,13 @@ func TestKittyEnterTabAndBackspaceKeepLegacyBytesUntilReportAll(t *testing.T) {
 
 func TestKittyFunctionalKeysUseKeyNumberOneOnlyWithParameters(t *testing.T) {
 	const reference = "kitty keyboard protocol: in CSI 1; modifier {ABCDEFHPQS} the number is always 1 and must be omitted if the modifiers field is also absent"
+	const special = "Ghostty key_encode.zig KittySequence.encodeSpecial: a non-none event prints CSI 1;mods:event final, including the explicit :1 for press"
 	up := press(vt.KeyArrowUp, 0, "", 0)
 	ctrlUp := press(vt.KeyArrowUp, vt.Ctrl, "", 0)
 	checkKeys(t, []keyCase{
 		{reference, kittyModes(vt.KittyDisambiguate), up, "\x1b[A"},
 		{reference, kittyModes(vt.KittyDisambiguate), ctrlUp, "\x1b[1;5A"},
-		{reference, kittyModes(vt.KittyDisambiguate | vt.KittyReportEvents), up, "\x1b[1;1:1A"},
+		{special, kittyModes(vt.KittyDisambiguate | vt.KittyReportEvents), up, "\x1b[1;1:1A"},
 	})
 }
 

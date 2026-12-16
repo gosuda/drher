@@ -50,7 +50,7 @@ func TestLegacyCursorKeysUseSS3OnlyInCursorKeyMode(t *testing.T) {
 }
 
 func TestLegacyModifierParameterIsOnePlusTheModifierBits(t *testing.T) {
-	const reference = "kitty keyboard protocol, modifiers: the value is 1 + actual modifiers, with shift 1, alt 2, ctrl 4, super 8"
+	const reference = "kitty keyboard protocol, modifiers: the value is 1 + actual modifiers, with shift 1, alt 2, ctrl 4, super 8; CapsLock and NumLock are not binding modifiers, they add 0 and alone produce no modifier parameter"
 	weights := []struct {
 		mods   vt.Mods
 		weight int
@@ -70,6 +70,16 @@ func TestLegacyModifierParameterIsOnePlusTheModifierBits(t *testing.T) {
 			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyArrowUp, mods, "", 0), "\x1b[1;" + n + "A"},
 			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyDelete, mods, "", 0), "\x1b[3;" + n + "~"},
 			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyF5, mods, "", 0), "\x1b[15;" + n + "~"},
+		)
+	}
+	for _, locks := range []vt.Mods{vt.CapsLock, vt.NumLock, vt.CapsLock | vt.NumLock} {
+		cases = append(cases,
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyArrowUp, locks, "", 0), "\x1b[A"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyDelete, locks, "", 0), "\x1b[3~"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyF5, locks, "", 0), "\x1b[15~"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyArrowUp, locks|vt.Shift, "", 0), "\x1b[1;2A"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyDelete, locks|vt.Ctrl, "", 0), "\x1b[3;5~"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyF5, locks|vt.Alt|vt.Super, "", 0), "\x1b[15;11~"},
 		)
 	}
 	checkKeys(t, cases)
