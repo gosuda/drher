@@ -77,6 +77,65 @@ func TestServerArgumentNeedsLiveProxy(t *testing.T) {
 	}
 }
 
+func TestDiscardedDataOfferDestroyRetiresAndReusesID(t *testing.T) {
+	h := newHarness(t)
+	device := h.deviceScene()
+	h.mustRequest(device, 2, nil)
+	const offer = ServerIDMin
+	out := make([]Value, 1)
+	if !h.received(makeRawFrame(device, 0, putNative32(nil, offer)), nil, out) {
+		t.Fatal("data_offer on retired device was not dropped")
+	}
+	if _, live := h.m.Lookup(offer); live {
+		t.Fatal("discarded data_offer is live")
+	}
+	for _, tc := range []struct {
+		op   uint16
+		args []Value
+	}{
+		{0, []Value{uintArg(1), stringArg("text/plain")}},
+		{1, []Value{stringArg("text/plain"), fdArg(91)}},
+		{3, nil},
+		{4, []Value{uintArg(1), uintArg(1)}},
+		{99, nil},
+	} {
+		frame, fds, err := h.m.Request(offer, tc.op, tc.args)
+		if err == nil {
+			t.Fatalf("opcode %d on discarded offer: frame %x fds %v, want *UnknownObjectError", tc.op, frame, fds)
+		}
+		if _, ok := errors.AsType[*UnknownObjectError](err); !ok {
+			t.Fatalf("opcode %d on discarded offer: %v, want *UnknownObjectError", tc.op, err)
+		}
+	}
+	if !h.received(makeRawFrame(offer, 0, makeStringPayload([]byte("text/plain"))), nil, out) {
+		t.Fatal("mime event on discarded offer was not dropped")
+	}
+	h.requestBytes(offer, 2, nil, nil)
+	if _, live := h.m.Lookup(offer); live || h.m.Zombie(offer) {
+		t.Fatal("destroyed discarded offer retained Lookup/Zombie")
+	}
+	if _, _, err := h.m.Request(offer, 2, nil); err == nil {
+		t.Fatal("second destroy on discarded offer succeeded")
+	} else if _, ok := errors.AsType[*UnknownObjectError](err); !ok {
+		t.Fatalf("second destroy on discarded offer: %v, want *UnknownObjectError", err)
+	}
+	liveDevice := h.m.NextClientID()
+	h.mustRequest(4, 1, []Value{newIDArg(liveDevice), objectArg(3)})
+	h.offer(liveDevice, offer)
+	if got, live := h.m.Lookup(offer); !live || got != (Object{Interface: "wl_data_offer", Version: 3}) {
+		t.Fatalf("reused offer = %+v, live %t; want wl_data_offer@3", got, live)
+	}
+	if err := h.requestErr(offer, 99, nil); err == nil {
+		t.Fatal("opcode 99 on live offer: want *proto.UnknownOpcodeError, got nil")
+	} else if _, ok := errors.AsType[*proto.UnknownOpcodeError](err); !ok {
+		t.Fatalf("opcode 99 on live offer: %v, want *proto.UnknownOpcodeError", err)
+	}
+	h.requestBytes(offer, 2, nil, nil)
+	if _, live := h.m.Lookup(offer); live {
+		t.Fatal("replacement offer still live after destroy")
+	}
+}
+
 func TestServerReuseTakesNewVersion(t *testing.T) {
 	h := newHarness(t)
 	device := h.deviceScene()

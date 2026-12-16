@@ -300,14 +300,30 @@ func (m *ObjectMap) checkRequestObjectArg(a proto.Arg, id uint32) error {
 	return nil
 }
 
-func (m *ObjectMap) Request(obj uint32, opcode uint16, args []Value) ([]byte, []int, error) {
-	entry, ok := m.Lookup(obj)
-	if !ok {
-		return nil, nil, &UnknownObjectError{ID: obj}
+func (m *ObjectMap) admitRequest(obj uint32, opcode uint16) (Object, proto.Message, error) {
+	p, exists := m.objects[obj]
+	discardedOffer := exists && p.state == discardOnly && p.object.Interface == "wl_data_offer"
+	if !exists || (p.dropsEvents() && !discardedOffer) {
+		return Object{}, proto.Message{}, &UnknownObjectError{ID: obj}
 	}
+	entry := p.object
 	iface := proto.Find(entry.Interface)?
-	msg := iface.Request(opcode)?
+	msg, err := iface.Request(opcode)
+	if err != nil {
+		if discardedOffer {
+			return Object{}, proto.Message{}, &UnknownObjectError{ID: obj}
+		}
+		return Object{}, proto.Message{}, err
+	}
+	if discardedOffer && !msg.Destructor {
+		return Object{}, proto.Message{}, &UnknownObjectError{ID: obj}
+	}
 	checkMessageVersion(obj, entry, msg)?
+	return entry, msg, nil
+}
+
+func (m *ObjectMap) Request(obj uint32, opcode uint16, args []Value) ([]byte, []int, error) {
+	entry, msg := m.admitRequest(obj, opcode)?
 	frame, fds := Encode(msg, obj, args)?
 	plan := m.newPlan()
 	for i, a := range msg.Args {
@@ -382,6 +398,7 @@ func (m *ObjectMap) EventFds(frame []byte) (int, error) {
 func (m *ObjectMap) Received(frame []byte, fds []int, out []Value) (bool, error) {
 	errdefer fireClose(m.closer, fds)
 	e := m.resolveEvent(frame)?
+	checkMessageVersion(e.id, e.sender.object, e.msg)?
 	vals := DecodeInto(e.msg, frame, fds, out)?
 	if e.id == DisplayID && e.msg.Name == "delete_id" {
 		return false, m.acknowledge(vals[0].Uint(), e.msg.Opcode)
