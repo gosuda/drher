@@ -16,7 +16,7 @@ func TestC0ControlInsideTextKeepsStreamOrder(t *testing.T) {
 				want = want[1:]
 			}
 			if got := tokenize(input); !slices.Equal(got, want) {
-				t.Errorf("ECMA-48: a C0 control is executed where it occurs; control %#x after %d letters gave %+v", c, at, got)
+				t.Errorf("DEC ground state: execute each C0 control in place; control %#x after %d letters gave %+v", c, at, got)
 			}
 		}
 	}
@@ -47,7 +47,7 @@ func TestTextRunsFillTo4096BytesBeforeFlushing(t *testing.T) {
 	for n := 4088; n <= 4096; n++ {
 		input := strings.Repeat("a", n) + "한b"
 		if got, want := tokenize([]byte(input)), greedyRuns(input); !slices.Equal(got, want) {
-			t.Errorf("doc.lgo: runs of at most 4096 bytes of complete scalars, flushed only when the next scalar does not fit; %d ASCII bytes then a Korean scalar gave runs of %v bytes, want %v", n, runLengths(got), runLengths(want))
+			t.Errorf("a full text run flushes without splitting a UTF-8 scalar (4096-byte runs); %d ASCII bytes then a Korean scalar gave runs of %v bytes, want %v", n, runLengths(got), runLengths(want))
 		}
 	}
 }

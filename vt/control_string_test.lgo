@@ -1,6 +1,7 @@
 package vt_test
 
 import (
+	"bytes"
 	"slices"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 func TestControlStringFraming(t *testing.T) {
 	const private = "vt100.net DEC ANSI parser: in DCS entry, 3C-3F are collected as a private marker and parameters follow"
 	const decrqss = "xterm ctlseqs: DECRQSS is DCS $ q Pt ST without a private marker; doc.lgo: DECRQSS ($q) allows three bytes, other DCS 1 MiB"
-	const finish = "doc.lgo: Finish ends the stream; a string without its ST ends Aborted and an unterminated OSC frame is discarded"
+	const finish = "incomplete OSC discarded; incomplete DCS/APC aborted"
 	aborted := token{kind: "unhook", arg: byte(vt.Aborted)}
 	privateHook := func(marker byte) recording {
 		return recording{
@@ -60,5 +61,31 @@ func TestAPCBudgetAfterItsIntroducer(t *testing.T) {
 		if budget := vt.StreamBudget(&scanner); budget != c.budget {
 			t.Errorf("%s: after APC %q the stream admits %d more bytes, want %d", reference, c.intro, budget, c.budget)
 		}
+	}
+}
+
+func TestAPCGPayloadBeyondOneMiBEndsOnSTAndRecoversText(t *testing.T) {
+	const reference = "large graphics APC after G may pass the normal 1 MiB bound: payload just over 1 MiB ends on ST, not Overflow"
+	const payload = (1 << 20) + 1
+	var scanner vt.Tokenizer
+	var got meter
+	scanner.Feed([]byte("\x1b_G"), &got)
+	block := bytes.Repeat([]byte{'x'}, 64<<10)
+	for range payload / len(block) {
+		scanner.Feed(block, &got)
+	}
+	scanner.Feed(block[:payload%len(block)], &got)
+	if got.puts != 1+payload {
+		t.Errorf("%s: before ST puts = %d, want %d (G plus payload)", reference, got.puts, 1+payload)
+	}
+	if got.starts != 1 {
+		t.Errorf("%s: starts = %d, want 1", reference, got.starts)
+	}
+	var suffix recording
+	scanner.Feed([]byte("\x1b\\z"), &suffix)
+	scanner.Finish(&suffix)
+	wantSuffix := recording{stringEnd, escSlash, {kind: "text", data: "z"}}
+	if !slices.Equal(suffix, wantSuffix) {
+		t.Errorf("%s: suffix = %+v, want %+v", reference, suffix, wantSuffix)
 	}
 }
