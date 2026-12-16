@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -553,14 +554,16 @@ func driveJoinTest(t *testing.T, h joinHarness) {
 		t.Errorf("watcher did not interrupt within %v", h.limit)
 		return
 	}
-	time.Sleep(25 * time.Millisecond)
-	var readErr error
-	returned := false
-	select {
-	case readErr = <-h.done:
-		returned = true
+	readErr, returned := waitResult(h.done, 25*time.Millisecond)
+	if !returned {
+		select {
+		case readErr = <-h.done:
+			returned = true
+		default:
+		}
+	}
+	if returned {
 		t.Errorf("readWith returned %v before the interrupt finished", readErr)
-	default:
 	}
 	if h.conn.closed.Load() {
 		t.Errorf("conn was closed before the interrupt finished")
@@ -581,6 +584,78 @@ func driveJoinTest(t *testing.T, h joinHarness) {
 func TestExchangeJoinsWatcherAndInterruptBeforeReturn(t *testing.T) {
 	if err := runJoinTest(t); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type heldCallbacks struct {
+	context.Context
+	release context.Context
+}
+
+func (c heldCallbacks) Value(key any) any {
+	return c.release.Value(key)
+}
+
+func (c heldCallbacks) AfterFunc(f func()) func() bool {
+	return context.AfterFunc(c.release, f)
+}
+
+func checkStalledRead(server net.Conn, reply string, cancel context.CancelFunc, done <-chan error) error {
+	server.SetDeadline(time.Now().Add(2 * time.Second))?
+	_ = io.CopyN(io.Discard, server, int64(len(request)))?
+	_ = io.WriteString(server, reply)?
+	synctest.Wait()
+	select {
+	case <-done:
+		return errors.New("read returned before cancellation with an incomplete response")
+	default:
+	}
+	cancel()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		if kindOf(err) != Canceled || !errors.Is(err, context.Canceled) {
+			return errors.New("stalled read did not report caller cancellation")
+		}
+		return nil
+	default:
+		return errors.New("cancel did not wake the blocked response read")
+	}
+}
+
+func runStalledPipeTest(t *testing.T, reply string) error {
+	client, server := net.Pipe()
+	defer server.Close()?
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release, resume := context.WithCancel(context.Background())
+	defer resume()
+	caller := heldCallbacks{Context: ctx, release: release}
+	done := make(chan error, 1)
+	go group (t.Context()) {
+		go {
+			_, err := readWith(caller, time.Now().Add(5*time.Second), func(context.Context) (net.Conn, error) {
+				return client, nil
+			})
+			done <- err
+		}
+		checkStalledRead(server, reply, cancel, done)?
+	}
+	return nil
+}
+
+func TestStalledPipeReadPastPartialReplyIsInterrupted(t *testing.T) {
+	for name, partial := range map[string]string{
+		"mid-header": "HTTP/1.1 200 OK\r\nX-A: b\r\n",
+		"mid-body":   "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{",
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				if err := runStalledPipeTest(t, partial); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
 	}
 }
 

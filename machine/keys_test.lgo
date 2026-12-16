@@ -420,11 +420,67 @@ func serveKeyring(backend agent.Agent) func(net.Conn) error {
 	}
 }
 
-type confirmingAgent struct { agent.Agent }
+type confirmingAgent struct {
+	agent.Agent
+	conn net.Conn
+	queue chan struct{}
+	second chan struct{}
+	probe chan error
+}
 
-func (a confirmingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
-	time.Sleep(10 * time.Second)
+type deadlineRecorder struct {
+	io.ReadWriter
+	armed <-chan struct{}
+	failure chan error
+}
+
+func (r *deadlineRecorder) Read(p []byte) (int, error) {
+	n, err := r.ReadWriter.Read(p)
+	if err != nil {
+		select {
+		case <-r.armed:
+			select {
+			case r.failure <- err:
+			default:
+			}
+		default:
+		}
+	}
+	return n, err
+}
+
+func (a *confirmingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	start := time.Now()
+	switch string(data) {
+	case "first":
+		a.probeSilence(start.Add(time.Second))?
+		close(a.queue)
+	case "second":
+		close(a.second)
+	}
+	a.probeSilence(start.Add(10*time.Second))?
+	a.conn.SetReadDeadline(time.Time{})?
 	return a.Agent.Sign(key, data)
+}
+
+func expectAgentSilence(conn net.Conn, deadline time.Time) error {
+	conn.SetReadDeadline(deadline)?
+	var b [1]byte
+	_, err := conn.Read(b[:])
+	if errors.Is(err, os.ErrDeadlineExceeded) { return nil }
+	if err == nil { return errors.New("unexpected traffic on idle or busy agent connection") }
+	return err
+}
+
+func (a *confirmingAgent) probeSilence(deadline time.Time) error {
+	err := expectAgentSilence(a.conn, deadline)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+		select {
+		case a.probe <- err:
+		default:
+		}
+	}
+	return err
 }
 
 func TestAgentDeadlineIncludesQueueAndExcludesIdle(t *testing.T) {
@@ -442,32 +498,48 @@ func queuedAgentOperations(ctx context.Context) error {
 	client, server := net.Pipe()
 	defer server.Close()?
 	defer client.Close()?
+	a := &confirmingAgent{Agent:backend, conn:server, queue:make(chan struct{}), second:make(chan struct{}), probe:make(chan error, 1)}
+	recorder := &deadlineRecorder{ReadWriter:client, failure:make(chan error, 1), armed:a.second}
 	session := &agentConnection{slot:make(chan struct{}, 1), ctx:ctx, conn:client,
-		client:agent.NewClient(struct{ io.ReadWriter }{client})}
+		client:agent.NewClient(recorder)}
 	go group (ctx) {
-		go { serveConfirmation(backend, server)? }
-		go { concurrentSignatures(ctx, session)? }
+		go { serveConfirmation(a)? }
+		go { concurrentSignatures(ctx, session, a.queue)? }
 	}
-	return nil
+	select {
+	case <-a.second:
+	default: return errors.New("queued signature never reached the agent")
+	}
+	select {
+	case err := <-recorder.failure:
+		if !errors.Is(err, os.ErrDeadlineExceeded) { return fmt.Errorf("expected a pipe read deadline on the second signature: %w", err) }
+	default: return errors.New("second signature did not fail with a pipe read deadline")
+	}
+	select {
+	case err := <-a.probe:
+		return fmt.Errorf("agent probe failed: %w", err)
+	default:
+		return nil
+	}
 }
 
-func serveConfirmation(backend agent.Agent, conn net.Conn) error {
-	err := agent.ServeAgent(confirmingAgent{backend}, conn)
+func serveConfirmation(a *confirmingAgent) error {
+	err := agent.ServeAgent(a, a.conn)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
 		return nil
 	}
 	return err
 }
 
-func concurrentSignatures(ctx context.Context, session *agentConnection) error {
+func concurrentSignatures(ctx context.Context, session *agentConnection, queue <-chan struct{}) error {
 	defer session.conn.Close()?
 	signers := session.identities()?
 	if len(signers) != 1 { return errors.New("missing agent signer") }
-	time.Sleep(2 * agentTimeout)
+	expectAgentSilence(session.conn, time.Now().Add(2*agentTimeout))?
 	start := time.Now()
 	go group (ctx) {
 		go { signChallenge(signers[0])? }
-		go { queuedSignature(start, signers[0])? }
+		go { queuedSignature(ctx, start, signers[0], queue)? }
 	}
 	return nil
 }
@@ -477,8 +549,13 @@ func signChallenge(signer ssh.Signer) error {
 	return err
 }
 
-func queuedSignature(start time.Time, signer ssh.Signer) error {
-	time.Sleep(time.Second)
+func queuedSignature(ctx context.Context, start time.Time, signer ssh.Signer, queue <-chan struct{}) error {
+	wait, cancel := context.WithTimeout(ctx, agentTimeout)
+	defer cancel()
+	select {
+	case <-queue:
+	case <-wait.Done(): return wait.Err()
+	}
 	_, err := signer.Sign(nil, []byte("second"))
 	if err == nil || time.Since(start) != 16*time.Second {
 		return fmt.Errorf("second signature finished at %v instead of its original deadline", time.Since(start))

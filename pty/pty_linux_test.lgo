@@ -497,6 +497,21 @@ func checkExitedLeader(t *testing.T, sess *Session, pid int, born string) {
 	}
 }
 
+func awaitGroupChange(done func() bool) bool {
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for !done() {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return done()
+		}
+	}
+	return true
+}
+
 func checkGroupShutdown(t *testing.T, open sessionStarter) {
 	t.Helper()
 	sess, pid, born, _ := startGroup(t, open, nil)
@@ -504,12 +519,8 @@ func checkGroupShutdown(t *testing.T, open sessionStarter) {
 	if err := sess.Close(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for running(t, pid, born) {
-		if time.Now().After(deadline) {
-			t.Fatalf("grandchild %d survived group shutdown", pid)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !awaitGroupChange(func() bool { return !running(t, pid, born) }) {
+		t.Fatalf("grandchild %d survived group shutdown", pid)
 	}
 	code, err := sess.Wait()
 	if err != nil {
@@ -565,16 +576,21 @@ func checkGroupResponsive(t *testing.T, gate *os.File, group int) {
 	if _, err := gate.WriteString("continue\n"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		_, err := os.Stat(gate.Name() + ".done")
+	marker := gate.Name() + ".done"
+	var statErr error
+	responded := func() bool {
+		_, err := os.Stat(marker)
 		if err == nil {
-			break
+			return true
 		}
-		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+		if !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("group %d did not respond after external reap: %v", group, err)
 		}
-		time.Sleep(10 * time.Millisecond)
+		statErr = err
+		return false
+	}
+	if !awaitGroupChange(responded) {
+		t.Fatalf("group %d did not respond after external reap: %v", group, statErr)
 	}
 }
 

@@ -20,6 +20,7 @@ const reexecModeEnv = "DRHER_CLI_REEXEC_MODE"
 const reexecModePipe = "sigpipe"
 const reexecModeHelp = "help-pipe"
 const reexecModeHang = "hang"
+const reexecHangReady = "R"
 const reexecFellThrough = 97
 
 func reexecReject(reason string) {
@@ -63,7 +64,14 @@ func TestMain(m *testing.M) {
 		main()
 		os.Exit(reexecFellThrough)
 	case reexecModeHang:
-		time.Sleep(3 * time.Second)
+		time.AfterFunc(3*time.Second, func() { os.Exit(99) })
+		var gate [1]byte
+		if _, err := io.WriteString(os.Stdout, reexecHangReady); err != nil {
+			reexecReject(err.Error())
+		}
+		if _, err := os.Stdin.Read(gate[:]); err != nil && !errors.Is(err, io.EOF) {
+			reexecReject(err.Error())
+		}
 		os.Exit(99)
 	default:
 		reexecReject("unknown mode")
@@ -111,6 +119,11 @@ func runReexecChild(t *testing.T, spec reexecSpec) (int, bool, string) {
 	cmd.Stdout = spec.stdout
 	cmd.Stderr = spec.stderr
 	cmd.WaitDelay = 500 * time.Millisecond
+	if spec.mode == reexecModeHang {
+		if _, err := cmd.StdinPipe(); err != nil {
+			t.Fatalf("child stdin pipe: %v", err)
+		}
+	}
 	err := cmd.Run()
 	if spec.mode == reexecModeHang {
 		state := cmd.ProcessState
@@ -211,6 +224,7 @@ func TestReexecGuard(t *testing.T) {
 
 func TestReexecParentDeadlineKillsChild(t *testing.T) {
 	const deadline = 200 * time.Millisecond
+	var stdout bytes.Buffer
 	start := time.Now()
 	code, timedOut, detail := runReexecChild(t, reexecSpec{
 		depth:    "1",
@@ -218,10 +232,14 @@ func TestReexecParentDeadlineKillsChild(t *testing.T) {
 		mode:     reexecModeHang,
 		setMode:  true,
 		timeout:  deadline,
+		stdout:   &stdout,
 	})
 	elapsed := time.Since(start)
 	t.Logf("child reaped after %v (%s)", elapsed, detail)
 	if !timedOut || code != -1 || elapsed < deadline || elapsed > deadline+350*time.Millisecond {
 		t.Fatalf("timedOut %v code %d elapsed %v (%s), want SIGKILL at the parent deadline", timedOut, code, elapsed, detail)
+	}
+	if got := stdout.String(); got != reexecHangReady {
+		t.Fatalf("child did not enter hang mode: stdout %q, want %q", got, reexecHangReady)
 	}
 }

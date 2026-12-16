@@ -157,16 +157,6 @@ func TestStalledExchangeObservesCallerDoneWithoutPropagation(t *testing.T) {
 			var canceledAt atomic.Int64
 			result, err := exchange(t, ctx, func(conn *net.UnixConn) error {
 				writeResponse(conn, partial)?
-				if name == "mid-body" {
-					deadline := time.Now().Add(500 * time.Millisecond)
-					for time.Now().Before(deadline) {
-						if ctx.checkCount() >= 2 {
-							break
-						}
-						time.Sleep(time.Millisecond)
-					}
-					time.Sleep(20 * time.Millisecond)
-				}
 				canceledAt.Store(time.Now().UnixNano())
 				ctx.endWithoutPropagation()
 				return nil

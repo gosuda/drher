@@ -333,10 +333,10 @@ func (c *trackedContext) Err() error {
 	ended := c.ended
 	deadline := c.deadline
 	c.mu.Unlock()
-	if waitPast {
-		if d := time.Until(deadline); d > 0 {
-			time.Sleep(d + 15*time.Millisecond)
-		}
+	if waitPast && !ended {
+		waitCtx, stop := context.WithDeadline(context.Background(), deadline)
+		defer stop()
+		<-waitCtx.Done()
 	}
 	if ended {
 		return context.Canceled
