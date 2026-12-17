@@ -1,0 +1,615 @@
+package proto
+
+import (
+	"bytes"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func mustFind(t *testing.T, name string) Interface {
+	t.Helper()
+	iface, err := Find(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if iface.Name != name {
+		t.Fatalf("Find(%q) returned %q", name, iface.Name)
+	}
+	return iface
+}
+
+func mustRequest(t *testing.T, iface Interface, opcode uint16, name string) Message {
+	t.Helper()
+	msg, err := iface.Request(opcode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Name != name || msg.Opcode != opcode {
+		t.Fatalf("%s request %d is %q opcode %d", iface.Name, opcode, msg.Name, msg.Opcode)
+	}
+	return msg
+}
+
+func mustEvent(t *testing.T, iface Interface, opcode uint16, name string) Message {
+	t.Helper()
+	msg, err := iface.Event(opcode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Name != name || msg.Opcode != opcode {
+		t.Fatalf("%s event %d is %q opcode %d", iface.Name, opcode, msg.Name, msg.Opcode)
+	}
+	return msg
+}
+
+func mustEnum(t *testing.T, iface Interface, name string) Enum {
+	t.Helper()
+	en, err := iface.Enum(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return en
+}
+
+func mustEntry(t *testing.T, en Enum, name string) EnumEntry {
+	t.Helper()
+	entry, err := en.Entry(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entry
+}
+
+func TestInterfaceCount(t *testing.T) {
+	if len(Interfaces) != 36 {
+		t.Fatalf("want 36 pinned interfaces, got %d", len(Interfaces))
+	}
+}
+
+func TestOpcodesPositional(t *testing.T) {
+	for _, iface := range Interfaces {
+		for i, msg := range iface.Requests {
+			if msg.Opcode != uint16(i) {
+				t.Fatalf("%s request %q opcode %d at index %d", iface.Name, msg.Name, msg.Opcode, i)
+			}
+		}
+		for i, msg := range iface.Events {
+			if msg.Opcode != uint16(i) {
+				t.Fatalf("%s event %q opcode %d at index %d", iface.Name, msg.Name, msg.Opcode, i)
+			}
+		}
+	}
+}
+
+func TestCoreVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version uint32
+	}{
+		{"wl_display", 1}, {"wl_registry", 1}, {"wl_callback", 1},
+		{"wl_compositor", 6}, {"wl_shm_pool", 2}, {"wl_shm", 2},
+		{"wl_surface", 6}, {"wl_seat", 10}, {"wl_data_device_manager", 3},
+		{"xdg_wm_base", 7}, {"xdg_surface", 7}, {"xdg_toplevel", 7},
+		{"zwp_text_input_v3", 1}, {"zwp_text_input_manager_v3", 1},
+		{"wp_fractional_scale_manager_v1", 1}, {"wp_fractional_scale_v1", 1}, {"wp_viewporter", 1},
+		{"wp_viewport", 1}, {"zxdg_decoration_manager_v1", 1}, {"zxdg_toplevel_decoration_v1", 1},
+	} {
+		iface := mustFind(t, tc.name)
+		if iface.Version != tc.version {
+			t.Fatalf("%s version %d, want %d", tc.name, iface.Version, tc.version)
+		}
+	}
+}
+
+func TestCoreMessages(t *testing.T) {
+	display := mustFind(t, "wl_display")
+	mustRequest(t, display, 0, "sync")
+	mustRequest(t, display, 1, "get_registry")
+	errEv := mustEvent(t, display, 0, "error")
+	mustEvent(t, display, 1, "delete_id")
+
+	registry := mustFind(t, "wl_registry")
+	bind := mustRequest(t, registry, 0, "bind")
+	mustEvent(t, registry, 0, "global")
+	mustEvent(t, registry, 1, "global_remove")
+	if got := bind.Signature(); got != "usun" {
+		t.Fatalf("bind signature %q, want usun", got)
+	}
+	if bind.FdCount() != 0 {
+		t.Fatalf("bind carries %d fds", bind.FdCount())
+	}
+
+	callback := mustFind(t, "wl_callback")
+	if !mustEvent(t, callback, 0, "done").Destructor {
+		t.Fatal("wl_callback.done is not a destructor")
+	}
+	pool := mustFind(t, "wl_shm_pool")
+	if !mustRequest(t, pool, 1, "destroy").Destructor {
+		t.Fatal("wl_shm_pool.destroy is not a destructor")
+	}
+	shm := mustFind(t, "wl_shm")
+	createPool := mustRequest(t, shm, 0, "create_pool")
+	if createPool.Signature() != "nhi" || createPool.FdCount() != 1 {
+		t.Fatalf("create_pool sig %q fds %d", createPool.Signature(), createPool.FdCount())
+	}
+	surface := mustFind(t, "wl_surface")
+	attach := mustRequest(t, surface, 1, "attach")
+	if got := attach.Signature(); got != "?oii" {
+		t.Fatalf("attach signature %q, want ?oii", got)
+	}
+	if got := errEv.Signature(); got != "ous" {
+		t.Fatalf("error signature %q, want ous", got)
+	}
+}
+
+func TestScannerSignatureSince(t *testing.T) {
+	release := mustRequest(t, mustFind(t, "wl_shm"), 1, "release")
+	discrete := mustEvent(t, mustFind(t, "wl_pointer"), 8, "axis_discrete")
+	if release.Signature() != "2" || discrete.Signature() != "5ui" {
+		t.Fatalf("scanner signatures: release %q, axis_discrete %q", release.Signature(), discrete.Signature())
+	}
+}
+
+func TestEnumsAndDeprecations(t *testing.T) {
+	seat := mustFind(t, "wl_seat")
+	capEnum := mustEnum(t, seat, "capability")
+	if !capEnum.Bitfield || capEnum.Since != 1 {
+		t.Fatalf("wl_seat.capability bitfield=%t since=%d", capEnum.Bitfield, capEnum.Since)
+	}
+	if mustEntry(t, capEnum, "pointer").Value != 1 ||
+		mustEntry(t, capEnum, "keyboard").Value != 2 ||
+		mustEntry(t, capEnum, "touch").Value != 4 {
+		t.Fatal("wl_seat.capability mask values mismatch")
+	}
+
+	kbd := mustFind(t, "wl_keyboard")
+	ks := mustEnum(t, kbd, "key_state")
+	rep := mustEntry(t, ks, "repeated")
+	if ks.Bitfield || rep.Value != 2 || rep.Since != 10 {
+		t.Fatalf("wl_keyboard.key_state.repeated = %+v", rep)
+	}
+
+	ti := mustFind(t, "zwp_text_input_v3")
+	hints := mustEnum(t, ti, "content_hint")
+	if !hints.Bitfield || mustEntry(t, hints, "multiline").Value != 0x200 {
+		t.Fatalf("zwp_text_input_v3.content_hint mismatch: %+v", hints)
+	}
+	purpose := mustEnum(t, ti, "content_purpose")
+	if purpose.Bitfield || mustEntry(t, purpose, "terminal").Value != 13 {
+		t.Fatalf("zwp_text_input_v3.content_purpose.terminal mismatch")
+	}
+
+	ptr := mustFind(t, "wl_pointer")
+	disc := mustEvent(t, ptr, 8, "axis_discrete")
+	if disc.Since != 5 || disc.DeprecatedSince != 8 {
+		t.Fatalf("wl_pointer.axis_discrete since=%d deprecated=%d, want 5/8", disc.Since, disc.DeprecatedSince)
+	}
+
+	shm := mustFind(t, "wl_shm")
+	fmts := mustEnum(t, shm, "format")
+	if mustEntry(t, fmts, "argb8888").Value != 0 || mustEntry(t, fmts, "c8").Value != 0x20203843 {
+		t.Fatal("wl_shm.format values mismatch")
+	}
+
+	toplevel := mustFind(t, "xdg_toplevel")
+	wmCaps := mustEnum(t, toplevel, "wm_capabilities")
+	if wmCaps.Since != 5 || mustEntry(t, wmCaps, "window_menu").Since != 5 {
+		t.Fatalf("xdg_toplevel.wm_capabilities since mismatch: %+v", wmCaps)
+	}
+
+	decor := mustFind(t, "zxdg_toplevel_decoration_v1")
+	mode := mustEnum(t, decor, "mode")
+	if mustEntry(t, mode, "client_side").Value != 1 || mustEntry(t, mode, "server_side").Value != 2 {
+		t.Fatal("zxdg_toplevel_decoration_v1.mode values mismatch")
+	}
+
+	frac := mustFind(t, "wp_fractional_scale_v1")
+	if !mustRequest(t, frac, 0, "destroy").Destructor {
+		t.Fatal("wp_fractional_scale_v1.destroy is not a destructor")
+	}
+}
+
+func TestTypeLettersAndLookups(t *testing.T) {
+	for typ, want := range map[Type]byte{
+		TInt: 'i', TUint: 'u', TFixed: 'f', TString: 's',
+		TObject: 'o', TNewID: 'n', TArray: 'a', TFd: 'h',
+	} {
+		if got := typ.Letter(); got != want {
+			t.Fatalf("type %d letter %q, want %q", uint8(typ), got, want)
+		}
+	}
+	for _, name := range []string{"int", "uint", "fixed", "string", "object", "new_id", "array", "fd"} {
+		if _, err := ParseType(name); err != nil {
+			t.Fatalf("ParseType(%q): %v", name, err)
+		}
+	}
+	if _, err := ParseType("dict"); err == nil {
+		t.Fatal("ParseType(dict) succeeds")
+	}
+	got, err := FindBytes([]byte("wl_compositor"))
+	if err != nil {
+		t.Fatalf("FindBytes(wl_compositor): %v", err)
+	}
+	if got.Name != "wl_compositor" {
+		t.Fatalf("FindBytes(wl_compositor) = %q", got.Name)
+	}
+	if _, err := Find("wl_no_such_interface"); err == nil {
+		t.Fatal("Find(wl_no_such_interface) succeeds")
+	} else if _, ok := errors.AsType[*UnknownInterfaceError](err); !ok {
+		t.Fatalf("Find failure is %T, want *UnknownInterfaceError", err)
+	}
+	display := mustFind(t, "wl_display")
+	if _, err := display.Request(2); err == nil {
+		t.Fatal("Request(2) beyond the table succeeds")
+	} else if _, ok := errors.AsType[*UnknownOpcodeError](err); !ok {
+		t.Fatalf("Request failure is %T, want *UnknownOpcodeError", err)
+	}
+	if _, err := display.Enum("missing"); err == nil {
+		t.Fatal("Enum(missing) succeeds")
+	} else if _, ok := errors.AsType[*UnknownEnumError](err); !ok {
+		t.Fatalf("Enum failure is %T, want *UnknownEnumError", err)
+	}
+}
+
+func TestOracleRejectsMalformedMetadata(t *testing.T) {
+	const head = `<protocol name="p"><interface name="i" version="3">`
+	const tail = `</interface></protocol>`
+	for _, body := range []string{
+		`<request name="go" snice="3"/>`,
+		`<request name="go" xmlns:x="urn:other" x:type="destructor"/>`,
+		`<request name="destroy"/>`,
+		`<event name="bad-name"/>`,
+		`<event name="a" since="2" deprecated-since="2"/>`,
+		`<event name="a" since="2"/><event name="b"/>`,
+		`<event name="a"><arg name="f" type="fd" interface="i"/></event>`,
+		`<event name="a"><arg name="f" type="uint" allow-null="true"/></event>`,
+		`<event name="a"><arg name="f" type="string" enum="mode"/></event>`,
+		`<event name="a"><arg name="n" type="uint"><arg name="f" type="fd"/></arg></event>`,
+		`<event name="a"><arg name="n" type="uint">junk</arg></event>`,
+		`<enum name="e"><entry name="90" value="1" deprecated-since="4"/></enum>`,
+	} {
+		if _, err := walkXMLOracle([]byte(head+body+tail)); err == nil {
+			t.Errorf("independent reader accepted %s", body)
+		}
+	}
+}
+
+func TestTablesMatchPinnedXML(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller gives no file")
+	}
+	xmlDir := filepath.Join(filepath.Dir(file), "..", "..", "..", "tools", "wlgen", "testdata")
+	want := []Interface{}
+	for _, name := range []string{"wayland.xml", "xdg-shell.xml", "text-input-unstable-v3.xml", "fractional-scale-v1.xml", "viewporter.xml", "xdg-decoration-unstable-v1.xml"} {
+		raw, err := os.ReadFile(filepath.Join(xmlDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := walkXMLOracle(raw)
+		if err != nil {
+			t.Fatalf("oracle %s: %v", name, err)
+		}
+		want = append(want, parsed...)
+	}
+	if len(Interfaces) != len(want) {
+		t.Fatalf("compiled %d interfaces, XML has %d", len(Interfaces), len(want))
+	}
+	for i := range want {
+		compareInterface(t, i, Interfaces[i], want[i])
+	}
+}
+
+// The oracle reads the 1.24 DTD and scanner rules directly: every element
+// must sit under a DTD parent, every attribute is unqualified and declared
+// for its element, text appears only in copyright and description, and
+// version, identifier, argument-attribute and destroy rules hold.
+var (
+	oracleChildren = map[string]string{
+		"": " protocol ", "protocol": " copyright description interface ",
+		"interface": " description request event enum ", "request": " description arg ",
+		"event": " description arg ", "enum": " description entry ",
+		"entry": " description ", "arg": " description ",
+	}
+	oracleAttrs = map[string]string{
+		"protocol": " name ", "copyright": " ", "description": " summary ",
+		"interface": " name version ", "request": " name type since deprecated-since ",
+		"event": " name type since deprecated-since ", "arg": " name type summary interface allow-null enum ",
+		"enum": " name since bitfield ", "entry": " name value summary since deprecated-since ",
+	}
+	oracleStandalone = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	oracleTrailing   = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	oracleEnumRef    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z0-9_]+$`)
+)
+
+type oracleState struct {
+	ifaces    []Interface
+	stack     []string
+	rooted    bool
+	signed    []string
+	bitfields map[string]bool
+}
+
+func walkXMLOracle(raw []byte) ([]Interface, error) {
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	st := oracleState{bitfields: map[string]bool{}}
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return st.finish()
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch el := tok.(type) {
+		case xml.StartElement:
+			st.start(el)?
+		case xml.EndElement:
+			st.stack = st.stack[:len(st.stack)-1]
+		case xml.CharData:
+			st.text(el)?
+		case xml.Directive:
+			return nil, errors.New("oracle: directive")
+		}
+	}
+}
+
+func (st *oracleState) top() string {
+	if len(st.stack) == 0 {
+		return ""
+	}
+	return st.stack[len(st.stack)-1]
+}
+
+func (st *oracleState) text(el xml.CharData) error {
+	if top := st.top(); len(bytes.TrimSpace(el)) != 0 && top != "description" && top != "copyright" {
+		return fmt.Errorf("oracle: text %q in %q", el, top)
+	}
+	return nil
+}
+
+func (st *oracleState) start(el xml.StartElement) error {
+	tag, parent := el.Name.Local, st.top()
+	if el.Name.Space != "" || !strings.Contains(oracleChildren[parent] ?? "", " "+tag+" ") || parent == "" && st.rooted {
+		return fmt.Errorf("oracle: %s:%s in %q", el.Name.Space, tag, parent)
+	}
+	st.rooted = true
+	attrs := map[string]string{}
+	for _, a := range el.Attr {
+		if a.Name.Space != "" || !strings.Contains(oracleAttrs[tag] ?? "", " "+a.Name.Local+" ") {
+			return fmt.Errorf("oracle: %s attribute %s:%s", tag, a.Name.Space, a.Name.Local)
+		}
+		attrs[a.Name.Local] = a.Value
+	}
+	st.stack = append(st.stack, tag)
+	switch tag {
+	case "protocol":
+		return oracleName(oracleStandalone, attrs)
+	case "interface":
+		return st.addInterface(attrs)
+	case "request", "event":
+		return st.addMessage(tag == "request", attrs)
+	case "arg":
+		return st.addArg(attrs)
+	case "enum":
+		return st.addEnum(attrs)
+	case "entry":
+		return st.addEntry(attrs)
+	}
+	return nil
+}
+
+func oracleName(re *regexp.Regexp, attrs map[string]string) error {
+	if !re.MatchString(attrs["name"] ?? "") {
+		return fmt.Errorf("oracle: bad name %q", attrs["name"] ?? "")
+	}
+	return nil
+}
+
+func oracleNumber(attrs map[string]string, key string, fallback uint32) (uint32, error) {
+	raw, ok := attrs[key]
+	if !ok {
+		return fallback, nil
+	}
+	n, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("oracle: %s=%q", key, raw)
+	}
+	return uint32(n), nil
+}
+
+// oracleWindow returns since and deprecated-since: floor <= since <= version
+// and, when set, since < deprecated-since <= version.
+func oracleWindow(attrs map[string]string, floor, fallback, version uint32) (uint32, uint32, error) {
+	since := oracleNumber(attrs, "since", fallback)?
+	dep := oracleNumber(attrs, "deprecated-since", 0)?
+	if since < floor || since > version || dep != 0 && (dep <= since || dep > version) {
+		return 0, 0, fmt.Errorf("oracle: window %d/%d outside %d..%d", since, dep, floor, version)
+	}
+	return since, dep, nil
+}
+
+func (st *oracleState) iface() *Interface {
+	return &st.ifaces[len(st.ifaces)-1]
+}
+
+func (st *oracleState) addInterface(attrs map[string]string) error {
+	oracleName(oracleStandalone, attrs)?
+	if _, ok := attrs["version"]; !ok {
+		return errors.New("oracle: interface without version")
+	}
+	version := oracleNumber(attrs, "version", 0)?
+	st.ifaces = append(st.ifaces, Interface{Name: attrs["name"] ?? "", Version: version})
+	return nil
+}
+
+func (st *oracleState) addMessage(request bool, attrs map[string]string) error {
+	oracleName(oracleStandalone, attrs)?
+	iface := st.iface()
+	list := &iface.Events
+	if request {
+		list = &iface.Requests
+	}
+	floor := uint32(1)
+	if n := len(*list); n > 0 {
+		floor = (*list)[n-1].Since
+	}
+	since, dep := oracleWindow(attrs, floor, 1, iface.Version)?
+	kind, typed := attrs["type"]
+	name := attrs["name"] ?? ""
+	if typed && kind != "destructor" || name == "destroy" && !typed {
+		return fmt.Errorf("oracle: %s type %q", name, kind)
+	}
+	*list = append(*list, Message{Name: name, Opcode: uint16(len(*list)), Since: since, DeprecatedSince: dep, Destructor: typed})
+	return nil
+}
+
+func (st *oracleState) addArg(attrs map[string]string) error {
+	oracleName(oracleStandalone, attrs)?
+	kind := attrs["type"] ?? ""
+	typ := ParseType(kind)?
+	nullable, nulls := attrs["allow-null"]
+	iface, typed := attrs["interface"]
+	enum, enumerated := attrs["enum"]
+	switch {
+	case nulls && (nullable != "true" && nullable != "false" || !strings.Contains(" object string array ", " "+kind+" ")):
+		return fmt.Errorf("oracle: allow-null=%q on %s", nullable, kind)
+	case typed && (!oracleStandalone.MatchString(iface) || typ != TObject && typ != TNewID):
+		return fmt.Errorf("oracle: interface %q on %s", iface, kind)
+	case enumerated && (!oracleEnumRef.MatchString(enum) || typ != TInt && typ != TUint):
+		return fmt.Errorf("oracle: enum %q on %s", enum, kind)
+	}
+	owner := st.iface()
+	if enumerated && typ == TInt {
+		if !strings.Contains(enum, ".") {
+			enum = owner.Name + "." + enum
+		}
+		st.signed = append(st.signed, enum)
+	}
+	list := &owner.Events
+	if st.stack[len(st.stack)-2] == "request" {
+		list = &owner.Requests
+	}
+	msg := &(*list)[len(*list)-1]
+	msg.Args = append(msg.Args, Arg{Name: attrs["name"] ?? "", Type: typ, Iface: iface, Nullable: nullable == "true", Enum: attrs["enum"] ?? ""})
+	return nil
+}
+
+func (st *oracleState) addEnum(attrs map[string]string) error {
+	oracleName(oracleTrailing, attrs)?
+	iface := st.iface()
+	since, _ := oracleWindow(attrs, 1, 1, iface.Version)?
+	bitfield := attrs["bitfield"] ?? "false"
+	if bitfield != "true" && bitfield != "false" {
+		return fmt.Errorf("oracle: bitfield=%q", bitfield)
+	}
+	name := attrs["name"] ?? ""
+	st.bitfields[iface.Name+"."+name] = bitfield == "true"
+	iface.Enums = append(iface.Enums, Enum{Name: name, Since: since, Bitfield: bitfield == "true"})
+	return nil
+}
+
+func (st *oracleState) addEntry(attrs map[string]string) error {
+	oracleName(oracleTrailing, attrs)?
+	iface := st.iface()
+	en := &iface.Enums[len(iface.Enums)-1]
+	floor := en.Since
+	if n := len(en.Entries); n > 0 {
+		floor = en.Entries[n-1].Since
+	}
+	since, dep := oracleWindow(attrs, floor, en.Since, iface.Version)?
+	val, err := strconv.ParseUint(attrs["value"] ?? "", 0, 32)
+	if err != nil {
+		return err
+	}
+	en.Entries = append(en.Entries, EnumEntry{Name: attrs["name"] ?? "", Value: uint32(val), Since: since, DeprecatedSince: dep})
+	return nil
+}
+
+func (st *oracleState) finish() ([]Interface, error) {
+	for _, ref := range st.signed {
+		if st.bitfields[ref] ?? false {
+			return nil, fmt.Errorf("oracle: signed bitfield %s", ref)
+		}
+	}
+	for _, iface := range st.ifaces {
+		if len(iface.Requests)+len(iface.Events)+len(iface.Enums) == 0 {
+			return nil, fmt.Errorf("oracle: empty interface %s", iface.Name)
+		}
+	}
+	if len(st.ifaces) == 0 {
+		return nil, errors.New("oracle: protocol without interfaces")
+	}
+	return st.ifaces, nil
+}
+
+func compareInterface(t *testing.T, idx int, got, want Interface) {
+	t.Helper()
+	if got.Name != want.Name || got.Version != want.Version {
+		t.Fatalf("interface[%d] got %s@%d, want %s@%d", idx, got.Name, got.Version, want.Name, want.Version)
+	}
+	compareMessages(t, got.Name+".req", got.Requests, want.Requests)
+	compareMessages(t, got.Name+".ev", got.Events, want.Events)
+	compareEnums(t, got.Name, got.Enums, want.Enums)
+}
+
+func compareMessages(t *testing.T, label string, got, want []Message) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s count %d, want %d", label, len(got), len(want))
+	}
+	for i := range want {
+		g, w := got[i], want[i]
+		if g.Name != w.Name || g.Opcode != w.Opcode || g.Since != w.Since ||
+			g.DeprecatedSince != w.DeprecatedSince || g.Destructor != w.Destructor {
+			t.Fatalf("%s[%d] got %+v, want %+v", label, i, g, w)
+		}
+		if len(g.Args) != len(w.Args) {
+			t.Fatalf("%s.%s arg count %d, want %d", label, w.Name, len(g.Args), len(w.Args))
+		}
+		for j := range w.Args {
+			if g.Args[j] != w.Args[j] {
+				t.Fatalf("%s.%s arg[%d] got %+v, want %+v", label, w.Name, j, g.Args[j], w.Args[j])
+			}
+		}
+	}
+}
+
+func compareEnums(t *testing.T, iface string, got, want []Enum) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s enum count %d, want %d", iface, len(got), len(want))
+	}
+	for i := range want {
+		g, w := got[i], want[i]
+		if g.Name != w.Name || g.Since != w.Since || g.Bitfield != w.Bitfield {
+			t.Fatalf("%s enum[%d] got %+v, want %+v", iface, i, g, w)
+		}
+		if len(g.Entries) != len(w.Entries) {
+			t.Fatalf("%s.%s entry count %d, want %d", iface, w.Name, len(g.Entries), len(w.Entries))
+		}
+		for j := range w.Entries {
+			if g.Entries[j] != w.Entries[j] {
+				t.Fatalf("%s.%s entry[%d] got %+v, want %+v", iface, w.Name, j, g.Entries[j], w.Entries[j])
+			}
+		}
+	}
+}
+
+func TestFindBytesBoundedMiss(t *testing.T) {
+	huge := bytes.Repeat([]byte("x"), 60000)
+	if _, err := FindBytes(huge); err == nil {
+		t.Fatal("FindBytes(huge) succeeded")
+	} else if u, ok := errors.AsType[*UnknownInterfaceError](err); !ok || u.Name != "" || u.Length != len(huge) {
+		t.Fatalf("FindBytes(huge) gave %#v, want bounded length-only *UnknownInterfaceError", err)
+	}
+}

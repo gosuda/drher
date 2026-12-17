@@ -1,0 +1,181 @@
+package session_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+var term = session.Start{Size: session.Size{Columns: 80, Rows: 24}}
+
+// hardGrid is the protocol table's largest grid: what most tests negotiate.
+var hardGrid = session.Size{Columns: 1024, Rows: 512}
+
+func testScope(resolved string) (int, bool) {
+	switch resolved {
+	case hostPath("/unassigned"):
+		return 0, false
+	case hostPath("/out-of-range"):
+		return session.Scopes, true
+	case hostPath("/w/b"), hostPath("/w/b2"), hostPath("/w/gamma"), hostPath("/w/bad"):
+		return 1, true
+	case hostPath("/w/delta"):
+		return 2, true
+	}
+	return 0, true
+}
+
+type world struct {
+	session.Instance
+	session.Epoch
+	t   *testing.T
+	now time.Duration
+}
+
+func newWorld(t *testing.T, zero, one session.Counts) *world {
+	t.Helper()
+	var shares [session.Scopes]session.Counts
+	shares[0], shares[1] = zero, one
+	instance, err := session.New(shares, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := instance.Epoch(hardGrid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &world{t: t, Instance: instance, Epoch: epoch}
+}
+
+func roomy(t *testing.T) *world {
+	return newWorld(t, session.Counts{Projects: 2, Views: 3, Panes: 40, Parks: 2}, session.Counts{Projects: 1, Views: 1, Panes: 1, Parks: 1})
+}
+
+func (w *world) serial(id session.ID) uint64 {
+	return w.Tree().Serial(idScope(id))
+}
+
+type done struct {
+	Result   session.ID
+	Launches []session.Launch
+	session.Effects
+}
+
+func (w *world) do(c session.Command) done {
+	w.t.Helper()
+	prepared, plan := w.Prepare(c, w.now)
+	if prepared.Refusal != 0 {
+		w.t.Fatalf("Prepare(%+v): %v", c, prepared.Refusal)
+	}
+	committed := w.Commit(plan, w.now)
+	if committed.Refusal != 0 {
+		w.t.Fatalf("Commit(%+v): %v", c, committed.Refusal)
+	}
+	w.indexed(c)
+	return done{Result: committed.Result, Launches: plan.Launches, Effects: committed.Effects}
+}
+
+func (w *world) Expire(now time.Duration) session.Effects {
+	w.t.Helper()
+	fx := w.Instance.Expire(now)
+	w.indexed("Expire")
+	return fx
+}
+
+// indexed fails when any Pane's slot does not lead to a leaf holding it in its View's layout.
+func (w *world) indexed(op any) {
+	w.t.Helper()
+	tree := session.Unmetered(w.Tree())
+	for n := range session.Scopes {
+		if !session.Indexed(tree, n) {
+			w.t.Fatalf("after %+v: scope %d has a Pane whose slot disagrees with its View's layout", op, n)
+		}
+	}
+}
+
+func (w *world) refusal(c session.Command) session.Refusal {
+	w.t.Helper()
+	before := snapshot(w.Tree())
+	step, plan := w.Prepare(c, w.now)
+	w.indexed(c)
+	if len(step.Effects.Retired) == 0 && snapshot(w.Tree()) != before {
+		w.t.Fatalf("Prepare(%+v) changed the visible layout", c)
+	}
+	if step.Refusal == 0 {
+		if r := w.Abandon(plan); r != 0 {
+			w.t.Fatalf("Abandon after Prepare(%+v): %v", c, r)
+		}
+	} else if plan.Result != 0 || len(plan.Launches) != 0 {
+		w.t.Fatalf("refusal exposed IDs: %+v", plan)
+	}
+	return step.Refusal
+}
+
+func (w *world) open(scope int, folder string) (session.ID, session.ID) {
+	w.t.Helper()
+	plan := w.do(session.Open{Layout: uint64(scope)<<scopeShift | w.Tree().Serial(scope), Folder: folder, Resolved: folder, Start: term})
+	if plan.Result.Scope() != scope {
+		w.t.Fatalf("Open(%q) gave scope %d, want %d", folder, plan.Result.Scope(), scope)
+	}
+	if len(plan.Launches) != 1 {
+		w.t.Fatalf("Open(%q) gave %d launches, want 1", folder, len(plan.Launches))
+	}
+	return plan.Result, plan.Launches[0].Pane
+}
+
+func (w *world) newView(project session.ID) (session.ID, session.ID) {
+	w.t.Helper()
+	plan := w.do(session.NewView{Layout: w.serial(project), Project: project, Start: term})
+	if len(plan.Launches) != 1 {
+		w.t.Fatalf("NewView(%v) gave %d launches, want 1", project, len(plan.Launches))
+	}
+	return plan.Result, plan.Launches[0].Pane
+}
+
+func (w *world) divide(pane session.ID, axis session.Axis) session.ID {
+	w.t.Helper()
+	return w.do(session.Divide{Layout: w.serial(pane), Pane: pane, Axis: axis, Start: term}).Result
+}
+
+func (w *world) close(kind session.Kind, target session.ID) session.ID {
+	w.t.Helper()
+	return w.do(session.Close{Layout: w.serial(target), Kind: kind, Target: target}).Result
+}
+
+// viewOf, layout and leaves read a meter-free tree: the harness never
+// adds to a Work.
+func (w *world) viewOf(pane session.ID) session.ID {
+	for _, v := range session.Unmetered(w.Tree()).AppendViews(nil, idScope(pane)) {
+		for _, n := range v.Layout.AppendNodes(nil) {
+			if n.Pane == pane {
+				return v.ID
+			}
+		}
+	}
+	return 0
+}
+
+func (w *world) layout(view session.ID) []session.Node {
+	v := session.Unmetered(w.Tree()).View(view)
+	if v == nil {
+		return nil
+	}
+	return v.Layout.AppendNodes(nil)
+}
+
+func (w *world) chain(pane session.ID, splits int, axes func(int) session.Axis) session.ID {
+	w.t.Helper()
+	for i := range splits {
+		pane = w.divide(pane, axes(i))
+	}
+	return pane
+}
+
+func alternating(i int) session.Axis {
+	return session.Axis(i % 2)
+}
+
+func across(int) session.Axis {
+	return session.LeftRight
+}

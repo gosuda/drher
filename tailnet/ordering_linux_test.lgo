@@ -1,0 +1,180 @@
+//go:build linux
+
+package tailnet_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/gosuda/drher/tailnet"
+)
+
+func TestInterimThenFinal(t *testing.T) {
+	const interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </favicon>\r\n\r\n"
+	for name, entry := range map[string]struct {
+		final string
+		kind  tailnet.Kind
+	}{
+		"success": {fixed(running), ""},
+		"bad JSON": {fixed("{"), tailnet.Malformed},
+		"denied": {"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", tailnet.Denied},
+		"upgrade": {"HTTP/1.1 101 Switching Protocols\r\n\r\n" + fixed(running), tailnet.Malformed},
+		"bad interim field": {"HTTP/1.1 103 Early Hints\r\nBroken-Header\r\n\r\n" + fixed(running), tailnet.Malformed},
+		"interim framing": {"HTTP/1.1 103 Early Hints\r\nContent-Length: 1\r\n\r\n" + fixed(running), tailnet.Malformed},
+		"interim line budget": {"HTTP/1.1 103 Early Hints\r\nX-Long: " + strings.Repeat("x", 4096) + "\r\n\r\n" + fixed(running), tailnet.Malformed},
+		"interim section budget": {"HTTP/1.1 103 Early Hints\r\n" + strings.Repeat("X-P: " + strings.Repeat("p", 3700) + "\r\n", 5) + "\r\n" + fixed(running), tailnet.Malformed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ask(t, interim+entry.final)
+			if entry.kind == "" && err != nil || entry.kind != "" && failureKind(t, err) != entry.kind {
+				t.Fatalf("got %v, want %q", err, entry.kind)
+			}
+		})
+	}
+}
+
+type cancellationOrder struct {
+	context.Context
+	done       chan struct{}
+	canceled   atomic.Bool
+	mu         sync.Mutex
+	children   []func()
+}
+
+func (p *cancellationOrder) Done() <-chan struct{} { return p.done }
+
+func (p *cancellationOrder) Err() error {
+	if p.canceled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (p *cancellationOrder) AfterFunc(child func()) func() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	slot := len(p.children)
+	p.children = append(p.children, child)
+	return func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.children[slot] == nil {
+			return false
+		}
+		p.children[slot] = nil
+		return true
+	}
+}
+
+func (p *cancellationOrder) cancelLatest(siblings int) {
+	p.mu.Lock()
+	children := append([]func(){}, p.children...)
+	p.canceled.Store(true)
+	close(p.done)
+	p.mu.Unlock()
+	switch len(children) - siblings {
+	case 2:
+		children[siblings+1]()
+	case 1:
+		children[siblings]()
+	}
+	for i := range siblings {
+		children[i]()
+	}
+}
+
+func TestCancelBeforeSiblingPropagation(t *testing.T) {
+	const siblings = 32
+	parent := &cancellationOrder{Context: context.Background(), done: make(chan struct{})}
+	for range siblings {
+		_, cancel := context.WithCancel(parent)
+		defer cancel()
+	}
+	result, err := exchange(t, parent, func(conn *net.UnixConn) error {
+		return stallBody(conn, func() { parent.cancelLatest(siblings) })
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failureKind(t, result.err) != tailnet.Canceled || !errors.Is(result.err, context.Canceled) || errors.Is(result.err, context.DeadlineExceeded) {
+		t.Fatalf("parent cancellation became a distinct cause: %v (canceled=%t deadline=%t)", result.err,
+			errors.Is(result.err, context.Canceled), errors.Is(result.err, context.DeadlineExceeded))
+	}
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			text += "|" + errorText(cause)
+		}
+		return text
+	}
+	return text + "|" + errorText(errors.Unwrap(err))
+}
+
+type replyTemplate struct {
+	render func(data string) string
+	kind   tailnet.Kind
+}
+
+func replyTemplates() map[string]replyTemplate {
+	withMember := func(member string) string { return fixed(running[:len(running)-1] + "," + member + "}") }
+	replace := func(old, data string) string { return fixed(strings.Replace(running, old, data, 1)) }
+	templates := map[string]replyTemplate{
+		"denied reason":      {func(d string) string { return "HTTP/1.1 401 " + d + "\r\n\r\n" }, tailnet.Denied},
+		"denied code":        {func(d string) string { return "HTTP/1.1 40" + [...]string{"1", "3", "1"}[len(d)%3] + " No\r\n\r\n" }, tailnet.Denied},
+		"rejected code":      {func(d string) string { return "HTTP/1.1 5" + d[:2] + " No\r\n\r\n" }, tailnet.Malformed},
+		"upgrade reason":     {func(d string) string { return "HTTP/1.1 101 " + d + "\r\n\r\n" }, tailnet.Malformed},
+		"server reason":      {func(d string) string { return "HTTP/1.1 503 " + d + "\r\n\r\n" }, tailnet.Malformed},
+		"bare newline":       {func(d string) string { return "HTTP/1.1 200 " + d + "\n\r\n" }, tailnet.Malformed},
+		"version":            {func(d string) string { return "HTTP/2.0 200 " + d + "\r\n\r\n" }, tailnet.Malformed},
+		"bad field":          {func(d string) string { return okHead + "Bad Header: " + d + "\r\n\r\n" }, tailnet.Malformed},
+		"coding":             {func(d string) string { return okHead + "Transfer-Encoding: " + d + "\r\n\r\n" }, tailnet.Malformed},
+		"chunk extension":    {func(d string) string { return chunkedHead + "5;" + d + "@\r\n" }, tailnet.Malformed},
+		"truncated":          {func(d string) string { return okHead + "Content-Length: 4096\r\nX-D: " + d + "\r\n\r\n" + running }, tailnet.IO},
+		"duplicate member":   {func(d string) string { return withMember(`"x":{"` + d + `":1,"` + d + `":2}`) }, tailnet.Malformed},
+		"bad literal":        {func(d string) string { return withMember(`"` + d + `":tru`) }, tailnet.Malformed},
+		"bad escape":         {func(d string) string { return withMember(`"x":"\q` + d + `"`) }, tailnet.Malformed},
+		"escape letter":      {func(d string) string { return withMember(`"x":"\` + d[:1] + `"`) }, tailnet.Malformed},
+		"invalid UTF-8":      {func(d string) string { return withMember(`"` + d + `":"` + "\xff" + `"`) }, tailnet.Malformed},
+		"deep member":        {func(d string) string { return withMember(`"` + d + `":` + strings.Repeat("[", 65) + strings.Repeat("]", 65)) }, tailnet.Malformed},
+		"missing member":     {func(d string) string { return replace(`"Online":false`, `"`+d+`":false`) }, tailnet.Malformed},
+		"long name":          {func(d string) string { return replace("workbox", strings.Repeat(d, 300)) }, tailnet.Malformed},
+		"bad DNS":            {func(d string) string { return replace("workbox.example", d+"@x") }, tailnet.Malformed},
+		"bad address":        {func(d string) string { return replace(`"TailscaleIPs":null`, `"TailscaleIPs":["`+d+`"]`) }, tailnet.Malformed},
+		"unknown state":      {func(d string) string { return replace("Running", d) }, tailnet.Malformed},
+	}
+	for state, kind := range map[string]tailnet.Kind{"NoState": tailnet.Loading, "Stopped": tailnet.Stopped, "NeedsLogin": tailnet.SignedOut, "NeedsMachineAuth": tailnet.AwaitingApproval} {
+		templates[state] = replyTemplate{func(d string) string {
+			return fixed(strings.Replace(running[:len(running)-1]+`,"x":"`+d+`"}`, "Running", state, 1))
+		}, kind}
+	}
+	return templates
+}
+
+func TestReplyErrorsDoNotEcho(t *testing.T) {
+	for name, template := range replyTemplates() {
+		t.Run(name, func(t *testing.T) {
+			var texts []string
+			for _, data := range []string{"03", "12ZbDcVe", "24myl0rtus"} {
+				_, err := ask(t, template.render(data))
+				if kind := failureKind(t, err); kind != template.kind {
+					t.Fatalf("reply data %q: got %q, want %q", data, kind, template.kind)
+				}
+				texts = append(texts, errorText(err))
+			}
+			if texts[0] != texts[1] || texts[1] != texts[2] {
+				t.Fatalf("error text follows reply data:\n%s\n%s\n%s", texts[0], texts[1], texts[2])
+			}
+		})
+	}
+}

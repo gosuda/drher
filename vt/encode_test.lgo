@@ -1,0 +1,581 @@
+package vt_test
+
+import (
+	"errors"
+	"math"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func encode(t *testing.T, m vt.InputModes, e vt.InputEvent) string {
+	t.Helper()
+	got, _ := encodeWith(t, m, vt.PointerState{}, e)
+	return got
+}
+
+func encodeWith(t *testing.T, m vt.InputModes, s vt.PointerState, e vt.InputEvent) (string, vt.PointerState) {
+	t.Helper()
+	var dst [256]byte
+	dst[0] = 0xfd
+	out, next, err := vt.Encode(dst[:1], m, s, e)
+	if err != nil {
+		t.Fatalf("%#v: %v", e, err)
+		return "", s
+	}
+	if &out[0] != &dst[0] || out[0] != 0xfd {
+		t.Fatalf("caller buffer reallocated or prefix lost for %#v: %x", e, out)
+	}
+	return string(out[1:]), next
+}
+
+type pointerStep struct {
+	p    vt.Pointer
+	want string
+}
+
+func pointerSequence(t *testing.T, m vt.InputModes, steps []pointerStep) {
+	t.Helper()
+	var s vt.PointerState
+	var held vt.MouseButtonMask
+	for _, step := range steps {
+		held = held.Apply(step.p.Action, step.p.Button)
+		m.HeldButtons = held
+		var got string
+		got, s = encodeWith(t, m, s, step.p)
+		if got != step.want {
+			t.Fatalf("%+v: got %q, want %q", step.p, got, step.want)
+		}
+	}
+}
+
+func checkRejected(t *testing.T, m vt.InputModes, e vt.InputEvent, want vt.InputError) {
+	t.Helper()
+	rejectedState(t, m, vt.PointerState{}, rejectedCase{event: e, want: want})
+}
+
+type rejectedCase struct {
+	event vt.InputEvent
+	want  vt.InputError
+}
+
+func rejectedState(t *testing.T, m vt.InputModes, in vt.PointerState, c rejectedCase) vt.PointerState {
+	t.Helper()
+	var dst [64]byte
+	dst[0], dst[1], dst[2] = 0xfd, 0x5a, 0xa5
+	var next vt.PointerState
+	slot := &next
+	var err error
+	_, *slot, err = vt.Encode(dst[:3], m, in, c.event)
+	if err == nil {
+		t.Fatalf("%#v: accepted, want typed %v", c.event, c.want)
+		return in
+	}
+	if !errors.Is(err, c.want) {
+		t.Fatalf("%#v: got %v, want typed %v", c.event, err, c.want)
+	}
+	if dst != ([64]byte{0xfd, 0x5a, 0xa5}) {
+		t.Fatalf("%#v: rejected event wrote into the caller's buffer", c.event)
+	}
+	if next != in {
+		t.Fatalf("%#v: rejected event changed pointer state from %+v to %+v", c.event, in, next)
+	}
+	return next
+}
+
+func TestEncodeRejectsOnlyValuesOutsideTheMirroredTypes(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	for _, e := range []vt.KeyEvent{
+		{Action: 3},
+		{Key: 176},
+		{Mods: 1 << 10},
+		{Consumed: 1 << 15},
+		{Unshifted: -1},
+		{Unshifted: 0x200000},
+	} {
+		checkRejected(t, m, e, vt.ErrInputEvent)
+	}
+	checkRejected(t, m, vt.Pointer{Action: 3}, vt.ErrInputEvent)
+	checkRejected(t, m, vt.Pointer{Button: 13}, vt.ErrInputEvent)
+	checkRejected(t, m, vt.Pointer{Modifiers: 1 << 10}, vt.ErrInputEvent)
+	checkRejected(t, m, vt.Pointer{X: float32(math.NaN())}, vt.ErrInputPoint)
+	checkRejected(t, m, vt.Pointer{Y: float32(math.Inf(-1))}, vt.ErrInputPoint)
+	checkRejected(t, m, vt.Pointer{X: 65536}, vt.ErrInputPoint)
+	checkRejected(t, m, vt.Pointer{Y: -65536}, vt.ErrInputPoint)
+	checkRejected(t, m, vt.Commit("\xff"), vt.ErrInputText)
+	bad := m
+	bad.MouseReporting = 5
+	checkRejected(t, bad, vt.Pointer{}, vt.ErrInputModes)
+	bad = m
+	bad.Columns = 0
+	checkRejected(t, bad, vt.Pointer{}, vt.ErrInputModes)
+	bad = m
+	bad.KittyFlags = 32
+	checkRejected(t, bad, vt.KeyEvent{}, vt.ErrInputModes)
+	for _, mask := range []vt.MouseButtonMask{1 << 4, 1 << 7, 1 << 12, 0xffff} {
+		bad = m
+		bad.HeldButtons = mask
+		checkRejected(t, bad, vt.Pointer{}, vt.ErrInputModes)
+	}
+}
+
+func TestEncodeRejectsModifyOtherKeysAboveTwo(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	pointerModes := m
+	pointerModes.MouseReporting, pointerModes.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	pointerModes.HeldButtons = vt.HeldLeft
+	_, atCell := encodeWith(t, pointerModes, vt.PointerState{}, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5})
+	plain := vt.KeyEvent{Key: vt.KeyA, Unshifted: 'a', Text: "a", Action: vt.KeyPress}
+	kitty := m
+	kitty.KittyFlags = vt.KittyDisambiguate
+	for _, modes := range []vt.InputModes{m, kitty} {
+		modes.ModifyOtherKeys = 2
+		if got := encode(t, modes, plain); got != "a" {
+			t.Fatalf("ModifyOtherKeys 2 with KittyFlags %#x sent %q, want %q", modes.KittyFlags, got, "a")
+		}
+		modes.ModifyOtherKeys = 3
+		rejectedState(t, modes, atCell, rejectedCase{event: plain, want: vt.ErrInputModes})
+	}
+}
+
+func TestEncodeAdmitsEventsTheReferenceReceives(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	var s vt.PointerState
+	for _, e := range []vt.KeyEvent{
+		{Key: vt.KeyUnidentified, Text: "x", Action: vt.KeyPress},
+		{Key: vt.KeyUnidentified, Unshifted: 1, Action: vt.KeyPress},
+		{Key: vt.KeyUnidentified, Action: vt.KeyPress},
+		{Key: vt.KeyA, Unshifted: 'a', Consumed: vt.Shift, Action: vt.KeyPress},
+		{Key: vt.KeyA, Text: "x", Action: vt.KeyRelease},
+		{Key: vt.KeyA, Text: "x", Composing: true, Action: vt.KeyPress},
+		{Key: vt.KeyNumpadEnter, Text: "\r\x1b\xff", Action: vt.KeyPress},
+	} {
+		if _, _, err := vt.Encode(nil, m, s, e); err != nil {
+			t.Fatalf("%#v: %v", e, err)
+		}
+	}
+	if got := encode(t, m, vt.KeyEvent{Key: vt.KeyUnidentified, Text: "x", Action: vt.KeyPress}); got != "x" {
+		t.Fatalf("unidentified key with text sent %q", got)
+	}
+	if got := encode(t, m, vt.KeyEvent{Key: vt.KeyUnidentified, Action: vt.KeyPress}); got != "" {
+		t.Fatalf("unidentified key with no text sent %q", got)
+	}
+}
+
+func TestEncodeKeyHardcodedReferenceBytes(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	ctrlA := vt.KeyEvent{Key: vt.KeyA, Unshifted: 'a', Mods: vt.Ctrl, Action: vt.KeyPress}
+	composing := ctrlA
+	composing.Composing = true
+	if got := encode(t, m, composing); got != "" {
+		t.Fatalf("legacy composing Ctrl+a sent %q", got)
+	}
+	if got := encode(t, m, ctrlA); got != "\x01" {
+		t.Fatalf("legacy Ctrl+a sent %q", got)
+	}
+	release := vt.KeyEvent{Key: vt.KeyA, Unshifted: 'a', Mods: vt.Ctrl, Action: vt.KeyRelease}
+	if got := encode(t, m, release); got != "" {
+		t.Fatalf("legacy release sent %q", got)
+	}
+	kitty := m
+	kitty.KittyFlags = vt.KittyReportEvents
+	if got := encode(t, kitty, release); got != "\x1b[97;5:3u" {
+		t.Fatalf("kitty Ctrl+a release sent %q", got)
+	}
+	plain := vt.KeyEvent{Key: vt.KeyA, Unshifted: 'a', Text: "a", Action: vt.KeyPress}
+	kitty.KittyFlags = vt.KittyDisambiguate
+	if got := encode(t, kitty, plain); got != "a" {
+		t.Fatalf("kitty disambiguate printable sent %q", got)
+	}
+	plain.Composing = true
+	if got := encode(t, kitty, plain); got != "" {
+		t.Fatalf("kitty composing sent %q", got)
+	}
+	alt := vt.KeyEvent{Key: vt.KeyA, Unshifted: 'a', Text: "a", Mods: vt.Alt, Action: vt.KeyPress}
+	if got := encode(t, m, alt); got != "\x1ba" {
+		t.Fatalf("Alt+a with DEC 1036 sent %q", got)
+	}
+	zero := vt.InputModes{Size: m.Size}
+	if got := encode(t, zero, alt); got != "a" {
+		t.Fatalf("Alt+a with DEC 1036 off sent %q", got)
+	}
+}
+
+func TestEncodeNewPaneDefaults(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	if !m.AltSendsEscape || !m.IgnoreKeypadWithNumLock || m.Backarrow || m.ApplicationCursorKeys || m.KittyFlags != 0 {
+		t.Fatalf("new Pane modes %+v differ from modes.zig 375-405", m)
+	}
+}
+
+func TestEncodeMouseButtonMaskApply(t *testing.T) {
+	holdable := map[vt.MouseButton]vt.MouseButtonMask{
+		vt.ButtonUnknown: vt.HeldUnknown, vt.ButtonLeft: vt.HeldLeft, vt.ButtonRight: vt.HeldRight, vt.ButtonMiddle: vt.HeldMiddle,
+		vt.ButtonEight: vt.HeldEight, vt.ButtonNine: vt.HeldNine, vt.ButtonTen: vt.HeldTen, vt.ButtonEleven: vt.HeldEleven,
+	}
+	for b := range vt.MouseButton(14) {
+		want, ok := holdable[b]
+		if !ok {
+			want = 0
+		}
+		if got := vt.MouseButtonMask(0).Apply(vt.PointerPress, b); got != want {
+			t.Fatalf("press button %d gave mask %#x, want %#x", b, got, want)
+		}
+		if got := want.Apply(vt.PointerMotion, b); got != want {
+			t.Fatalf("motion button %d changed mask from %#x to %#x", b, want, got)
+		}
+		if got := want.Apply(vt.PointerRelease, b); got != 0 {
+			t.Fatalf("release button %d left mask %#x", b, got)
+		}
+	}
+}
+
+func TestEncodePointerDragAcrossPaneEdge(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	m.MouseReporting, m.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	pointerSequence(t, m, []pointerStep{
+		{vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5}, "\x1b[<0;6;6M"},
+		{vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 5}, "\x1b[<32;80;6M"},
+		{vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonLeft, X: 85, Y: 5}, "\x1b[<0;80;6m"},
+		{vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 6}, ""},
+	})
+}
+
+func TestEncodePointerHeldSurvivesModeAndFormatChange(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	var held vt.MouseButtonMask
+	press := vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5}
+	held = held.Apply(press.Action, press.Button)
+	m.HeldButtons = held
+	got, s := encodeWith(t, m, vt.PointerState{}, press)
+	if got != "" {
+		t.Fatalf("press with reporting off sent %q", got)
+	}
+	got, s = encodeWith(t, m, s, vt.KeyEvent{Key: vt.KeyA, Unshifted: 'a', Text: "a", Action: vt.KeyPress})
+	if got != "a" {
+		t.Fatalf("interleaved key sent %q", got)
+	}
+	m.MouseReporting, m.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 5})
+	if got != "\x1b[<32;80;6M" {
+		t.Fatalf("outside motion after mode switch sent %q, want \"\\x1b[<32;80;6M\"", got)
+	}
+	m.Size = screen.Size{Columns: 40, Rows: 10}
+	m.MouseEncoding = screen.EncodingURXVT
+	release := vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonLeft, X: 90, Y: 5}
+	held = held.Apply(release.Action, release.Button)
+	m.HeldButtons = held
+	got, s = encodeWith(t, m, s, release)
+	if got != "\x1b[35;40;6M" {
+		t.Fatalf("URXVT release after resize sent %q", got)
+	}
+	m.MouseEncoding = screen.EncodingSGR
+	if got, _ = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 6}); got != "" {
+		t.Fatalf("outside motion after release sent %q", got)
+	}
+}
+
+func TestEncodeTwoPeerOverlappingHolds(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	var peerA, peerB vt.MouseButtonMask
+	var s vt.PointerState
+	var got string
+	peerA = peerA.Apply(vt.PointerPress, vt.ButtonLeft)
+	m.HeldButtons = peerA | peerB
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5})
+	if got != "" {
+		t.Fatalf("peer A press with reporting off sent %q", got)
+	}
+	peerB = peerB.Apply(vt.PointerPress, vt.ButtonLeft)
+	m.HeldButtons = peerA | peerB
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 6, Y: 5})
+	if got != "" {
+		t.Fatalf("peer B press with reporting off sent %q", got)
+	}
+	peerB = peerB.Apply(vt.PointerRelease, vt.ButtonLeft)
+	m.HeldButtons = peerA | peerB
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonLeft, X: 6, Y: 5})
+	if got != "" {
+		t.Fatalf("peer B release with reporting off sent %q", got)
+	}
+	m.MouseReporting, m.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 5})
+	if got != "\x1b[<32;80;6M" {
+		t.Fatalf("peer A drag after peer B release sent %q, want \"\\x1b[<32;80;6M\"", got)
+	}
+	peerA = peerA.Apply(vt.PointerRelease, vt.ButtonLeft)
+	m.HeldButtons = peerA | peerB
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonLeft, X: 85, Y: 5})
+	if got != "\x1b[<0;80;6m" {
+		t.Fatalf("peer A release sent %q", got)
+	}
+	if got, _ = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 6}); got != "" {
+		t.Fatalf("outside motion after both peers released sent %q", got)
+	}
+}
+
+func TestEncodePointerPeerCleanupWhileHeld(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	m.MouseReporting, m.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	var peerA, peerB vt.MouseButtonMask
+	var s vt.PointerState
+	var got string
+	peerA = peerA.Apply(vt.PointerPress, vt.ButtonLeft)
+	m.HeldButtons = peerA | peerB
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5})
+	if got != "\x1b[<0;6;6M" {
+		t.Fatalf("peer A press sent %q", got)
+	}
+	peerB = peerB.Apply(vt.PointerPress, vt.ButtonRight)
+	m.HeldButtons = peerA | peerB
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonRight, X: 6, Y: 5})
+	if got != "\x1b[<2;7;6M" {
+		t.Fatalf("peer B press sent %q", got)
+	}
+	peerA = 0
+	m.HeldButtons = peerA | peerB
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonRight, X: 6, Y: 5})
+	if got != "" {
+		t.Fatalf("peer A cleanup erased last cell: %q", got)
+	}
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonRight, X: 90, Y: 5})
+	if got != "\x1b[<34;80;6M" {
+		t.Fatalf("peer B drag after peer A cleanup sent %q", got)
+	}
+	peerB = 0
+	m.HeldButtons = peerA | peerB
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonRight, X: 90, Y: 6})
+	if got != "" {
+		t.Fatalf("outside motion after peer B cleanup sent %q", got)
+	}
+	m.MouseReporting = screen.MouseAnyMotion
+	got, s = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 79, Y: 5})
+	if got != "" {
+		t.Fatalf("peer B cleanup erased last cell: %q", got)
+	}
+	if got, _ = encodeWith(t, m, s, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 79, Y: 6}); got != "\x1b[<35;80;7M" {
+		t.Fatalf("motion to next row after cleanup sent %q", got)
+	}
+}
+
+func TestEncodePointerLastCellDedupsSameCellMotion(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	m.MouseReporting, m.MouseEncoding = screen.MouseAnyMotion, screen.EncodingSGR
+	move := vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 5, Y: 5}
+	pointerSequence(t, m, []pointerStep{
+		{move, "\x1b[<35;6;6M"},
+		{move, ""},
+	})
+}
+
+func TestEncodePointerX10OverflowStillMovesLastCell(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 300, Rows: 24})
+	m.MouseReporting, m.MouseEncoding = screen.MouseAnyMotion, screen.EncodingX10
+	at := func(x float32) vt.Pointer {
+		return vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: x, Y: 5}
+	}
+	pointerSequence(t, m, []pointerStep{
+		{at(10), "\x1b[MC+&"},
+		{at(250), ""},
+		{at(10), "\x1b[MC+&"},
+	})
+}
+
+func TestEncodePointerBackAndWheelButtons(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	m.MouseReporting, m.MouseEncoding = screen.MouseAnyMotion, screen.EncodingSGR
+	pointerSequence(t, m, []pointerStep{
+		{vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonEight, X: 5, Y: 5}, "\x1b[<128;6;6M"},
+		{vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonSeven, X: 6, Y: 5}, "\x1b[<99;7;6M"},
+		{vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonFour, X: 6, Y: 5}, "\x1b[<64;7;6m"},
+	})
+}
+
+func TestEncodePointerX10PressIgnoresModifiers(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	m.MouseReporting, m.MouseEncoding = screen.MouseX10, screen.EncodingX10
+	press := vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, Modifiers: vt.Ctrl, X: 5, Y: 5}
+	pointerSequence(t, m, []pointerStep{{press, "\x1b[M &&"}})
+}
+
+func TestEncodePointerStateChangesOnlyOnAdmission(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	m.MouseReporting, m.MouseEncoding = screen.MouseButtonMotion, screen.EncodingSGR
+	m.HeldButtons = vt.HeldLeft
+	badPress := vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 65536, Y: 5}
+	s0 := rejectedState(t, m, vt.PointerState{}, rejectedCase{event: badPress, want: vt.ErrInputPoint})
+	if got, _ := encodeWith(t, m, s0, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 79, Y: 5}); got != "\x1b[<32;80;6M" {
+		t.Fatalf("rejected press recorded a last cell: %q", got)
+	}
+	got, atCell := encodeWith(t, m, vt.PointerState{}, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5})
+	if got != "\x1b[<0;6;6M" {
+		t.Fatalf("initial press sent %q", got)
+	}
+	after := rejectedState(t, m, atCell, rejectedCase{event: vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 65536, Y: 5}, want: vt.ErrInputPoint})
+	after = rejectedState(t, m, after, rejectedCase{event: vt.Pointer{Action: vt.PointerMotion, Button: 13, X: 6, Y: 5}, want: vt.ErrInputEvent})
+	badModes := m
+	badModes.MouseReporting = 5
+	after = rejectedState(t, badModes, after, rejectedCase{event: vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 6, Y: 5}, want: vt.ErrInputModes})
+	badHeld := m
+	badHeld.HeldButtons = 1 << 4
+	after = rejectedState(t, badHeld, after, rejectedCase{event: vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 6, Y: 5}, want: vt.ErrInputModes})
+	got, after = encodeWith(t, m, after, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 5, Y: 5})
+	if got != "" {
+		t.Fatalf("rejected calls wiped last cell: %q", got)
+	}
+	if got, _ = encodeWith(t, m, after, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 6, Y: 5}); got != "\x1b[<32;7;6M" {
+		t.Fatalf("motion to next cell after rejections sent %q", got)
+	}
+}
+
+func TestEncodePasteFramesAndFilters(t *testing.T) {
+	bracketed := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	bracketed.BracketedPaste = true
+	plain := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	if got := encode(t, bracketed, vt.Paste("a\x1b[201~b")); got != "\x1b[200~a [201~b\x1b[201~" {
+		t.Fatalf("bracketed paste with end marker sent %q", got)
+	}
+	if got := encode(t, plain, vt.Paste("a\nb\x00\x80")); got != "a\rb \x80" {
+		t.Fatalf("unbracketed paste sent %q", got)
+	}
+	if got := encode(t, plain, vt.Paste("\xff")); got != "\xff" {
+		t.Fatalf("paste of invalid UTF-8 sent %q", got)
+	}
+	if got := encode(t, bracketed, vt.Paste("")); got != "\x1b[200~\x1b[201~" {
+		t.Fatalf("empty bracketed paste sent %q", got)
+	}
+	if got := encode(t, plain, vt.Commit("\x1b\n\x7f\u00e9")); got != "\x1b\n\x7f\u00e9" {
+		t.Fatalf("commit was not verbatim: %q", got)
+	}
+}
+
+func TestEncodeCommitKoreanVerbatim(t *testing.T) {
+	const korean = "한글 입력 테스트"
+	plain := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	bracketed := plain
+	bracketed.BracketedPaste = true
+	kitty := bracketed
+	kitty.KittyFlags = vt.KittyDisambiguate | vt.KittyReportEvents | vt.KittyReportAlternates | vt.KittyReportAll | vt.KittyReportAssociated
+	for _, m := range []vt.InputModes{plain, bracketed, kitty} {
+		if got := encode(t, m, vt.Commit(korean)); got != korean {
+			t.Fatalf("Korean commit under %+v sent %q, want %q", m, got, korean)
+		}
+	}
+}
+
+func TestEncodeFocusFollowsPaneGate(t *testing.T) {
+	m := vt.NewInputModes(screen.Size{Columns: 80, Rows: 24})
+	if got := encode(t, m, vt.Focus(true)); got != "" {
+		t.Fatalf("focus with reporting off sent %q", got)
+	}
+	m.FocusReporting = true
+	if got := encode(t, m, vt.Focus(true)); got != "\x1b[I" {
+		t.Fatalf("focus gained sent %q", got)
+	}
+	if got := encode(t, m, vt.Focus(false)); got != "\x1b[O" {
+		t.Fatalf("focus lost sent %q", got)
+	}
+}
+
+func allocKeys(buf []byte, m vt.InputModes, keys []vt.KeyEvent) error {
+	var s vt.PointerState
+	for i := range keys {
+		_, _, err := vt.Encode(buf[:0], m, s, keys[i])
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func allocPointers(buf []byte, m vt.InputModes, pointers []vt.Pointer) error {
+	var s vt.PointerState
+	var held vt.MouseButtonMask
+	for _, enc := range []screen.MouseEncoding{screen.EncodingX10, screen.EncodingUTF8, screen.EncodingSGR, screen.EncodingURXVT, screen.EncodingSGRPixels} {
+		m.MouseEncoding = enc
+		for i := range pointers {
+			held = held.Apply(pointers[i].Action, pointers[i].Button)
+			m.HeldButtons = held
+			var err error
+			_, s, err = vt.Encode(buf[:0], m, s, pointers[i])
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func allocTextAndFocus(buf []byte, m vt.InputModes) error {
+	var s vt.PointerState
+	if _, _, err := vt.Encode(buf[:0], m, s, vt.Paste("a\nb\x1b")); err != nil {
+		return err
+	}
+	m.BracketedPaste = false
+	if _, _, err := vt.Encode(buf[:0], m, s, vt.Paste("a\nb\x1b")); err != nil {
+		return err
+	}
+	if _, _, err := vt.Encode(buf[:0], m, s, vt.Commit("hello")); err != nil {
+		return err
+	}
+	if _, _, err := vt.Encode(buf[:0], m, s, vt.Commit("한글 입력")); err != nil {
+		return err
+	}
+	if _, _, err := vt.Encode(buf[:0], m, s, vt.Focus(true)); err != nil {
+		return err
+	}
+	_, _, err := vt.Encode(buf[:0], m, s, vt.Focus(false))
+	return err
+}
+
+func TestEncodeAppendsWithoutAllocating(t *testing.T) {
+	legacy := vt.NewInputModes(screen.Size{Columns: 160, Rows: 48})
+	legacy.MouseReporting, legacy.FocusReporting, legacy.BracketedPaste = screen.MouseAnyMotion, true, true
+	mok2 := legacy
+	mok2.ModifyOtherKeys = 2
+	kitty := legacy
+	kitty.KittyFlags = vt.KittyDisambiguate | vt.KittyReportEvents | vt.KittyReportAlternates | vt.KittyReportAll | vt.KittyReportAssociated
+	legacyKeys := [...]vt.KeyEvent{
+		{Key: vt.KeyA, Unshifted: 'a', Text: "a", Action: vt.KeyPress},
+		{Key: vt.KeyA, Unshifted: 'a', Mods: vt.Ctrl, Text: "a", Action: vt.KeyPress},
+		{Key: vt.KeyA, Unshifted: 'a', Mods: vt.Alt, Text: "a", Action: vt.KeyPress},
+		{Key: vt.KeyI, Unshifted: 'i', Mods: vt.Ctrl, Text: "i", Action: vt.KeyPress},
+		{Key: vt.KeyF5, Mods: vt.Shift, Action: vt.KeyPress},
+		{Key: vt.KeyArrowUp, Action: vt.KeyPress},
+		{Key: vt.KeyNumpad1, Action: vt.KeyPress},
+	}
+	mokKeys := [...]vt.KeyEvent{
+		{Key: vt.KeyA, Unshifted: 'a', Text: "A", Mods: vt.Ctrl | vt.Shift, Action: vt.KeyPress},
+	}
+	kittyKeys := [...]vt.KeyEvent{
+		{Key: vt.KeyA, Unshifted: 'a', Mods: vt.Ctrl, Action: vt.KeyRelease},
+		{Key: vt.KeyA, Unshifted: 'ф', Text: "Ф", Mods: vt.Shift, Consumed: vt.Shift, Action: vt.KeyRepeat},
+		{Key: vt.KeyA, Unshifted: 'a', Text: "한\t글", Action: vt.KeyPress},
+	}
+	pointers := [...]vt.Pointer{
+		{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5},
+		{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 5},
+		{Action: vt.PointerRelease, Button: vt.ButtonLeft, X: 85, Y: 5},
+	}
+	var buf [256]byte
+	var failure error
+	allocs := testing.AllocsPerRun(100, func() {
+		if failure = allocKeys(buf[:], legacy, legacyKeys[:]); failure != nil {
+			return
+		}
+		if failure = allocKeys(buf[:], mok2, mokKeys[:]); failure != nil {
+			return
+		}
+		if failure = allocKeys(buf[:], kitty, kittyKeys[:]); failure != nil {
+			return
+		}
+		if failure = allocPointers(buf[:], legacy, pointers[:]); failure != nil {
+			return
+		}
+		failure = allocTextAndFocus(buf[:], legacy)
+	})
+	if failure != nil || allocs != 0 {
+		t.Fatalf("event sequence allocated %v times per pass: %v", allocs, failure)
+	}
+}

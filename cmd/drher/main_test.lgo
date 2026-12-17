@@ -1,0 +1,438 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func runCase(argv []string) (code int, stdout, stderr string) {
+	var out, errOut bytes.Buffer
+	code = run(argv, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func decodeJSONError(t *testing.T, label, errOut string) map[string]any {
+	t.Helper()
+	var v map[string]map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(errOut)), &v); err != nil {
+		t.Fatalf("%s: stderr is not one JSON record: %q", label, errOut)
+	}
+	e, ok := v["error"]
+	if !ok {
+		t.Fatalf("%s: no error envelope: %v", label, v)
+	}
+	return e
+}
+
+func runJSONError(t *testing.T, argv []string) (int, map[string]any) {
+	t.Helper()
+	code, stdout, errOut := runCase(argv)
+	if stdout != "" {
+		t.Fatalf("%v: expected empty stdout on error, got %q", argv, stdout)
+	}
+	return code, decodeJSONError(t, strings.Join(argv, " "), errOut)
+}
+
+func TestRunHelp(t *testing.T) {
+	code, out, errOut := runCase([]string{"--help"})
+	if code != 0 || errOut != "" || !strings.Contains(out, "verbs:") {
+		t.Fatalf("global help: code %d out %q err %q", code, out, errOut)
+	}
+	code, out, errOut = runCase([]string{"-h"})
+	if code != 0 || errOut != "" || !strings.Contains(out, "verbs:") {
+		t.Fatalf("short help: code %d out %q err %q", code, out, errOut)
+	}
+	code, out, errOut = runCase([]string{"send", "--help"})
+	if code != 0 || errOut != "" || !strings.Contains(out, "usage: drher send") {
+		t.Fatalf("send help: code %d out %q err %q", code, out, errOut)
+	}
+	badHelp := []cliRow{
+		{[]string{"--help", "--bogus", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"help: unknown flag \\\"--bogus\\\"; usage: drher help [VERB]\"}}\n"},
+		{[]string{"-h", "--bogus", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"help: unknown flag \\\"--bogus\\\"; usage: drher help [VERB]\"}}\n"},
+		{[]string{"--help", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"help: flag --json not supported for help; usage: drher help [VERB]\"}}\n"},
+		{[]string{"--help", "extra"}, 2, "",
+			"drher: help: too many arguments: \"extra\"\nusage: drher help [VERB]\n"},
+		{[]string{"--help", "-m", "host.example"}, 2, "",
+			"drher: help: flag -m not supported for help\nusage: drher help [VERB]\n"},
+		{[]string{"--help=x"}, 2, "",
+			"drher: help: flag --help takes no value\nusage: drher help [VERB]\n"},
+		{[]string{"--help", "--", "--json"}, 2, "",
+			"drher: help: too many arguments: \"--json\"\nusage: drher help [VERB]\n"},
+	}
+	checkCLILiteral(t, badHelp)
+}
+
+func TestRunUsageErrors(t *testing.T) {
+	for _, argv := range [][]string{
+		{"view"},
+		{"send", testPane1},
+		{"send", testPane1, "--key", "Entr"},
+		{"list", "extra"},
+		{"list", "-m", "alice@h:65536"},
+		{"stpo"},
+		{"help", "bogus"},
+	} {
+		code, stdout, errOut := runCase(argv)
+		if code != 2 {
+			t.Fatalf("%v: code %d, want 2", argv, code)
+		}
+		if stdout != "" {
+			t.Fatalf("%v: stdout %q, want empty", argv, stdout)
+		}
+		if !strings.Contains(errOut, "usage:") {
+			t.Fatalf("%v: stderr %q lacks usage", argv, errOut)
+		}
+		if !strings.HasPrefix(errOut, "drher: ") {
+			t.Fatalf("%v: stderr %q lacks drher prefix", argv, errOut)
+		}
+	}
+}
+
+func TestRunUsageJSONShape(t *testing.T) {
+	for _, argv := range [][]string{
+		{"list", "--json", "--frobnicate"},
+		{"open", "--json"},
+		{"list", "-m", "alice@h:65536", "--json"},
+		{"send", testPane1, "--json", "--key", "Entr"},
+	} {
+		code, e := runJSONError(t, argv)
+		if code != 2 {
+			t.Fatalf("%v: code %d, want 2", argv, code)
+		}
+		cd, ok := e["code"]
+		nm, ok2 := e["name"]
+		mraw, ok3 := e["message"]
+		if !ok || !ok2 || !ok3 || cd != 2.0 || nm != "Usage" {
+			t.Fatalf("%v: envelope %v", argv, e)
+		}
+		msg, ok := mraw.(string)
+		if !ok || !strings.Contains(msg, "usage:") {
+			t.Fatalf("%v: message %q lacks usage", argv, msg)
+		}
+	}
+}
+
+const (
+	localUnavailable       = "drher: not available in this build\n"
+	machineUnavailable     = "drher: machine targets are not available in this build\n"
+	localUnavailableJSON   = `{"error":{"code":5,"name":"Unreached","message":"not available in this build"}}` + "\n"
+	machineUnavailableJSON = `{"error":{"code":5,"name":"Unreached","message":"machine targets are not available in this build"}}` + "\n"
+)
+
+func TestRunMachineFlagUnreachable(t *testing.T) {
+	const host = "h.example"
+	const pane = testPane1 + "@" + host
+	checkCLILiteral(t, []cliRow{
+		{[]string{"attach", "-m", host, "work"}, 5, "", machineUnavailable},
+		{[]string{"open", "-m", host}, 5, "", machineUnavailable},
+		{[]string{"view", "-m", host, testProj + "@" + host}, 5, "", machineUnavailable},
+		{[]string{"split", "-m", host, pane}, 5, "", machineUnavailable},
+		{[]string{"list", "-m", host}, 5, "", machineUnavailable},
+		{[]string{"send", "-m", host, pane, "hi"}, 5, "", machineUnavailable},
+		{[]string{"close", "-m", host, pane}, 5, "", machineUnavailable},
+		{[]string{"restore", "-m", host, testPark + "@" + host}, 5, "", machineUnavailable},
+		{[]string{"stop", "-m", host}, 5, "", machineUnavailable},
+		{[]string{"list", "-m", host, "--json"}, 5, "", machineUnavailableJSON},
+		{[]string{"send", pane, "hi", "--json", "-m", host}, 5, "", machineUnavailableJSON},
+	})
+}
+
+func TestRunDefaultsUnreached(t *testing.T) {
+	checkCLILiteral(t, []cliRow{
+		{nil, 5, "", localUnavailable},
+		{[]string{"work"}, 2, "", "drher: unknown verb \"work\"\nusage: drher [-m T] [PATH | -- FOLDER]\n"},
+		{[]string{"./work"}, 5, "", localUnavailable},
+		{[]string{"--", "work"}, 5, "", localUnavailable},
+		{[]string{"attach", "work"}, 5, "", localUnavailable},
+		{[]string{"open", "work"}, 5, "", localUnavailable},
+		{[]string{"view", testProj}, 5, "", localUnavailable},
+		{[]string{"split", testPane1}, 5, "", localUnavailable},
+		{[]string{"list"}, 5, "", localUnavailable},
+		{[]string{"send", testPane1, "hi"}, 5, "", localUnavailable},
+		{[]string{"close", testPane1}, 5, "", localUnavailable},
+		{[]string{"restore", testPark}, 5, "", localUnavailable},
+		{[]string{"stop"}, 5, "", localUnavailable},
+		{[]string{"machines"}, 5, "", localUnavailable},
+		{[]string{"serve"}, 5, "", localUnavailable},
+		{[]string{"connect"}, 5, "", localUnavailable},
+		{[]string{"list", "--json"}, 5, "", localUnavailableJSON},
+		{[]string{"send", testPane1, "hi", "--json"}, 5, "", localUnavailableJSON},
+		{[]string{"machines", "--json"}, 5, "", localUnavailableJSON},
+	})
+}
+
+type sendBadTextCase struct {
+	name      string
+	argv      []string
+	wantEvent string
+	wantWhy   string
+	secrets   []string
+}
+
+func checkSendBadTextMode(t *testing.T, tc sendBadTextCase, jsonMode bool) {
+	t.Helper()
+	argv := tc.argv
+	if jsonMode {
+		argv = append(append([]string(nil), tc.argv...), "--json")
+	}
+	code, stdout, stderr := runCase(argv)
+	if code != 2 || stdout != "" {
+		t.Fatalf("%s json=%v: got (%d, %q, %q), want (2, \"\", ...)", tc.name, jsonMode, code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, tc.wantEvent) || !strings.Contains(stderr, tc.wantWhy) {
+		t.Fatalf("%s json=%v: stderr %q lacks %q / %q", tc.name, jsonMode, stderr, tc.wantEvent, tc.wantWhy)
+	}
+	for _, s := range tc.secrets {
+		if strings.Contains(stderr, s) || strings.Contains(stdout, s) {
+			t.Fatalf("%s json=%v: diagnostic leaked secret %q in %q", tc.name, jsonMode, s, stderr)
+		}
+	}
+	if !jsonMode {
+		return
+	}
+	e := decodeJSONError(t, tc.name, stderr)
+	cd, ok := e["code"]
+	nm, ok2 := e["name"]
+	if !ok || !ok2 || cd != 2.0 || nm != "Usage" {
+		t.Fatalf("%s json envelope %v", tc.name, e)
+	}
+}
+
+// TestRunSendBadTextNoDisclosure pins High 3: rejected send TEXT is
+// never echoed in plain or JSON diagnostics; only the event number and
+// failed constraint appear.
+func TestRunSendBadTextNoDisclosure(t *testing.T) {
+	cases := []sendBadTextCase{
+		{
+			"control char event 1",
+			[]string{"send", testPane1, "token=private-value\n"},
+			"event 1:", "control character",
+			[]string{"token", "private-value"},
+		},
+		{
+			"tab event 3 after text and key",
+			[]string{"send", testPane1, "ok", "--key", "Enter", "secret-tab\there"},
+			"event 3:", "control character",
+			[]string{"secret-tab", "here"},
+		},
+		{
+			"invalid utf8 event 1",
+			[]string{"send", testPane1, "secret-utf8\xfftail"},
+			"event 1:", "UTF-8",
+			[]string{"secret-utf8", "tail"},
+		},
+		{
+			"oversized text event 1",
+			[]string{"send", testPane1, strings.Repeat("S", (1<<20)+1)},
+			"event 1:", "length",
+			[]string{"SSSS"},
+		},
+	}
+	for _, tc := range cases {
+		checkSendBadTextMode(t, tc, false)
+		checkSendBadTextMode(t, tc, true)
+	}
+}
+
+func TestRunHostileFlagDiagnosticEscaped(t *testing.T) {
+	flag := "--bad\x1b\n\u202e\xff\\flag"
+	code, stdout, stderr := runCase([]string{"list", flag})
+	if code != 2 || stdout != "" {
+		t.Fatalf("plain: got (%d, %q, %q)", code, stdout, stderr)
+	}
+	if outputCarriesRaw(stderr) {
+		t.Fatalf("plain stderr carries raw control/BiDi: %q", stderr)
+	}
+	for _, want := range []string{`\x1b`, `\x0a`, `\u{202e}`, `\xff`, `\\flag`} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("plain stderr %q lacks %q", stderr, want)
+		}
+	}
+	code, stdout, stderr = runCase([]string{"list", flag, "--json"})
+	if code != 2 || stdout != "" {
+		t.Fatalf("json: got (%d, %q, %q)", code, stdout, stderr)
+	}
+	if outputCarriesRaw(stderr) {
+		t.Fatalf("json stderr carries raw control/BiDi: %q", stderr)
+	}
+	e := decodeJSONError(t, "hostile flag", stderr)
+	mraw, ok := e["message"]
+	cd, ok2 := e["code"]
+	nm, ok3 := e["name"]
+	msg, ok4 := mraw.(string)
+	if !ok || !ok2 || !ok3 || !ok4 || cd != 2.0 || nm != "Usage" || !strings.Contains(msg, `\\flag`) {
+		t.Fatalf("json envelope %v", e)
+	}
+}
+
+// partialWriter takes the first n bytes and then fails, as a pipe whose
+// reader closes after it reads n bytes.
+type partialWriter struct{ n int }
+
+func (w *partialWriter) Write(p []byte) (int, error) {
+	if len(p) <= w.n {
+		w.n -= len(p)
+		return len(p), nil
+	}
+	n := w.n
+	w.n = 0
+	return n, errors.New("closed")
+}
+
+// TestRunKeepsOutcomeOnClosedStreams pins C1-I3 with the exit table of
+// the design (help 0, usage 2, unavailable 5): a write that fails at
+// once or after part of the text does not change the exit code.
+func TestRunKeepsOutcomeOnClosedStreams(t *testing.T) {
+	for _, n := range []int{0, 1, 16} {
+		for _, tc := range []struct {
+			argv []string
+			want int
+		}{
+			{[]string{"view"}, 2},
+			{[]string{"list", "--bogus", "--json"}, 2},
+			{[]string{"--help"}, 0},
+			{[]string{"list", "-m", "h.example"}, 5},
+		} {
+			w := &partialWriter{n}
+			if code := run(tc.argv, w, w); code != tc.want {
+				t.Errorf("%q after %d bytes: code %d, want %d", tc.argv, n, code, tc.want)
+			}
+		}
+	}
+}
+
+type cliRow struct {
+	argv   []string
+	code   int
+	stdout string
+	stderr string
+}
+
+func checkCLILiteral(t *testing.T, rows []cliRow) {
+	t.Helper()
+	for _, row := range rows {
+		checkParse(t, row.argv)
+		code, stdout, stderr := runCase(row.argv)
+		if code != row.code || stdout != row.stdout || stderr != row.stderr {
+			t.Errorf("%q:\n got code %d stdout %q stderr %q\nwant code %d stdout %q stderr %q",
+				row.argv, code, stdout, stderr, row.code, row.stdout, row.stderr)
+		}
+	}
+}
+
+// TestCLILiteral pins the exit code and the exact stdout and stderr bytes
+// of the command-line surface. Every row was written from the contract
+// before the repair, not copied from program output.
+func TestCLILiteral(t *testing.T) {
+	const inst = testInst1
+	rows := []cliRow{
+		{[]string{"machines", "--json"}, 5, "",
+			"{\"error\":{\"code\":5,\"name\":\"Unreached\",\"message\":\"not available in this build\"}}\n"},
+		{[]string{"machines"}, 5, "", "drher: not available in this build\n"},
+		{[]string{"list"}, 5, "", "drher: not available in this build\n"},
+		{[]string{"list", "--json"}, 5, "",
+			"{\"error\":{\"code\":5,\"name\":\"Unreached\",\"message\":\"not available in this build\"}}\n"},
+		{[]string{"list", "-m", "alice@host:65536", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"list: bad machine target \\\"alice@host:65536\\\"; usage: drher list [-m T] [--json]\"}}\n"},
+		{[]string{"list", "--json", "-m", "alice@host:65536"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"list: bad machine target \\\"alice@host:65536\\\"; usage: drher list [-m T] [--json]\"}}\n"},
+		{[]string{"list", "--bogus", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"list: unknown flag \\\"--bogus\\\"; usage: drher list [-m T] [--json]\"}}\n"},
+		{[]string{"send", "pane-7." + inst, "--key", "Entr", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"send: bad key \\\"Entr\\\"; usage: drher send [-m T] PANE [--json] (TEXT | --key KEY | --paste)...\"}}\n"},
+		{[]string{"send", "x", "--", "--json"}, 2, "",
+			"drher: send: bad handle \"x\": want KIND-N.INSTANCE[@TARGET]\nusage: drher send [-m T] PANE [--json] (TEXT | --key KEY | --paste)...\n"},
+		{[]string{"send", "--json", "bad", "hi"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"send: bad handle \\\"bad\\\": want KIND-N.INSTANCE[@TARGET]; usage: drher send [-m T] PANE [--json] (TEXT | --key KEY | --paste)...\"}}\n"},
+		{[]string{"open", "--program", "-m", "alice@host:22"}, 2, "",
+			"drher: open: --program needs a value; a name that starts with - needs --program=NAME\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
+		{[]string{"open", "--program", "--help"}, 2, "",
+			"drher: open: --program needs a value; a name that starts with - needs --program=NAME\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
+		{[]string{"open", "--program", "--program", "shell"}, 2, "",
+			"drher: open: --program needs a value; a name that starts with - needs --program=NAME\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
+		{[]string{"open", "--program=-shell", "./w"}, 5, "",
+			"drher: not available in this build\n"},
+		{[]string{"open", "--program=a", "--program", "b"}, 2, "",
+			"drher: open: flag --program given twice\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
+		{[]string{"close", "pane-288230376151711744." + inst}, 2, "",
+			"drher: close: bad handle \"pane-288230376151711744." + inst + "\": zero serial\nusage: drher close [-m T] HANDLE\n"},
+		{[]string{"close", "pane-288230376151711745." + inst}, 5, "",
+			"drher: not available in this build\n"},
+		{[]string{"-m", "alice@host:22", "--", "work"}, 5, "",
+			"drher: machine targets are not available in this build\n"},
+		{[]string{"-m", "alice@host:22", "work"}, 2, "",
+			"drher: unknown verb \"work\"\nusage: drher [-m T] [PATH | -- FOLDER]\n"},
+		{[]string{"help", "bogus", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"help: unknown verb \\\"bogus\\\"; usage: drher help [VERB]\"}}\n"},
+		{[]string{"--json", "list"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"attach: flag --json not supported for attach; usage: drher attach [-m T] [FOLDER]\"}}\n"},
+	}
+	checkCLILiteral(t, rows)
+}
+
+// TestCLIOperandAndEmptyLiteral pins every operand-rule case of review
+// 3b's H2 plus explicit empty-folder rejections with exact exit code,
+// stdout, and stderr bytes.
+func TestCLIOperandAndEmptyLiteral(t *testing.T) {
+	const inst = testInst1
+	rows := []cliRow{
+		{[]string{"open", "--program", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"open: --program needs a value; a name that starts with - needs --program=NAME; usage: drher open [-m T] [FOLDER] [--program P]\"}}\n"},
+		{[]string{"open", "--json", "--program"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"open: flag --json not supported for open; usage: drher open [-m T] [FOLDER] [--program P]\"}}\n"},
+		{[]string{"open", "--program", "--", "--json"}, 2, "",
+			"drher: open: --program needs a value; a name that starts with - needs --program=NAME\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
+		{[]string{"machines", "-m", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"machines: flag -m not supported for machines; usage: drher machines [--json]\"}}\n"},
+		{[]string{"list", "-m", "--json"}, 2, "",
+			"drher: list: bad machine target \"--json\"\nusage: drher list [-m T] [--json]\n"},
+		{[]string{"list", "--json=x"}, 2, "",
+			"drher: list: flag --json takes no value\nusage: drher list [-m T] [--json]\n"},
+		{[]string{"list", "--json", "--json=x"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"list: flag --json takes no value; usage: drher list [-m T] [--json]\"}}\n"},
+		{[]string{"list", "--", "--json"}, 2, "",
+			"drher: list: too many arguments: \"--json\"\nusage: drher list [-m T] [--json]\n"},
+		{[]string{"send", "pane-7." + inst, "--", "--json"}, 5, "",
+			"drher: not available in this build\n"},
+		{[]string{"open", ""}, 2, "",
+			"drher: open: bad folder \"\"\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
+		{[]string{"attach", ""}, 2, "",
+			"drher: attach: bad folder \"\"\nusage: drher attach [-m T] [FOLDER]\n"},
+		{[]string{"--", ""}, 2, "",
+			"drher: attach: bad folder \"\"\nusage: drher attach [-m T] [FOLDER]\n"},
+		{[]string{"help", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"help: flag --json not supported for help; usage: drher help [VERB]\"}}\n"},
+		{[]string{"stpo", "--json"}, 2, "",
+			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"unknown verb \\\"stpo\\\"; usage: drher [-m T] [PATH | -- FOLDER]\"}}\n"},
+	}
+	checkCLILiteral(t, rows)
+}
+
+// TestRunEmptyFolderUsage pins that an explicitly empty folder operand
+// is a usage error, never silently equivalent to omission.
+func TestRunEmptyFolderUsage(t *testing.T) {
+	for _, argv := range [][]string{
+		{"open", ""},
+		{"open", "--", ""},
+		{"attach", ""},
+		{"attach", "--", ""},
+		{"--", ""},
+	} {
+		code, stdout, stderr := runCase(argv)
+		if code != 2 {
+			t.Fatalf("%q: code %d, want 2", argv, code)
+		}
+		if stdout != "" {
+			t.Fatalf("%q: stdout %q, want empty", argv, stdout)
+		}
+		if !strings.Contains(stderr, "bad folder \"\"") {
+			t.Fatalf("%q: stderr %q", argv, stderr)
+		}
+	}
+}

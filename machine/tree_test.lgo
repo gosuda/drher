@@ -1,0 +1,260 @@
+package machine
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func runTree() error {
+	if len(os.Args) < 2 {
+		return errors.New("a tree node needs a step")
+	}
+	dir := os.Getenv(treeMarksEnv)
+	step := os.Args[1]
+	var node treeNode
+	switch step {
+	case "root":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected root arguments")
+		}
+		json.Unmarshal([]byte(os.Getenv(treeSpecEnv)), &node)?
+	case "node", "intermediate", "leaf":
+		if len(os.Args) != 3 {
+			return errors.New("a child needs its subtree")
+		}
+		json.Unmarshal([]byte(os.Args[2]), &node)?
+	default:
+		return errors.New("unknown tree step")
+	}
+	if step == "leaf" {
+		return runLeaf(dir, node.ID)
+	}
+	if step == "intermediate" {
+		return startChildNode(node, "leaf")
+	}
+	joinGroups(node)?
+	startChildren(node)?
+	writeMark(dir, node.ID)?
+	if step == "root" && os.Getenv(treeOverflowEnv) == "1" {
+		return overflow(dir, os.Getenv(treeExpectedEnv))
+	}
+	return hold(node)
+}
+
+func startChildren(node treeNode) error {
+	if node.Kind == nodeDoubleFork {
+		startChildNode(treeNode{ID: node.ID}, "intermediate")?
+		return waitChildren()
+	}
+	for _, child := range node.Children {
+		startChildNode(child, "node")?
+	}
+	return nil
+}
+
+func startChildNode(node treeNode, step string) error {
+	env := filterEnv(os.Environ(), treeSpecEnv, treeOverflowEnv)
+	spec := json.Marshal(node)?
+	return launch(env, func() error {
+		_, err := syscall.ForkExec("/proc/self/exe", []string{treeProgName, step, string(spec)}, &syscall.ProcAttr{
+			Env:   env,
+			Files: []uintptr{0, 1, 2},
+		})
+		return err
+	})
+}
+
+// credits reads the unspent credits of a budget directory.
+func credits(t *testing.T, dir string) uint32 {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "launches"))
+	if err != nil || len(data) != 4 {
+		t.Fatalf("budget file: %v (%d bytes)", err, len(data))
+	}
+	return binary.LittleEndian.Uint32(data)
+}
+
+func TestSupervisorReservesEachLaunchBeforeFork(t *testing.T) {
+	for count := range uint32(3) {
+		dir := t.TempDir()
+		env, err := helperEnvironment(dir, count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker := dir + "/launched"
+		_, _, err = Resolver{Program: "/bin/sh", Env: env}.run(t.Context(), []string{"-c", `: > "$1"`, "sh", marker})
+		if !errors.Is(err, unix.EDQUOT) {
+			t.Errorf("with %d credits, want launch budget refusal, got %v", count, err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("target started with %d credits: %v", count, err)
+		}
+	}
+}
+
+// TestFailedStartReturnsItsCreditAndUsedCreditsStaySpent fails a supervisor
+// start before any fork, then runs one supervisor, probe and program on the
+// same three credits. Afterwards the budget is empty for good.
+func TestFailedStartReturnsItsCreditAndUsedCreditsStaySpent(t *testing.T) {
+	dir := t.TempDir()
+	env, err := helperEnvironment(dir, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := Resolver{Program: "/bin/sh", Env: env}
+	if _, _, err := resolver.run(t.Context(), []string{"-c", "\x00"}); err == nil {
+		t.Fatal("a supervisor with a NUL argument started")
+	}
+	if got := credits(t, dir); got != 3 {
+		t.Fatalf("a failed supervisor start kept a credit: %d left", got)
+	}
+	marker := dir + "/launched"
+	if _, _, err := resolver.run(t.Context(), []string{"-c", `: > "$1"`, "sh", marker}); err != nil {
+		t.Fatalf("three launches charged more than three credits: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal(err)
+	}
+	if got := credits(t, dir); got != 0 {
+		t.Fatalf("a used credit returned: %d left", got)
+	}
+	if err := reserveLaunch(env); !errors.Is(err, unix.EDQUOT) {
+		t.Fatalf("a spent budget gave another credit: %v", err)
+	}
+}
+
+// TestFailedProgramLaunchReturnsOnlyItsCredit lets the supervisor's start of
+// an absent program fail. The supervisor and the probe ran and keep their
+// credits; the failed program start returns its own.
+func TestFailedProgramLaunchReturnsOnlyItsCredit(t *testing.T) {
+	dir := t.TempDir()
+	env, err := helperEnvironment(dir, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = Resolver{Program: filepath.Join(dir, "absent"), Env: env}.run(t.Context(), nil)
+	if kind, ok := failureKind(err); !ok || kind != SSHAbsent {
+		t.Fatalf("want %s, got %v", SSHAbsent, err)
+	}
+	if got := credits(t, dir); got != 1 {
+		t.Fatalf("want 1 credit after two launches and one failed start, got %d", got)
+	}
+}
+
+// closeBudgetFile closes the budget file at transaction end, like
+// forkProgram. A test can install a seam that closes the real file and
+// then reports an error, without touching descriptor numbers.
+var closeBudgetFile = func(file *os.File) error { return file.Close() }
+
+// TestBudgetCloseFailurePreventsStartAndRefundsCredit checks that the
+// budget transaction must end before any start: if closing the budget
+// file fails, launch must not start the child at all, and it must refund
+// the credit. The seam reports a spend sentinel on the first close (the
+// spend unlock) and a distinct refund sentinel on the second close (the
+// refund unlock, after the refunded count is already written). Both
+// sentinels must reach the launch error, so neither phase can swallow
+// its close failure. Against the old launch the seam is never consulted,
+// so the child runs and launch reports success.
+func TestBudgetCloseFailurePreventsStartAndRefundsCredit(t *testing.T) {
+	dir := t.TempDir()
+	env, err := helperEnvironment(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spendCloseErr := errors.New("simulated spend budget close failure")
+	refundCloseErr := errors.New("simulated refund budget close failure")
+	previous := closeBudgetFile
+	defer func() { closeBudgetFile = previous }()
+	closes := 0
+	closeBudgetFile = func(file *os.File) error {
+		closes++
+		err := file.Close()
+		switch closes {
+		case 1:
+			return errors.Join(err, spendCloseErr)
+		case 2:
+			return errors.Join(err, refundCloseErr)
+		default:
+			return err
+		}
+	}
+	marker := dir + "/launched"
+	cmd := exec.Command("/bin/sh", "-c", `: > "$1"`, "sh", marker)
+	cmd.Env = env
+	launchErr := launch(env, cmd.Start)
+	if cmd.Process != nil {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("started child did not exit cleanly: %v", err)
+		}
+	}
+	if !errors.Is(launchErr, spendCloseErr) {
+		t.Fatalf("want launch to report the spend budget close failure, got %v", launchErr)
+	}
+	if !errors.Is(launchErr, refundCloseErr) {
+		t.Fatalf("want launch to report the refund budget close failure, got %v", launchErr)
+	}
+	if cmd.Process != nil {
+		t.Fatalf("child started despite the budget close failure")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("target started despite the budget close failure: %v", err)
+	}
+	if got := credits(t, dir); got != 1 {
+		t.Fatalf("want 1 credit refunded after the budget close failure, got %d", got)
+	}
+}
+
+func TestTreeLaunchBudgetIsSharedAndFinite(t *testing.T) {
+	dir := t.TempDir()
+	tree := symlinkTestBinary(t, treeProgName)
+	env, err := helperEnvironment(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(tree, "intermediate", `{"id":1}`)
+	cmd.Args[0] = treeProgName
+	cmd.Env = append(env, treeMarksEnv+"="+dir)
+	if err := reserveLaunch(cmd.Env); err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.CombinedOutput()
+	if exited, ok := errors.AsType[*exec.ExitError](err); !ok || exited.ExitCode() != 2 || !bytes.Contains(out, []byte("tree process budget exhausted")) {
+		t.Fatalf("pre-fork launch was not rejected by the shared budget: %v: %s", err, out)
+	}
+	assertNoMark(t, dir)
+	if err := reserveLaunch(env); !errors.Is(err, unix.EDQUOT) {
+		t.Fatalf("a child renewed an exhausted budget: %v", err)
+	}
+}
+
+func TestHelperDepthCannotBeRenewed(t *testing.T) {
+	dir := t.TempDir()
+	tree := symlinkTestBinary(t, treeProgName)
+	env := treeEnv(t, dir, treeNode{ID: 1, Kind: nodeDoubleFork})
+	cmd := exec.Command(tree, "intermediate", `{"id":1}`)
+	cmd.Env = append(filterEnv(env, depthEnv), depthEnv+"=1")
+	if err := reserveLaunch(cmd.Env); err != nil { t.Fatal(err) }
+	out, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("tree depth exhausted")) {
+		t.Fatalf("helper started past its depth limit: %v: %s", err, out)
+	}
+	assertNoMark(t, dir)
+}
+
+func TestUnknownHelperCannotRunTests(t *testing.T) {
+	cmd := exec.Command(symlinkTestBinary(t, "unknown-machine-helper"), "-test.run=^TestExplicitTargetDoesNotUseSSHOrGuessMissingFields$", "-test.parallel=1", "-test.count=1")
+	if err := reserveLaunch(supervisorEnvironment(nil)); err != nil { t.Fatal(err) }
+	out, err := cmd.CombinedOutput()
+	if exited, ok := errors.AsType[*exec.ExitError](err); !ok || exited.ExitCode() != 2 || !bytes.Contains(out, []byte("unrecognized machine helper invocation")) {
+		t.Fatalf("unrecognized helper reached test runner: %v: %s", err, out)
+	}
+}

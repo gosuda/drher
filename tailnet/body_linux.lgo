@@ -1,0 +1,256 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"io"
+)
+
+type fixedBody struct {
+	w    *wire
+	left int64
+}
+
+func (b *fixedBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	n := b.w.Read(p[:min(int64(len(p)), b.left)])?
+	b.left -= int64(n)
+	return n, nil
+}
+
+type chunkedBody struct {
+	w       *wire
+	left    int64
+	started bool
+	done    bool
+}
+
+func (b *chunkedBody) Read(p []byte) (int, error) {
+	for b.left == 0 {
+		if b.done {
+			return 0, io.EOF
+		}
+		b.nextChunk()?
+	}
+	n := b.w.Read(p[:min(int64(len(p)), b.left)])?
+	b.left -= int64(n)
+	return n, nil
+}
+
+func (b *chunkedBody) nextChunk() error {
+	if b.started {
+		end := b.w.ReadByte()?
+		if end != '\r' {
+			return badFrame
+		}
+		end = b.w.ReadByte()?
+		if end != '\n' {
+			return badFrame
+		}
+	}
+	b.started = true
+	var chunk chunkSizeLine
+	_ = scanLine(b.w, standaloneLine(), &chunk)?
+	b.left = int64(chunk.size)
+	rem := int64(b.w.left)
+	if b.left > 0 {
+		if rem < 7 || b.left > rem-7 {
+			return replyTooLarge
+		}
+		return nil
+	}
+	if rem < 2 {
+		return replyTooLarge
+	}
+	readHeaders(b.w, nil)?
+	b.done = true
+	return nil
+}
+
+const (
+	csHex uint8 = iota
+	csExtBWS
+	csExtBeforeName
+	csExtName
+	csExtAfterNameBWS
+	csExtBeforeVal
+	csExtValToken
+	csExtQuoted
+	csExtQuotedEsc
+	csExtAfterQuoted
+)
+
+type chunkSizeLine struct {
+	state    uint8
+	hasDigit bool
+	size     uint64
+}
+
+func (l *chunkSizeLine) step(c byte) error {
+	switch l.state {
+	case csHex:
+		return l.stepHex(c)
+	case csExtBWS, csExtBeforeName, csExtName, csExtAfterNameBWS:
+		return l.stepExtName(c)
+	default:
+		return l.stepExtValue(c)
+	}
+}
+
+func (l *chunkSizeLine) stepHex(c byte) error {
+	if v, ok := hexValue(c); ok {
+		if l.size > maxInt64>>4 {
+			return badFrame
+		}
+		l.size = (l.size << 4) | uint64(v)
+		l.hasDigit = true
+		return nil
+	}
+	if !l.hasDigit {
+		return badFrame
+	}
+	if isBWS(c) {
+		l.state = csExtBWS
+		return nil
+	}
+	if c == ';' {
+		l.state = csExtBeforeName
+		return nil
+	}
+	return badFrame
+}
+
+func (l *chunkSizeLine) stepExtName(c byte) error {
+	switch l.state {
+	case csExtBWS:
+		if isBWS(c) {
+			return nil
+		}
+		if c == ';' {
+			l.state = csExtBeforeName
+			return nil
+		}
+		return badFrame
+	case csExtBeforeName:
+		if isBWS(c) {
+			return nil
+		}
+		if isHTTPToken(c) {
+			l.state = csExtName
+			return nil
+		}
+		return badFrame
+	case csExtName:
+		return l.stepInName(c)
+	default:
+		return l.stepAfterNameBWS(c)
+	}
+}
+
+func (l *chunkSizeLine) stepInName(c byte) error {
+	switch {
+	case isHTTPToken(c):
+		return nil
+	case isBWS(c):
+		l.state = csExtAfterNameBWS
+		return nil
+	case c == '=':
+		l.state = csExtBeforeVal
+		return nil
+	case c == ';':
+		l.state = csExtBeforeName
+		return nil
+	default:
+		return badFrame
+	}
+}
+
+func (l *chunkSizeLine) stepAfterNameBWS(c byte) error {
+	switch {
+	case isBWS(c):
+		return nil
+	case c == '=':
+		l.state = csExtBeforeVal
+		return nil
+	case c == ';':
+		l.state = csExtBeforeName
+		return nil
+	default:
+		return badFrame
+	}
+}
+
+func (l *chunkSizeLine) stepExtValue(c byte) error {
+	switch l.state {
+	case csExtBeforeVal:
+		return l.stepBeforeVal(c)
+	case csExtValToken:
+		return l.stepValToken(c)
+	case csExtQuoted:
+		if c == '"' {
+			l.state = csExtAfterQuoted
+		} else if c == '\\' {
+			l.state = csExtQuotedEsc
+		}
+		return nil
+	case csExtQuotedEsc:
+		l.state = csExtQuoted
+		return nil
+	default:
+		if isBWS(c) {
+			l.state = csExtBWS
+			return nil
+		}
+		if c == ';' {
+			l.state = csExtBeforeName
+			return nil
+		}
+		return badFrame
+	}
+}
+
+func (l *chunkSizeLine) stepBeforeVal(c byte) error {
+	switch {
+	case isBWS(c):
+		return nil
+	case c == '"':
+		l.state = csExtQuoted
+		return nil
+	case isHTTPToken(c):
+		l.state = csExtValToken
+		return nil
+	default:
+		return badFrame
+	}
+}
+
+func (l *chunkSizeLine) stepValToken(c byte) error {
+	switch {
+	case isHTTPToken(c):
+		return nil
+	case isBWS(c):
+		l.state = csExtBWS
+		return nil
+	case c == ';':
+		l.state = csExtBeforeName
+		return nil
+	default:
+		return badFrame
+	}
+}
+
+func (l *chunkSizeLine) finish() error {
+	switch l.state {
+	case csHex:
+		if !l.hasDigit {
+			return badFrame
+		}
+		return nil
+	case csExtName, csExtValToken, csExtAfterQuoted:
+		return nil
+	default:
+		return badFrame
+	}
+}

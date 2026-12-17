@@ -1,0 +1,432 @@
+package main
+
+import (
+	"encoding/hex"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/vt"
+)
+
+// P1-P6 are checked at the parser boundary, before anything consumes the request.
+func checkParse(t *testing.T, argv []string) {
+	t.Helper()
+	inv, ue := ParseArgv(argv)
+	if ue != nil {
+		if ue.Msg == "" || inv.Request != nil {
+			t.Fatalf("%q: usage with empty reason or partial request: %+v, %v", argv, inv, ue)
+		}
+		return
+	}
+	if !postcondition(inv) || !matchesVerb(argv, inv.Request) {
+		t.Fatalf("%q: invalid successful parse: %+v", argv, inv)
+	}
+}
+
+func knownTopic(topic string) bool {
+	for _, e := range topics {
+		if topic == e.argv[0] {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesFolder(argv []string, folder string) bool {
+	if len(argv) != 0 && (argv[0] == "attach" || argv[0] == "open") {
+		argv = argv[1:]
+	}
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		switch arg {
+		case "--":
+			return i+1 == len(argv) && folder == "" || i+2 == len(argv) && folder == argv[i+1]
+		case "-m", "--machine", "--program":
+			i++
+		default:
+			if !strings.HasPrefix(arg, "-") || arg == "-" {
+				return folder == arg
+			}
+		}
+	}
+	return folder == ""
+}
+
+func matchesVerb(argv []string, req Request) bool {
+	if slices.Contains(argv, "") {
+		return false
+	}
+	if a, ok := req.(ReqAttach); ok && !matchesFolder(argv, a.Folder) {
+		return false
+	}
+	if o, ok := req.(ReqOpen); ok && !matchesFolder(argv, o.Folder) {
+		return false
+	}
+	if len(argv) == 0 || argv[0] == "--" {
+		return verbOf(req) == "attach"
+	}
+	first := argv[0]
+	if first == "-h" || first == "--help" {
+		return req == ReqHelp{}
+	}
+	verb := first
+	if !knownTopic(first) && !strings.HasPrefix(first, "-") {
+		path := first == "." || first == ".." || strings.Contains(first, "/")
+		return path && verbOf(req) == "attach"
+	}
+	if strings.HasPrefix(first, "-") {
+		verb = "attach"
+	}
+	if verb == "help" {
+		return verbOf(req) == "help"
+	}
+	for _, arg := range argv[1:] {
+		switch arg {
+		case "--":
+			return verbOf(req) == verb
+		case "-h", "--help":
+			return req == ReqHelp{Topic: verb}
+		}
+	}
+	return verbOf(req) == verb
+}
+
+func postcondition(inv Invocation) bool {
+	if inv.Mode != OutputPlain && inv.Mode != OutputJSON {
+		return false
+	}
+	if inv.Mode == OutputJSON {
+		topic := verbOf(inv.Request)
+		if h, ok := inv.Request.(ReqHelp); ok {
+			topic = h.Topic
+		}
+		if topic != "list" && topic != "send" && topic != "machines" {
+			return false
+		}
+	}
+	return validRequest(inv.Request)
+}
+
+func validRequest(req Request) bool {
+	switch r := req.(type) {
+	case ReqAttach:
+		return textWithin(r.Folder, 4096)
+	case ReqOpen:
+		return textWithin(r.Folder, 4096) && programAllowed(r.Program)
+	case ReqView:
+		return boundHandle(r.Project, r.Target, KindProject) && programAllowed(r.Program)
+	case ReqSplit:
+		return boundHandle(r.Pane, r.Target, KindPane) && programAllowed(r.Program)
+	case ReqSend:
+		return boundHandle(r.Pane, r.Target, KindPane) && validEvents(r.Events)
+	case ReqClose:
+		return boundHandle(r.Handle, r.Target, KindPane, KindView, KindProject)
+	case ReqRestore:
+		return boundHandle(r.Park, r.Target, KindPark)
+	case ReqList, ReqStop, ReqMachines, ReqServe, ReqConnect:
+		return true
+	case ReqHelp:
+		return r.Topic == "" || knownTopic(r.Topic)
+	case nil:
+		return false
+	}
+	return false
+}
+
+func boundHandle(h Handle, target Destination, kinds ...HandleKind) bool {
+	return slices.Contains(kinds, h.Kind) && h.ID%(1<<58) != 0 && h.Instance != [16]byte{} &&
+		h.HasTarget == (target.Host != "") && h.Dest == target &&
+		target.Host == strings.ToLower(target.Host) && target.HasPort == (target.Port != 0)
+}
+
+func programAllowed(name string) bool {
+	return textWithin(name, 255) && !strings.ContainsAny(name, " /")
+}
+
+func textWithin(text string, limit int) bool {
+	return len(text) <= limit && utf8.ValidString(text) && strings.IndexFunc(text, unicode.IsControl) < 0
+}
+
+func validEvents(events []SendEvent) bool {
+	pastes := 0
+	for _, event := range events {
+		if _, ok := event.(PasteEvent); ok {
+			pastes++
+		}
+		if !eventAllowed(event) {
+			return false
+		}
+	}
+	return len(events) != 0 && pastes <= 1
+}
+
+func eventAllowed(event SendEvent) bool {
+	switch e := event.(type) {
+	case TextEvent:
+		return e.Text != "" && textWithin(e.Text, 1<<20)
+	case KeyEvent:
+		return validPress(e.Press)
+	case PasteEvent:
+		return true
+	case nil:
+		return false
+	}
+	return false
+}
+
+func validPress(p KeyPress) bool {
+	if p.Mods > 15 || p.Key > vt.KeyPaste {
+		return false
+	}
+	if p.Key == vt.KeyUnidentified {
+		return utf8.RuneCountInString(p.Text) == 1 && textWithin(p.Text, 4)
+	}
+	return p.Text == ""
+}
+
+func TestRandomArgvPostcondition(t *testing.T) {
+	rng := rand.New(rand.NewPCG(137, 97531))
+	tokens := []string{
+		"", "--", "-", "-m", "--machine", "--machine=H", "-m=h", "--machine=", "--program", "--program=", "--program=sh",
+		"--key", "--key=Enter", "--paste", "--json=x", "--json", "--help", "-h", "--down", "--no-start", "-n", "--bad",
+		".", "..", "./work", "work", "a/b", "h", "h:0", "h:65535", "h:65536", "alice@[::1]:22", "ctrl+c", "Enter", "hi", "é",
+		"\xff", "\t", "\u0085", "\x7f", "\u202e", "\x1b", "\x00", testPane1, testProj, testPark, "view-1." + testInst1,
+		testPane1 + "@h", "pane-0." + testInst1, "pane-1.x", "pane-288230376151711744." + testInst1,
+		"pane-18446744073709551615." + testInst1, "pane-18446744073709551616." + testInst1,
+	}
+	for _, e := range topics {
+		tokens = append(tokens, e.argv[0])
+	}
+	for _, n := range []int{255, 256, 4096, 4097, 1 << 20, 1<<20 + 1} {
+		s := strings.Repeat("x", n)
+		checkParse(t, []string{"send", testPane1, s})
+		if n <= 4097 {
+			tokens = append(tokens, s)
+		}
+	}
+	for _, e := range topics {
+		checkParse(t, []string{e.argv[0], "", "--help"})
+	}
+	checkParse(t, []string{"send", "", "-h", "--json"})
+	checkParse(t, []string{"close", "pane-1.00000000000000000000000000000000"})
+	checkParse(t, []string{"-m", "h", "--", "work"})
+	checkParse(t, []string{"send", testPane1})
+	checkParse(t, []string{"./work", "--help"})
+	for i := range 6000 {
+		var argv []string
+		switch i % 3 {
+		case 0:
+			argv = []string{topics[rng.IntN(len(topics))].argv[0]}
+		case 1:
+			argv = []string{"send", testPane1}
+		}
+		for range rng.IntN(9) {
+			argv = append(argv, tokens[rng.IntN(len(tokens))])
+		}
+		checkParse(t, argv)
+	}
+}
+
+func TestRequestRoundTrip(t *testing.T) {
+	checkInvocation(t, []string{"-m", "h", "--", "work"}, Invocation{Request: ReqAttach{Destination{Host: "h"}, "work"}})
+	rng := rand.New(rand.NewPCG(876, 2026))
+	for i := range 512 {
+		want := generateInvocation(rng, i)
+		argv := canonicalArgv(want)
+		checkInvocation(t, argv, want)
+		if _, ok := want.Request.(ReqAttach); ok {
+			checkInvocation(t, argv[1:], want)
+		}
+	}
+}
+
+func checkInvocation(t *testing.T, argv []string, want Invocation) {
+	t.Helper()
+	got, ue := ParseArgv(argv)
+	if ue != nil {
+		t.Fatalf("%q: rejected generated request: %v", argv, ue)
+	}
+	if !postcondition(got) || got.Mode != want.Mode || !sameRequest(got.Request, want.Request) {
+		t.Fatalf("%q: got %+v, want %+v", argv, got, want)
+	}
+}
+
+func sameRequest(got, want Request) bool {
+	s, send := want.(ReqSend)
+	if !send {
+		return got == want
+	}
+	r, ok := got.(ReqSend)
+	return ok && r.Target == s.Target && r.Pane == s.Pane && slices.Equal(r.Events, s.Events)
+}
+
+func generateHandle(rng *rand.Rand) Handle {
+	var dest Destination
+	if rng.IntN(2) == 1 {
+		dest = Destination{User: "u", Host: "host.example", HasPort: true, Port: uint16(1 + rng.IntN(65535))}
+	}
+	id := rng.Uint64()
+	if id%(1<<58) == 0 {
+		id++
+	}
+	h := Handle{ID: id, Dest: dest, HasTarget: dest.Host != ""}
+	for j := range h.Instance {
+		h.Instance[j] = byte(rng.Uint32())
+	}
+	if h.Instance == [16]byte{} {
+		h.Instance[0] = 1
+	}
+	return h
+}
+
+func generateRequest(rng *rand.Rand, i int) Request {
+	h := generateHandle(rng)
+	dest := h.Dest
+	folder := []string{"", "a/b", "--help", "space here", "é"}[rng.IntN(5)]
+	program := []string{"", "sh", "-shell", "é"}[rng.IntN(4)]
+	switch topics[i%len(topics)].argv[0] {
+	case "attach":
+		return ReqAttach{dest, folder}
+	case "open":
+		return ReqOpen{dest, folder, program}
+	case "view":
+		return ReqView{dest, Handle{Kind: KindProject, ..h}, program}
+	case "split":
+		return ReqSplit{dest, Handle{Kind: KindPane, ..h}, rng.IntN(2) == 1, program}
+	case "list":
+		return ReqList{dest}
+	case "send":
+		key := KeyPress{Key: vt.Key(1 + rng.IntN(len(ghosttyCodes))), Mods: KeyMods(rng.IntN(16))}
+		pool := []SendEvent{TextEvent{"é"}, KeyEvent{key}, PasteEvent{}, KeyEvent{KeyPress{Mods: KeyModCtrl, Text: "c"}}, TextEvent{"-a"}, TextEvent{"-b"}}
+		from := rng.IntN(len(pool))
+		events := pool[from : from+1+rng.IntN(len(pool)-from)]
+		return ReqSend{dest, Handle{Kind: KindPane, ..h}, events}
+	case "close":
+		kind := []HandleKind{KindProject, KindView, KindPane}[rng.IntN(3)]
+		return ReqClose{dest, Handle{Kind: kind, ..h}}
+	case "restore":
+		return ReqRestore{dest, Handle{Kind: KindPark, ..h}}
+	case "stop":
+		return ReqStop{dest}
+	case "machines":
+		return ReqMachines{}
+	case "serve":
+		return ReqServe{}
+	case "connect":
+		return ReqConnect{}
+	case "help":
+		return ReqHelp{topics[rng.IntN(len(topics))].argv[0]}
+	}
+	panic("missing generated request for " + topics[i%len(topics)].argv[0])
+}
+
+func generateInvocation(rng *rand.Rand, i int) Invocation {
+	inv := Invocation{Request: generateRequest(rng, i)}
+	if name := verbOf(inv.Request); name == "list" || name == "send" || name == "machines" {
+		inv.Mode = OutputMode(rng.IntN(2))
+	}
+	return inv
+}
+
+func commandPrefix(inv Invocation) []string {
+	argv := []string{verbOf(inv.Request)}
+	if inv.Mode == OutputJSON {
+		argv = append(argv, "--json")
+	}
+	if r, ok := inv.Request.(ReqSplit); ok && r.Down {
+		argv = append(argv, "--down")
+	}
+	return argv
+}
+
+func canonicalArgv(inv Invocation) []string {
+	argv := commandPrefix(inv)
+	var dest Destination
+	var h Handle
+	var folder, program string
+	var events []SendEvent
+	switch r := inv.Request.(type) {
+	case ReqAttach:
+		dest, folder = r.Target, r.Folder
+	case ReqOpen:
+		dest, folder, program = r.Target, r.Folder, r.Program
+	case ReqView:
+		dest, h, program = r.Target, r.Project, r.Program
+	case ReqSplit:
+		dest, h, program = r.Target, r.Pane, r.Program
+	case ReqList:
+		dest = r.Target
+	case ReqSend:
+		dest, h, events = r.Target, r.Pane, r.Events
+	case ReqClose:
+		dest, h = r.Target, r.Handle
+	case ReqRestore:
+		dest, h = r.Target, r.Park
+	case ReqStop:
+		dest = r.Target
+	case ReqHelp:
+		return append(argv, r.Topic)
+	case ReqServe, ReqConnect, ReqMachines, nil:
+	}
+	if program != "" {
+		argv = append(argv, "--program="+program)
+	}
+	argv = appendTarget(argv, dest, h)
+	if folder != "" {
+		return append(argv, "--", folder)
+	}
+	return appendEvents(argv, events)
+}
+
+func appendTarget(argv []string, d Destination, h Handle) []string {
+	suffix := ""
+	if d.Host != "" {
+		machine := d.User + "@" + d.Host + ":" + strconv.Itoa(int(d.Port))
+		argv = append(argv, "-m", machine)
+		suffix = "@" + machine
+	}
+	if h.ID != 0 {
+		kind := [...]string{"", "project", "view", "pane", "park"}[h.Kind]
+		id := strconv.FormatUint(h.ID, 10)
+		argv = append(argv, kind+"-"+id+"."+hex.EncodeToString(h.Instance[:])+suffix)
+	}
+	return argv
+}
+
+func appendEvents(argv []string, events []SendEvent) []string {
+	literal := false
+	for _, event := range events {
+		switch e := event.(type) {
+		case TextEvent:
+			if !literal && strings.HasPrefix(e.Text, "-") {
+				argv = append(argv, "--")
+				literal = true
+			}
+			argv = append(argv, e.Text)
+		case KeyEvent:
+			argv = append(argv, "--key", chord(e.Press))
+		case PasteEvent:
+			argv = append(argv, "--paste")
+		case nil:
+		}
+	}
+	return argv
+}
+
+func chord(p KeyPress) string {
+	prefix := ""
+	for bit, mod := range []string{"ctrl+", "alt+", "shift+", "super+"} {
+		if p.Mods&(1<<bit) != 0 {
+			prefix += mod
+		}
+	}
+	if p.Key == vt.KeyUnidentified {
+		return prefix + p.Text
+	}
+	return prefix + ghosttyCodes[p.Key-1].w3c
+}

@@ -1,0 +1,403 @@
+package agent
+
+import (
+	"encoding/base64"
+	"strings"
+	"unicode/utf8"
+)
+
+type State uint8
+
+const (
+	StateInvalid State = iota
+	StateClear
+	StateIdle
+	StateWorking
+	StateDone
+	StateBlocked
+	StateError
+)
+
+type BlockedKind uint8
+
+const (
+	KindNone BlockedKind = iota
+	KindPermission
+	KindQuestion
+	KindAuth
+)
+
+const (
+	MaxSequence = 4096
+	MaxApp      = 32
+	MaxMsg      = 2048
+	maxTitle    = 192
+
+	maxBody        = MaxSequence - len("\x1b]7501;") - len("\x1b\\")
+	maxKey         = 16
+	maxMsgEncoded  = 2732
+	maxID          = 128
+	maxIDPart      = 32
+	maxIDDepth     = 8
+	maxTitleEncode = 256
+)
+
+const QueryReply = "?:states=idle,working,done,blocked,error:kinds=permission,question,auth"
+
+const (
+	className  uint8 = 1 << 0
+	classValue uint8 = 1 << 1
+	classBlank uint8 = 1 << 2
+	classKey   uint8 = 1 << 3
+)
+
+const func buildCharClass() [256]uint8 {
+	var t [256]uint8
+	for i := range 256 {
+		t[i] = classKey
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] |= className | classValue
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] |= className | classValue
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] |= className | classValue
+	}
+	t['_'] |= className | classValue
+	t['.'] |= className | classValue
+	t['+'] |= className | classValue
+	t['-'] |= className | classValue
+	t[','] |= classValue
+	t['/'] |= classValue
+	t['='] = classValue
+	t[':'] = 0
+	t[' '] = classBlank
+	t['\t'] = classBlank
+	t['\n'] = classBlank
+	t['\r'] = classBlank
+	t['\v'] = classBlank
+	t['\f'] = classBlank
+	return t
+}
+
+const charClass = buildCharClass()
+
+const func buildB64Table() [256]uint8 {
+	var t [256]uint8
+	for i := range 256 {
+		t[i] = 0xff
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] = c - 'A'
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] = 26 + (c - 'a')
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = 52 + (c - '0')
+	}
+	t['+'] = 62
+	t['/'] = 63
+	return t
+}
+
+const b64Table = buildB64Table()
+
+const stateMap = map[string]State{
+	"idle":    StateIdle,
+	"working": StateWorking,
+	"done":    StateDone,
+	"blocked": StateBlocked,
+	"error":   StateError,
+	"clear":   StateClear,
+}
+
+const kindMap = map[string]BlockedKind{
+	"permission": KindPermission,
+	"question":   KindQuestion,
+	"auth":       KindAuth,
+}
+
+type Report struct {
+	App         string
+	Msg         string
+	Progress    uint8
+	HasProgress bool
+	State       State
+	Kind        BlockedKind
+	Root        bool
+}
+
+type rawFields struct {
+	state    string
+	kind     string
+	progress string
+	app      string
+	title    string
+	msg      string
+	hasID    bool
+}
+
+func trimASCII(s string) string {
+	lo := 0
+	for lo < len(s) && charClass[s[lo]]&classBlank != 0 {
+		lo++
+	}
+	hi := len(s)
+	for hi > lo && charClass[s[hi-1]]&classBlank != 0 {
+		hi--
+	}
+	return s[lo:hi]
+}
+
+func onlyClass(s string, class uint8) bool {
+	for i := range len(s) {
+		if charClass[s[i]]&class == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isName(s string) bool {
+	return len(s) > 0 && onlyClass(s, className)
+}
+
+func safeUTF8Bytes(b []byte) bool {
+	for i := 0; i < len(b); {
+		if c := b[i]; c < utf8.RuneSelf {
+			if c <= 0x1f || c == 0x7f {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 || r >= 0x80 && r <= 0x9f {
+			return false
+		}
+		i += size
+	}
+	return true
+}
+
+func validID(v string) bool {
+	if len(v) == 0 || len(v) > maxID {
+		return false
+	}
+	depth := 0
+	for {
+		part, rest, more := strings.Cut(v, "/")
+		depth++
+		if depth > maxIDDepth || len(part) > maxIDPart || !isName(part) {
+			return false
+		}
+		if !more {
+			return true
+		}
+		v = rest
+	}
+}
+
+func parseProgress(v string) (uint8, bool) {
+	if len(v) == 0 {
+		return 0, false
+	}
+	var n uint16
+	for i := range len(v) {
+		c := v[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + uint16(c-'0')
+		if n > 100 {
+			return 0, false
+		}
+	}
+	return uint8(n), true
+}
+
+func setEncoded(dst *string, value string, maxEncoded, maxDecoded int) error {
+	if len(value) > maxEncoded {
+		return ErrReport
+	}
+	var buf [MaxMsg + 4]byte
+	if _, ok := decodeBase64Safe(value, buf[:], maxDecoded); !ok {
+		return ErrReport
+	}
+	*dst = value
+	return nil
+}
+
+func assignApp(f *rawFields, value string) error {
+	if len(value) > MaxApp || !isName(value) {
+		return ErrReport
+	}
+	f.app = value
+	return nil
+}
+
+func assignState(f *rawFields, value string) error {
+	switch value {
+	case "idle", "working", "done", "blocked", "error", "clear":
+		f.state = value
+		return nil
+	default:
+		return ErrReport
+	}
+}
+
+func assignKind(f *rawFields, value string) error {
+	switch value {
+	case "permission", "question", "auth":
+		f.kind = value
+		return nil
+	default:
+		return ErrReport
+	}
+}
+
+func assignProgress(f *rawFields, value string) error {
+	if _, ok := parseProgress(value); !ok {
+		return ErrReport
+	}
+	f.progress = value
+	return nil
+}
+
+func assignField(f *rawFields, key, value string) error {
+	switch key {
+	case "id":
+		if !validID(value) {
+			return ErrReport
+		}
+		f.hasID = true
+	case "app":
+		return assignApp(f, value)
+	case "title":
+		return setEncoded(&f.title, value, maxTitleEncode, maxTitle)
+	case "msg":
+		return setEncoded(&f.msg, value, maxMsgEncoded, MaxMsg)
+	case "state":
+		return assignState(f, value)
+	case "kind":
+		return assignKind(f, value)
+	case "progress":
+		return assignProgress(f, value)
+	}
+	return nil
+}
+
+func scanOSC7501(body string) (rawFields, error) {
+	var f rawFields
+	for len(body) > 0 {
+		var pair string
+		pair, body, _ = strings.Cut(body, ":")
+		rawKey, rawVal, hasEq := strings.Cut(pair, "=")
+		if !hasEq {
+			continue
+		}
+		key, value := trimASCII(rawKey), trimASCII(rawVal)
+		if len(key) > maxKey || !onlyClass(key, classKey) || !onlyClass(value, classValue) {
+			return rawFields{}, ErrReport
+		}
+		assignField(&f, key, value)?
+	}
+	return f, nil
+}
+
+func validBase64Strict(encoded string, maxDecoded int) bool {
+	n := len(encoded)
+	if n == 0 {
+		return true
+	}
+	if encoded[n-1] == '=' {
+		if n%4 != 0 {
+			return false
+		}
+		n--
+		if encoded[n-1] == '=' {
+			n--
+		}
+	} else if n%4 == 1 {
+		return false
+	}
+	if (n/4)*3+(n%4)*3/4 > maxDecoded {
+		return false
+	}
+	for i := range n {
+		if b64Table[encoded[i]] == 0xff {
+			return false
+		}
+	}
+	switch n % 4 {
+	case 2:
+		return b64Table[encoded[n-1]]&0x0f == 0
+	case 3:
+		return b64Table[encoded[n-1]]&0x03 == 0
+	}
+	return true
+}
+
+var b64Strict = base64.StdEncoding.Strict()
+var b64RawStrict = base64.RawStdEncoding.Strict()
+
+func decodeBase64Safe(encoded string, dst []byte, maxDecoded int) (int, bool) {
+	if len(encoded) == 0 {
+		return 0, true
+	}
+	if !validBase64Strict(encoded, maxDecoded) {
+		return 0, false
+	}
+	dec := b64RawStrict
+	if encoded[len(encoded)-1] == '=' {
+		dec = b64Strict
+	}
+	var src [maxMsgEncoded]byte
+	nSrc := copy(src[:], encoded)
+	n, err := dec.Decode(dst, src[:nSrc])
+	if err != nil || n > maxDecoded {
+		return 0, false
+	}
+	out := dst[:n]
+	if !safeUTF8Bytes(out) {
+		return 0, false
+	}
+	return n, true
+}
+
+func ParseOSC7501(body string) (Report, error) {
+	if body == "?" {
+		return Report{}, ErrQuery
+	}
+	if len(body) > maxBody {
+		return Report{}, ErrReport
+	}
+	f := scanOSC7501(body)?
+	state := stateMap[f.state] ?? StateInvalid
+	if state == StateInvalid {
+		return Report{}, ErrReport
+	}
+	r := Report{State: state, Root: !f.hasID}
+	if isName(f.app) {
+		r.App = f.app
+	}
+	if state == StateBlocked {
+		r.Kind = kindMap[f.kind] ?? KindNone
+	}
+	if state == StateWorking || state == StateBlocked {
+		r.Progress, r.HasProgress = parseProgress(f.progress)
+	}
+	if len(f.msg) == 0 {
+		return r, nil
+	}
+	var msgBuf [MaxMsg + 4]byte
+	n, ok := decodeBase64Safe(f.msg, msgBuf[:], MaxMsg)
+	if !ok {
+		return Report{}, ErrReport
+	}
+	r.Msg = string(msgBuf[:n])
+	return r, nil
+}

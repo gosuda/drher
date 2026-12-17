@@ -1,0 +1,720 @@
+package machine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+type observedLaunch struct {
+	cancel context.CancelFunc
+	pid    int
+	handle int
+	reapBy time.Time
+	err    error
+}
+
+func (l *observedLaunch) start(cmd *exec.Cmd) error {
+	err := l.startObservedSupervisor(cmd)
+	if cmd.Process == nil {
+		return err
+	}
+	l.pid = cmd.Process.Pid
+	if err != nil {
+		l.err = err
+		l.reapBy = time.Now().Add(cleanupTimeout)
+		l.cancel()
+	}
+	return nil
+}
+
+func (l *observedLaunch) confirmReap(dir string, result error) error {
+	if l.pid == 0 {
+		return nil
+	}
+	defer unix.Close(l.handle)?
+	if l.err == nil {
+		return nil
+	}
+	path := filepath.Join(dir, "reaped")
+	var evidence error
+	if delayedAbort(l.err) {
+		evidence = l.releaseStopped(path, result)
+	}
+	err := errors.Join(evidence, l.waitForReap())
+	if err == nil && errors.Is(l.err, io.EOF) {
+		err = os.WriteFile(path, []byte(strconv.Itoa(l.pid)), 0o600)
+	}
+	return errors.Join(l.err, err)
+}
+
+func delayedAbort(err error) bool {
+	return os.Getenv(ownerModeEnv) == "abort-without-waitid" && errors.Is(err, io.EOF)
+}
+
+func (l *observedLaunch) releaseStopped(path string, result error) error {
+	_, markerErr := os.Stat(path)
+	probeErr := unix.PidfdSendSignal(l.handle, 0, nil, 0)
+	stopErr := l.abortSupervisor()
+	if !errors.Is(result, unix.EPERM) || !errors.Is(markerErr, os.ErrNotExist) {
+		return errors.Join(errors.New("missing waitid refusal or premature receipt"), result, markerErr, stopErr)
+	}
+	return errors.Join(probeErr, stopErr)
+}
+
+func (l *observedLaunch) abortSupervisor() error {
+	if err := killFixture(l.handle); err != nil {
+		return errors.Join(err, unix.PidfdSendSignal(l.handle, unix.SIGCONT, nil, 0))
+	}
+	return nil
+}
+
+func (l *observedLaunch) waitForReap() error {
+	deadline := time.NewTimer(time.Until(l.reapBy))
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		err := unix.PidfdSendSignal(l.handle, 0, nil, 0)
+		if !time.Now().Before(l.reapBy) {
+			return context.DeadlineExceeded
+		}
+		if errors.Is(err, unix.ESRCH) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			return context.DeadlineExceeded
+		}
+	}
+}
+
+// The wait remains owned until reaping, not merely until Cmd.Wait returns.
+type fixtureChild struct {
+	pid     int
+	handle  int
+	done    chan struct{}
+	waitErr error
+}
+
+func waitFixture(cmd *exec.Cmd) error {
+	pid := cmd.Process.Pid
+	err := cmd.Wait()
+	if cmd.ProcessState == nil {
+		reapSupervisor(pid)
+	}
+	return err
+}
+
+func killFixture(handle int) error {
+	err := unix.PidfdSendSignal(handle, unix.SIGKILL, nil, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func closeFixtureHandle(t *testing.T, handle int) {
+	t.Helper()
+	if err := unix.Close(handle); err != nil {
+		t.Error(err)
+	}
+}
+
+func startFixture(t *testing.T, cmd *exec.Cmd) (*fixtureChild, *os.File) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := &fixtureChild{handle: -1, done: make(chan struct{})}
+	cmd.SysProcAttr.PidFD = &child.handle
+	cmd.Stdin = reader
+	startErr := startBudgeted(cmd)
+	readerErr := reader.Close()
+	if cmd.Process == nil {
+		writerErr := writer.Close()
+		t.Fatal(errors.Join(startErr, readerErr, writerErr))
+	}
+	child.pid = cmd.Process.Pid
+	time.AfterFunc(0, func() {
+		child.waitErr = waitFixture(cmd)
+		close(child.done)
+	})
+	if err := errors.Join(startErr, readerErr); err != nil {
+		t.Error(errors.Join(err, killFixture(child.handle), writer.Close()))
+		child.finish(t)
+		t.FailNow()
+	}
+	return child, writer
+}
+
+func (c *fixtureChild) finish(t *testing.T) {
+	t.Helper()
+	defer closeFixtureHandle(t, c.handle)
+	if c.endedInTime(context.Background(), 10*time.Second) {
+		return
+	}
+	t.Errorf("process %d did not finish after EOF", c.pid)
+	if err := killFixture(c.handle); err != nil {
+		t.Error(err)
+	}
+	if !c.endedInTime(context.Background(), 5*time.Second) {
+		t.Errorf("process %d was not reaped", c.pid)
+	}
+}
+
+// The owner cannot reap or replace its supervisor before the decision.
+type ownerRun struct {
+	*fixtureChild
+	permit       *os.File
+	dir          string
+	supervisor   procMark
+	supervisorFD int
+	released     bool
+}
+
+// ownerStart is how a test starts an owner.
+type ownerStart struct {
+	tree  string
+	env   []string
+	dir   string
+	mode  string
+	fault string
+	want  int
+}
+
+// startOwner releases the tree only after observing the exec'd supervisor.
+func startOwner(t *testing.T, owner string, start ownerStart) *ownerRun {
+	t.Helper()
+	run := waitingOwner(t, owner, start)
+	if err := run.releaseSupervisor(); err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
+// Register cancellation before reading the supervisor's identity. Its
+// parent retains an independent handle even if that read fails.
+func launchOwner(t *testing.T, owner string, start ownerStart) *ownerRun {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(start.dir, "supervisor"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(owner)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = ownerEnvironment(start)
+	child, permit := startFixture(t, cmd)
+	run := &ownerRun{fixtureChild: child, permit: permit, dir: start.dir, supervisorFD: -1}
+	t.Cleanup(func() { run.abandon(t) })
+	return run
+}
+
+func waitingOwner(t *testing.T, owner string, start ownerStart) *ownerRun {
+	t.Helper()
+	run := launchOwner(t, owner, start)
+	run.supervisor = waitingSupervisor(t, start.dir)
+	run.supervisorFD = pinSupervisor(t, run.pid, run.supervisor)
+	return run
+}
+
+func pinSupervisor(t *testing.T, owner int, mark procMark) int {
+	t.Helper()
+	fd, err := unix.PidfdOpen(mark.pid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, parent, _, birth, err := procStat(mark.pid)
+	if err != nil {
+		t.Fatal(errors.Join(err, unix.Close(fd)))
+	}
+	if parent != owner || birth != mark.start {
+		closeFixtureHandle(t, fd)
+		t.Fatalf("cannot pin supervisor %d of owner %d: parent %d, start %s", mark.pid, owner, parent, birth)
+	}
+	return fd
+}
+
+// ownerEnvironment is the environment of an owner.
+func ownerEnvironment(start ownerStart) []string {
+	env := append(append([]string{}, start.env...),
+		ownerModeEnv+"="+start.mode,
+		ownerProgramEnv+"="+start.tree,
+		ownerReadyEnv+"="+filepath.Join(start.dir, "owner.ready"),
+	)
+	if start.fault != "" {
+		env = append(env, faultEnv+"="+start.fault)
+	}
+	return env
+}
+
+var errPermitExpired = errors.New("the observer did not release the supervisor")
+
+// Poll even at an expired deadline: a queued permit wins over descheduling.
+func readPermit(file *os.File, deadline time.Time) error {
+	events := []unix.PollFd{{Fd: int32(file.Fd()), Events: unix.POLLIN}}
+	ready := poll(events, deadline)?
+	if !ready {
+		return errPermitExpired
+	}
+	return consumePermit(file)
+}
+
+func consumePermit(file *os.File) error {
+	var permit [1]byte
+	_ = io.ReadFull(file, permit[:])?
+	if permit[0] != 1 {
+		return unix.EPROTO
+	}
+	return nil
+}
+
+// Only the owner holds the writer of descriptor 3. EOF is a refusal,
+// never authorization, even if the production link is still readable.
+func waitForObservation(ready string) error {
+	gate := os.NewFile(3, "supervisor permit")
+	defer gate.Close()?
+	dir := filepath.Join(filepath.Dir(ready), "supervisor")
+	os.Unsetenv(ownerReadyEnv)?
+	writeMark(dir, 1)?
+	// The owner alone enforces the deadline; a second one could expire
+	// between the owner's receipt and its forwarding of a valid permit.
+	consumePermit(gate)?
+	ended := linkEnded()?
+	if ended {
+		return errors.New("the owner left before observation")
+	}
+	return writeMark(dir, 2)
+}
+
+func waitingSupervisor(t *testing.T, root string) procMark {
+	t.Helper()
+	dir := filepath.Join(root, "supervisor")
+	if err := awaitMarks(dir, 1, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	marks, err := readMarks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(marks) != 1 || marks[0].id != 1 {
+		t.Fatalf("expected one waiting supervisor, got %v", marks)
+	}
+	return marks[0]
+}
+
+var (
+	errSupervisorGroup    = errors.New("the supervisor has no group of its own")
+	errSupervisorDead     = errors.New("the supervisor is not live")
+	errSupervisorChildren = errors.New("the supervisor is not the owner's only child")
+)
+
+// A mark proves participation, not exclusivity. While the owner holds
+// the gate, census all direct children, then recheck the marked process
+// immediately before authorizing the probe and tree.
+func (r *ownerRun) releaseSupervisor() error {
+	mark := r.supervisor
+	children := childrenOf(r.pid)?
+	if len(children) != 1 || children[0].pid != mark.pid || children[0].start != mark.start {
+		return fmt.Errorf("%w: supervisor %d, children %v", errSupervisorChildren, mark.pid, children)
+	}
+	// Never retry through a disagreement: an extra direct child in
+	// either census invalidates this observation.
+	current := childrenOf(r.pid)?
+	if !slices.Equal(children, current) {
+		return fmt.Errorf("%w: children changed from %v to %v", errSupervisorChildren, children, current)
+	}
+	state, parent, group, start, err := procStat(mark.pid)
+	if err != nil {
+		return err
+	}
+	if parent != r.pid || start != mark.start {
+		return fmt.Errorf("supervisor %d of owner %d: parent %d, start %s (recorded %s)", mark.pid, r.pid, parent, start, mark.start)
+	}
+	if state == 'Z' || state == 'X' || state == 'x' {
+		return fmt.Errorf("%w: pid %d, state %c", errSupervisorDead, mark.pid, state)
+	}
+	if group != mark.pid || mark.group != mark.pid || children[0].group != mark.pid {
+		return fmt.Errorf("%w: pid %d, group %d (recorded %d)", errSupervisorGroup, mark.pid, group, mark.group)
+	}
+	_ = r.permit.Write([]byte{1})?
+	r.released = true
+	return nil
+}
+
+// kill ends the owner with SIGKILL through the descriptor taken at its start.
+func (r *ownerRun) kill(t *testing.T) {
+	t.Helper()
+	if err := unix.PidfdSendSignal(r.handle, unix.SIGKILL, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wait waits for the end of the owner. killed says that the test ended it.
+func (r *ownerRun) wait(t *testing.T, killed bool) {
+	t.Helper()
+	if !r.endedInTime(t.Context(), 15*time.Second) {
+		t.Fatal("the owner did not end")
+	}
+	if !killed && r.waitErr != nil {
+		t.Fatalf("the owner did not exit cleanly: %v", r.waitErr)
+	}
+	if killed {
+		exit, ok := errors.AsType[*exec.ExitError](r.waitErr)
+		if !ok || exit.Sys().(syscall.WaitStatus).Signal() != unix.SIGKILL {
+			t.Fatalf("owner did not end by SIGKILL: %v", r.waitErr)
+		}
+	}
+	if r.released {
+		r.assertDecision(t, 2)
+	}
+}
+
+// endedInTime waits for the end of the owner until the bound.
+func (r *fixtureChild) endedInTime(ctx context.Context, bound time.Duration) bool {
+	limited, stop := context.WithTimeout(ctx, bound)
+	defer stop()
+	select {
+	case <-r.done:
+		return true
+	case <-limited.Done():
+		return false
+	}
+}
+
+// awaitReady waits until the owner reported that the tree stands.
+func (r *ownerRun) awaitReady(t *testing.T, dir string) {
+	t.Helper()
+	ready := filepath.Join(dir, "owner.ready")
+	deadline := time.Now().Add(10 * time.Second)
+	reported, err := awaitPublication(dir, deadline, r, func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reported {
+		return
+	}
+	if r.ended() || r.endedInTime(t.Context(), time.Until(deadline)) {
+		t.Fatalf("the owner ended before the tree stood: %v", r.waitErr)
+	}
+	t.Fatal("the owner did not report a standing tree")
+}
+
+// ended reports whether the owner ended.
+func (r *fixtureChild) ended() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *ownerRun) assertDecision(t *testing.T, id int32) {
+	t.Helper()
+	marks, err := readMarks(filepath.Join(r.dir, "supervisor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision := r.supervisor
+	decision.id = id
+	if len(marks) != 2 || marks[0] != r.supervisor || marks[1] != decision {
+		t.Fatalf("supervisor %d: want decision %d, got %v", r.supervisor.pid, id, marks)
+	}
+}
+
+// Before authorization, EOF makes the owner abort and reap even when we
+// never saw a mark. After authorization the normal stop is owner death.
+func (r *ownerRun) abandon(t *testing.T) {
+	t.Helper()
+	if err := r.permit.Close(); err != nil {
+		t.Error(err)
+	}
+	if r.released && !r.ended() {
+		if err := killFixture(r.handle); err != nil {
+			t.Error(err)
+		}
+	}
+	r.finish(t)
+	if r.supervisorFD < 0 {
+		return
+	}
+	defer closeFixtureHandle(t, r.supervisorFD)
+	if err := r.supervisor.requireGone(time.Now().Add(5*time.Second)); err != nil {
+		t.Error(errors.Join(err, killFixture(r.supervisorFD)))
+		assertGone(t, r.supervisor, 5*time.Second)
+	}
+}
+
+// The probe and program must not spend even one launch credit while the
+// supervisor is waiting, including when observation fails.
+func assertNoTreeLaunch(t *testing.T, dir string, spent uint32) {
+	t.Helper()
+	assertNoMark(t, dir)
+	if left := credits(t, dir); left != maxTreeProcesses-spent {
+		t.Fatalf("before release: %d credits left, want %d", left, maxTreeProcesses-spent)
+	}
+}
+
+func observationStart(t *testing.T, s *stage, mode string) ownerStart {
+	t.Helper()
+	dir := t.TempDir()
+	return ownerStart{tree: s.tree, dir: dir, mode: mode, env: treeEnv(t, dir, treeNode{ID: 1})}
+}
+
+func requireSupervisorHeld(t *testing.T, run *ownerRun) {
+	t.Helper()
+	dir := filepath.Join(run.dir, "supervisor")
+	until := time.Now().Add(treeLifetime + 10*time.Millisecond)
+	released, err := awaitPublication(dir, until, run, func() bool {
+		marks, err := readMarks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(marks) != 1 || marks[0] != run.supervisor
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if released || run.ended() || time.Now().Before(until) {
+		t.Fatal("supervisor left the barrier before the observer released it")
+	}
+}
+
+func TestSupervisorObservation(t *testing.T) {
+	s := newStage(t)
+	t.Run("delayed-beyond-lifetime", func(t *testing.T) {
+		start := observationStart(t, s, "exit")
+		run := waitingOwner(t, s.owner, start)
+		requireSupervisorHeld(t, run)
+		assertNoTreeLaunch(t, start.dir, 2)
+		if err := run.releaseSupervisor(); err != nil {
+			t.Fatal(err)
+		}
+		run.wait(t, false)
+		assertNoMarkAlive(t, start.dir, 2*time.Second)
+		assertGone(t, run.supervisor, 5*time.Second)
+		s.assertIntact(t)
+	})
+	t.Run("owner-death", func(t *testing.T) {
+		start := observationStart(t, s, "killed")
+		run := waitingOwner(t, s.owner, start)
+		run.kill(t)
+		run.wait(t, true)
+		assertGone(t, run.supervisor, 2*time.Second)
+		run.assertDecision(t, 3)
+		assertNoTreeLaunch(t, start.dir, 2)
+		s.assertIntact(t)
+	})
+	t.Run("abort-before-identity", func(t *testing.T) { abortBeforeIdentity(t, s, "killed") })
+	t.Run("abort-without-waitid", func(t *testing.T) { abortBeforeIdentity(t, s, "abort-without-waitid") })
+	t.Run("queued-before-deadline", func(t *testing.T) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := readPermit(reader, time.Now()); !errors.Is(err, errPermitExpired) {
+			t.Errorf("empty pipe at the deadline: got %v, want permit expiry", err)
+		}
+		_, writeErr := writer.Write([]byte{1})
+		deadline := time.Now()
+		writerErr := writer.Close()
+		readErr := readPermit(reader, deadline)
+		readerErr := reader.Close()
+		if err := errors.Join(writeErr, writerErr, readErr, readerErr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, tc := range []struct {
+		mode string
+		want error
+	}{
+		{"extra-helper", errSupervisorChildren},
+		{"adopted-helper", errSupervisorChildren},
+		{"lost-group", errSupervisorGroup},
+		{"foreign-group", errSupervisorGroup},
+		{"recorded-group", errSupervisorGroup},
+		{"zombie", errSupervisorDead},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			rejectObservation(t, s, tc.mode, tc.want)
+		})
+	}
+}
+
+// Observe the stuck child from outside the owner's cleanup state. The
+// cleanup has neither a supervisor mark nor a descriptor to fall back on.
+func abortBeforeIdentity(t *testing.T, s *stage, mode string) {
+	t.Helper()
+	start := observationStart(t, s, mode)
+	var child procMark
+	if !t.Run("stop", func(t *testing.T) {
+		run := launchOwner(t, s.owner, start)
+		child = waitingSupervisor(t, start.dir)
+		fd := pinSupervisor(t, run.pid, child)
+		defer closeFixtureHandle(t, fd)
+		if err := unix.PidfdSendSignal(fd, unix.SIGSTOP, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := awaitProcessStopped(child.pid); err != nil {
+			t.Fatal(err)
+		}
+	}) {
+		return
+	}
+	reaped, err := os.ReadFile(filepath.Join(start.dir, "reaped"))
+	if err != nil || string(reaped) != strconv.Itoa(child.pid) {
+		t.Fatalf("owner did not confirm reaping supervisor %d: %q (%v)", child.pid, reaped, err)
+	}
+	assertGone(t, child, 0)
+	assertNoTreeLaunch(t, start.dir, 2)
+	s.assertIntact(t)
+}
+
+// Exercise live and recorded group evidence independently. The owner
+// holds off its wait, so an exited supervisor remains a real zombie.
+func prepareRejection(t *testing.T, run *ownerRun, mode string, testGroup int) {
+	t.Helper()
+	switch mode {
+	case "extra-helper":
+		assertOwnerHelper(t, run)
+	case "adopted-helper":
+		assertCreatorExited(t, run)
+		assertOwnerHelper(t, run)
+	case "foreign-group":
+		if run.supervisor.group != testGroup || testGroup == run.pid {
+			t.Fatal("the supervisor did not join the unrelated group")
+		}
+		run.supervisor.group = run.supervisor.pid
+	case "recorded-group":
+		run.supervisor.group = testGroup
+	case "zombie":
+		stopSupervisorBeforeReap(t, run)
+	}
+}
+
+func stopSupervisorBeforeReap(t *testing.T, run *ownerRun) {
+	t.Helper()
+	if err := unix.PidfdSendSignal(run.supervisorFD, unix.SIGKILL, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	events := []unix.PollFd{{Fd: int32(run.supervisorFD), Events: unix.POLLIN}}
+	if ready, err := poll(events, time.Now().Add(2*time.Second)); err != nil || !ready {
+		t.Fatalf("the supervisor did not exit: %v", err)
+	}
+	state, parent, _, _, err := procStat(run.supervisor.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parent != run.pid || state != 'Z' {
+		t.Fatalf("expected the owner's zombie, got %c under %d", state, parent)
+	}
+}
+
+func assertCreatorExited(t *testing.T, run *ownerRun) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(run.dir, "helper", "creator"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid, err := strconv.Atoi(string(data))
+	if err != nil || tid <= 0 || tid == run.pid {
+		t.Fatalf("invalid creator thread %q of owner %d", data, run.pid)
+	}
+	task := fmt.Sprintf("/proc/%d/task/%d", run.pid, tid)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		_, err = os.Stat(task)
+		if err != nil {
+			break
+		}
+		select {
+		case <-tick.C:
+			continue
+		case <-deadline.C:
+		}
+		_, err = os.Stat(task)
+		break
+	}
+	if !gone(err) {
+		t.Fatalf("helper creator %d did not leave owner %d: %v", tid, run.pid, err)
+	}
+}
+
+// A rejection is meaningful only while the unmarked second child still
+// belongs to this owner. Its own identity is outside the supervisor marks.
+func assertOwnerHelper(t *testing.T, run *ownerRun) {
+	t.Helper()
+	marks, err := readMarks(filepath.Join(run.dir, "helper"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(marks) != 1 {
+		t.Fatalf("expected one additional helper: %v", marks)
+	}
+	helper := marks[0]
+	state, parent, _, start, err := procStat(helper.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parent != run.pid ||
+		start != helper.start ||
+		state == 'Z' ||
+		helper.pid == run.supervisor.pid {
+		t.Fatalf("extra helper %d: parent %d, state %c, start %s", helper.pid, parent, state, start)
+	}
+}
+
+// Inspect the result after the same cleanup that runs on a fatal check.
+// The observer must neither authorize the tree nor leave a waiting child.
+func rejectObservation(t *testing.T, s *stage, mode string, want error) {
+	t.Helper()
+	start := observationStart(t, s, mode)
+	var supervisor procMark
+	if !t.Run("observe", func(t *testing.T) {
+		run := waitingOwner(t, s.owner, start)
+		supervisor = run.supervisor
+		prepareRejection(t, run, mode, s.testGroup)
+		if err := run.releaseSupervisor(); !errors.Is(err, want) {
+			t.Fatalf("want %v, got %v", want, err)
+		}
+	}) {
+		return
+	}
+	assertGone(t, supervisor, 0)
+	marks, err := readMarks(filepath.Join(start.dir, "supervisor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(marks) != 1 || marks[0] != supervisor {
+		t.Fatalf("observation failure released the supervisor: %v", marks)
+	}
+	spent := uint32(2)
+	if mode == "extra-helper" || mode == "adopted-helper" {
+		assertNoMarkAlive(t, filepath.Join(start.dir, "helper"), 5*time.Second)
+		spent++
+	}
+	assertNoTreeLaunch(t, start.dir, spent)
+	s.assertIntact(t)
+}

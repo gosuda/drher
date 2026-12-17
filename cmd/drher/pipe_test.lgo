@@ -1,0 +1,245 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const reexecDepthEnv = "DRHER_CLI_REEXEC_DEPTH"
+const reexecModeEnv = "DRHER_CLI_REEXEC_MODE"
+const reexecModePipe = "sigpipe"
+const reexecModeHelp = "help-pipe"
+const reexecModeHang = "hang"
+const reexecHangReady = "R"
+const reexecFellThrough = 97
+
+func reexecReject(reason string) {
+	if _, err := io.WriteString(os.Stderr, "reexec guard: "+reason+"\n"); err != nil { os.Exit(2) }
+	os.Exit(2)
+}
+
+func checkReexecGuard() (string, bool) {
+	depth, hasDepth := os.LookupEnv(reexecDepthEnv)
+	mode, hasMode := os.LookupEnv(reexecModeEnv)
+	if !hasDepth && !hasMode {
+		return "", false
+	}
+	if !hasDepth {
+		reexecReject("missing depth")
+	}
+	parsedDepth, err := strconv.Atoi(depth)
+	if err != nil || parsedDepth != 1 {
+		reexecReject("bad depth")
+	}
+	if !hasMode {
+		reexecReject("missing mode")
+	}
+	if mode == "" {
+		reexecReject("empty mode")
+	}
+	return mode, true
+}
+
+func TestMain(m *testing.M) {
+	mode, isChild := checkReexecGuard()
+	if !isChild {
+		os.Exit(m.Run())
+	}
+	switch mode {
+	case reexecModePipe, reexecModeHelp:
+		os.Args = []string{"drher", "list"}
+		if mode == reexecModeHelp {
+			os.Args[1] = "--help"
+		}
+		main()
+		os.Exit(reexecFellThrough)
+	case reexecModeHang:
+		time.AfterFunc(3*time.Second, func() { os.Exit(99) })
+		var gate [1]byte
+		if _, err := io.WriteString(os.Stdout, reexecHangReady); err != nil {
+			reexecReject(err.Error())
+		}
+		if _, err := os.Stdin.Read(gate[:]); err != nil && !errors.Is(err, io.EOF) {
+			reexecReject(err.Error())
+		}
+		os.Exit(99)
+	default:
+		reexecReject("unknown mode")
+	}
+}
+
+type reexecSpec struct {
+	depth    string
+	setDepth bool
+	mode     string
+	setMode  bool
+	timeout  time.Duration
+	stdout   io.Writer
+	stderr   io.Writer
+}
+
+func reexecEnv(spec reexecSpec) []string {
+	env := os.Environ()
+	filtered := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, reexecDepthEnv+"=") || strings.HasPrefix(kv, reexecModeEnv+"=") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	if spec.setDepth {
+		filtered = append(filtered, reexecDepthEnv+"="+spec.depth)
+	}
+	if spec.setMode {
+		filtered = append(filtered, reexecModeEnv+"="+spec.mode)
+	}
+	return filtered
+}
+
+func runReexecChild(t *testing.T, spec reexecSpec) (int, bool, string) {
+	t.Helper()
+	timeout := spec.timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
+	cmd.Env = reexecEnv(spec)
+	cmd.Stdout = spec.stdout
+	cmd.Stderr = spec.stderr
+	cmd.WaitDelay = 500 * time.Millisecond
+	if spec.mode == reexecModeHang {
+		if _, err := cmd.StdinPipe(); err != nil {
+			t.Fatalf("child stdin pipe: %v", err)
+		}
+	}
+	err := cmd.Run()
+	if spec.mode == reexecModeHang {
+		state := cmd.ProcessState
+		if state == nil {
+			t.Fatalf("child not reaped: %v", err)
+		}
+		status, ok := state.Sys().(syscall.WaitStatus)
+		if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+			t.Fatalf("child not killed and reaped: %v (%v)", state, err)
+		}
+	}
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	detail := fmt.Sprint(err)
+	if err == nil {
+		return 0, timedOut, detail
+	}
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		return ee.ExitCode(), timedOut, detail
+	}
+	return -1, timedOut, detail
+}
+
+func TestRunClosedStderrPipe(t *testing.T) {
+	checkClosedPipe(t, reexecModePipe, 5)
+}
+
+func TestHelpClosedStdoutPipe(t *testing.T) {
+	checkClosedPipe(t, reexecModeHelp, 0)
+}
+
+func checkClosedPipe(t *testing.T, mode string, want int) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("close reader: %v", err)
+	}
+	code, timedOut, detail := runReexecChild(t, reexecSpec{
+		depth:    "1",
+		setDepth: true,
+		mode:     mode,
+		setMode:  true,
+		timeout:  5 * time.Second,
+		stdout:   w,
+		stderr:   w,
+	})
+	if err := w.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	if timedOut {
+		t.Fatalf("child timed out: code %d err %v", code, detail)
+	}
+	if code != want {
+		t.Fatalf("child exit code %d (%v), want %d", code, detail, want)
+	}
+}
+
+func TestReexecGuard(t *testing.T) {
+	cases := []struct {
+		name string
+		spec reexecSpec
+	}{
+		{"depth 2 with sigpipe", reexecSpec{depth: "2", setDepth: true, mode: reexecModePipe, setMode: true}},
+		{"depth 2 with no mode", reexecSpec{depth: "2", setDepth: true}},
+		{"depth 1 missing mode", reexecSpec{depth: "1", setDepth: true}},
+		{"depth 1 empty mode", reexecSpec{depth: "1", setDepth: true, mode: "", setMode: true}},
+		{"depth 1 unknown mode", reexecSpec{depth: "1", setDepth: true, mode: "bogus", setMode: true}},
+		{"non-numeric depth with sigpipe", reexecSpec{depth: "bad", setDepth: true, mode: reexecModePipe, setMode: true}},
+		{"depth 0 with sigpipe", reexecSpec{depth: "0", setDepth: true, mode: reexecModePipe, setMode: true}},
+		{"missing depth with sigpipe", reexecSpec{mode: reexecModePipe, setMode: true}},
+	}
+	for _, tc := range cases {
+		var stdout, stderr bytes.Buffer
+		spec := tc.spec
+		spec.timeout = 5 * time.Second
+		spec.stdout = &stdout
+		spec.stderr = &stderr
+		code, timedOut, detail := runReexecChild(t, spec)
+		if timedOut {
+			t.Fatalf("%s: child timed out: code %d err %v", tc.name, code, detail)
+		}
+		if code != 2 {
+			t.Fatalf("%s: code %d, want 2 (err %v, stdout %q, stderr %q)", tc.name, code, detail, stdout.String(), stderr.String())
+		}
+		if stdout.String() != "" {
+			t.Fatalf("%s: stdout %q, want empty", tc.name, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "reexec guard:") {
+			t.Fatalf("%s: stderr %q lacks reexec guard", tc.name, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "drher:") {
+			t.Fatalf("%s: stderr %q contains drher:", tc.name, stderr.String())
+		}
+	}
+}
+
+func TestReexecParentDeadlineKillsChild(t *testing.T) {
+	const deadline = 200 * time.Millisecond
+	var stdout bytes.Buffer
+	start := time.Now()
+	code, timedOut, detail := runReexecChild(t, reexecSpec{
+		depth:    "1",
+		setDepth: true,
+		mode:     reexecModeHang,
+		setMode:  true,
+		timeout:  deadline,
+		stdout:   &stdout,
+	})
+	elapsed := time.Since(start)
+	t.Logf("child reaped after %v (%s)", elapsed, detail)
+	if !timedOut || code != -1 || elapsed < deadline || elapsed > deadline+350*time.Millisecond {
+		t.Fatalf("timedOut %v code %d elapsed %v (%s), want SIGKILL at the parent deadline", timedOut, code, elapsed, detail)
+	}
+	if got := stdout.String(); got != reexecHangReady {
+		t.Fatalf("child did not enter hang mode: stdout %q, want %q", got, reexecHangReady)
+	}
+}

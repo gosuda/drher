@@ -1,0 +1,331 @@
+//go:build linux
+
+package tailnet_test
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/tailnet"
+)
+
+type node struct {
+	name      string
+	dnsName   string
+	os        string
+	addresses []netip.Addr
+	online    bool
+	expired   bool
+	sharee    bool
+}
+
+func generateNode(rng *rand.Rand) (node, string) {
+	name := make([]rune, rng.IntN(32))
+	alphabet := []rune("aZ \t\u001b\u0085\"\\\u00e9\ud55c\uae00\U0001f680")
+	for i := range name {
+		name[i] = alphabet[rng.IntN(len(alphabet))]
+	}
+	n := node{
+		name: string(name), dnsName: fmt.Sprintf("pc-%x.a.ts.net.", rng.Uint64()),
+		online: rng.IntN(2) != 0, expired: rng.IntN(4) == 0, sharee: rng.IntN(5) == 0,
+		os: [...]string{"", "linux", "windows", "macOS"}[rng.IntN(4)],
+	}
+	switch rng.IntN(3) {
+	case 1:
+		n.addresses = []netip.Addr{}
+	case 2:
+		n.addresses = generateAddresses(rng)
+	}
+	fields := map[string]any{
+		"HostName": n.name, "DNSName": n.dnsName, "Online": n.online, "OS": n.os, "InNetworkMap": true,
+		"TailscaleIPs": n.addresses, "TxBytes": int64(-123), "Addrs": []string{"127.0.0.1:41641"},
+	}
+	if n.expired || rng.IntN(2) == 0 {
+		fields["Expired"] = n.expired
+	}
+	if n.sharee || rng.IntN(2) == 0 {
+		fields["ShareeNode"] = n.sharee
+	}
+	text, err := json.Marshal(fields)
+	if err != nil {
+		panic(err)
+	}
+	return n, string(text)
+}
+
+func generateAddresses(rng *rand.Rand) []netip.Addr {
+	var addresses []netip.Addr
+	for range rng.IntN(5) {
+		var ip [16]byte
+		binary.BigEndian.PutUint64(ip[:8], rng.Uint64())
+		binary.BigEndian.PutUint64(ip[8:], rng.Uint64())
+		if rng.IntN(2) == 0 {
+			addresses = append(addresses, netip.AddrFrom4([4]byte(ip[:4])))
+			continue
+		}
+		addresses = append(addresses, netip.AddrFrom16(ip))
+	}
+	return addresses
+}
+
+type statusCase struct {
+	state string
+	kind  tailnet.Kind
+}
+
+func generateStatus(rng *rand.Rand, state string) (node, []node, string) {
+	self, selfText := generateNode(rng)
+	var peers []node
+	var entries []string
+	for range rng.IntN(40) {
+		peer, text := generateNode(rng)
+		if !peer.sharee {
+			peers = append(peers, peer)
+		}
+		entries = append(entries, fmt.Sprintf("%q:%s", fmt.Sprintf("nodekey:%016x", rng.Uint64()), text))
+	}
+	table := "null"
+	if len(entries) > 0 || rng.IntN(2) == 0 {
+		table = "{" + strings.Join(entries, ",") + "}"
+	}
+	body := fmt.Sprintf(`{"Version":"1.106.5","Peer":%s,"BackendState":%q,"Self":%s,"Health":[]}`, table, state, selfText)
+	return self, peers, body
+}
+
+func chunkResponse(rng *rand.Rand, body string) string {
+	var reply strings.Builder
+	reply.WriteString(chunkedHead)
+	for len(body) > 0 {
+		n := min(len(body), rng.IntN(83)+1)
+		reply.WriteString(fmt.Sprintf("%x;ext=yes\r\n%s\r\n", n, body[:n]))
+		body = body[n:]
+	}
+	reply.WriteString("0\r\nX-Trailer: ignored\r\n\r\n")
+	return reply.String()
+}
+
+func verifyNode(t *testing.T, m tailnet.Machine, want node) {
+	t.Helper()
+	if m.Name().Raw() != want.name || m.DNSName() != want.dnsName || m.OS().Raw() != want.os || m.Online() != want.online || m.Expired() != want.expired {
+		t.Fatalf("want machine %q %q %q online=%t expired=%t, got %q %q %q online=%t expired=%t",
+			want.name, want.dnsName, want.os, want.online, want.expired, m.Name().Raw(), m.DNSName(), m.OS().Raw(), m.Online(), m.Expired())
+	}
+	if got := slices.Collect(m.Addresses()); !slices.Equal(got, want.addresses) {
+		t.Fatalf("addresses for %q: got %v, want %v", want.dnsName, got, want.addresses)
+	}
+}
+
+func verifyStatus(t *testing.T, got tailnet.Status, self node, peers []node) {
+	t.Helper()
+	verifyNode(t, got.Self(), self)
+	machines := slices.Collect(got.Peers())
+	if len(machines) != len(peers) {
+		t.Fatalf("want %d peers, got %d", len(peers), len(machines))
+	}
+	for i, machine := range machines {
+		verifyNode(t, machine, peers[i])
+	}
+}
+
+func TestGeneratedStatus(t *testing.T) {
+	rng := rand.New(rand.NewPCG(42, 99))
+	states := []statusCase{
+		{"Running", ""},
+		{"Starting", ""},
+		{"Stopped", tailnet.Stopped},
+		{"NoState", tailnet.Loading},
+		{"NeedsLogin", tailnet.SignedOut},
+		{"NeedsMachineAuth", tailnet.AwaitingApproval},
+		{"InUseOtherUser", tailnet.Malformed},
+	}
+	for round := range 126 {
+		state := states[round%len(states)]
+		self, peers, body := generateStatus(rng, state.state)
+		reply := fixed(body)
+		if round%2 == 0 {
+			reply = chunkResponse(rng, body)
+		}
+		got, err := ask(t, reply)
+		if state.kind != "" {
+			if kind := failureKind(t, err); kind != state.kind {
+				t.Fatalf("round %d: %s gave %q, want %q", round, state.state, kind, state.kind)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("round %d: %v (%v)", round, err, errors.Unwrap(err))
+		}
+		verifyStatus(t, got, self, peers)
+	}
+}
+
+func TestSuccessiveSnapshotsAreIndependent(t *testing.T) {
+	rng := rand.New(rand.NewPCG(815, 73))
+	first, firstSelf, firstPeers := readGeneratedSnapshot(t, rng)
+	second, secondSelf, secondPeers := readGeneratedSnapshot(t, rng)
+	verifyStatus(t, first, firstSelf, firstPeers)
+	verifyStatus(t, second, secondSelf, secondPeers)
+}
+
+func readGeneratedSnapshot(t *testing.T, rng *rand.Rand) (tailnet.Status, node, []node) {
+	t.Helper()
+	self, peers, body := generateStatus(rng, "Running")
+	status, err := ask(t, fixed(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status, self, peers
+}
+
+func TestPeerListPolicy(t *testing.T) {
+	machine := func(name, addresses string, online bool, extra string) string {
+		return fmt.Sprintf(`{"HostName":%q,"DNSName":"%s.ts.net.","OS":"linux","Online":%t,"TailscaleIPs":%s,"InNetworkMap":true%s}`, name, name, online, addresses, extra)
+	}
+	self := machine("self", `["100.64.0.1"]`, true, "")
+	body := `{"BackendState":"Running","Self":` + self + `,"Peer":{` +
+		`"nodekey:ff":` + machine("zulu", `["fd7a:115c:a1e0::2","100.64.0.2","100.64.0.2"]`, false, "") + `,` +
+		`"nodekey:00":` + machine("alpha", "null", true, `,"Expired":true,"ShareeNode":false`) + `,` +
+		`"nodekey:01":` + machine("guest", `["100.64.0.9"]`, true, `,"ShareeNode":true`) + `,` +
+		`"nodekey:7f":` + machine("mike", "[]", false, "") + `,` +
+		`"nodekey:80":` + machine("mike", "[]", false, "") + `,` +
+		`"nodekey:02":` + self + `}}`
+	status, err := ask(t, fixed(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v6 := netip.AddrFrom16([16]byte{0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 15: 2})
+	v4 := netip.AddrFrom4([4]byte{100, 64, 0, 2})
+	want := []node{
+		{name: "zulu", dnsName: "zulu.ts.net.", os: "linux", addresses: []netip.Addr{v6, v4, v4}},
+		{name: "alpha", dnsName: "alpha.ts.net.", os: "linux", online: true, expired: true},
+		{name: "mike", dnsName: "mike.ts.net.", os: "linux", addresses: []netip.Addr{}},
+		{name: "mike", dnsName: "mike.ts.net.", os: "linux", addresses: []netip.Addr{}},
+		{name: "self", dnsName: "self.ts.net.", os: "linux", online: true, addresses: []netip.Addr{netip.AddrFrom4([4]byte{100, 64, 0, 1})}},
+	}
+	verifyStatus(t, status, want[4], want)
+}
+
+func TestEmptyListOnlyWithNetworkMap(t *testing.T) {
+	for _, table := range []string{"null", "{}"} {
+		status, err := ask(t, fixed(strings.Replace(running, `"Peer":null`, `"Peer":`+table, 1)))
+		if err != nil {
+			t.Fatalf("mapped daemon with peer table %s: %v", table, err)
+		}
+		if peers := slices.Collect(status.Peers()); len(peers) != 0 {
+			t.Fatalf("invented %d peers", len(peers))
+		}
+	}
+}
+
+const streamedMachines = 10000
+
+var streamFiller = strings.Repeat("f", 1024)
+
+func appendMachine(out []byte, i int) []byte {
+	out = append(out, `{"HostName":"host-`...)
+	out = strconv.AppendInt(out, int64(i), 10)
+	out = append(out, `","DNSName":"host-`...)
+	out = strconv.AppendInt(out, int64(i), 10)
+	out = append(out, `.example.ts.net.","OS":"linux","Online":true,"TailscaleIPs":["100.64.`...)
+	out = strconv.AppendInt(out, int64(i>>8), 10)
+	out = append(out, '.')
+	out = strconv.AppendInt(out, int64(i&0xff), 10)
+	out = append(out, `"],"InNetworkMap":true,"Extra":"`...)
+	out = append(out, streamFiller...)
+	return append(out, `"}`...)
+}
+
+func writeChunk(w *bufio.Writer, data []byte) (int, error) {
+	var size [24]byte
+	header := append(strconv.AppendInt(size[:0], int64(len(data)), 16), "\r\n"...)
+	w.Write(header)?
+	w.Write(data)?
+	w.WriteString("\r\n")?
+	return len(header) + len(data) + 2, nil
+}
+
+func streamMachines(conn *net.UnixConn) (int, error) {
+	conn.SetDeadline(time.Now().Add(30 * time.Second))?
+	w := bufio.NewWriterSize(conn, 64<<10)
+	sent := w.WriteString(chunkedHead)?
+	record := append(make([]byte, 0, 32<<10), `{"BackendState":"Running","Self":`...)
+	record = append(appendMachine(record, streamedMachines), `,"Peer":{`...)
+	for i := range streamedMachines {
+		if i > 0 {
+			record = append(record, ',')
+		}
+		record = strconv.AppendInt(append(record, `"nodekey:`...), int64(i), 10)
+		record = appendMachine(append(record, `":`...), i)
+		if len(record) >= 32<<10 {
+			n := writeChunk(w, record)?
+			sent += n
+			record = record[:0]
+		}
+	}
+	last := writeChunk(w, append(record, "}}"...))?
+	end := w.WriteString("0\r\n\r\n")?
+	return sent + last + end, w.Flush()
+}
+
+func retainedEstimate(status tailnet.Status) int {
+	const machineHeader = 80
+	total := 0
+	for machine := range status.Peers() {
+		total += machineHeader + len(machine.Name().Raw()) + len(machine.DNSName()) + len(machine.OS().Raw())
+		for range machine.Addresses() {
+			total += 24
+		}
+	}
+	return total
+}
+
+func TestThousandsOfMachinesStream(t *testing.T) {
+	var sent int
+	var before, during, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	result, err := exchangeWith(t, t.Context(), readBefore(time.Now().Add(time.Hour)), func(conn *net.UnixConn) error {
+		sent = streamMachines(conn)?
+		return conn.CloseWrite()
+	})
+	runtime.ReadMemStats(&during)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	i := 0
+	for machine := range result.status.Peers() {
+		address := netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)})
+		if machine.Name().Raw() != "host-"+strconv.Itoa(i) || machine.DNSName() != "host-"+strconv.Itoa(i)+".example.ts.net." || !slices.Equal(slices.Collect(machine.Addresses()), []netip.Addr{address}) {
+			t.Fatalf("peer %d came back as %q %q", i, machine.Name().Raw(), machine.DNSName())
+		}
+		i++
+	}
+	if i != streamedMachines || result.status.Self().Name().Raw() != "host-"+strconv.Itoa(streamedMachines) {
+		t.Fatalf("got %d of %d peers", i, streamedMachines)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	estimate := retainedEstimate(result.status)
+	runtime.KeepAlive(result.status)
+	allocated, retained := int(during.TotalAlloc-before.TotalAlloc), int(after.HeapAlloc)-int(before.HeapAlloc)
+	t.Logf("reply %d bytes, allocated %d, retained %d, retained estimate %d, %v", sent, allocated, retained, estimate, time.Since(start))
+	if allocated > 8*estimate || retained > 2*estimate {
+		t.Fatalf("a %d-byte reply allocated %d and retained %d bytes for %d bytes of fields", sent, allocated, retained, estimate)
+	}
+}

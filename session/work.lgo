@@ -1,0 +1,28 @@
+package session
+
+type operation uint8
+
+const (
+	claimLookup operation = iota
+	claimRegister
+	targetVisit
+	layoutCopies
+	parkVisit
+	leafLookup
+	paneVisit
+	projectVisit
+	indexVisit
+	indexWrite
+	scheduleVisit
+	layoutVisit
+	extentCalc
+	linkVisit
+)
+
+type meter func(operation, int)
+
+func (m meter) count(op operation, n int) {
+	if m != nil {
+		m(op, n)
+	}
+}

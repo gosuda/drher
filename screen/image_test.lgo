@@ -1,0 +1,284 @@
+package screen_test
+
+import (
+	"crypto/sha256"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func TestNewImageKeyIncludesBigEndianDimensionsAndStraightAlpha(t *testing.T) {
+	const rgba = "\x11\x22\x33\x44\xaa\xbb\xcc\x00"
+	wide := screen.NewImage(2, 1, rgba)
+	tall := screen.NewImage(1, 2, rgba)
+	if wide.Key != sha256.Sum256([]byte("\x00\x00\x00\x02\x00\x00\x00\x01" + rgba)) ||
+		tall.Key != sha256.Sum256([]byte("\x00\x00\x00\x01\x00\x00\x00\x02" + rgba)) {
+		t.Fatal("image key does not identify the shape and exact straight RGBA bytes")
+	}
+	if wide.RGBA != rgba || wide.Width != 2 || wide.Height != 1 {
+		t.Fatal("constructor changed the pixel data or geometry")
+	}
+}
+
+func composite(t *testing.T, base screen.State, pics ...screen.Placement) screen.State {
+	t.Helper()
+	s, err := screen.Composite(base, pics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func rgb(r, g, b byte) screen.Color {
+	return screen.Color{Kind: screen.RGB, RedOrIndex: r, Green: g, Blue: b}
+}
+
+func block(top, bottom screen.Color) screen.Cell {
+	return screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: top, Background: bottom}}
+}
+
+func TestCompositeClipsRightAndBottomWithoutRescaling(t *testing.T) {
+	p := filled(screen.Size{Columns: 3, Rows: 2})
+	p.meta.Title = "pane"
+	p.meta.Cursor = screen.Cursor{Column: 2, Row: 1, Visible: true}
+	p.meta.Modes.MouseEncoding = screen.EncodingSGR
+	base := p.state(t)
+	white := "\xff\xff\xff\xff"
+	img := screen.NewImage(4, 4, "\x01\x02\x03\xff\x10\x20\x30\xff" + white + white +
+		"\x04\x05\x06\xff\x40\x50\x60\xff" + strings.Repeat(white, 10))
+	got := composite(t, base, screen.Placement{Image: img, Column: 1, Row: 1, Columns: 4, Rows: 2, ID: 1})
+	p.check(t, base)
+	p.rows[1][1] = block(rgb(1, 2, 3), rgb(4, 5, 6))
+	p.rows[1][2] = block(rgb(16, 32, 48), rgb(64, 80, 96))
+	p.check(t, got)
+	if !screen.Equal(got, p.state(t)) {
+		t.Fatal("composited rows no longer compare equal to the same cells applied as a patch")
+	}
+}
+
+func TestCompositePreservesCropPhase(t *testing.T) {
+	img := screen.NewImage(3, 3, "\xff\x00\x00\xff\x00\xff\x00\xff\xff\x00\x00\xff"+
+		"\x00\x00\xff\xff\xff\xff\x00\xff\x00\x00\xff\xff"+
+		"\xff\x00\x00\xff\x00\xff\x00\xff\xff\x00\x00\xff")
+	base := blank(t, screen.Size{Columns: 3, Rows: 3})
+	p := empty(base.Size())
+	got := composite(t, base, screen.Placement{Image: img, Columns: 3, Rows: 3, ID: 1, SampleX: screen.SampleAxis{Cells: 4, Pixels: 3, Offset: 1}, SampleY: screen.SampleAxis{Cells: 4, Pixels: 3, Offset: 1}})
+	p.check(t, base)
+	p.rows[0][0] = block(rgb(255, 0, 0), rgb(0, 0, 255))
+	p.rows[0][1] = block(rgb(0, 255, 0), rgb(255, 255, 0))
+	p.rows[0][2] = block(rgb(255, 0, 0), rgb(0, 0, 255))
+	p.rows[1][0] = block(rgb(0, 0, 255), rgb(0, 0, 255))
+	p.rows[1][1] = block(rgb(255, 255, 0), rgb(255, 255, 0))
+	p.rows[1][2] = block(rgb(0, 0, 255), rgb(0, 0, 255))
+	p.rows[2][0] = block(rgb(255, 0, 0), rgb(255, 0, 0))
+	p.rows[2][1] = block(rgb(0, 255, 0), rgb(0, 255, 0))
+	p.rows[2][2] = block(rgb(255, 0, 0), rgb(255, 0, 0))
+	p.check(t, got)
+}
+
+func TestCompositeOverlaysEachHalfInPlacementOrder(t *testing.T) {
+	base := blank(t, screen.Size{Columns: 2, Rows: 2})
+	first := screen.Placement{ID: 9, Columns: 1, Rows: 1,
+		Image: screen.NewImage(1, 2, "\xff\x00\x00\xff\x00\xff\x00\xff")}
+	second := screen.Placement{ID: 2, Columns: 1, Rows: 1,
+		Image: screen.NewImage(1, 2, "\xff\xff\xff\x00\x00\x00\xff\x80")}
+	third := screen.Placement{ID: 1, Columns: 1, Rows: 1,
+		Image: screen.NewImage(1, 2, "\x00\x00\xff\xff\xff\xff\xff\x00")}
+	p := empty(base.Size())
+	p.rows[0][0] = block(rgb(255, 0, 0), rgb(0, 127, 128))
+	p.check(t, composite(t, base, first, second))
+	p.rows[0][0] = block(rgb(0, 0, 255), rgb(0, 127, 128))
+	p.check(t, composite(t, base, first, second, third))
+	empty(base.Size()).check(t, base)
+}
+
+func TestCompositeKeepsTheBackgroundBehindATransparentUpperHalf(t *testing.T) {
+	p := empty(screen.Size{Columns: 2, Rows: 1})
+	p.rows[0][1] = screen.Cell{Cluster: "a", Style: screen.Style{Foreground: rgb(0, 0, 255), Background: rgb(1, 2, 3)}}
+	img := screen.NewImage(1, 2, "\xff\xff\xff\x00\xff\x00\x00\xff")
+	got := composite(t, p.state(t), screen.Placement{Image: img, Columns: 2, Rows: 1, ID: 1})
+	for x, want := range []screen.Color{{}, rgb(1, 2, 3)} {
+		cell := got.Row(0)[x]
+		upper, lower := cell.Style.Foreground, cell.Style.Background
+		if cell.Style.Attributes&screen.Inverse != 0 {
+			upper, lower = lower, upper
+		}
+		if cell.Cluster != "▀" || upper != want || lower != rgb(255, 0, 0) {
+			t.Fatalf("column %d: background under the transparent half changed: %v", x, cell)
+		}
+	}
+}
+
+func TestCompositePreservesDefaultChannelsThroughTransparentHalves(t *testing.T) {
+	p := empty(screen.Size{Columns: 4, Rows: 2})
+	for _, row := range p.rows {
+		row[1].Cluster = "▀"
+		row[2].Style.Attributes = screen.Inverse
+		row[3] = screen.Cell{Cluster: "▀", Style: screen.Style{Attributes: screen.Inverse}}
+	}
+	base := p.state(t)
+	const clearPixel = "\x11\x22\x33\x00"
+	const redPixel = "\xff\x00\x00\xff"
+	const bluePixel = "\x00\x00\xff\xff"
+	overlay := screen.Placement{ID: 2, Columns: 4, Rows: 2,
+		Image: screen.NewImage(1, 4, clearPixel + redPixel + redPixel + clearPixel)}
+	prior := screen.Placement{ID: 1, Image: screen.NewImage(1, 4, clearPixel + bluePixel + bluePixel + clearPixel), ..overlay}
+	red := rgb(255, 0, 0)
+	topFG := block(screen.Color{}, red)
+	topBG := screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: red, Attributes: screen.Inverse}}
+	bottomFG := screen.Cell{Cluster: "▀", Style: screen.Style{Background: red, Attributes: screen.Inverse}}
+	bottomBG := block(red, screen.Color{})
+	p.rows[0] = []screen.Cell{topBG, topFG, topFG, topBG}
+	p.rows[1] = []screen.Cell{bottomBG, bottomBG, bottomFG, bottomFG}
+	p.check(t, composite(t, base, overlay))
+	p.check(t, composite(t, base, prior, overlay))
+}
+
+func TestCompositeConcealedHalfBlocksDoNotRevealHiddenUpperInk(t *testing.T) {
+	red, magenta, blue := rgb(255, 0, 0), rgb(255, 0, 255), rgb(0, 0, 255)
+	p := empty(screen.Size{Columns: 5, Rows: 1})
+	p.rows[0][0] = screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: rgb(9, 8, 7), Background: rgb(1, 2, 3), Attributes: screen.Invisible}}
+	p.rows[0][1] = screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: rgb(40, 50, 60), Background: rgb(70, 80, 90), Attributes: screen.Invisible | screen.Inverse}}
+	p.rows[0][2] = block(rgb(11, 22, 33), rgb(44, 55, 66))
+	p.rows[0][3] = screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: rgb(98, 87, 76), Attributes: screen.Invisible}}
+	p.rows[0][4] = screen.Cell{Cluster: "▀", Style: screen.Style{Background: rgb(77, 88, 99), Attributes: screen.Invisible | screen.Inverse}}
+	base := p.state(t)
+	const clearPixel = "\x11\x22\x33\x00"
+	img := screen.NewImage(5, 2, clearPixel+"\x00\x00\xff\x80"+clearPixel+clearPixel+clearPixel+
+		"\xff\x00\x00\xff"+"\xff\x00\xff\xff"+"\xff\x00\x00\xff"+"\xff\x00\x00\xff"+"\x00\x00\xff\xff")
+	got := composite(t, base, screen.Placement{Image: img, Columns: 5, Rows: 1, ID: 1})
+	p.check(t, base)
+	p.rows[0][0] = block(rgb(1, 2, 3), red)
+	p.rows[0][1] = block(rgb(20, 25, 158), magenta)
+	p.rows[0][2] = block(rgb(11, 22, 33), red)
+	p.rows[0][3] = screen.Cell{Cluster: "▀", Style: screen.Style{Foreground: red, Attributes: screen.Inverse}}
+	p.rows[0][4] = block(screen.Color{}, blue)
+	p.check(t, got)
+	for x, want := range []struct{ upper, lower screen.Color }{
+		{rgb(1, 2, 3), red},
+		{rgb(20, 25, 158), magenta},
+		{rgb(11, 22, 33), red},
+		{screen.Color{}, red},
+		{screen.Color{}, blue},
+	} {
+		cell := got.Row(0)[x]
+		upper, lower := cell.Style.Foreground, cell.Style.Background
+		if cell.Style.Attributes&screen.Inverse != 0 {
+			upper, lower = lower, upper
+		}
+		if cell.Cluster != "▀" || upper != want.upper || lower != want.lower {
+			t.Fatalf("column %d: concealed half-block revealed hidden upper ink: %v", x, cell)
+		}
+	}
+}
+
+func TestCompositeRoundsStraightAlphaOverUnknownBackgrounds(t *testing.T) {
+	p := empty(screen.Size{Columns: 2, Rows: 1})
+	p.rows[0][1].Style.Background = screen.Color{Kind: screen.Palette, RedOrIndex: 200}
+	img := screen.NewImage(1, 1, "\x7f\x03\x01\x80")
+	got := composite(t, p.state(t), screen.Placement{Image: img, Columns: 2, Rows: 1, ID: 1})
+	for x := range p.rows[0] {
+		p.rows[0][x] = block(rgb(64, 2, 1), rgb(64, 2, 1))
+	}
+	p.check(t, got)
+}
+
+func TestCompositeSplitsEitherEndOfWidePair(t *testing.T) {
+	img := screen.NewImage(1, 1, "\x21\x43\x65\xff")
+	for _, x := range []int{1, 2} {
+		p := filled(screen.Size{Columns: 4, Rows: 2})
+		p.rows[1][1] = screen.Cell{Width: screen.WideHead, Cluster: "語", Hyperlink: true}
+		p.rows[1][2] = screen.Cell{Width: screen.WideTail, Style: screen.Style{Attributes: screen.Inverse}}
+		base := p.state(t)
+		got := composite(t, base, screen.Placement{Column: x, Row: 1, Columns: 1, Rows: 1, Image: img, ID: 1})
+		p.check(t, base)
+		p.rows[1][1] = screen.Cell{}
+		p.rows[1][2] = screen.Cell{Cluster: " ", Style: screen.Style{Attributes: screen.Inverse}}
+		p.rows[1][x] = block(rgb(33, 67, 101), rgb(33, 67, 101))
+		p.check(t, got)
+		p.check(t, apply(t, base, screen.Diff(base, got)))
+	}
+}
+
+func TestCompositeBlendsOverBothWideCellBackgrounds(t *testing.T) {
+	p := empty(screen.Size{Columns: 2, Rows: 1})
+	red, green := rgb(255, 0, 0), rgb(0, 255, 0)
+	p.rows[0][0] = screen.Cell{Cluster: "語", Width: screen.WideHead, Hyperlink: true,
+		Style: screen.Style{Foreground: green, Background: red, Attributes: screen.Bold, Underline: screen.SingleUnderline}}
+	p.rows[0][1] = screen.Cell{Width: screen.WideTail, Hyperlink: true,
+		Style: screen.Style{Foreground: red, Background: green, Attributes: screen.Inverse | screen.Italic}}
+	base := p.state(t)
+	blue := screen.Placement{Image: screen.NewImage(1, 1, "\x00\x00\xff\x80"), Columns: 2, Rows: 1, ID: 1}
+	purple := rgb(127, 0, 128)
+	painted := block(purple, purple)
+	want := empty(p.size)
+	want.rows[0][0], want.rows[0][1] = painted, painted
+	want.check(t, composite(t, base, blue))
+	for x := range 2 {
+		first := screen.Placement{Column: x, Columns: 1, ..blue}
+		second := screen.Placement{Column: 1-x, ID: 2, ..first}
+		split := composite(t, base, first)
+		want.rows[0][1-x] = screen.Cell{Style: screen.Style{Background: red}}
+		want.check(t, split)
+		want.rows[0][1-x] = painted
+		want.check(t, composite(t, split, second))
+	}
+	p.check(t, base)
+}
+
+func TestCompositeNoVisiblePixelsPreservesTextWithoutAllocation(t *testing.T) {
+	p := filled(screen.Size{Columns: 3, Rows: 2})
+	p.rows[1][0] = screen.Cell{Cluster: "한", Width: screen.WideHead, Hyperlink: true}
+	p.rows[1][1] = screen.Cell{Width: screen.WideTail}
+	base := p.state(t)
+	clearPixel := screen.NewImage(1, 1, "\xff\x7f\xff\x00")
+	for _, pics := range [][]screen.Placement{nil, {{Image: clearPixel, Column: 1, Row: 1, Columns: 2, Rows: 1, ID: 1}}} {
+		var got screen.State
+		allocs := testing.AllocsPerRun(20, func() {
+			result, err := screen.Composite(base, pics)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = result
+		})
+		p.check(t, got)
+		p.check(t, base)
+		if allocs != 0 {
+			t.Fatalf("no visible pixels: %.0f allocations", allocs)
+		}
+	}
+}
+
+func TestCompositeRejectsMalformedGeometryAndStorageAtomically(t *testing.T) {
+	p := filled(screen.Size{Columns: 2, Rows: 2})
+	base := p.state(t)
+	img := screen.NewImage(1, 1, "\xff\x00\x00\xff")
+	wide := screen.NewImage(2, 1, "\xff\x00\x00\xff\x00\xff\x00\xff")
+	good := screen.Placement{Image: img, Columns: 1, Rows: 1, ID: 1}
+	last := screen.Placement{Column: 1, Row: 1, ID: 2, ..good}
+	for i, bad := range []screen.Placement{
+		{Image: screen.Image{Width: 0, ..img}, ..last},
+		{Image: screen.Image{Height: -1, ..img}, ..last},
+		{Image: screen.Image{Width: math.MaxInt, Height: math.MaxInt, ..img}, ..last},
+		{Image: screen.Image{RGBA: img.RGBA[:3], ..img}, ..last},
+		{Image: screen.Image{RGBA: img.RGBA + "x", ..img}, ..last},
+		{Image: screen.Image{Height: 2, ..img}, ..last},
+		{Column: -1, ..last}, {Row: math.MaxInt, ..last},
+		{Columns: 0, ..last}, {Rows: -1, ..last},
+		{SampleX: screen.SampleAxis{Cells: 0, Pixels: 1, Offset: 1}, ..last},
+		{SampleY: screen.SampleAxis{Cells: 2, Pixels: 1, Offset: 2}, ..last},
+		{Columns: 2, Image: wide, SampleX: screen.SampleAxis{Cells: 3, Pixels: 2, Offset: 2}, ..last},
+		{SampleY: screen.SampleAxis{Cells: 3, Pixels: 2, Offset: 1}, ..last},
+	} {
+		check := func(returned screen.State, err error) {
+			if err == nil {
+				t.Fatalf("accepted malformed placement %d", i)
+			}
+			p.check(t, returned)
+			p.check(t, base)
+		}
+		check(screen.Composite(base, []screen.Placement{good, bad}))
+	}
+}

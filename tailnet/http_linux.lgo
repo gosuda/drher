@@ -1,0 +1,428 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"errors"
+	"io"
+	"strings"
+)
+
+const (
+	request        = "GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+	answerLimit    = 128 << 20
+	lineLimit      = 4096
+	headerLimit    = 16 << 10
+	emptyReadLimit = 100
+	maxInt64       = 1<<63 - 1
+	httpToken      = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	statusHead     = "HTTP/1.1 "
+	chunkedWord    = "chunked"
+)
+
+type wire struct {
+	conn io.Reader
+	left int
+	one  [1]byte
+	pending error
+}
+
+func (w *wire) Read(p []byte) (int, error) {
+	if w.pending != nil {
+		return 0, w.pending
+	}
+	if w.left == 0 {
+		return 0, replyTooLarge
+	}
+	n, err := w.conn.Read(p[:min(len(p), w.left)])
+	w.left -= n
+	if errors.Is(err, io.EOF) {
+		err = replyTruncated
+	}
+	if n > 0 {
+		w.pending = err
+		return n, nil
+	}
+	return n, err
+}
+
+// ReadByte asks the socket for exactly one byte, so a line read through it
+// ends at its LF with nothing read past it.
+func (w *wire) ReadByte() (byte, error) {
+	for range emptyReadLimit {
+		n := w.Read(w.one[:])?
+		if n > 0 {
+			return w.one[0], nil
+		}
+	}
+	return 0, io.ErrNoProgress
+}
+
+func readAnswer(conn io.Reader) (io.Reader, error) {
+	w := &wire{conn: conn, left: answerLimit}
+	readFinalStatus(w)?
+	var frame bodyFrame
+	readHeaders(w, &frame)?
+	return frame.body(w)
+}
+
+const interimLimit = 5
+
+// readFinalStatus passes at most interimLimit interim answers and refuses a
+// final status other than 200 at its status line, before any byte of its
+// header section. Given the wire, this phase costs one read per byte, for at
+// most interimLimit+1 status lines and interimLimit header sections, and
+// nothing past the deciding byte is asked of the socket.
+func readFinalStatus(w *wire) error {
+	for interim := 0; ; interim++ {
+		var status statusLine
+		_ = scanLine(w, standaloneLine(), &status)?
+		switch status.code {
+		case 200:
+			return nil
+		case 401, 403:
+			return newError(Denied, httpDenied)
+		case 101:
+			return newError(Malformed, httpUpgrade)
+		}
+		if status.code < 100 || status.code >= 200 {
+			return newError(Malformed, httpRejected)
+		}
+		if interim == interimLimit {
+			return newError(Malformed, tooManyInterim)
+		}
+		readHeaders(w, nil)?
+	}
+}
+
+type lineGrammar interface {
+	step(c byte) error
+	finish() error
+}
+
+type lineBudget struct {
+	sectionLeft int
+	inSection   bool
+}
+
+func standaloneLine() lineBudget {
+	return lineBudget{}
+}
+
+func sectionLine(remaining int) lineBudget {
+	return lineBudget{sectionLeft: remaining, inSection: true}
+}
+
+func (b lineBudget) dataCap() (int, flaw) {
+	maxData := lineLimit - 2
+	over := lineTooLong
+	if b.inSection && b.sectionLeft-4 < maxData {
+		maxData = b.sectionLeft - 4
+		over = headerTooLarge
+	}
+	return maxData, over
+}
+
+// scanLine reads one CRLF-terminated HTTP line and returns its wire length
+// including CRLF. Before reading past a byte, it enforces both the 4 KiB
+// line cap (reserving CRLF) and any remaining header section budget
+// (reserving CRLF plus the closing blank line for non-empty headers). Every
+// content byte is validated by g as it arrives, so framing, length, and
+// caller grammar verdicts are reached at the first deciding byte without
+// asking for the next byte.
+func scanLine(r io.ByteReader, budget lineBudget, g lineGrammar) (int, error) {
+	if budget.inSection && budget.sectionLeft < 2 {
+		return 0, headerTooLarge
+	}
+	maxData, over := budget.dataCap()
+	n := 0
+	for {
+		c := r.ReadByte()?
+		if c == '\r' {
+			readLF(r, g)?
+			return n + 2, nil
+		}
+		if c == '\n' || isControlByte(c) {
+			return 0, badLine
+		}
+		if n >= maxData {
+			return 0, over
+		}
+		g.step(c)?
+		n++
+		if n == maxData {
+			g.finish()?
+		}
+	}
+}
+
+func readLF(r io.ByteReader, g lineGrammar) error {
+	g.finish()?
+	next := r.ReadByte()?
+	if next != '\n' {
+		return badLine
+	}
+	return nil
+}
+
+func isControlByte(c byte) bool {
+	return (c < 0x20 && c != '\t') || c == 0x7f
+}
+
+func isBWS(c byte) bool {
+	return c == ' ' || c == '\t'
+}
+
+func isHTTPToken(c byte) bool {
+	return strings.IndexByte(httpToken, c) >= 0
+}
+
+func asciiLower(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
+}
+
+type statusLine struct {
+	pos  int
+	code int
+}
+
+func (s *statusLine) step(c byte) error {
+	switch {
+	case s.pos < len(statusHead):
+		if c != statusHead[s.pos] {
+			return badStatus
+		}
+	case s.pos < len(statusHead)+3:
+		if c < '0' || c > '9' {
+			return badStatus
+		}
+		s.code = s.code*10 + int(c-'0')
+	case s.pos == len(statusHead)+3:
+		if c != ' ' {
+			return badStatus
+		}
+	}
+	s.pos++
+	return nil
+}
+
+func (s *statusLine) finish() error {
+	if s.pos < len(statusHead)+4 {
+		return badStatus
+	}
+	return nil
+}
+
+type bodyFrame struct {
+	length  int64
+	fixed   bool
+	chunked bool
+}
+
+func (f bodyFrame) body(w *wire) (io.Reader, error) {
+	switch {
+	case f.chunked:
+		return &chunkedBody{w: w}, nil
+	case f.fixed:
+		if f.length > int64(w.left) {
+			return nil, replyTooLarge
+		}
+		return &fixedBody{w: w, left: f.length}, nil
+	default:
+		return nil, badFrame
+	}
+}
+
+const (
+	hdrStart uint8 = iota
+	hdrName
+	hdrIgnore
+	hdrCLSpace
+	hdrCLDigits
+	hdrCLTrail
+	hdrTESpace
+	hdrTEWord
+	hdrTETrail
+)
+
+type headerLine struct {
+	frame   *bodyFrame?
+	wire    *wire
+	state   uint8
+	nameLen uint8
+	name    [18]byte
+	length  uint64
+	tePos   uint8
+}
+
+func (h *headerLine) step(c byte) error {
+	h.stepByState(c)?
+	return h.checkWire()
+}
+
+func (h *headerLine) stepByState(c byte) error {
+	switch h.state {
+	case hdrStart, hdrName:
+		return h.stepName(c)
+	case hdrIgnore:
+		return nil
+	case hdrCLSpace, hdrCLDigits, hdrCLTrail:
+		return h.stepContentLength(c)
+	default:
+		return h.stepTransferEncoding(c)
+	}
+}
+
+func (h *headerLine) checkWire() error {
+	frame := h.frame
+	if frame == nil {
+		return nil
+	}
+	if !frame.fixed {
+		return nil
+	}
+	reserve := 4
+	if h.state == hdrName {
+		reserve = 5
+	}
+	if frame.length > int64(h.wire.left)-int64(reserve) {
+		return replyTooLarge
+	}
+	return nil
+}
+
+func (h *headerLine) stepName(c byte) error {
+	if c == ':' && h.state == hdrName {
+		return h.endName()
+	}
+	if !isHTTPToken(c) {
+		return badHeader
+	}
+	if int(h.nameLen) < len(h.name) {
+		h.name[h.nameLen] = asciiLower(c)
+		h.nameLen++
+	}
+	h.state = hdrName
+	return nil
+}
+
+func (h *headerLine) matchName(target string) bool {
+	if int(h.nameLen) != len(target) {
+		return false
+	}
+	for i := range len(target) {
+		if h.name[i] != target[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *headerLine) endName() error {
+	isCL := h.matchName("content-length")
+	isTE := !isCL && h.matchName("transfer-encoding")
+	if !isCL && !isTE {
+		h.state = hdrIgnore
+		return nil
+	}
+	frame := h.frame
+	if frame == nil || frame.fixed || frame.chunked {
+		return badFrame
+	}
+	if isCL {
+		h.state = hdrCLSpace
+		return nil
+	}
+	h.state = hdrTESpace
+	return nil
+}
+
+func (h *headerLine) stepContentLength(c byte) error {
+	if isBWS(c) {
+		if h.state == hdrCLDigits {
+			h.state = hdrCLTrail
+		}
+		return nil
+	}
+	if h.state == hdrCLTrail || c < '0' || c > '9' {
+		return badFrame
+	}
+	d := uint64(c - '0')
+	if h.length > (maxInt64-d)/10 {
+		return badFrame
+	}
+	h.length = h.length*10 + d
+	h.state = hdrCLDigits
+	return nil
+}
+
+func (h *headerLine) stepTransferEncoding(c byte) error {
+	if isBWS(c) {
+		if h.state == hdrTEWord {
+			if int(h.tePos) != len(chunkedWord) {
+				return badFrame
+			}
+			h.state = hdrTETrail
+		}
+		return nil
+	}
+	if h.state == hdrTETrail || int(h.tePos) >= len(chunkedWord) {
+		return badFrame
+	}
+	if asciiLower(c) != chunkedWord[h.tePos] {
+		return badFrame
+	}
+	h.tePos++
+	h.state = hdrTEWord
+	return nil
+}
+
+func (h *headerLine) finish() error {
+	switch h.state {
+	case hdrName:
+		return badHeader
+	case hdrCLSpace, hdrTESpace:
+		return badFrame
+	case hdrTEWord:
+		if int(h.tePos) != len(chunkedWord) {
+			return badFrame
+		}
+	}
+	return nil
+}
+
+func (h *headerLine) commit() {
+	frame := h.frame
+	if frame == nil {
+		return
+	}
+	switch h.state {
+	case hdrCLDigits, hdrCLTrail:
+		frame.length = int64(h.length)
+		frame.fixed = true
+	case hdrTEWord, hdrTETrail:
+		frame.chunked = true
+	}
+}
+
+func readHeaders(w *wire, frame *bodyFrame?) error {
+	remaining := headerLimit
+	for {
+		field := headerLine{frame: frame, wire: w}
+		n := scanLine(w, sectionLine(remaining), &field)?
+		remaining -= n
+		if field.state == hdrStart {
+			return nil
+		}
+		field.commit()
+		committed := frame
+		if committed != nil && committed.fixed {
+			if committed.length > int64(w.left)-2 {
+				return replyTooLarge
+			}
+		}
+	}
+}

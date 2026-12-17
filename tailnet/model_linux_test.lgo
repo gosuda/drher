@@ -1,0 +1,365 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type choices struct {
+	data []byte
+}
+
+func (c *choices) pick(n int) int {
+	if len(c.data) == 0 || n <= 1 {
+		return 0
+	}
+	v := int(c.data[0]) % n
+	c.data = c.data[1:]
+	return v
+}
+
+type modelMachine struct {
+	name      string
+	dnsName   string
+	os        string
+	addresses []netip.Addr
+	online    bool
+	expired   bool
+	mapped    bool
+	sharee    bool
+}
+
+type member struct {
+	key   string
+	value string
+}
+
+var textRunes = []rune{'a', 'Z', ' ', '\t', 0, 0x1b, '"', '\\', '/', 0x85, 0x2028, 'é', '한', '🚀'}
+
+func (c *choices) jsonText(s string) string {
+	var out strings.Builder
+	out.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			out.WriteString(`\` + string(r))
+		case r < 0x20 || c.pick(3) == 0:
+			writeEscape(&out, r)
+		default:
+			out.WriteRune(r)
+		}
+	}
+	out.WriteByte('"')
+	return out.String()
+}
+
+func writeEscape(out *strings.Builder, r rune) {
+	if r <= 0xffff {
+		out.WriteString(fmt.Sprintf(`\u%04x`, r))
+		return
+	}
+	r -= 0x10000
+	out.WriteString(fmt.Sprintf(`\u%04X\u%04X`, 0xd800+(r>>10), 0xdc00+(r&0x3ff)))
+}
+
+func (c *choices) text(runes int) string {
+	value := make([]rune, c.pick(runes+1))
+	for i := range value {
+		value[i] = textRunes[c.pick(len(textRunes))]
+	}
+	return string(value)
+}
+
+func (c *choices) dnsName() string {
+	if c.pick(8) == 0 {
+		return ""
+	}
+	labels := make([]string, 1+c.pick(4))
+	for i := range labels {
+		labels[i] = fmt.Sprintf("m%d-%x", c.pick(256), c.pick(256))
+	}
+	return strings.Join(labels, ".") + [...]string{".", ""}[c.pick(2)]
+}
+
+func (c *choices) address() (netip.Addr, string) {
+	var raw [16]byte
+	for i := range raw {
+		if c.pick(3) != 0 {
+			raw[i] = byte(c.pick(256))
+		}
+	}
+	switch c.pick(3) {
+	case 0:
+		v4 := [4]byte(raw[:4])
+		return netip.AddrFrom4(v4), fmt.Sprintf("%d.%d.%d.%d", v4[0], v4[1], v4[2], v4[3])
+	case 1:
+		mapped := [16]byte{10: 0xff, 11: 0xff, 12: raw[0], 13: raw[1], 14: raw[2], 15: raw[3]}
+		return netip.AddrFrom16(mapped), fmt.Sprintf("::ffff:%d.%d.%d.%d", raw[0], raw[1], raw[2], raw[3])
+	}
+	return netip.AddrFrom16(raw), c.ipv6Text(raw)
+}
+
+func (c *choices) ipv6Text(raw [16]byte) string {
+	groups := make([]string, 8)
+	format := [...]string{"%x", "%04x", "%X"}[c.pick(3)]
+	for i := range groups {
+		groups[i] = fmt.Sprintf(format, uint16(raw[2*i])<<8|uint16(raw[2*i+1]))
+	}
+	start, length := 0, 0
+	for i := 0; i < 8; {
+		end := i
+		for end < 8 && raw[2*end] == 0 && raw[2*end+1] == 0 {
+			end++
+		}
+		if end-i > length {
+			start, length = i, end-i
+		}
+		i = end + 1
+	}
+	if length < 2 || c.pick(2) == 0 {
+		return strings.Join(groups, ":")
+	}
+	return strings.Join(groups[:start], ":") + "::" + strings.Join(groups[start+length:], ":")
+}
+
+func (c *choices) addresses(m *modelMachine) string {
+	switch c.pick(4) {
+	case 0:
+		return "null"
+	case 1:
+		m.addresses = []netip.Addr{}
+		return "[]"
+	}
+	texts := make([]string, 1+c.pick(4))
+	for i := range texts {
+		address, text := c.address()
+		m.addresses = append(m.addresses, address)
+		texts[i] = `"` + text + `"`
+	}
+	return "[" + strings.Join(texts, ",") + "]"
+}
+
+func (c *choices) machine() (modelMachine, []member) {
+	m := modelMachine{name: c.text(64), dnsName: c.dnsName(), os: c.text(16), online: c.pick(2) == 0, mapped: c.pick(4) != 0}
+	members := []member{
+		{"HostName", c.jsonText(m.name)},
+		{"DNSName", `"` + m.dnsName + `"`},
+		{"OS", c.jsonText(m.os)},
+		{"Online", strconv.FormatBool(m.online)},
+		{"TailscaleIPs", c.addresses(&m)},
+		{"InNetworkMap", strconv.FormatBool(m.mapped)},
+		{"Addrs", `["192.0.2.1:41641",{"x":[null,1.5e3]}]`},
+	}
+	switch c.pick(3) {
+	case 1:
+		m.expired = true
+		members = append(members, member{"Expired", "true"})
+	case 2:
+		members = append(members, member{"Expired", "false"})
+	}
+	switch c.pick(4) {
+	case 1:
+		m.sharee = true
+		members = append(members, member{"ShareeNode", "true"})
+	case 2:
+		members = append(members, member{"ShareeNode", "false"})
+	}
+	shuffle(c, members)
+	return m, members
+}
+
+func shuffle[T any](c *choices, items []T) {
+	for i := len(items) - 1; i > 0; i-- {
+		j := c.pick(i + 1)
+		items[i], items[j] = items[j], items[i]
+	}
+}
+
+func object(members []member) string {
+	parts := make([]string, len(members))
+	for i, m := range members {
+		parts[i] = strconv.Quote(m.key) + ":" + m.value
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+type modelDocument struct {
+	state   string
+	self    modelMachine
+	peers   []modelMachine
+	top     []member
+	selfObj []member
+	peerObj [][]member
+	keys    []string
+}
+
+var modelStates = [...]string{"Running", "Starting", "NoState", "Stopped", "NeedsLogin", "NeedsMachineAuth"}
+
+func (c *choices) document() modelDocument {
+	doc := modelDocument{state: modelStates[c.pick(len(modelStates))]}
+	doc.self, doc.selfObj = c.machine()
+	for i := range c.pick(6) {
+		peer, members := c.machine()
+		doc.peers = append(doc.peers, peer)
+		doc.peerObj = append(doc.peerObj, members)
+		doc.keys = append(doc.keys, fmt.Sprintf("nodekey:%02x%x", c.pick(256), i))
+	}
+	doc.top = []member{{"BackendState", `"` + doc.state + `"`}, {"Version", `"1.106.5"`}, {"Health", `["warning \"x\""]`}}
+	return doc
+}
+
+func (doc *modelDocument) text(c *choices) string {
+	peers := "null"
+	if len(doc.peers) > 0 || c.pick(2) == 0 {
+		entries := make([]member, len(doc.peers))
+		for i := range doc.peers {
+			entries[i] = member{doc.keys[i], object(doc.peerObj[i])}
+		}
+		peers = object(entries)
+	}
+	top := append(slices.Clone(doc.top), member{"Self", object(doc.selfObj)}, member{"Peer", peers})
+	shuffle(c, top)
+	return object(top)
+}
+
+func dropMember(c *choices, members []member) []member {
+	var required []int
+	for i, m := range members {
+		if !slices.Contains([]string{"Addrs", "Expired", "ShareeNode"}, m.key) {
+			required = append(required, i)
+		}
+	}
+	i := required[c.pick(len(required))]
+	return slices.Delete(slices.Clone(members), i, i+1)
+}
+
+func replaceValue(members []member, key, value string) []member {
+	out := slices.Clone(members)
+	for i := range out {
+		if out[i].key == key {
+			out[i].value = value
+		}
+	}
+	return out
+}
+
+var corruptions = []func(c *choices, doc *modelDocument) string{
+	func(c *choices, doc *modelDocument) string { doc.selfObj = dropMember(c, doc.selfObj); return doc.text(c) },
+	func(c *choices, doc *modelDocument) string { doc.top = doc.top[1:]; return doc.text(c) },
+	func(c *choices, doc *modelDocument) string { doc.selfObj = replaceValue(doc.selfObj, "HostName", `"`+strings.Repeat("é", 128)+`x"`); return doc.text(c) },
+	func(c *choices, doc *modelDocument) string { doc.selfObj = replaceValue(doc.selfObj, "OS", `"`+strings.Repeat("o", 65)+`"`); return doc.text(c) },
+	func(c *choices, doc *modelDocument) string { doc.selfObj = replaceValue(doc.selfObj, "DNSName", `"bad_name.ts.net."`); return doc.text(c) },
+	func(c *choices, doc *modelDocument) string {
+		bad := [...]string{"1.2.3.256", "fe80::1%eth0", "1.2.3.4/32", "01.2.3.4", ":::", "1::2::3"}[c.pick(6)]
+		doc.selfObj = replaceValue(doc.selfObj, "TailscaleIPs", `["`+bad+`"]`)
+		return doc.text(c)
+	},
+	func(c *choices, doc *modelDocument) string { doc.selfObj = replaceValue(doc.selfObj, "Online", `"true"`); return doc.text(c) },
+	func(c *choices, doc *modelDocument) string { doc.selfObj = append(doc.selfObj, member{"OS", `""`}); return doc.text(c) },
+	func(c *choices, doc *modelDocument) string { doc.selfObj = replaceValue(doc.selfObj, "HostName", "\"a\xffb\""); return doc.text(c) },
+	func(c *choices, doc *modelDocument) string { doc.selfObj = replaceValue(doc.selfObj, "HostName", `"a\udc00b"`); return doc.text(c) },
+	func(c *choices, doc *modelDocument) string {
+		full := doc.text(c)
+		return full[:c.pick(len(full)-1)]
+	},
+	func(c *choices, doc *modelDocument) string { return doc.text(c) + [...]string{"{}", "x", "\x00", "[]"}[c.pick(4)] },
+	func(c *choices, doc *modelDocument) string {
+		doc.top = append(doc.top, member{"Deep", strings.Repeat("[", 70) + strings.Repeat("]", 70)})
+		return doc.text(c)
+	},
+	func(c *choices, doc *modelDocument) string { doc.top[0].value = `"InUseOtherUser"`; return doc.text(c) },
+	func(c *choices, doc *modelDocument) string {
+		if len(doc.peers) == 0 {
+			peer, members := c.machine()
+			doc.peers, doc.peerObj, doc.keys = []modelMachine{peer}, [][]member{members}, []string{"nodekey:added"}
+		}
+		doc.peerObj[0] = dropMember(c, doc.peerObj[0])
+		return doc.text(c)
+	},
+}
+
+func expectedKind(doc modelDocument) Kind {
+	switch doc.state {
+	case "Running", "Starting":
+		if !doc.self.mapped {
+			return Loading
+		}
+		return ""
+	case "NoState":
+		return Loading
+	case "Stopped":
+		return Stopped
+	case "NeedsLogin":
+		return SignedOut
+	}
+	return AwaitingApproval
+}
+
+func sameMachine(got Machine, want modelMachine) bool {
+	return got.Name().Raw() == want.name && got.DNSName() == want.dnsName && got.OS().Raw() == want.os &&
+		got.Online() == want.online && got.Expired() == want.expired &&
+		slices.Equal(slices.Collect(got.Addresses()), want.addresses)
+}
+
+func checkModel(t *testing.T, data []byte) {
+	c := &choices{data: data}
+	corruption := c.pick(len(corruptions) + 1)
+	doc := c.document()
+	want := expectedKind(doc)
+	text := doc.text(c)
+	if corruption > 0 {
+		text, want = corruptions[corruption-1](c, &doc), Malformed
+	}
+	status, failure := decodeText(text)
+	if want != "" {
+		if kindOf(failure) != want {
+			t.Fatalf("document %.300q: want %q, got %v", text, want, failure)
+		}
+		return
+	}
+	if failure != nil {
+		t.Fatalf("document %.300q rejected: %v", text, failure)
+	}
+	peers := slices.Collect(status.Peers())
+	targets := slices.DeleteFunc(slices.Clone(doc.peers), func(m modelMachine) bool { return m.sharee })
+	if !sameMachine(status.Self(), doc.self) || len(peers) != len(targets) {
+		t.Fatalf("document %.300q: self or peer count differs from the model", text)
+	}
+	for i, peer := range peers {
+		if !sameMachine(peer, targets[i]) {
+			t.Fatalf("document %.300q: peer %d differs from the model", text, i)
+		}
+	}
+}
+
+func FuzzDecodeStatus(f *testing.F) {
+	for corruption := range len(corruptions) + 1 {
+		for state := range len(modelStates) {
+			f.Add([]byte{byte(corruption), byte(state), 1, 2, 3, 250, 7, 9, 0, 1})
+		}
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 4096 {
+			return
+		}
+		checkModel(t, data)
+	})
+}
+
+func TestGeneratedDocuments(t *testing.T) {
+	rng := rand.New(rand.NewPCG(21, 34))
+	data := make([]byte, 512)
+	for range 600 {
+		for i := range data {
+			data[i] = byte(rng.Uint32())
+		}
+		checkModel(t, data)
+	}
+}

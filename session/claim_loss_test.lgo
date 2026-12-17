@@ -1,0 +1,62 @@
+package session_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// The tests below state one rule of doc.lgo: when a required target parks or
+// retires, every plan that names it becomes Denied at that transition, listed
+// in preparation order.
+
+// TestClosingAViewDeniesAPlanThatNamesTheView: a Close plan names its View.
+func TestClosingAViewDeniesAPlanThatNamesTheView(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	closeView := session.Close{Layout: w.serial(a), Kind: session.ViewKind, Target: w.viewOf(a)}
+	_, waiting := w.Prepare(closeView, 0)
+	_, first := w.Prepare(closeView, 0)
+	step := w.Commit(first, 0)
+	if step.Refusal != 0 {
+		t.Fatalf("Close of the View: %v", step.Refusal)
+	}
+	assertDeniedClaims(t, step.Effects.Denied, []session.Claim{waiting.Claim()})
+}
+
+// TestEveryWatcherIsDeniedAfterTheNewestWatcherLeaves: the newest of two plans
+// on a Pane is abandoned before a third plan names the same Pane.
+func TestEveryWatcherIsDeniedAfterTheNewestWatcherLeaves(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	divide := session.Divide{Layout: w.serial(a), Pane: a, Start: term}
+	_, oldest := w.Prepare(divide, 0)
+	_, newest := w.Prepare(divide, 0)
+	if r := w.Abandon(newest); r != 0 {
+		t.Fatalf("Abandon: %v", r)
+	}
+	_, latest := w.Prepare(divide, 0)
+	_, closing := w.Prepare(session.Close{Layout: w.serial(a), Kind: session.PaneKind, Target: a}, 0)
+	step := w.Commit(closing, 0)
+	if step.Refusal != 0 {
+		t.Fatalf("Close of the Pane: %v", step.Refusal)
+	}
+	assertDeniedClaims(t, step.Effects.Denied, []session.Claim{oldest.Claim(), latest.Claim()})
+}
+
+// TestProportionPlanNamesBothPanes: parking either Pane denies the plan.
+func TestProportionPlanNamesBothPanes(t *testing.T) {
+	for parked := range 2 {
+		w := roomy(t)
+		_, a := w.open(0, hostPath("/w/a"))
+		b := w.divide(a, session.LeftRight)
+		target := [2]session.ID{a, b}[parked]
+		_, held := w.Prepare(session.Proportion{Layout: w.serial(a), First: a, Second: b, Ratio: 7000}, 0)
+		_, closing := w.Prepare(session.Close{Layout: w.serial(a), Kind: session.PaneKind, Target: target}, 0)
+		step := w.Commit(closing, 0)
+		if step.Refusal != 0 {
+			t.Fatalf("Close of Pane %d: %v", parked, step.Refusal)
+		}
+		assertDeniedClaims(t, step.Effects.Denied, []session.Claim{held.Claim()})
+	}
+}

@@ -1,0 +1,211 @@
+package main
+
+import (
+	"slices"
+	"strings"
+)
+
+type option uint8
+
+const (
+	machineFlag option = iota
+	jsonFlag
+	programFlag
+	downFlag
+	keyFlag
+	pasteFlag
+	helpFlag
+)
+
+var options = [...]struct{ name, alias, value string }{
+	machineFlag: {"-m", "--machine", " T"},
+	jsonFlag:    {"--json", "", ""},
+	programFlag: {"--program", "", " P"},
+	downFlag:    {"--down", "", ""},
+	keyFlag:     {"--key", "", " KEY"},
+	pasteFlag:   {"--paste", "", ""},
+	helpFlag:    {"-h", "--help", ""},
+}
+
+func lookupOption(name string) (option, bool) {
+	for i, spelling := range options {
+		if name == spelling.name || spelling.alias != "" && name == spelling.alias {
+			return option(i), true
+		}
+	}
+	return 0, false
+}
+
+type operandSpec struct {
+	label  string
+	kind   HandleKind
+	events bool
+}
+
+var (
+	noOperand      = operandSpec{}
+	folderOperand  = operandSpec{label: "[FOLDER]"}
+	topicOperand   = operandSpec{label: "[VERB]"}
+	handleOperand  = operandSpec{label: "HANDLE"}
+	projectOperand = operandSpec{label: "PROJECT", kind: KindProject}
+	paneOperand    = operandSpec{label: "PANE", kind: KindPane}
+	sendOperand    = operandSpec{label: "PANE", kind: KindPane, events: true}
+	parkOperand    = operandSpec{label: "PARK", kind: KindPark}
+)
+
+type verbSpec struct {
+	name    string
+	flags   []option
+	operand operandSpec
+	summary string
+	note    string
+	hidden  bool
+	request func(*flagSet) Request
+}
+
+var verbTable = [...]verbSpec{
+	{"attach", []option{machineFlag}, folderOperand, "attach the terminal UI",
+		"bare paths: ., .., or names with / when attach is omitted; use -- FOLDER for other names or a leading -", false,
+		func(f *flagSet) Request { return ReqAttach{Target: f.target, Folder: f.word} }},
+	{"open", []option{machineFlag, programFlag}, folderOperand, "open a project in a folder", "", false,
+		func(f *flagSet) Request { return ReqOpen{Target: f.target, Folder: f.word, Program: f.program} }},
+	{"view", []option{machineFlag, programFlag}, projectOperand, "add a view to a project", "", false,
+		func(f *flagSet) Request { return ReqView{Target: f.target, Project: f.handle, Program: f.program} }},
+	{"split", []option{machineFlag, downFlag, programFlag}, paneOperand, "split a pane in two", "", false,
+		func(f *flagSet) Request { return ReqSplit{Target: f.target, Pane: f.handle, Down: f.down, Program: f.program} }},
+	{"list", []option{machineFlag, jsonFlag}, noOperand, "list panes", "", false,
+		func(f *flagSet) Request { return ReqList{Target: f.target} }},
+	{"send", []option{machineFlag, jsonFlag}, sendOperand, "send input to a pane",
+		"needs one event at least: TEXT, --key KEY, or --paste; --paste at most once; --json must precede --; use -- before dash-leading TEXT, then all arguments are TEXT", false,
+		func(f *flagSet) Request { return ReqSend{Target: f.target, Pane: f.handle, Events: f.events} }},
+	{"close", []option{machineFlag}, handleOperand, "park a subtree for 8 s", "", false,
+		func(f *flagSet) Request { return ReqClose{Target: f.target, Handle: f.handle} }},
+	{"restore", []option{machineFlag}, parkOperand, "restore a parked subtree", "", false,
+		func(f *flagSet) Request { return ReqRestore{Target: f.target, Park: f.handle} }},
+	{"stop", []option{machineFlag}, noOperand, "stop the local daemon", "", false,
+		func(f *flagSet) Request { return ReqStop{Target: f.target} }},
+	{"machines", []option{jsonFlag}, noOperand, "list tailnet machines", "", false,
+		func(*flagSet) Request { return ReqMachines{} }},
+	{"serve", nil, noOperand, "run the daemon (hidden)", "", true,
+		func(*flagSet) Request { return ReqServe{} }},
+	{"connect", nil, noOperand, "bridge one SSH connection (hidden)", "", true,
+		func(*flagSet) Request { return ReqConnect{} }},
+	{"help", nil, topicOperand, "show help", "", false,
+		func(f *flagSet) Request { return ReqHelp{Topic: f.word} }},
+}
+
+func lookupVerb(name string) (verbSpec, bool) {
+	for i := range verbTable {
+		if verbTable[i].name == name {
+			return verbTable[i], true
+		}
+	}
+	return verbSpec{}, false
+}
+
+func (v verbSpec) allows(flag option) bool {
+	if flag == keyFlag || flag == pasteFlag {
+		return v.operand.events
+	}
+	return flag == helpFlag || slices.Contains(v.flags, flag)
+}
+
+func (v verbSpec) synopsis() string {
+	var b strings.Builder
+	b.WriteString(v.name)
+	if v.allows(machineFlag) {
+		b.WriteString(" [" + options[machineFlag].name + options[machineFlag].value + "]")
+	}
+	if v.operand != noOperand {
+		b.WriteString(" " + v.operand.label)
+	}
+	for _, flag := range v.flags {
+		if flag == downFlag || flag == programFlag || flag == jsonFlag {
+			b.WriteString(" [" + options[flag].name + options[flag].value + "]")
+		}
+	}
+	if v.operand.events {
+		b.WriteString(" (TEXT | " + options[keyFlag].name + options[keyFlag].value + " | " + options[pasteFlag].name + ")...")
+	}
+	return b.String()
+}
+
+const globalUsage = "usage: drher [-m T] [PATH | -- FOLDER]"
+const devBuildLine = "note: this development build parses commands but does not execute them.\n"
+
+func usageFor(verb string) string {
+	if spec, ok := lookupVerb(verb); ok {
+		return "usage: drher " + spec.synopsis()
+	}
+	return globalUsage
+}
+
+func flagNote(flag option) string {
+	switch flag {
+	case keyFlag:
+		return " (repeatable)"
+	case pasteFlag:
+		return " (once)"
+	case jsonFlag, downFlag:
+		var names []string
+		for _, v := range verbTable {
+			if !v.hidden && v.allows(flag) {
+				names = append(names, v.name)
+			}
+		}
+		return " (" + strings.Join(names, ", ") + ")"
+	}
+	return ""
+}
+
+func writeFlags(b *strings.Builder, topic verbSpec) {
+	sep := "flags: "
+	for i, spelling := range options {
+		flag := option(i)
+		if topic.name != "" && !topic.allows(flag) {
+			continue
+		}
+		if topic.name == "" && flag == keyFlag {
+			sep = ",\n       "
+		}
+		b.WriteString(sep)
+		b.WriteString(spelling.name)
+		if spelling.alias != "" {
+			b.WriteString("/" + spelling.alias)
+		}
+		b.WriteString(spelling.value)
+		if topic.name == "" {
+			b.WriteString(flagNote(flag))
+		}
+		sep = ", "
+	}
+	b.WriteByte('\n')
+}
+
+func HelpText(topic string) string {
+	var b strings.Builder
+	if spec, ok := lookupVerb(topic); ok {
+		b.WriteString("usage: drher " + spec.synopsis() + "\n")
+		b.WriteString(spec.summary + "\n")
+		if spec.note != "" {
+			b.WriteString(spec.note + "\n")
+		}
+		b.WriteString(devBuildLine)
+		writeFlags(&b, spec)
+		return b.String()
+	}
+	b.WriteString("drher - terminal multiplexer client\n" + globalUsage + "\n")
+	b.WriteString("   or: drher <verb> (see drher help VERB for argument order)\n" + devBuildLine + "verbs:\n")
+	for _, spec := range verbTable {
+		if spec.hidden {
+			continue
+		}
+		b.WriteString("  " + spec.synopsis() + "\n")
+		b.WriteString("      " + spec.summary + "\n")
+		if spec.note != "" {
+			b.WriteString("      " + spec.note + "\n")
+		}
+	}
+	writeFlags(&b, verbSpec{})
+	return b.String()
+}

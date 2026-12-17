@@ -1,0 +1,74 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+func kittyModes(flags vt.KittyFlags) vt.InputModes {
+	return vt.InputModes{Size: pane, KittyFlags: flags}
+}
+
+func TestKittyEnterTabAndBackspaceKeepLegacyBytesUntilReportAll(t *testing.T) {
+	const legacy = "Ghostty test \"kitty: enter, backspace, tab\"; kitty keyboard protocol, disambiguate: the Enter, Tab and Backspace keys still generate the same bytes as in legacy mode"
+	const noRelease = "Ghostty test \"kitty: enter, backspace, tab\"; kitty keyboard protocol, report event types: Enter, Tab and Backspace will not have release events unless report all keys as escape codes is also set"
+	const releaseCode = "kitty keyboard protocol, event types: with no modifiers the modifiers field must be 1, and release is event type 3"
+	disambiguate := kittyModes(vt.KittyDisambiguate)
+	events := kittyModes(vt.KittyDisambiguate | vt.KittyReportEvents)
+	all := kittyModes(vt.KittyDisambiguate | vt.KittyReportEvents | vt.KittyReportAll)
+	release := func(key vt.Key) vt.KeyEvent { return vt.KeyEvent{Action: vt.KeyRelease, Key: key} }
+	checkKeys(t, []keyCase{
+		{legacy, disambiguate, press(vt.KeyEnter, 0, "", 0), "\r"},
+		{legacy, disambiguate, press(vt.KeyBackspace, 0, "", 0), "\x7f"},
+		{legacy, disambiguate, press(vt.KeyTab, 0, "", 0), "\t"},
+		{noRelease, events, release(vt.KeyEnter), ""},
+		{noRelease, events, release(vt.KeyBackspace), ""},
+		{noRelease, events, release(vt.KeyTab), ""},
+		{releaseCode, all, release(vt.KeyEnter), "\x1b[13;1:3u"},
+		{releaseCode, all, release(vt.KeyBackspace), "\x1b[127;1:3u"},
+		{releaseCode, all, release(vt.KeyTab), "\x1b[9;1:3u"},
+	})
+}
+
+func TestKittyFunctionalKeysUseKeyNumberOneOnlyWithParameters(t *testing.T) {
+	const reference = "kitty keyboard protocol: in CSI 1; modifier {ABCDEFHPQS} the number is always 1 and must be omitted if the modifiers field is also absent"
+	const special = "Ghostty key_encode.zig KittySequence.encodeSpecial: a non-none event prints CSI 1;mods:event final, including the explicit :1 for press"
+	up := press(vt.KeyArrowUp, 0, "", 0)
+	ctrlUp := press(vt.KeyArrowUp, vt.Ctrl, "", 0)
+	checkKeys(t, []keyCase{
+		{reference, kittyModes(vt.KittyDisambiguate), up, "\x1b[A"},
+		{reference, kittyModes(vt.KittyDisambiguate), ctrlUp, "\x1b[1;5A"},
+		{special, kittyModes(vt.KittyDisambiguate | vt.KittyReportEvents), up, "\x1b[1;1:1A"},
+	})
+}
+
+func TestKittyAlternateKeysAndAssociatedText(t *testing.T) {
+	every := vt.NewInputModes(pane)
+	every.KittyFlags = vt.KittyDisambiguate | vt.KittyReportAll | vt.KittyReportAlternates | vt.KittyReportAssociated
+	checkKeys(t, []keyCase{
+		{
+			`Ghostty test "kitty: report alternates with caps"; kitty: the lock bit is set (caps_lock 64), and the shifted key must be present only if shift is also present`,
+			every, press(vt.KeyJ, vt.CapsLock, "J", 'j'), "\x1b[106;65;74u",
+		},
+		{
+			`Ghostty test "kitty: report associated"; kitty: shift+a -> CSI 97 ; 2 ; 65 u, with the shifted key as an alternate`,
+			every, press(vt.KeyJ, vt.Shift, "J", 'j'), "\x1b[106:74;2;74u",
+		},
+	})
+}
+
+func TestKittyModifierKeysAreReportedOnlyWithReportAll(t *testing.T) {
+	const reference = "kitty keyboard protocol, report all keys as escape codes: additionally, with this mode, events for pressing modifier keys are reported"
+	all := kittyModes(vt.KittyDisambiguate | vt.KittyReportAll)
+	composingShift := press(vt.KeyShiftLeft, vt.Shift, "", 0)
+	composingShift.Composing = true
+	composingA := press(vt.KeyA, vt.Shift, "", 0)
+	composingA.Composing = true
+	checkKeys(t, []keyCase{
+		{`Ghostty test "kitty: left shift"; ` + reference, kittyModes(vt.KittyDisambiguate | vt.KittyReportAlternates), press(vt.KeyShiftLeft, 0, "", 0), ""},
+		{`Ghostty test "kitty: left shift with report all"`, all, press(vt.KeyShiftLeft, 0, "", 0), "\x1b[57441u"},
+		{`Ghostty test "kitty: composing with modifier"`, all, composingShift, "\x1b[57441;2u"},
+		{`Ghostty test "kitty: composing with no modifier": a composing key sends nothing`, kittyModes(vt.KittyDisambiguate), composingA, ""},
+	})
+}

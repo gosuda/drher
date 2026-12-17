@@ -1,0 +1,216 @@
+package screen
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"math"
+	"slices"
+)
+
+// Image holds tightly packed, row-major pixels with straight alpha.
+type Image struct {
+	Key           [32]byte
+	Width, Height int
+	RGBA          string
+}
+
+// NewImage takes validated positive 32-bit dimensions and exactly four bytes per pixel.
+func NewImage(width, height int, rgba string) Image {
+	var size [8]byte
+	binary.BigEndian.PutUint32(size[:4], uint32(width))
+	binary.BigEndian.PutUint32(size[4:], uint32(height))
+	h := sha256.New()
+	h.Write(size[:])
+	h.Write([]byte(rgba))
+	img := Image{Width: width, Height: height, RGBA: rgba}
+	h.Sum(img.Key[:0])
+	return img
+}
+
+// Placement starts at a zero-based pane cell.
+// The caller assigns a nonzero ID unique within the pane.
+type Placement struct {
+	Image                      Image
+	Column, Row, Columns, Rows int
+	ID                         uint32
+	SampleX, SampleY           SampleAxis
+}
+
+// SampleAxis describes a crop of an original Pixels-wide image axis
+// stretched across Cells cells. Offset counts discarded leading cells.
+// The zero value maps the entire stored axis to the placement.
+type SampleAxis struct {
+	Cells, Pixels, Offset uint32
+}
+
+// The crop starts at floor(Offset*Pixels/Cells). Only the fractional
+// part of that coordinate remains relative to the stored pixels.
+func (a SampleAxis) scale(cells, pixels int) (span, step, phase uint64) {
+	if a == (SampleAxis{}) {
+		return uint64(cells), uint64(pixels), 0
+	}
+	span, step = uint64(a.Cells), uint64(a.Pixels)
+	return span, step, uint64(a.Offset)*step % span
+}
+
+func (a SampleAxis) fits(cells, pixels int) bool {
+	if a == (SampleAxis{}) {
+		return true
+	}
+	if a.Pixels == 0 || a.Offset >= a.Cells || uint64(cells) > uint64(a.Cells-a.Offset) {
+		return false
+	}
+	span, step, phase := a.scale(cells, pixels)
+	// Round the far edge up, as the crop retains partial pixels.
+	// The 32-bit product plus two values below span fits uint64.
+	return (phase + uint64(cells)*step + span - 1)/span == uint64(pixels)
+}
+
+func imageDimension(n int) bool {
+	return n > 0 && uint64(n) <= math.MaxUint32
+}
+
+func (p *Placement) validate(size Size) error {
+	if uint(p.Column) >= uint(size.Columns) || uint(p.Row) >= uint(size.Rows) {
+		return ErrSpan
+	}
+	if !imageDimension(p.Columns) || !imageDimension(p.Rows) {
+		return ErrSize
+	}
+	img := &p.Image
+	if !imageDimension(img.Width) || !imageDimension(img.Height) {
+		return ErrSize
+	}
+	if !p.SampleX.fits(p.Columns, img.Width) || !p.SampleY.fits(p.Rows, img.Height) {
+		return ErrSize
+	}
+	// The pixel count fits uint64, but four times that count need not.
+	if len(img.RGBA)%4 != 0 || uint64(img.Width)*uint64(img.Height) != uint64(len(img.RGBA)/4) {
+		return ErrSize
+	}
+	return nil
+}
+
+// Composite draws placements back to front, preserving the original rows and metadata.
+func Composite(s State, placements []Placement) (State, error) {
+	if len(placements) == 0 {
+		return s, nil
+	}
+	size := s.Size()
+	for i := range placements {
+		if err := placements[i].validate(size); err != nil {
+			return s, err
+		}
+	}
+	g := imageGrid{base: s.grid()}
+	for i := range placements {
+		placements[i].draw(&g)
+	}
+	if g.rows == nil {
+		return s, nil
+	}
+	for y, original := range g.base {
+		if cells := g.rows[y].cells; cells != nil {
+			g.rows[y] = freeze(cells, original.wrapped)
+		} else {
+			g.rows[y] = original
+		}
+	}
+	return State{rows: g.rows, meta: s.meta}, nil
+}
+
+type imageGrid struct {
+	base, rows []row
+}
+
+func (g *imageGrid) writable(y int) []Cell {
+	if g.rows == nil {
+		g.rows = make([]row, len(g.base))
+	}
+	if g.rows[y].cells == nil {
+		g.rows[y].cells = slices.Clone(g.base[y].cells)
+	}
+	return g.rows[y].cells
+}
+
+// Clip only the loop. The screen bounds the local coordinates, and each
+// phase is less than one 32-bit span even for a large original offset.
+func (p *Placement) draw(g *imageGrid) {
+	cols, width, phaseX := p.SampleX.scale(p.Columns, p.Image.Width)
+	rows, height, phaseY := p.SampleY.scale(p.Rows, p.Image.Height)
+	columns := min(p.Columns, len(g.base[0].cells)-p.Column)
+	for y := range min(p.Rows, len(g.base)-p.Row) {
+		start := 2 * (phaseY + uint64(y)*height)
+		top := p.scanline(int(start / (2 * rows)))
+		bottom := p.scanline(int((start + height) / (2 * rows)))
+		for x := range columns {
+			i := 4 * int((phaseX + uint64(x)*width) / cols)
+			if top[i+3] == 0 && bottom[i+3] == 0 {
+				continue
+			}
+			paintBlock(g.writable(p.Row+y), p.Column+x, top[i:i+4], bottom[i:i+4])
+		}
+	}
+}
+
+func (p *Placement) scanline(y int) string {
+	stride := 4 * p.Image.Width
+	return p.Image.RGBA[y*stride : (y+1)*stride]
+}
+
+func imageBlank(style Style) Cell {
+	if style.Attributes&Inverse == 0 {
+		return Cell{Style: Style{Background: style.Background}}
+	}
+	if style.Foreground.Kind == Default {
+		return Cell{Cluster: " ", Style: Style{Attributes: Inverse}}
+	}
+	return Cell{Style: Style{Background: style.Foreground}}
+}
+
+func paintBlock(cells []Cell, x int, top, bottom string) {
+	old := cells[x]
+	switch old.Width {
+	case WideHead:
+		cells[x+1] = imageBlank(cells[x+1].Style)
+	case WideTail:
+		cells[x-1] = imageBlank(cells[x-1].Style)
+	}
+	fg, bg := old.Style.Foreground, old.Style.Background
+	bottomFromForeground := old.Style.Attributes&Inverse != 0
+	topFromBackground := bottomFromForeground
+	if bottomFromForeground {
+		fg, bg = bg, fg
+	}
+	if old.Cluster != "▀" || old.Style.Attributes&Invisible != 0 {
+		fg = bg
+		topFromBackground = !bottomFromForeground
+	}
+	style := Style{Foreground: pixelOver(top, fg), Background: pixelOver(bottom, bg)}
+	if style.Foreground.Kind == Default && topFromBackground ||
+		style.Background.Kind == Default && bottomFromForeground {
+		style = Style{Foreground: style.Background, Background: style.Foreground, Attributes: Inverse}
+	}
+	cells[x] = Cell{Cluster: "▀", Style: style}
+}
+
+func pixelOver(pixel string, under Color) Color {
+	a := int(pixel[3])
+	if a == 0 {
+		return under
+	}
+	if a == 255 {
+		return Color{Kind: RGB, RedOrIndex: pixel[0], Green: pixel[1], Blue: pixel[2]}
+	}
+	// The snapshot does not carry the terminal palette. Use black only for
+	// partial coverage when the underlying RGB value is unknown.
+	if under.Kind != RGB {
+		under = Color{}
+	}
+	return Color{Kind: RGB, RedOrIndex: blend(pixel[0], under.RedOrIndex, a),
+		Green: blend(pixel[1], under.Green, a), Blue: blend(pixel[2], under.Blue, a)}
+}
+
+func blend(over, under byte, alpha int) byte {
+	return byte((int(over)*alpha + int(under)*(255-alpha) + 127) / 255)
+}

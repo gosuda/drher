@@ -1,0 +1,550 @@
+package machine
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	maxIdentity = 1 << 20
+	agentTimeout = 15 * time.Second
+)
+
+type KeyLocked struct {
+	Path  string
+	cause error
+}
+
+func (*KeyLocked) Error() string { return "SSH identity needs a passphrase" }
+func (*KeyLocked) NeedsPerson() bool { return true }
+func (e *KeyLocked) Unwrap() error { return e.cause }
+
+type IdentityError struct {
+	Path  string
+	cause error
+}
+
+func (e *IdentityError) Error() string {
+	if errors.Is(e.cause, errPKCS8) {
+		return errPKCS8.Error()
+	}
+	if errors.Is(e.cause, errCertificate) {
+		return errCertificate.Error() + ": " + strconv.Quote(e.Path)
+	}
+	if errors.Is(e.cause, errSecurityKey) {
+		return errSecurityKey.Error()
+	}
+	return "SSH private key refused"
+}
+func (*IdentityError) NeedsPerson() bool { return true }
+func (e *IdentityError) Unwrap() error { return e.cause }
+
+type AgentError struct {
+	cause error
+}
+
+func (*AgentError) Error() string { return "SSH agent did not supply a usable identity" }
+func (*AgentError) NeedsPerson() bool { return true }
+func (e *AgentError) Unwrap() error { return e.cause }
+
+var (
+	errSecurityKey = errors.New("SSH security-key identity is unsupported")
+	errCertificate = errors.New("SSH certificate authentication is unsupported")
+	errIdentity = errors.New("invalid or unsupported SSH private key")
+	errIdentityMismatch = errors.New("SSH private key does not match its public key")
+	errEncrypted = errors.New("encrypted SSH private key")
+	errPKCS8 = errors.New("encrypted PKCS#8 SSH private key format is not supported for unlock")
+	errAgentResponse = errors.New("invalid SSH agent response")
+	unlockedSigners = struct {
+		sync.RWMutex
+		byDigest map[[sha256.Size]byte]ssh.Signer
+	}{byDigest: make(map[[sha256.Size]byte]ssh.Signer)}
+)
+
+type Keys struct {
+	socket string
+	files  []string
+	policy sshPolicy
+}
+
+func NewKeys(agentSocket string?, files const []string) *Keys {
+	paths := make([]string, len(files))
+	copy(paths, files)
+	return &Keys{socket: agentSocket ?? "", files: paths}
+}
+
+type IdentitySet struct {
+	signers []ssh.Signer
+	locked  error
+	close   func() error
+	offered []ssh.Signer
+	risky   []bool
+	stage   int
+	first   int
+	trace   authTrace
+}
+
+func (s *IdentitySet) Close() error {
+	if s.close == nil {
+		return nil
+	}
+	return s.close()
+}
+
+func (s *IdentitySet) Next(auth *ssh.ClientAuthContext) (ssh.AuthMethod, error) {
+	if s.trace.failure != nil {
+		return nil, s.trace.failure
+	}
+	if !slices.Contains(auth.AllowedMethods, "publickey") {
+		return nil, nil
+	}
+	if len(s.signers) == 0 {
+		return nil, s.locked
+	}
+	if s.offered == nil {
+		s.offered, s.risky = examined(s.signers, &s.trace)
+	}
+	count := len(s.offered)
+	cursor := s.trace.examined
+	if s.locked != nil {
+		return s.batch(cursor, count-cursor)
+	}
+	next := cursor % count
+	length := count
+	if stage := len(auth.PartialSuccessMethods) + 1; stage != s.stage {
+		s.stage, s.first = stage, next
+	} else {
+		length = (s.first - next + count) % count
+	}
+	return s.batch(next, length)
+}
+
+func (s *IdentitySet) batch(from, length int) (ssh.AuthMethod, error) {
+	if length == 0 {
+		return nil, s.locked
+	}
+	count := len(s.offered)
+	var batch []ssh.Signer
+	sawRisky := false
+	for i := range length {
+		index := (from + i) % count
+		if s.risky[index] {
+			if sawRisky {
+				break
+			}
+			sawRisky = true
+		}
+		batch = append(batch, s.offered[index])
+	}
+	return ssh.PublicKeys(batch...), nil
+}
+
+type authTrace struct {
+	examined int
+	failure  error
+}
+
+type examinedSigner struct {
+	ssh.Signer
+	position int
+	trace    *authTrace
+}
+
+func (s examinedSigner) PublicKey() ssh.PublicKey {
+	s.trace.examined = s.position
+	return s.Signer.PublicKey()
+}
+
+type examinedAlgorithmSigner struct {
+	examinedSigner
+	inner ssh.AlgorithmSigner
+}
+
+func (s examinedAlgorithmSigner) SignWithAlgorithm(random io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	signature, err := s.inner.SignWithAlgorithm(random, data, algorithm)
+	if locked, ok := errors.AsType[*KeyLocked](err); ok {
+		s.trace.failure = locked
+	}
+	return signature, err
+}
+
+type examinedMultiSigner struct {
+	examinedAlgorithmSigner
+	algorithms []string
+}
+
+func (s examinedMultiSigner) Algorithms() []string { return s.algorithms }
+
+func examined(signers []ssh.Signer, trace *authTrace) ([]ssh.Signer, []bool) {
+	offered := make([]ssh.Signer, len(signers))
+	risky := make([]bool, len(signers))
+	for i, signer := range signers {
+		risky[i] = mayFailNegotiation(signer)
+		offered[i] = examinedSigner{signer, i + 1, trace}
+		algorithm, ok := signer.(ssh.AlgorithmSigner)
+		if !ok {
+			continue
+		}
+		withAlgorithm := examinedAlgorithmSigner{examinedSigner{signer, i + 1, trace}, algorithm}
+		offered[i] = withAlgorithm
+		if multi, ok := signer.(ssh.MultiAlgorithmSigner); ok {
+			offered[i] = examinedMultiSigner{withAlgorithm, multi.Algorithms()}
+		}
+	}
+	return offered, risky
+}
+
+func mayFailNegotiation(signer ssh.Signer) bool {
+	multi, ok := signer.(ssh.MultiAlgorithmSigner)
+	return ok && signer.PublicKey().Type() == ssh.KeyAlgoRSA && !slices.Contains(multi.Algorithms(), ssh.KeyAlgoRSA)
+}
+
+func (k *Keys) Signers(ctx context.Context) (*IdentitySet, error) {
+	set := agentSession(ctx, k.socket)?
+	errdefer set.Close()?
+	set.readFiles(k.files, k.policy)?
+	set.restrict(k.policy)?
+	return &set, nil
+}
+
+type configuredIdentities struct {
+	policy     sshPolicy
+	identified map[string]bool
+	added      map[string]bool
+	fileOnly   []ssh.Signer
+	locked     error
+	usable     int
+}
+
+func (s *IdentitySet) readFiles(paths []string, policy sshPolicy) error {
+	agents := make(map[string]ssh.Signer, len(s.signers))
+	for _, signer := range s.signers {
+		agents[identityName(signer)] = signer
+	}
+	configured := configuredIdentities{policy: policy, identified: make(map[string]bool, len(paths)), added: make(map[string]bool, len(paths))}
+	for _, path := range paths {
+		configured.add(path, agents)?
+	}
+	s.signers = configured.order(s.signers)
+	if !policy.batch {
+		s.locked = configured.locked
+		return nil
+	}
+	if len(s.signers) == 0 && configured.locked != nil {
+		return &TargetError{"batchmode: every identity needs a passphrase", configured.locked}
+	}
+	return nil
+}
+
+func (c *configuredIdentities) order(agentSigners []ssh.Signer) []ssh.Signer {
+	var preferred, other []ssh.Signer
+	for _, signer := range agentSigners {
+		if c.identified[identityName(signer)] ?? false {
+			preferred = append(preferred, signer)
+		} else if !c.policy.identitiesOnly {
+			other = append(other, signer)
+		}
+	}
+	files := c.fileOnly
+	if !c.policy.batch && c.locked != nil {
+		files = files[:c.usable]
+	}
+	return slices.Concat(preferred, other, files)
+}
+
+func (c *configuredIdentities) add(path string, agents map[string]ssh.Signer) error {
+	if !c.policy.noCertificates {
+		certificateCompanion(path)?
+	}
+	signer, identified, err := configuredSigner(path, agents)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if locked, ok := errors.AsType[*KeyLocked](err); ok {
+		c.lock(locked)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	key := identityName(signer)
+	_, inAgent := agents[key]
+	if identified {
+		c.identified[key] = true
+		if inAgent {
+			return nil
+		}
+	}
+	if c.added[key] ?? false {
+		return nil
+	}
+	if locked, ok := signer.(lockedIdentity); ok && c.policy.batch {
+		c.lock(locked.failure)
+		return nil
+	}
+	c.added[key] = true
+	c.fileOnly = append(c.fileOnly, signer)
+	return nil
+}
+
+func (c *configuredIdentities) lock(err error) {
+	if c.locked == nil {
+		c.locked, c.usable = err, len(c.fileOnly)
+	}
+}
+
+func configuredSigner(path string, agents map[string]ssh.Signer) (ssh.Signer, bool, error) {
+	data, stat, err := readIdentityFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		signer, err := publicIdentity(path + ".pub", agents)
+		return signer, true, err
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer clear(data)
+	if public := publicKeyLine(data); public != nil {
+		signer, err := agentSigner(path, public, agents)
+		return signer, true, err
+	}
+	companion, err := readPublicKey(path + ".pub")
+	if err != nil {
+		signer, err := identitySigner(path, data, stat)
+		return signer, openSSHEnvelope(data), err
+	}
+	if signer, found := agents[string(companion.Marshal())]; found {
+		return signer, true, nil
+	}
+	signer, err := matchingSigner(path, companion, data, stat)
+	return signer, true, err
+}
+
+func matchingSigner(path string, public ssh.PublicKey, data []byte, stat unix.Stat_t) (ssh.Signer, error) {
+	signer, err := identitySigner(path, data, stat)
+	if locked, ok := errors.AsType[*KeyLocked](err); ok {
+		return lockedIdentity{public, locked}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(signer.PublicKey().Marshal(), public.Marshal()) {
+		return nil, &IdentityError{path, errIdentityMismatch}
+	}
+	return signer, nil
+}
+
+func publicIdentity(path string, agents map[string]ssh.Signer) (ssh.Signer, error) {
+	key, err := readPublicKey(path)
+	if errors.Is(err, errIdentity) {
+		return nil, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	return agentSigner(path, key, agents)
+}
+
+func agentSigner(path string, key ssh.PublicKey, agents map[string]ssh.Signer) (ssh.Signer, error) {
+	if signer, found := agents[string(key.Marshal())]; found {
+		return signer, nil
+	}
+	return nil, &IdentityError{path, os.ErrNotExist}
+}
+
+func certificateCompanion(path string) error {
+	for _, name := range []string{path + "-cert", path + "-cert.pub"} {
+		key, err := readPublicKey(name)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errIdentity) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if _, certificate := key.(*ssh.Certificate); certificate {
+			return &IdentityError{name, errCertificate}
+		}
+	}
+	return nil
+}
+
+func readPublicKey(path string) (ssh.PublicKey, error) {
+	data, _ := readIdentityFile(path)?
+	if key := publicKeyLine(data); key != nil {
+		return key, nil
+	}
+	return nil, &IdentityError{path, errIdentity}
+}
+
+func publicKeyLine(data []byte) ssh.PublicKey {
+	for line := range bytes.Lines(data) {
+		if line[0] == '#' || line[0] == '\n' || line[0] == 0 {
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("-----BEGIN")) || string(line) == "SSH PRIVATE KEY FILE" {
+			return nil
+		}
+		key, _, options, _, err := ssh.ParseAuthorizedKey(bytes.TrimLeft(line, " \t"))
+		if err == nil && len(options) == 0 {
+			return key
+		}
+	}
+	return nil
+}
+
+func (s *IdentitySet) restrict(policy sshPolicy) error {
+	if len(policy.userAlgorithms) == 0 {
+		return nil
+	}
+	allowed := s.signers[:0]
+	for _, signer := range s.signers {
+		if !meetsRSA(signer.PublicKey(), policy.minimumRSA) {
+			continue
+		}
+		match := signatureAlgorithms(signer.PublicKey().Type(), policy.userAlgorithms)
+		if len(match) == 0 {
+			continue
+		}
+		as, ok := signer.(ssh.AlgorithmSigner)
+		if !ok {
+			return &TargetError{"pubkeyacceptedalgorithms", invalidTarget}
+		}
+		restricted := ssh.NewSignerWithAlgorithms(as, match)?
+		allowed = append(allowed, restricted)
+	}
+	if len(allowed) == 0 && len(s.signers) != 0 && s.locked == nil {
+		return &TargetError{"pubkeyacceptedalgorithms/requiredrsasize", invalidTarget}
+	}
+	s.signers = allowed
+	return nil
+}
+
+func signatureAlgorithms(format string, algorithms []string) []string {
+	return slices.DeleteFunc(slices.Clone(algorithms), func(algo string) bool {
+		if format == ssh.KeyAlgoRSA {
+			return algo != ssh.KeyAlgoRSASHA256 && algo != ssh.KeyAlgoRSASHA512
+		}
+		return algo != format
+	})
+}
+
+func identityName(signer ssh.Signer) string {
+	return string(signer.PublicKey().Marshal())
+}
+
+func (k *Keys) Unlock(path string, passphrase const []byte) error {
+	data, stat := readIdentityFile(path)?
+	defer clear(data)
+	ownerOnly(path, stat)?
+	secret := make([]byte, len(passphrase))
+	copy(secret, passphrase)
+	defer clear(secret)
+	signer, err := ssh.ParsePrivateKeyWithPassphrase(data, secret)
+	if errors.Is(err, x509.IncorrectPasswordError) {
+		return &KeyLocked{path, x509.IncorrectPasswordError}
+	}
+	if err != nil {
+		if encryptedPKCS8(data) {
+			return &IdentityError{path, errPKCS8}
+		}
+		return &IdentityError{path, errIdentity}
+	}
+	digest := sha256.Sum256(data)
+	unlockedSigners.Lock()
+	defer unlockedSigners.Unlock()
+	unlockedSigners.byDigest[digest] = signer
+	return nil
+}
+
+func readIdentityFile(path string) ([]byte, unix.Stat_t, error) {
+	var stat unix.Stat_t
+	file, err := os.OpenFile(path, unix.O_RDONLY | unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, stat, &IdentityError{path, err}
+	}
+	defer file.Close()?
+	if err := unix.Fstat(int(file.Fd()), &stat); err != nil {
+		return nil, stat, &IdentityError{path, err}
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size > maxIdentity {
+		return nil, stat, &IdentityError{path, errIdentity}
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxIdentity+1))
+	if err != nil {
+		clear(data)
+		return nil, stat, &IdentityError{path, err}
+	}
+	if len(data) > maxIdentity {
+		clear(data)
+		return nil, stat, &IdentityError{path, errIdentity}
+	}
+	return data, stat, nil
+}
+
+func ownerOnly(path string, stat unix.Stat_t) error {
+	if int(stat.Uid) != os.Getuid() || stat.Mode&0o077 != 0 {
+		return &IdentityError{path, os.ErrPermission}
+	}
+	return nil
+}
+
+func identitySigner(path string, data []byte, stat unix.Stat_t) (ssh.Signer, error) {
+	ownerOnly(path, stat)?
+	digest := sha256.Sum256(data)
+	unlockedSigners.RLock()
+	cached, ok := unlockedSigners.byDigest[digest]
+	unlockedSigners.RUnlock()
+	if ok {
+		return cached, nil
+	}
+	signer, err := ssh.ParsePrivateKey(data)
+	if err == nil {
+		return signer, nil
+	}
+	if locked, ok := errors.AsType[*ssh.PassphraseMissingError](err); ok {
+		failure := &KeyLocked{path, errEncrypted}
+		if locked.PublicKey == nil {
+			return nil, failure
+		}
+		if strings.HasPrefix(locked.PublicKey.Type(), "sk-") {
+			return nil, &IdentityError{path, errSecurityKey}
+		}
+		return lockedIdentity{locked.PublicKey, failure}, nil
+	}
+	if encryptedPKCS8(data) {
+		return nil, &KeyLocked{path, errEncrypted}
+	}
+	return nil, &IdentityError{path, errIdentity}
+}
+
+func encryptedPKCS8(data []byte) bool {
+	block, _ := pem.Decode(data)
+	return block != nil && block.Type == "ENCRYPTED PRIVATE KEY"
+}
+
+func openSSHEnvelope(data []byte) bool {
+	block, _ := pem.Decode(data)
+	return block != nil && block.Type == "OPENSSH PRIVATE KEY"
+}
+
+type lockedIdentity struct {
+	key     ssh.PublicKey
+	failure *KeyLocked
+}
+
+func (s lockedIdentity) PublicKey() ssh.PublicKey { return s.key }
+func (s lockedIdentity) Sign(io.Reader, []byte) (*ssh.Signature, error) { return &ssh.Signature{}, s.failure }
+func (s lockedIdentity) SignWithAlgorithm(io.Reader, []byte, string) (*ssh.Signature, error) { return &ssh.Signature{}, s.failure }

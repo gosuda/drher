@@ -1,0 +1,198 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"errors"
+	"io/fs"
+	"os"
+	"syscall"
+)
+
+// Kind names what a caller shows and does after a failed Read. Two failures
+// that need different action never share a Kind; the package documentation
+// lists the action for each.
+type Kind string
+
+const (
+	Absent           Kind = "Tailscale is not installed or not running on this machine"
+	NotListening     Kind = "Tailscale's socket is present but nothing answers on it"
+	SocketForbidden  Kind = "this user may not open Tailscale's socket"
+	BadSocketPath    Kind = "the socket path cannot name a socket"
+	Denied           Kind = "Tailscale refused this user"
+	Loading          Kind = "Tailscale is starting"
+	Stopped          Kind = "Tailscale is turned off"
+	SignedOut        Kind = "this machine is not signed in to Tailscale"
+	AwaitingApproval Kind = "a tailnet administrator has not approved this machine yet"
+	Canceled         Kind = "the request for the machine list was canceled"
+	TimedOut         Kind = "Tailscale did not answer in time"
+	TooLarge         Kind = "the machine list is larger than drher accepts"
+	Malformed        Kind = "Tailscale sent an answer that drher cannot use"
+	IO               Kind = "the connection to Tailscale broke off"
+)
+
+func (k Kind) Error() string {
+	return string(k)
+}
+
+type Error struct {
+	Kind  Kind
+	cause flaw
+}
+
+func (e *Error) Error() string {
+	if e.cause == peerDenied {
+		return "drher refused the socket peer"
+	}
+	return string(e.Kind)
+}
+
+func (e *Error) Is(target error) bool {
+	return target == e.Kind
+}
+
+func (e *Error) Unwrap() error {
+	return e.cause
+}
+
+func newError(kind Kind, cause flaw) *Error {
+	return &Error{kind, cause}
+}
+
+type flaw uint8
+
+const (
+	operationFailed flaw = iota
+	badLine
+	lineTooLong
+	headerTooLarge
+	badStatus
+	badHeader
+	badFrame
+	replyTooLarge
+	tooManyPeers
+	tooManyAddresses
+	replyTruncated
+	httpDenied
+	peerDenied
+	httpUpgrade
+	httpRejected
+	tooManyInterim
+	badJSON
+	deepJSON
+	missingJSON
+	badName
+	badDNS
+	badAddress
+	badState
+	daemonLoading
+	networkMapPending
+	daemonStopped
+	loginRequired
+	approvalRequired
+	socketMissing
+	socketRefused
+	socketDenied
+	socketPathInvalid
+	callerCanceled
+	deadlinePassed
+)
+
+const causeMessages = [...]string{
+	operationFailed:   "operation on the local endpoint failed",
+	badLine:           "invalid HTTP line",
+	lineTooLong:       "HTTP line exceeds its length budget",
+	headerTooLarge:    "HTTP header section exceeds its size budget",
+	badStatus:         "invalid HTTP status line",
+	badHeader:         "invalid HTTP header",
+	badFrame:          "invalid HTTP body framing",
+	replyTooLarge:     "reply exceeds the size cap",
+	tooManyPeers:      "reply exceeds the peer cap",
+	tooManyAddresses:  "machine exceeds the address cap",
+	replyTruncated:    "the endpoint closed the connection before the reply ended",
+	httpDenied:        "access to the status endpoint was refused",
+	peerDenied:        "the socket peer is not authorized",
+	httpUpgrade:       "protocol switch is unsupported",
+	httpRejected:      "unexpected final status from the endpoint",
+	tooManyInterim:    "too many interim answers from the endpoint",
+	badJSON:           "invalid JSON document",
+	deepJSON:          "JSON exceeds its nesting budget",
+	missingJSON:       "status is missing a required member",
+	badName:           "machine text exceeds its length budget",
+	badDNS:            "invalid machine DNS name",
+	badAddress:        "invalid tailnet address",
+	badState:          "unrecognized daemon state",
+	daemonLoading:     "the daemon has not loaded its state yet",
+	networkMapPending: "the daemon has no network map yet",
+	daemonStopped:     "the network backend is stopped",
+	loginRequired:     "the node is logged out",
+	approvalRequired:  "the node waits for administrator approval",
+	socketMissing:     "local endpoint does not exist",
+	socketRefused:     "local endpoint refused the connection",
+	socketDenied:      "access to the socket was denied",
+	socketPathInvalid: "the path cannot name a local socket",
+	callerCanceled:    "operation canceled by the caller",
+	deadlinePassed:    "operation exceeded its time budget",
+}
+
+func (f flaw) Error() string {
+	if int(f) >= len(causeMessages) {
+		return causeMessages[operationFailed]
+	}
+	return causeMessages[f]
+}
+
+func (f flaw) Is(target error) bool {
+	switch f {
+	case socketMissing:
+		return target == fs.ErrNotExist
+	case socketRefused:
+		return target == syscall.ECONNREFUSED
+	case socketDenied:
+		return target == fs.ErrPermission
+	case callerCanceled:
+		return target == context.Canceled
+	case deadlinePassed:
+		return target == context.DeadlineExceeded || target == os.ErrDeadlineExceeded
+	}
+	return false
+}
+
+func classify(err error) *Error {
+	if failure, ok := errors.AsType[*Error](err); ok {
+		return failure
+	}
+	if cause, ok := errors.AsType[flaw](err); ok {
+		return newError(replyKind(cause), cause)
+	}
+	if _, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
+		return newError(Malformed, badJSON)
+	}
+	return systemFailure(err)
+}
+
+func replyKind(cause flaw) Kind {
+	switch cause {
+	case replyTooLarge, tooManyPeers, tooManyAddresses:
+		return TooLarge
+	case replyTruncated:
+		return IO
+	}
+	return Malformed
+}
+
+func systemFailure(err error) *Error {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return newError(Absent, socketMissing)
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return newError(NotListening, socketRefused)
+	case errors.Is(err, fs.ErrPermission):
+		return newError(SocketForbidden, socketDenied)
+	case errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.EPROTOTYPE):
+		return newError(BadSocketPath, socketPathInvalid)
+	}
+	return newError(IO, operationFailed)
+}

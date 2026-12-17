@@ -1,0 +1,157 @@
+package vt_test
+
+import (
+	"strconv"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+var pane = screen.Size{Columns: 80, Rows: 24}
+
+type keyCase struct {
+	reference string
+	modes     vt.InputModes
+	event     vt.KeyEvent
+	want      string
+}
+
+func press(key vt.Key, mods vt.Mods, text string, unshifted rune) vt.KeyEvent {
+	return vt.KeyEvent{Action: vt.KeyPress, Key: key, Mods: mods, Text: text, Unshifted: unshifted}
+}
+
+func checkKeys(t *testing.T, cases []keyCase) {
+	t.Helper()
+	for _, c := range cases {
+		if got := encode(t, c.modes, c.event); got != c.want {
+			t.Errorf("%s: %+v sent %q, want %q", c.reference, c.event, got, c.want)
+		}
+	}
+}
+
+func TestLegacyCursorKeysUseSS3OnlyInCursorKeyMode(t *testing.T) {
+	const reference = "kitty keyboard protocol, legacy functional keys: the SS3 form is used only in cursor key mode and only when no modifiers are present"
+	var cases []keyCase
+	for _, key := range []struct {
+		key   vt.Key
+		final string
+	}{
+		{vt.KeyArrowUp, "A"}, {vt.KeyArrowDown, "B"}, {vt.KeyArrowRight, "C"},
+		{vt.KeyArrowLeft, "D"}, {vt.KeyHome, "H"}, {vt.KeyEnd, "F"},
+	} {
+		event := press(key.key, 0, "", 0)
+		cases = append(cases,
+			keyCase{reference, vt.InputModes{Size: pane}, event, "\x1b[" + key.final},
+			keyCase{reference, vt.InputModes{Size: pane, ApplicationCursorKeys: true}, event, "\x1bO" + key.final},
+		)
+	}
+	checkKeys(t, cases)
+}
+
+func TestLegacyModifierParameterIsOnePlusTheModifierBits(t *testing.T) {
+	const reference = "kitty keyboard protocol, modifiers: the value is 1 + actual modifiers, with shift 1, alt 2, ctrl 4, super 8; CapsLock and NumLock are not binding modifiers, they add 0 and alone produce no modifier parameter"
+	weights := []struct {
+		mods   vt.Mods
+		weight int
+	}{{vt.Shift, 1}, {vt.Alt, 2}, {vt.Ctrl, 4}, {vt.Super, 8}}
+	var cases []keyCase
+	for set := 1; set < 16; set++ {
+		var mods vt.Mods
+		value := 1
+		for i, w := range weights {
+			if set>>i&1 != 0 {
+				mods |= w.mods
+				value += w.weight
+			}
+		}
+		n := strconv.Itoa(value)
+		cases = append(cases,
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyArrowUp, mods, "", 0), "\x1b[1;" + n + "A"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyDelete, mods, "", 0), "\x1b[3;" + n + "~"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyF5, mods, "", 0), "\x1b[15;" + n + "~"},
+		)
+	}
+	for _, locks := range []vt.Mods{vt.CapsLock, vt.NumLock, vt.CapsLock | vt.NumLock} {
+		cases = append(cases,
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyArrowUp, locks, "", 0), "\x1b[A"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyDelete, locks, "", 0), "\x1b[3~"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyF5, locks, "", 0), "\x1b[15~"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyArrowUp, locks|vt.Shift, "", 0), "\x1b[1;2A"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyDelete, locks|vt.Ctrl, "", 0), "\x1b[3;5~"},
+			keyCase{reference, vt.NewInputModes(pane), press(vt.KeyF5, locks|vt.Alt|vt.Super, "", 0), "\x1b[15;11~"},
+		)
+	}
+	checkKeys(t, cases)
+}
+
+func TestLegacyKeypadFollowsApplicationKeypadAndNumLock(t *testing.T) {
+	one := press(vt.KeyNumpad1, 0, "1", 0)
+	numLock := press(vt.KeyNumpad1, vt.NumLock, "1", 0)
+	checkKeys(t, []keyCase{
+		{`Ghostty key_encode.zig test "legacy: keypad 1"`, vt.InputModes{Size: pane}, one, "1"},
+		{`Ghostty test "legacy: keypad 1 with application keypad"`, vt.InputModes{Size: pane, ApplicationKeypad: true}, one, "\x1bOq"},
+		{`Ghostty test "legacy: keypad 1 with application keypad and numlock"`, vt.InputModes{Size: pane, ApplicationKeypad: true}, numLock, "\x1bOq"},
+		{`Ghostty test "legacy: keypad 1 with application keypad and numlock ignore"`, vt.InputModes{Size: pane, ApplicationKeypad: true, IgnoreKeypadWithNumLock: true}, one, "1"},
+	})
+}
+
+func TestLegacyBackspaceAndBackTab(t *testing.T) {
+	reset, set := vt.InputModes{Size: pane}, vt.InputModes{Size: pane, Backarrow: true}
+	checkKeys(t, []keyCase{
+		{`Ghostty test "legacy: backspace (DECBKM reset)"`, reset, press(vt.KeyBackspace, 0, "", 0), "\x7f"},
+		{`Ghostty test "legacy: backspace (DECBKM reset, with ctrl)"`, reset, press(vt.KeyBackspace, vt.Ctrl, "", 0), "\x08"},
+		{`Ghostty test "legacy: backspace (DECBKM set)"`, set, press(vt.KeyBackspace, 0, "", 0), "\x08"},
+		{`Ghostty test "legacy: backspace (DECBKM set, with ctrl)"`, set, press(vt.KeyBackspace, vt.Ctrl, "", 0), "\x7f"},
+		{`Ghostty test "legacy: left_shift+tab"; xterm ctlseqs: CSI Ps Z is Cursor Backward Tabulation`, reset, press(vt.KeyTab, vt.Shift, "", 0), "\x1b[Z"},
+		{`Ghostty test "legacy: right_shift+tab"`, reset, press(vt.KeyTab, vt.Shift|vt.RightShift, "", 0), "\x1b[Z"},
+	})
+}
+
+func TestLegacyControlCharactersFollowTheReferenceTable(t *testing.T) {
+	const reference = "Ghostty key_encode.zig ctrlSeq: Kitty's table; i, m and [ are left to fixterms CSI u"
+	table := map[byte]byte{
+		' ': 0, '/': 31, '0': 48, '1': 49, '2': 0, '3': 27, '4': 28, '5': 29, '6': 30, '7': 31,
+		'8': 127, '9': 57, '?': 127, '@': 0, '\\': 28, ']': 29, '^': 30, '_': 31, '~': 30,
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		if c != 'i' && c != 'm' {
+			table[c] = c - 'a' + 1
+		}
+	}
+	var cases []keyCase
+	for c, control := range table {
+		event := press(vt.KeyUnidentified, vt.Ctrl, string([]byte{c}), 0)
+		cases = append(cases, keyCase{reference, vt.InputModes{Size: pane}, event, string([]byte{control})})
+	}
+	checkKeys(t, cases)
+}
+
+func TestLegacyControlKeysOutsideTheC0TableUseEscapeCodes(t *testing.T) {
+	plain := vt.InputModes{Size: pane}
+	levelOne, levelTwo := vt.InputModes{Size: pane, ModifyOtherKeys: 1}, vt.InputModes{Size: pane, ModifyOtherKeys: 2}
+	ctrlP := press(vt.KeyP, vt.Ctrl, "p", 0)
+	checkKeys(t, []keyCase{
+		{`Ghostty test "legacy: ctrl+alt+c": ESC prefix before the control byte`, plain, press(vt.KeyC, vt.Ctrl|vt.Alt, "c", 0), "\x1b\x03"},
+		{`Ghostty test "legacy: fixterm awkward letters": Ctrl+i is CSI 105;5u`, plain, press(vt.KeyI, vt.Ctrl, "i", 0), "\x1b[105;5u"},
+		{`Ghostty test "legacy: fixterm awkward letters": Ctrl+m is CSI 109;5u`, plain, press(vt.KeyM, vt.Ctrl, "m", 0), "\x1b[109;5u"},
+		{`Ghostty test "legacy: fixterm awkward letters": Ctrl+[ is CSI 91;5u`, plain, press(vt.KeyBracketLeft, vt.Ctrl, "[", 0), "\x1b[91;5u"},
+		{`Ghostty test "legacy: fixterm awkward letters": Ctrl+@ is CSI 64;5u`, plain, press(vt.KeyDigit2, vt.Ctrl|vt.Shift, "@", '2'), "\x1b[64;5u"},
+		{`Ghostty test "legacy: ctrl+shift+letter ascii": Ctrl+Shift+m keeps Shift`, plain, press(vt.KeyM, vt.Ctrl|vt.Shift, "M", 'm'), "\x1b[109;6u"},
+		{`Ghostty test "legacy: ctrl+char without modify other state 2"`, plain, ctrlP, "\x10"},
+		{"xterm modifyOtherKeys 1 leaves keys with well-known control behaviour alone", levelOne, ctrlP, "\x10"},
+		{`Ghostty test "legacy: ctrl+char with modify other state 2": CSI 27;5;112~`, levelTwo, ctrlP, "\x1b[27;5;112~"},
+		{`Ghostty test "legacy: ctrl+shift+char with modify other state 2": CSI 27;6;72~`, levelTwo, press(vt.KeyH, vt.Ctrl|vt.Shift, "H", 0), "\x1b[27;6;72~"},
+	})
+}
+
+func TestKeyEventAdmitsEveryU21UnshiftedCodepoint(t *testing.T) {
+	for _, flags := range []vt.KittyFlags{0, vt.KittyDisambiguate} {
+		m := vt.NewInputModes(pane)
+		m.KittyFlags = flags
+		e := press(vt.KeyA, 0, "", 0x1fffff)
+		if _, _, err := vt.Encode(nil, m, vt.PointerState{}, e); err != nil {
+			t.Errorf("Ghostty input/key.zig KeyEvent.unshifted_codepoint is a u21: kitty flags %#x rejected U+1FFFFF: %v", flags, err)
+		}
+	}
+}

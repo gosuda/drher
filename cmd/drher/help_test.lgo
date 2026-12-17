@@ -1,0 +1,109 @@
+package main
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const (
+	attachUsage = "attach [-m T] [FOLDER]"
+	openUsage   = "open [-m T] [FOLDER] [--program P]"
+	listUsage   = "list [-m T] [--json]"
+	sendUsage   = "send [-m T] PANE [--json] (TEXT | --key KEY | --paste)..."
+)
+
+type helpExample struct {
+	synopsis string
+	summary  string
+	note     string
+	flags    string
+	argv     []string
+}
+
+// These are C.1 examples, not a walk of the parser's verb table.
+var topics = []helpExample{
+	{attachUsage, "attach the terminal UI",
+		"bare paths: ., .., or names with / when attach is omitted; use -- FOLDER for other names or a leading -",
+		"-m/--machine T, -h/--help", []string{"attach", "work"}},
+	{openUsage, "open a project in a folder", "",
+		"-m/--machine T, --program P, -h/--help", []string{"open", "work", "--program", "shell"}},
+	{"view [-m T] PROJECT [--program P]", "add a view to a project", "",
+		"-m/--machine T, --program P, -h/--help", []string{"view", testProj, "--program", "shell"}},
+	{"split [-m T] PANE [--down] [--program P]", "split a pane in two", "",
+		"-m/--machine T, --program P, --down, -h/--help", []string{"split", testPane1, "--down", "--program", "shell"}},
+	{listUsage, "list panes", "", "-m/--machine T, --json, -h/--help", []string{"list", "--json"}},
+	{sendUsage, "send input to a pane",
+		"needs one event at least: TEXT, --key KEY, or --paste; --paste at most once; --json must precede --; use -- before dash-leading TEXT, then all arguments are TEXT",
+		"-m/--machine T, --json, --key KEY, --paste, -h/--help", []string{"send", testPane1, "hello", "--key", "Enter", "--paste", "--json"}},
+	{"close [-m T] HANDLE", "park a subtree for 8 s", "", "-m/--machine T, -h/--help", []string{"close", testPane1}},
+	{"restore [-m T] PARK", "restore a parked subtree", "", "-m/--machine T, -h/--help", []string{"restore", testPark}},
+	{"stop [-m T]", "stop the local daemon", "", "-m/--machine T, -h/--help", []string{"stop"}},
+	{"machines [--json]", "list tailnet machines", "", "--json, -h/--help", []string{"machines", "--json"}},
+	{"serve", "run the daemon (hidden)", "", "-h/--help", []string{"serve"}},
+	{"connect", "bridge one SSH connection (hidden)", "", "-h/--help", []string{"connect"}},
+	{"help [VERB]", "show help", "", "-h/--help", []string{"help", "send"}},
+}
+
+func (e helpExample) plain() string {
+	text := "usage: drher " + e.synopsis + "\n" + e.summary + "\n"
+	if e.note != "" {
+		text += e.note + "\n"
+	}
+	text += "note: this development build parses commands but does not execute them.\n"
+	return text + "flags: " + e.flags + "\n"
+}
+
+func TestTopicHelp(t *testing.T) {
+	for _, e := range topics {
+		verb := e.argv[0]
+		plain := e.plain()
+		checkCLILiteral(t, []cliRow{
+			{[]string{verb, "-h"}, 0, plain, ""},
+			{[]string{verb, "--help"}, 0, plain, ""},
+			{[]string{"help", verb}, 0, plain, ""},
+			{[]string{verb, "-h", "--help", "-h"}, 0, plain, ""},
+		})
+		req := mustParse(t, e.argv...)
+		if verbOf(req) != verb || destOf(req).Present() {
+			t.Fatalf("%q: expected local %s request, got %#v", e.argv, verb, req)
+		}
+	}
+}
+
+func TestRunJSONTopicHelp(t *testing.T) {
+	for _, e := range topics {
+		verb := e.argv[0]
+		switch verb {
+		case "list", "send", "machines":
+			want := `{"topic":"` + verb + `","help":` + strconv.Quote(e.plain()) + "}\n"
+			checkCLILiteral(t, []cliRow{
+				{[]string{verb, "--help", "--json"}, 0, want, ""},
+				{[]string{verb, "-h", "--json"}, 0, want, ""},
+				{[]string{verb, "--json", "-h"}, 0, want, ""},
+			})
+		default:
+			want := jsonUsage(verb+": flag --json not supported for "+verb, e.synopsis)
+			checkCLILiteral(t, []cliRow{{[]string{verb, "-h", "--json"}, 2, "", want}})
+		}
+	}
+}
+
+func TestRunHidesBridge(t *testing.T) {
+	var want strings.Builder
+	want.WriteString("drher - terminal multiplexer client\nusage: drher [-m T] [PATH | -- FOLDER]\n   or: drher <verb> (see drher help VERB for argument order)\nnote: this development build parses commands but does not execute them.\nverbs:\n")
+	for _, e := range topics {
+		if e.argv[0] == "connect" || e.argv[0] == "serve" {
+			continue
+		}
+		want.WriteString("  " + e.synopsis + "\n      " + e.summary + "\n")
+		if e.note != "" {
+			want.WriteString("      " + e.note + "\n")
+		}
+	}
+	want.WriteString("flags: -m/--machine T, --json (list, send, machines), --program P, --down (split),\n")
+	want.WriteString("       --key KEY (repeatable), --paste (once), -h/--help\n")
+	for _, verb := range []string{"--help", "-h", "help"} {
+		checkCLILiteral(t, []cliRow{{[]string{verb}, 0, want.String(), ""}})
+	}
+}

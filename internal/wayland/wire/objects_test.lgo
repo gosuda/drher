@@ -1,0 +1,967 @@
+package wire
+
+import (
+	"errors"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+type mapHarness struct {
+	t   *testing.T
+	m   *ObjectMap
+	rec *fdRecorder
+}
+
+func newHarness(t *testing.T) mapHarness {
+	t.Helper()
+	rec := &fdRecorder{}
+	return mapHarness{t: t, m: NewObjectMap(rec.closer()), rec: rec}
+}
+
+func (h mapHarness) mustRequest(obj uint32, opcode uint16, args []Value) {
+	h.t.Helper()
+	if _, _, err := h.m.Request(obj, opcode, args); err != nil {
+		h.t.Fatalf("Request obj %d opcode %d: %v", obj, opcode, err)
+	}
+}
+
+func (h mapHarness) requestErr(obj uint32, opcode uint16, args []Value) error {
+	_, _, err := h.m.Request(obj, opcode, args)
+	return err
+}
+
+func (h mapHarness) bind(registry uint32, name uint32, iface string, ver uint32) uint32 {
+	h.t.Helper()
+	id := h.m.NextClientID()
+	h.mustRequest(registry, 0, []Value{uintArg(name), genericIDArg(iface, ver, id)})
+	return id
+}
+
+func (h mapHarness) event(iface string, opcode uint16, obj uint32, args []Value) ([]byte, []int) {
+	h.t.Helper()
+	msg := mustMessage(h.t, iface, true, opcode)
+	frame, fds, err := Encode(msg, obj, args)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return frame, fds
+}
+
+func (h mapHarness) received(frame []byte, fds []int, out []Value) bool {
+	h.t.Helper()
+	dropped, err := h.m.Received(frame, fds, out)
+	if err != nil {
+		h.t.Fatalf("Received: %v", err)
+	}
+	return dropped
+}
+
+func (h mapHarness) offer(device uint32, id uint32) {
+	h.t.Helper()
+	frame, fds := h.event("wl_data_device", 0, device, []Value{newIDArg(id)})
+	if dropped := h.received(frame, fds, make([]Value, 1)); dropped {
+		h.t.Fatalf("data_offer %d dropped", id)
+	}
+}
+
+func isProtocol(err error) bool {
+	_, ok := errors.AsType[*ProtocolError](err)
+	return ok
+}
+
+func isNewIDErr(err error) bool {
+	_, ok := errors.AsType[*NewIDError](err)
+	return ok
+}
+
+func isUnknownObjErr(err error) bool {
+	_, ok := errors.AsType[*UnknownObjectError](err)
+	return ok
+}
+
+func TestObjectMapDisplayForever(t *testing.T) {
+	h := newHarness(t)
+	if err := h.m.Cancel(DisplayID); !isProtocol(err) {
+		t.Errorf("local display cancellation: %v", err)
+	}
+	if entry, ok := h.m.Lookup(DisplayID); !ok || entry.Interface != "wl_display" || entry.Version != 1 {
+		t.Fatalf("display = %+v, %t", entry, ok)
+	}
+	frame, fds := h.event("wl_display", 1, DisplayID, []Value{uintArg(1)})
+	if _, err := h.m.Received(frame, fds, make([]Value, 1)); !isProtocol(err) {
+		t.Fatalf("delete_id(1) gave %v, want *ProtocolError", err)
+	}
+	if entry, ok := h.m.Lookup(DisplayID); !ok || entry.Interface != "wl_display" {
+		t.Fatalf("display after delete_id(1) = %+v, %t", entry, ok)
+	}
+}
+
+func (h mapHarness) checkReuseBlocked(id uint32) {
+	h.t.Helper()
+	err := h.requestErr(2, 0, []Value{uintArg(1), genericIDArg("wl_compositor", 6, id)})
+	if !isNewIDErr(err) {
+		h.t.Fatalf("reuse of zombie %d gave %v, want *NewIDError", id, err)
+	}
+	if got := h.m.NextClientID(); got == id {
+		h.t.Fatalf("NextClientID returned zombie %d as free", id)
+	}
+}
+
+func TestObjectMapClientRetireUntilDeleteID(t *testing.T) {
+	h := newHarness(t)
+	h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+	compositor := h.bind(2, 1, "wl_compositor", 6)
+	surface := h.m.NextClientID()
+	h.mustRequest(compositor, 0, []Value{newIDArg(surface)})
+	h.mustRequest(surface, 0, nil)
+	if !h.m.Zombie(surface) {
+		t.Fatalf("surface %d not zombie after destroy", surface)
+	}
+	if _, ok := h.m.Lookup(surface); ok {
+		t.Fatalf("surface %d still live after destroy", surface)
+	}
+	h.checkReuseBlocked(surface)
+	if err := h.requestErr(surface, 6, nil); !isUnknownObjErr(err) {
+		t.Fatalf("request on zombie gave %v, want *UnknownObjectError", err)
+	}
+	frame, fds := h.event("wl_display", 1, DisplayID, []Value{uintArg(surface)})
+	h.received(frame, fds, make([]Value, 1))
+	if h.m.Zombie(surface) {
+		t.Fatalf("surface %d still zombie after delete_id", surface)
+	}
+	if got := h.m.NextClientID(); got != surface {
+		t.Fatalf("NextClientID = %d, want freed %d", got, surface)
+	}
+	h.mustRequest(2, 0, []Value{uintArg(9), genericIDArg("wl_shm", 2, surface)})
+	if entry, ok := h.m.Lookup(surface); !ok || entry.Interface != "wl_shm" {
+		t.Fatalf("reused id lookup = %+v, %t", entry, ok)
+	}
+	h.received(frame, nil, make([]Value, 1))
+	if _, ok := h.m.Lookup(surface); !ok || h.m.NextClientID() == surface {
+		t.Fatal("early delete_id freed the replacement proxy")
+	}
+	h.mustRequest(surface, 1, nil)
+	if h.m.Zombie(surface) || h.m.NextClientID() != surface {
+		t.Fatal("release after early delete_id did not free the replacement")
+	}
+}
+
+func TestDeleteIDBeforeLocalDestruction(t *testing.T) {
+	h := newHarness(t)
+	first := makeRawFrame(1, 1, putNative32(nil, 2))
+	if _, err := h.m.Received(first, nil, make([]Value, 1)); !isProtocol(err) || h.m.NextClientID() != 2 {
+		t.Errorf("unallocated delete_id %x: %v, next %d", first, err, h.m.NextClientID())
+	}
+	h.mustRequest(1, 1, []Value{newIDArg(2)})
+	h.bind(2, 1, "wl_shm", 2)
+	ack := makeRawFrame(1, 1, putNative32(nil, 3))
+	out := make([]Value, 1)
+	h.received(ack, nil, out)
+	if _, live := h.m.Lookup(3); !live || h.m.Zombie(3) || h.m.NextClientID() != 4 {
+		t.Fatal("delete_id(3) alone freed a live proxy")
+	}
+	h.mustRequest(3, 1, nil)
+	if h.m.Zombie(3) || h.m.NextClientID() != 3 {
+		t.Fatal("local release still needs a second delete_id")
+	}
+	for _, frame := range [][]byte{ack, makeRawFrame(1, 1, putNative32(nil, 99))} {
+		if _, err := h.m.Received(frame, nil, out); !isProtocol(err) {
+			t.Errorf("delete_id of free or unknown id %x: %v", frame, err)
+		}
+	}
+	if got := h.bind(2, 2, "wl_shm", 2); got != 3 || h.m.NextClientID() != 4 {
+		t.Fatalf("reused %d then offered %d, want 3 then 4", got, h.m.NextClientID())
+	}
+	h.mustRequest(3, 1, nil)
+	if !h.m.Zombie(3) {
+		t.Fatal("new generation inherited the old acknowledgement")
+	}
+}
+
+func TestObjectMapCallbackDoneZombifies(t *testing.T) {
+	h := newHarness(t)
+	h.mustRequest(DisplayID, 0, []Value{newIDArg(2)})
+	frame, fds := h.event("wl_callback", 0, 2, []Value{uintArg(7)})
+	if dropped := h.received(frame, fds, make([]Value, 1)); dropped {
+		t.Fatal("callback.done on live callback dropped")
+	}
+	if !h.m.Zombie(2) {
+		t.Fatal("callback 2 not zombie after done")
+	}
+	if got := h.m.NextClientID(); got != 3 {
+		t.Fatalf("NextClientID = %d, want high-water 3", got)
+	}
+}
+
+func (h mapHarness) deviceScene() uint32 {
+	h.t.Helper()
+	h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+	seat := h.bind(2, 1, "wl_seat", 5)
+	manager := h.bind(2, 2, "wl_data_device_manager", 3)
+	device := h.m.NextClientID()
+	h.mustRequest(manager, 1, []Value{newIDArg(device), objectArg(seat)})
+	return device
+}
+
+func TestDroppedOfferReservesServerID(t *testing.T) {
+	h := newHarness(t)
+	device := h.deviceScene()
+	h.mustRequest(device, 2, nil)
+	live := h.m.NextClientID()
+	h.mustRequest(4, 1, []Value{newIDArg(live), objectArg(3)})
+	const child = 0xff000000
+	out := make([]Value, 1)
+	for _, frame := range [][]byte{
+		makeRawFrame(device, 0, putNative32(nil, child)),
+		makeRawFrame(child, 0, makeStringPayload([]byte("text/plain"))),
+		makeRawFrame(device, 5, putNative32(nil, child)),
+	} {
+		n, err := h.m.EventFds(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("discarded sender %x needs %d descriptors", frame, n)
+		}
+		if !h.received(frame, nil, out) {
+			t.Fatalf("delivered event from retired device or its child: %x", frame)
+		}
+	}
+	if _, ok := h.m.Lookup(child); ok || !isUnknownObjErr(h.requestErr(child, 0, []Value{uintArg(1), stringArg("text/plain")})) {
+		t.Fatal("dropped offer exposed a usable child")
+	}
+	if _, err := h.m.Received(makeRawFrame(1, 1, putNative32(nil, child)), nil, out); !isProtocol(err) {
+		t.Fatalf("delete_id on server child: %v", err)
+	}
+	for _, target := range []uint32{device, live} {
+		if _, err := h.m.Received(makeRawFrame(target, 0, putNative32(nil, child)), nil, out); !isNewIDErr(err) {
+			t.Fatalf("device %d reused discarded child: %v", target, err)
+		}
+	}
+	h.offer(live, child+1)
+}
+
+func TestDroppedEventValidatesObjects(t *testing.T) {
+	h := newHarness(t)
+	_, _, surface, _ := h.pointerScene()
+	h.mustRequest(surface, 0, nil)
+	out := make([]Value, 1)
+	for _, id := range []uint32{4242, 2} {
+		frame := makeRawFrame(surface, 1, putNative32(nil, id))
+		_, err := h.m.Received(frame, nil, out)
+		_, mismatch := errors.AsType[*InterfaceMismatchError](err)
+		if id == 4242 && !isProtocol(err) || id != 4242 && !mismatch {
+			t.Errorf("retired surface.leave(%d): expected unknown id or interface mismatch, got %v", id, err)
+		}
+	}
+}
+
+func TestObjectMapServerOffersHighWater(t *testing.T) {
+	h := newHarness(t)
+	device := h.deviceScene()
+	h.offer(device, ServerIDMin)
+	h.offer(device, ServerIDMin+1)
+	if entry, ok := h.m.Lookup(ServerIDMin + 1); !ok || entry.Interface != "wl_data_offer" {
+		t.Fatalf("second offer = %+v, %t", entry, ok)
+	}
+	badFrame, badFds := h.event("wl_data_device", 0, device, []Value{newIDArg(ServerIDMin + 9)})
+	if _, err := h.m.Received(badFrame, badFds, make([]Value, 1)); !isNewIDErr(err) {
+		t.Fatalf("sparse server id gave %v, want *NewIDError", err)
+	}
+	clientFrame, clientFds := h.event("wl_data_device", 0, device, []Value{newIDArg(77)})
+	if _, err := h.m.Received(clientFrame, clientFds, make([]Value, 1)); !isNewIDErr(err) {
+		t.Fatalf("client-range server id gave %v, want *NewIDError", err)
+	}
+}
+
+func TestRetiredOfferDropsActionsUntilReuse(t *testing.T) {
+	h := newHarness(t)
+	device := h.deviceScene()
+	const id = 0xff000000
+	h.offer(device, id)
+	h.mustRequest(id, 4, []Value{uintArg(1), uintArg(1)})
+	h.mustRequest(id, 2, nil)
+	if _, live := h.m.Lookup(id); live || h.m.Zombie(id) || !isUnknownObjErr(h.requestErr(id, 2, nil)) {
+		t.Fatal("retired server offer usable or awaiting client delete_id")
+	}
+	action := makeRawFrame(id, 2, putNative32(nil, 1))
+	out := make([]Value, 1)
+	if !h.received(action, nil, out) {
+		t.Fatal("action in flight was delivered after destroy")
+	}
+	h.offer(device, id)
+	if h.received(action, nil, out) || out[0].Uint() != 1 {
+		t.Fatal("replacement offer lost its action")
+	}
+}
+
+func TestRequestVersionEndsAtDeprecation(t *testing.T) {
+	installLifeInterface(t)
+	h := newHarness(t)
+	h.mustRequest(1, 1, []Value{newIDArg(2)})
+	for _, version := range []uint32{7, 8, 9} {
+		id := h.bind(2, version, "life", version)
+		if version == 7 {
+			h.requestBytes(id, 2, nil, nil)
+			continue
+		}
+		frame, fds, err := h.m.Request(id, 2, nil)
+		if err == nil {
+			t.Errorf("version %d: emitted frame %x rights %v", version, frame, fds)
+		} else if _, ok := errors.AsType[*DeprecatedError](err); !ok {
+			t.Errorf("version %d: want DeprecatedError, got %v", version, err)
+		}
+	}
+}
+
+func TestObjectMapVersionGate(t *testing.T) {
+	h := newHarness(t)
+	h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+	shm := h.bind(2, 1, "wl_shm", 1)
+	err := h.requestErr(shm, 1, nil)
+	if _, ok := errors.AsType[*VersionError](err); !ok {
+		t.Fatalf("wl_shm@1.release gave %T (%v), want *VersionError", err, err)
+	}
+	if _, ok := h.m.Lookup(shm); !ok {
+		t.Fatal("shm gone after rejected release")
+	}
+}
+
+func (h mapHarness) checkAxisDiscreteVersionErr(version uint32, err error) {
+	h.t.Helper()
+	if version == 4 {
+		if _, ok := errors.AsType[*VersionError](err); !ok {
+			h.t.Fatalf("version %d: Received gave %T (%v), want *VersionError", version, err, err)
+		}
+	} else if _, ok := errors.AsType[*DeprecatedError](err); !ok {
+		h.t.Fatalf("version %d: Received gave %T (%v), want *DeprecatedError", version, err, err)
+	}
+}
+
+func (h mapHarness) axisDiscreteDescriptorCount(version uint32, frame []byte) {
+	h.t.Helper()
+	n, err := h.m.EventFds(frame)
+	if err != nil {
+		h.t.Fatalf("version %d: EventFds: %v", version, err)
+	}
+	if n != 0 {
+		h.t.Fatalf("version %d: EventFds = %d, want 0", version, n)
+	}
+}
+
+func (h mapHarness) axisDiscreteRejected(version uint32, frame []byte, fds []int, out []Value) {
+	h.t.Helper()
+	_, err := h.m.Received(frame, fds, out)
+	h.checkAxisDiscreteVersionErr(version, err)
+	if out[0].Uint() != 0x5eed || out[1].Int() != 99 {
+		h.t.Fatalf("version %d: rejected Received mutated out to %d, %d", version, out[0].Uint(), out[1].Int())
+	}
+}
+
+func (h mapHarness) axisDiscreteRejectedFD(version uint32, frame []byte, pointer uint32, out []Value) {
+	h.t.Helper()
+	h.axisDiscreteRejected(version, frame, []int{91}, out)
+	if _, ok := h.m.Lookup(pointer); !ok {
+		h.t.Fatalf("version %d: pointer %d no longer live after rejected Received", version, pointer)
+	}
+	if got := h.rec.count(91); got != 1 {
+		h.t.Fatalf("version %d: fd 91 closed %d times, want 1", version, got)
+	}
+}
+
+func (h mapHarness) axisDiscreteAccepted(version uint32, frame []byte, fds []int, out []Value) {
+	h.t.Helper()
+	dropped, err := h.m.Received(frame, fds, out)
+	if err != nil {
+		h.t.Fatalf("version %d: Received: %v", version, err)
+	}
+	if dropped {
+		h.t.Fatalf("version %d: axis_discrete dropped", version)
+	}
+	if out[0].Uint() != 1 || out[1].Int() != -2 {
+		h.t.Fatalf("version %d: axis_discrete args = %d, %d, want 1, -2", version, out[0].Uint(), out[1].Int())
+	}
+}
+
+func TestReceivedAxisDiscreteVersionBounds(t *testing.T) {
+	for _, version := range []uint32{4, 5, 7, 8, 10} {
+		h := newHarness(t)
+		pointer := h.pointerAtVersion(version)
+		frame, _ := h.event("wl_pointer", 8, pointer, []Value{uintArg(1), intArg(-2)})
+		h.axisDiscreteDescriptorCount(version, frame)
+		out := []Value{uintArg(0x5eed), intArg(99)}
+		if version == 4 || version == 8 || version == 10 {
+			// Normal flow: the zero descriptors EventFds reported.
+			h.axisDiscreteRejected(version, frame, nil, out)
+			// Separately: an unexpected descriptor is closed on rejection.
+			h.axisDiscreteRejectedFD(version, frame, pointer, out)
+			continue
+		}
+		h.axisDiscreteAccepted(version, frame, nil, out)
+	}
+}
+
+func TestObjectMapRequestArgValidation(t *testing.T) {
+	h := newHarness(t)
+	h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+	compositor := h.bind(2, 1, "wl_compositor", 1)
+	surface := h.m.NextClientID()
+	h.mustRequest(compositor, 0, []Value{newIDArg(surface)})
+	attach := []Value{objectArg(2), intArg(0), intArg(0)}
+	if err := h.requestErr(surface, 1, attach); err == nil {
+		t.Fatal("attach with registry as buffer succeeded")
+	} else if _, ok := errors.AsType[*InterfaceMismatchError](err); !ok {
+		t.Fatalf("attach wrong iface gave %T, want *InterfaceMismatchError", err)
+	}
+	attach[0] = objectArg(999)
+	if err := h.requestErr(surface, 1, attach); !isUnknownObjErr(err) {
+		t.Fatalf("attach unknown gave %v, want *UnknownObjectError", err)
+	}
+	attach[0] = objectArg(0)
+	h.mustRequest(surface, 1, attach)
+	sparse := h.requestErr(DisplayID, 1, []Value{newIDArg(99)})
+	if !isNewIDErr(sparse) {
+		t.Fatalf("sparse get_registry gave %v, want *NewIDError", sparse)
+	}
+	badVer := h.requestErr(2, 0, []Value{uintArg(3), genericIDArg("wl_compositor", 7, h.m.NextClientID())})
+	if !isNewIDErr(badVer) {
+		t.Fatalf("bind over version gave %v, want *NewIDError", badVer)
+	}
+	unknown := h.requestErr(2, 0, []Value{uintArg(4), genericIDArg("wl_nope", 1, h.m.NextClientID())})
+	if _, ok := errors.AsType[*proto.UnknownInterfaceError](unknown); !ok {
+		t.Fatalf("bind unknown iface gave %T, want *UnknownInterfaceError", unknown)
+	}
+}
+
+func (h mapHarness) pointerScene() (uint32, uint32, uint32, uint32) {
+	h.t.Helper()
+	h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+	compositor := h.bind(2, 1, "wl_compositor", 6)
+	seat := h.bind(2, 2, "wl_seat", 10)
+	surface := h.m.NextClientID()
+	h.mustRequest(compositor, 0, []Value{newIDArg(surface)})
+	pointer := h.m.NextClientID()
+	h.mustRequest(seat, 0, []Value{newIDArg(pointer)})
+	return compositor, seat, surface, pointer
+}
+
+func (h mapHarness) pointerAtVersion(version uint32) uint32 {
+	h.t.Helper()
+	h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+	seat := h.bind(2, 1, "wl_seat", version)
+	pointer := h.m.NextClientID()
+	h.mustRequest(seat, 0, []Value{newIDArg(pointer)})
+	return pointer
+}
+
+func TestEventFdsPreservesFollowingKeymap(t *testing.T) {
+	h := newHarness(t)
+	h.mustRequest(1, 1, []Value{newIDArg(2)})
+	h.bind(2, 1, "wl_seat", 5)
+	h.mustRequest(3, 1, []Value{newIDArg(4)})
+	h.mustRequest(4, 0, nil)
+	h.mustRequest(3, 1, []Value{newIDArg(5)})
+	keymap := putNative32(putNative32(nil, 1), 100)
+	stream := append(makeRawFrame(4, 0, keymap), makeRawFrame(5, 0, keymap)...)
+	q := NewInQueue(0, 0, h.rec.closer())
+	if err := q.Push(stream, []int{88, 89}, false); err != nil {
+		t.Fatal(err)
+	}
+	out := make([]Value, 3)
+	for i := range 2 {
+		frame, err := q.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := h.m.EventFds(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fds, err := q.TakeFds(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dropped := h.received(frame, fds, out); dropped != (i == 0) {
+			t.Fatalf("keymap %d dropped=%t", i, dropped)
+		}
+		if !slices.Equal(h.rec.closed, []int{88}) || q.PendingFds() != 1-i {
+			t.Fatalf("keymap %d: closed %v, pending %d", i, h.rec.closed, q.PendingFds())
+		}
+	}
+	if out[1].Fd() != 89 || out[2].Uint() != 100 || q.End() != nil {
+		t.Fatalf("wrong live keymap: %+v", out)
+	}
+}
+
+func TestObjectMapZombieArgBecomesNull(t *testing.T) {
+	h := newHarness(t)
+	_, _, surface, pointer := h.pointerScene()
+	h.mustRequest(surface, 0, nil)
+	frame, fds := h.event("wl_pointer", 0, pointer, []Value{uintArg(100), objectArg(surface), fixedArg(0), fixedArg(0)})
+	out := make([]Value, 4)
+	if dropped := h.received(frame, fds, out); dropped {
+		t.Fatal("pointer.enter on live pointer dropped")
+	}
+	if out[1].Num != 0 {
+		t.Fatalf("zombie surface arg = %d, want null 0", out[1].Num)
+	}
+	mismatched := makeRawFrame(surface, 1, putNative32(nil, surface))
+	if !h.received(mismatched, nil, out) || out[0].Num != 0 {
+		t.Fatal("retired argument was not nulled before checking its former type")
+	}
+}
+
+func TestObjectMapEventUnknownsAreFatal(t *testing.T) {
+	h := newHarness(t)
+	_, _, _, pointer := h.pointerScene()
+	unknownObj, _ := h.event("wl_pointer", 0, 999, []Value{uintArg(1), objectArg(2), fixedArg(0), fixedArg(0)})
+	if _, err := h.m.Received(unknownObj, []int{91}, make([]Value, 4)); !isProtocol(err) {
+		t.Fatalf("event on unknown id gave %v, want *ProtocolError", err)
+	}
+	if h.rec.count(91) != 1 {
+		t.Fatalf("unknown-object event fd closed %d times, want 1", h.rec.count(91))
+	}
+	unknownArg, _ := h.event("wl_pointer", 0, pointer, []Value{uintArg(1), objectArg(4242), fixedArg(0), fixedArg(0)})
+	if _, err := h.m.Received(unknownArg, nil, make([]Value, 4)); !isProtocol(err) {
+		t.Fatalf("event with unknown arg gave %v, want *ProtocolError", err)
+	}
+	wrongArg, _ := h.event("wl_pointer", 0, pointer, []Value{uintArg(1), objectArg(2), fixedArg(0), fixedArg(0)})
+	if _, err := h.m.Received(wrongArg, nil, make([]Value, 4)); err == nil {
+		t.Fatal("event with registry as surface succeeded")
+	} else if _, ok := errors.AsType[*InterfaceMismatchError](err); !ok {
+		t.Fatalf("wrong-iface arg gave %T, want *InterfaceMismatchError", err)
+	}
+	rawBad := makeRawFrame(pointer, 99, putNative32(nil, 1))
+	if _, err := h.m.Received(rawBad, []int{92}, make([]Value, 4)); !isProtocol(err) {
+		t.Fatalf("unknown opcode gave %v, want *ProtocolError", err)
+	}
+	if h.rec.count(92) != 1 {
+		t.Fatalf("unknown-opcode fd closed %d times, want 1", h.rec.count(92))
+	}
+}
+
+type allocModel struct {
+	live     map[uint32]bool
+	zombie   map[uint32]bool
+	free     map[uint32]bool
+	registry map[uint32]bool
+	deleted  map[uint32]bool
+	next     uint32
+	extras   []uint32
+}
+
+func newAllocModel() *allocModel {
+	return &allocModel{
+		live:     map[uint32]bool{1: true, 2: true, 3: true},
+		zombie:   map[uint32]bool{},
+		free:     map[uint32]bool{},
+		registry: map[uint32]bool{},
+		deleted:  map[uint32]bool{},
+		next:     4,
+	}
+}
+
+func (m *allocModel) expectedNext() uint32 {
+	if len(m.free) == 0 {
+		return m.next
+	}
+	return slices.Min(slices.Collect(maps.Keys(m.free)))
+}
+
+func (m *allocModel) allocate() uint32 {
+	id := m.expectedNext()
+	if len(m.free) == 0 {
+		m.next++
+	}
+	delete(m.free, id)
+	return id
+}
+
+func (m *allocModel) zombify(id uint32) {
+	delete(m.live, id)
+	m.zombie[id] = true
+	m.extras = slices.DeleteFunc(m.extras, func(x uint32) bool { return x == id })
+	if m.deleted[id] ?? false {
+		m.acknowledge(id)
+	}
+}
+
+func (m *allocModel) acknowledge(id uint32) {
+	delete(m.deleted, id)
+	delete(m.zombie, id)
+	delete(m.registry, id)
+	m.free[id] = true
+}
+
+type modelHarness struct {
+	h     mapHarness
+	seed  int
+	step  int
+	r     *rand.Rand
+	model *allocModel
+}
+
+func (w *modelHarness) stepOnce() {
+	w.h.t.Helper()
+	switch w.r.IntN(3) {
+	case 0:
+		w.createExtra()
+	case 1:
+		w.destroyExtra()
+	default:
+		w.ackRandom()
+	}
+}
+
+func (w *modelHarness) createExtra() {
+	w.h.t.Helper()
+	id := w.model.allocate()
+	if w.r.IntN(2) == 0 {
+		w.h.mustRequest(DisplayID, 1, []Value{newIDArg(id)})
+		w.model.registry[id] = true
+	} else {
+		w.h.mustRequest(2, 0, []Value{uintArg(uint32(100 + w.step)), genericIDArg("wl_shm", 2, id)})
+	}
+	w.model.live[id] = true
+	w.model.extras = append(w.model.extras, id)
+}
+
+func (w *modelHarness) destroyExtra() {
+	w.h.t.Helper()
+	if len(w.model.extras) == 0 {
+		return
+	}
+	id := w.model.extras[w.r.IntN(len(w.model.extras))]
+	registry := w.model.registry[id] ?? false
+	w.model.zombify(id)
+	if !registry {
+		w.h.mustRequest(id, 1, nil)
+		return
+	}
+	w.h.mustRequest(3, 1, []Value{objectArg(id)})
+	if w.model.free[id] ?? false {
+		return
+	}
+	frame, fds := w.h.event("wl_registry", 0, id, []Value{uintArg(9), stringArg("wl_shm"), uintArg(1)})
+	if !w.h.received(frame, fds, make([]Value, 3)) {
+		w.h.t.Fatalf("seed %d global on registry %d delivered after destroy_registry", w.seed, id)
+	}
+}
+
+func (w *modelHarness) ackRandom() {
+	w.h.t.Helper()
+	id := uint32(3 + w.r.IntN(8))
+	frame := makeRawFrame(1, 1, putNative32(nil, id))
+	if _, err := w.h.m.Received(frame, nil, make([]Value, 1)); err != nil {
+		if !isProtocol(err) || (w.model.live[id] ?? false) || (w.model.zombie[id] ?? false) {
+			w.h.t.Fatalf("seed %d unexpected delete_id(%d) failure: %v", w.seed, id, err)
+		}
+		return
+	}
+	if w.model.live[id] ?? false {
+		w.model.deleted[id] = true
+	} else if w.model.zombie[id] ?? false {
+		w.model.acknowledge(id)
+	} else {
+		w.h.t.Fatalf("seed %d accepted unallocated delete_id(%d)", w.seed, id)
+	}
+}
+
+func (w *modelHarness) check() {
+	w.h.t.Helper()
+	if got := w.h.m.NextClientID(); got != w.model.expectedNext() {
+		w.h.t.Fatalf("seed %d step %d NextClientID = %d, model %d", w.seed, w.step, got, w.model.expectedNext())
+	}
+	for id := range w.model.live {
+		if _, ok := w.h.m.Lookup(id); !ok {
+			w.h.t.Fatalf("seed %d step %d model-live %d not live in map", w.seed, w.step, id)
+		}
+	}
+	for id := range w.model.zombie {
+		if !w.h.m.Zombie(id) {
+			w.h.t.Fatalf("seed %d step %d model-zombie %d not zombie in map", w.seed, w.step, id)
+		}
+	}
+	for id := range w.model.free {
+		if _, ok := w.h.m.Lookup(id); ok || w.h.m.Zombie(id) {
+			w.h.t.Fatalf("seed %d step %d model-free %d still held", w.seed, w.step, id)
+		}
+	}
+}
+
+func TestObjectMapAllocationModel(t *testing.T) {
+	for seed := range 1000 {
+		r := rand.New(rand.NewPCG(uint64(seed+3), 99))
+		h := newHarness(t)
+		h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+		h.bind(2, 1, "wl_fixes", 1)
+		w := modelHarness{h: h, seed: seed, r: r, model: newAllocModel()}
+		for step := range 50 {
+			w.step = step
+			w.stepOnce()
+			w.check()
+		}
+	}
+}
+
+type serverModel struct {
+	h       mapHarness
+	seed    int
+	r       *rand.Rand
+	device  uint32
+	version uint32
+	retired bool
+	live    map[uint32]bool
+	discard map[uint32]bool
+	free    map[uint32]bool
+	next    uint32
+}
+
+func newServerModel(t *testing.T, seed int) *serverModel {
+	t.Helper()
+	r := rand.New(rand.NewPCG(uint64(seed), 0x5e))
+	h := newHarness(t)
+	s := &serverModel{h: h, seed: seed, r: r, version: 1 + uint32(r.IntN(3)), live: map[uint32]bool{}, discard: map[uint32]bool{}, free: map[uint32]bool{}, next: ServerIDMin}
+	h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+	seat := h.bind(2, 1, "wl_seat", 5)
+	manager := h.bind(2, 2, "wl_data_device_manager", s.version)
+	s.device = h.m.NextClientID()
+	h.mustRequest(manager, 1, []Value{newIDArg(s.device), objectArg(seat)})
+	return s
+}
+
+func anyKey(set map[uint32]bool, r *rand.Rand) (uint32, bool) {
+	if len(set) == 0 {
+		return 0, false
+	}
+	keys := slices.Sorted(maps.Keys(set))
+	return keys[r.IntN(len(keys))], true
+}
+
+func union(sets ...map[uint32]bool) map[uint32]bool {
+	out := map[uint32]bool{}
+	for _, set := range sets {
+		maps.Copy(out, set)
+	}
+	return out
+}
+
+func (s *serverModel) candidate() uint32 {
+	pools := []map[uint32]bool{nil, s.free, s.live, s.discard}
+	k := s.r.IntN(5)
+	if k == 4 {
+		return s.next + 1
+	}
+	if id, ok := anyKey(pools[k], s.r); ok {
+		return id
+	}
+	return s.next
+}
+
+func (s *serverModel) offer() {
+	s.h.t.Helper()
+	id := s.candidate()
+	valid := id == s.next || (s.free[id] ?? false)
+	dropped, err := s.h.m.Received(makeRawFrame(s.device, 0, putNative32(nil, id)), nil, make([]Value, 1))
+	if !valid {
+		if !isNewIDErr(err) {
+			s.h.t.Fatalf("seed %d offer %#x gave %v, want *NewIDError", s.seed, id, err)
+		}
+		return
+	}
+	if err != nil {
+		s.h.t.Fatalf("seed %d offer %#x: %v", s.seed, id, err)
+	}
+	if dropped != s.retired {
+		s.h.t.Fatalf("seed %d offer %#x dropped %t, retired %t", s.seed, id, dropped, s.retired)
+	}
+	if id == s.next {
+		s.next++
+	}
+	delete(s.free, id)
+	if s.retired {
+		s.discard[id] = true
+	} else {
+		s.live[id] = true
+	}
+}
+
+func (s *serverModel) destroy() {
+	s.h.t.Helper()
+	id, ok := anyKey(s.live, s.r)
+	if !ok {
+		return
+	}
+	s.h.mustRequest(id, 2, nil)
+	delete(s.live, id)
+	s.free[id] = true
+}
+
+func (s *serverModel) childEvent() {
+	s.h.t.Helper()
+	id, ok := anyKey(union(s.live, s.discard, s.free), s.r)
+	if !ok {
+		return
+	}
+	dropped, err := s.h.m.Received(makeRawFrame(id, 0, makeStringPayload([]byte("text/plain"))), nil, make([]Value, 1))
+	if err != nil {
+		s.h.t.Fatalf("seed %d offer event on %#x: %v", s.seed, id, err)
+	}
+	if dropped == (s.live[id] ?? false) {
+		s.h.t.Fatalf("seed %d offer event on %#x dropped %t", s.seed, id, dropped)
+	}
+}
+
+func (s *serverModel) selection() {
+	s.h.t.Helper()
+	id, ok := anyKey(union(s.live, s.discard, s.free), s.r)
+	if !ok {
+		return
+	}
+	out := make([]Value, 1)
+	dropped, err := s.h.m.Received(makeRawFrame(s.device, 5, putNative32(nil, id)), nil, out)
+	if !s.retired && !(s.live[id] ?? false) {
+		if !isProtocol(err) {
+			s.h.t.Fatalf("seed %d non-live selection %#x: %v", s.seed, id, err)
+		}
+		return
+	}
+	if err != nil {
+		s.h.t.Fatalf("seed %d selection %#x: %v", s.seed, id, err)
+	}
+	if dropped != s.retired || out[0].Uint() != id {
+		s.h.t.Fatalf("seed %d selection %#x: dropped %t, arg %d", s.seed, id, dropped, out[0].Num)
+	}
+}
+
+func (s *serverModel) retire() {
+	s.h.t.Helper()
+	if s.version < 2 || s.retired {
+		return
+	}
+	s.h.mustRequest(s.device, 2, nil)
+	s.retired = true
+}
+
+func (s *serverModel) step() {
+	switch k := s.r.IntN(10); {
+	case k < 4:
+		s.offer()
+	case k < 6:
+		s.destroy()
+	case k < 8:
+		s.childEvent()
+	case k < 9:
+		s.selection()
+	default:
+		s.retire()
+	}
+}
+
+func (s *serverModel) check() {
+	s.h.t.Helper()
+	for id := range s.live {
+		if obj, ok := s.h.m.Lookup(id); !ok || obj.Interface != "wl_data_offer" || obj.Version != s.version {
+			s.h.t.Fatalf("seed %d live offer %#x = %+v, %t; want wl_data_offer@%d", s.seed, id, obj, ok, s.version)
+		}
+	}
+	for id := range union(s.discard, s.free) {
+		if _, ok := s.h.m.Lookup(id); ok {
+			s.h.t.Fatalf("seed %d offer %#x is usable, want discarded or free", s.seed, id)
+		}
+	}
+}
+
+func TestObjectMapServerIDModel(t *testing.T) {
+	for seed := range 1000 {
+		s := newServerModel(t, seed)
+		for range 30 {
+			s.step()
+			s.check()
+		}
+	}
+}
+
+func assertReceivedTyped(t *testing.T, err error) {
+	t.Helper()
+	switch err.(type) {
+	case nil,
+		*SizeError, *CountError, *KindError, *StringError, *ArrayError,
+		*FdError, *NullError, *RangeError, *OpcodeError,
+		*ProtocolError, *UnknownObjectError, *NewIDError,
+		*InterfaceMismatchError, *VersionError, *DeprecatedError,
+		*proto.UnknownInterfaceError, *proto.UnknownOpcodeError:
+	default:
+		t.Fatalf("untyped Received failure %T (%v)", err, err)
+	}
+}
+
+// setupReceived builds live and retired keyboards (8, 9), data sources
+// (10, 11) and data devices (12, 13); device 12 introduced live offer
+// 0xff000000 and retired device 13 introduced discarded offer 0xff000001.
+func (h mapHarness) setupReceived() {
+	h.t.Helper()
+	h.mustRequest(DisplayID, 1, []Value{newIDArg(2)})
+	h.bind(2, 1, "wl_compositor", 6)
+	shm := h.bind(2, 2, "wl_shm", 2)
+	h.mustRequest(shm, 0, []Value{newIDArg(h.m.NextClientID()), fdArg(60), intArg(4096)})
+	seat := h.bind(2, 3, "wl_seat", 9)
+	manager := h.bind(2, 4, "wl_data_device_manager", 3)
+	for _, req := range []struct {
+		obj  uint32
+		op   uint16
+		args []Value
+	}{
+		{seat, 1, nil}, {seat, 1, nil}, {manager, 0, nil}, {manager, 0, nil},
+		{manager, 1, []Value{objectArg(seat)}}, {manager, 1, []Value{objectArg(seat)}},
+	} {
+		h.mustRequest(req.obj, req.op, append([]Value{newIDArg(h.m.NextClientID())}, req.args...))
+	}
+	h.offer(12, ServerIDMin)
+	h.mustRequest(9, 0, nil)
+	h.mustRequest(11, 1, nil)
+	h.mustRequest(13, 2, nil)
+	if !h.received(makeRawFrame(13, 0, putNative32(nil, ServerIDMin+1)), nil, make([]Value, 1)) {
+		h.t.Fatal("offer from retired device 13 was delivered")
+	}
+}
+
+func receivedSeeds() [][]byte {
+	keymap := putNative32(putNative32(nil, 1), 100)
+	mime := makeStringPayload([]byte("text/plain"))
+	return [][]byte{
+		makeRawFrame(DisplayID, 1, putNative32(nil, 3)),
+		makeRawFrame(8, 0, keymap),
+		makeRawFrame(9, 0, keymap),
+		makeRawFrame(10, 1, mime),
+		makeRawFrame(11, 1, mime),
+		makeRawFrame(ServerIDMin, 0, mime),
+		makeRawFrame(ServerIDMin+1, 0, mime),
+		makeRawFrame(13, 0, putNative32(nil, ServerIDMin+2)),
+		makeRawFrame(12, 5, putNative32(nil, ServerIDMin+1)),
+	}
+}
+
+func FuzzReceived(f *testing.F) {
+	for _, seed := range receivedSeeds() {
+		f.Add(seed, byte(0))
+		f.Add(seed, byte(1))
+	}
+	f.Fuzz(func(t *testing.T, frame []byte, fdByte byte) {
+		rec := &fdRecorder{}
+		h := mapHarness{t: t, m: NewObjectMap(rec.closer()), rec: rec}
+		h.setupReceived()
+		fds := []int{90, 91, 92}[:int(fdByte)%3]
+		dropped, err := h.m.Received(frame, fds, make([]Value, 8))
+		if err != nil {
+			assertReceivedTyped(t, err)
+			rec.checkAccounting(t, fds, true)
+			return
+		}
+		rec.checkAccounting(t, fds, dropped)
+	})
+}

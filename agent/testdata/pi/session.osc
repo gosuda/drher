@@ -1,0 +1,21 @@
+# Source: pi 1.1.0, https://github.com/earendil-works/pi commit e37cdc420669e48b4df4bbce0fb2617fc3c71328.
+# A line that starts with "#" is a comment. Every other line is one test vector. pi writes no newline after a sequence; the newline only separates vectors.
+# Check: on 2026-12-14 each vector was generated again with formatProgramStatus or PROGRAM_STATUS_QUERY from packages/tui/src/program-status.ts (run with bun) and was byte-identical.
+# Origin: each vector is formatProgramStatus (packages/tui/src/program-status.ts:46-53) of one status object. Vectors 1-14 add app=pi, as ProgramStatusReporter.report does (packages/coding-agent/src/modes/interactive/program-status-reporter.ts:95-101, APP_NAME in packages/coding-agent/src/config.ts:579). Vector 15 is the clear that the terminal writes at stop (packages/tui/src/terminal.ts:472-473).
+# From pi tests: packages/tui/test/program-status.test.ts:13-17 asserts the exact bytes of vectors 5, 7 and 15. packages/coding-agent/test/program-status-reporter.test.ts asserts the status objects of vectors 1, 2, 10, 12 and 14 (:54, :57, :63, :73, :76), vector 3 (:107) and vectors 6-8 (:125, :130, :134); vector 5 is the report that :123 causes.
+# Hand-assembled: the order of the 15 vectors is one session made for this test, not a terminal capture. Vector 4 uses the session name "Fix login" where test :109 uses "Session". Vector 9 (working after the last dialog closes while the run is active; test :136 reports done because its run had settled) and vectors 11 and 13 (working without a session name) follow currentStatus (program-status-reporter.ts:103-109), and no pi test asserts them.
+]7501;state=idle:app=pi\
+]7501;state=working:app=pi:msg=Rml4IGxvZ2lu\
+]7501;state=working:app=pi:msg=Q29tcGFjdGluZyBjb250ZXh0\
+]7501;state=working:app=pi:msg=Rml4IGxvZ2lu\
+]7501;state=blocked:app=pi:kind=permission:msg=QWxsb3cgYmFzaD8=\
+]7501;state=blocked:app=pi:kind=auth:msg=TG9nIGluIHRvIEFudGhyb3BpYw==\
+]7501;state=blocked:app=pi:kind=permission:msg=QWxsb3cgYmFzaD8=\
+]7501;state=blocked:app=pi:kind=question:msg=UGljayBvbmU=\
+]7501;state=working:app=pi:msg=Rml4IGxvZ2lu\
+]7501;state=done:app=pi:msg=Rml4IGxvZ2lu\
+]7501;state=working:app=pi\
+]7501;state=error:app=pi:msg=SW52YWxpZCBBUEkga2V5\
+]7501;state=working:app=pi\
+]7501;state=idle:app=pi\
+]7501;state=clear\

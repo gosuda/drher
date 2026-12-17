@@ -1,0 +1,584 @@
+// Package wire encodes and decodes Wayland protocol messages, queues framed
+// bytes and descriptors, and tracks client protocol objects.
+//
+// The peer is untrusted, so every length, count, id and descriptor count is
+// validated against the Wayland wire contract before conversion or use:
+//
+//	R1 size: header size is in [8, MaxMessageBytes], a multiple of 4, equal
+//	   to len(frame), and consumed exactly by the message arguments (SizeError).
+//	R2 counts: argument and out-slice counts match the descriptor; fd count
+//	   matches the descriptor and MaxFdsPerMessage (CountError, FdError).
+//	R3 kinds: each encode value kind matches the descriptor (KindError).
+//	R4 strings: unsigned length is checked against remaining bytes before
+//	   conversion; non-null strings and generic new_id interface names are
+//	   valid UTF-8 without interior NUL in both directions and carry their
+//	   trailing NUL on the wire (StringError). Wire null (length 0) is valid
+//	   only for nullable TString arguments (NullError on encode, StringError
+//	   on decode).
+//	R5 arrays: unsigned length is checked against remaining bytes before
+//	   conversion; contents are arbitrary bytes (ArrayError).
+//	R6 ids: sender object id and non-nullable object/new_id values are
+//	   non-zero (NullError); all 32-bit numeric/id values fit uint32 and fds
+//	   fit [0, MaxInt32] in both directions (RangeError).
+//	R7 opcode: header opcode equals the decoded descriptor (OpcodeError).
+//	R8 streams: Split carves whole frames; incomplete reads report NeedMore
+//	   (NeedMoreError).
+//
+// C1: for every accepted frame f and descriptor list d, re-encoding the
+// decoded message yields canonical(f) and d. Canonicalization zeros only
+// alignment padding after strings (including generic new_id names) and
+// arrays. Decode accepts any padding. Frames from Encode are canonical,
+// so decoding and re-encoding them preserves every byte.
+//
+// Byte order is binary.NativeEndian per the Wayland specification.
+// Zero-copy: DecodeInto borrows string, array and generic new_id interface
+// bytes directly from frame, allocating nothing in steady state.
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+// MaxMessageBytes is libwayland's frame limit in either direction.
+const MaxMessageBytes = 4096
+
+// MaxFdsPerMessage caps control-data descriptors per message.
+const MaxFdsPerMessage = 28
+
+const headerSize = 8
+
+// Fixed is a Wayland signed 24.8 fixed-point number stored as int32.
+type Fixed int32
+
+// FixedFromFloat converts, rounding half away from zero.
+func FixedFromFloat(f float64) Fixed {
+	return Fixed(math.Round(f * 256))
+}
+
+// Float converts back to float64.
+func (f Fixed) Float() float64 {
+	return float64(f) / 256
+}
+
+// Value is one argument value. Num holds int, uint, fixed raw bits, object
+// ids, new_id ids and fds; Bytes holds string payloads, array payloads and
+// generic new_id interface names (borrowing the frame on DecodeInto); Ver
+// holds the generic new_id version alongside the id in Num.
+type Value struct {
+	Kind  proto.Type
+	Num   uint64
+	Ver   uint32
+	Bytes []byte
+}
+
+func (v Value) Int() int32 {
+	return int32(v.Num)
+}
+
+func (v Value) Uint() uint32 {
+	return uint32(v.Num)
+}
+
+func (v Value) Fixed() Fixed {
+	return Fixed(int32(v.Num))
+}
+
+func (v Value) Fd() int {
+	return int(v.Num)
+}
+
+// CountError reports an argument or output-slice count mismatch.
+type CountError struct {
+	Want int
+	Got  int
+}
+
+func (e *CountError) Error() string {
+	return $"wire arg count {e.Got}, want {e.Want}"
+}
+
+// KindError reports a value whose kind disagrees with the descriptor.
+type KindError struct {
+	Index int
+	Want  proto.Type
+	Got   proto.Type
+}
+
+func (e *KindError) Error() string {
+	return $"wire arg {e.Index} kind {e.Got}, want {e.Want}"
+}
+
+// StringError reports an invalid wire string or generic interface name.
+type StringError struct {
+	Index  int
+	Length uint64
+}
+
+func (e *StringError) Error() string {
+	return $"wire arg {e.Index} bad string length {e.Length}"
+}
+
+// ArrayError reports an array whose length overruns the frame.
+type ArrayError struct {
+	Index  int
+	Length uint64
+}
+
+func (e *ArrayError) Error() string {
+	return $"wire arg {e.Index} bad array length {e.Length}"
+}
+
+// FdError reports a descriptor count that disagrees with the descriptor or cap.
+type FdError struct {
+	Want int
+	Got  int
+}
+
+func (e *FdError) Error() string {
+	return $"wire fd count {e.Got}, want {e.Want}"
+}
+
+// NullError reports a zero sender id (Index < 0) or a null argument where
+// the protocol forbids null.
+type NullError struct {
+	Index int
+}
+
+func (e *NullError) Error() string {
+	if e.Index < 0 {
+		return "wire header object id must not be zero"
+	}
+	return $"wire arg {e.Index} must not be null"
+}
+
+// RangeError reports a value outside the wire integer or fd width.
+type RangeError struct {
+	Index int
+	Value uint64
+}
+
+func (e *RangeError) Error() string {
+	return $"wire arg {e.Index} value {e.Value} out of range"
+}
+
+// OpcodeError reports a header opcode that disagrees with the descriptor.
+type OpcodeError struct {
+	Want uint16
+	Got  uint16
+}
+
+func (e *OpcodeError) Error() string {
+	return $"wire opcode {e.Got}, want {e.Want}"
+}
+
+func padded(n int) int {
+	return (n + 3) &^ 3
+}
+
+func validString(s []byte) bool {
+	return bytes.IndexByte(s, 0) < 0 && utf8.Valid(s)
+}
+
+func putUint32(out []byte, v uint32) []byte {
+	var word [4]byte
+	binary.NativeEndian.PutUint32(word[:], v)
+	return append(out, word[:]...)
+}
+
+func putString(out, s []byte) []byte {
+	out = putUint32(out, uint32(len(s)+1))
+	out = append(out, s...)
+	out = append(out, 0)
+	for len(out)%4 != 0 {
+		out = append(out, 0)
+	}
+	return out
+}
+
+func putArray(out, b []byte) []byte {
+	out = putUint32(out, uint32(len(b)))
+	out = append(out, b...)
+	for len(out)%4 != 0 {
+		out = append(out, 0)
+	}
+	return out
+}
+
+// checkValue reports a value that cannot occupy argument a: another kind
+// (KindError), a number wider than its wire word (RangeError), a null where
+// the protocol forbids one (NullError), or an invalid string, array or
+// interface name (StringError, ArrayError). It reads the value only and
+// never narrows before checking the width. It also returns the value's
+// wire size in bytes.
+func checkValue(a *proto.Arg, v *Value, index int) (int, error) {
+	if v.Kind != a.Type {
+		return 0, &KindError{Index: index, Want: a.Type, Got: v.Kind}
+	}
+	switch a.Type {
+	case proto.TInt, proto.TUint, proto.TFixed:
+		if v.Num > math.MaxUint32 {
+			return 0, &RangeError{Index: index, Value: v.Num}
+		}
+		return 4, nil
+	case proto.TObject, proto.TNewID:
+		if a.Generic() {
+			return checkGeneric(v, index)
+		}
+		if err := checkWordValue(a, v, index); err != nil {
+			return 0, err
+		}
+		return 4, nil
+	case proto.TString:
+		return stringSize(a, v, index)
+	case proto.TArray:
+		return arraySize(v, index)
+	case proto.TFd:
+		if v.Num > math.MaxInt32 {
+			return 0, &RangeError{Index: index, Value: v.Num}
+		}
+		return 0, nil
+	}
+	return 0, &KindError{Index: index, Want: a.Type, Got: v.Kind}
+}
+
+func checkWordValue(a *proto.Arg, v *Value, index int) error {
+	if v.Num > math.MaxUint32 {
+		return &RangeError{Index: index, Value: v.Num}
+	}
+	if !a.Nullable && v.Num == 0 && (a.Type == proto.TObject || a.Type == proto.TNewID) {
+		return &NullError{Index: index}
+	}
+	return nil
+}
+
+func stringSize(a *proto.Arg, v *Value, index int) (int, error) {
+	if v.Bytes == nil {
+		if !a.Nullable {
+			return 0, &NullError{Index: index}
+		}
+		return 4, nil
+	}
+	if len(v.Bytes) >= MaxMessageBytes {
+		return 0, &SizeError{Size: len(v.Bytes)}
+	}
+	if !validString(v.Bytes) {
+		return 0, &StringError{Index: index, Length: uint64(len(v.Bytes))}
+	}
+	return 4 + padded(len(v.Bytes)+1), nil
+}
+
+func arraySize(v *Value, index int) (int, error) {
+	if len(v.Bytes) > MaxMessageBytes {
+		return 0, &SizeError{Size: len(v.Bytes)}
+	}
+	return 4 + padded(len(v.Bytes)), nil
+}
+
+func checkGeneric(v *Value, index int) (int, error) {
+	if len(v.Bytes) == 0 || len(v.Bytes) >= MaxMessageBytes || !validString(v.Bytes) {
+		return 0, &StringError{Index: index, Length: uint64(len(v.Bytes))}
+	}
+	if v.Num > math.MaxUint32 {
+		return 0, &RangeError{Index: index, Value: v.Num}
+	}
+	if v.Num == 0 {
+		return 0, &NullError{Index: index}
+	}
+	return 4 + padded(len(v.Bytes)+1) + 4 + 4, nil
+}
+
+func appendValue(out []byte, a *proto.Arg, v *Value) []byte {
+	switch a.Type {
+	case proto.TInt, proto.TUint, proto.TFixed, proto.TObject:
+		return putUint32(out, uint32(v.Num))
+	case proto.TNewID:
+		if a.Generic() {
+			out = putString(out, v.Bytes)
+			out = putUint32(out, v.Ver)
+			return putUint32(out, uint32(v.Num))
+		}
+		return putUint32(out, uint32(v.Num))
+	case proto.TString:
+		if v.Bytes == nil {
+			return putUint32(out, 0)
+		}
+		return putString(out, v.Bytes)
+	case proto.TArray:
+		return putArray(out, v.Bytes)
+	case proto.TFd:
+		return out
+	}
+	return out
+}
+
+// Encode renders one request or event frame for non-zero object obj.
+func Encode(msg proto.Message, obj uint32, args []Value) ([]byte, []int, error) {
+	if obj == 0 {
+		return nil, nil, &NullError{Index: -1}
+	}
+	if len(args) != len(msg.Args) {
+		return nil, nil, &CountError{Want: len(msg.Args), Got: len(args)}
+	}
+	fds := []int{}
+	size := headerSize
+	for i := range args {
+		n, err := checkValue(&msg.Args[i], &args[i], i)
+		if err != nil {
+			return nil, nil, err
+		}
+		size += n
+		if msg.Args[i].Type == proto.TFd {
+			fds = append(fds, int(args[i].Num))
+		}
+	}
+	if len(fds) > MaxFdsPerMessage {
+		return nil, nil, &FdError{Want: MaxFdsPerMessage, Got: len(fds)}
+	}
+	if size > MaxMessageBytes {
+		return nil, nil, &SizeError{Size: size}
+	}
+	out := make([]byte, 0, size)
+	out = putUint32(out, obj)
+	out = putUint32(out, uint32(size)<<16|uint32(msg.Opcode))
+	for i := range args {
+		out = appendValue(out, &msg.Args[i], &args[i])
+	}
+	return out, fds, nil
+}
+
+// DecodeHeader reads the non-zero object id and opcode of one frame.
+func DecodeHeader(frame []byte) (uint32, uint16, error) {
+	if len(frame) < headerSize {
+		return 0, 0, &SizeError{Size: len(frame)}
+	}
+	obj := binary.NativeEndian.Uint32(frame[0:4])
+	if obj == 0 {
+		return 0, 0, &NullError{Index: -1}
+	}
+	head := binary.NativeEndian.Uint32(frame[4:8])
+	return obj, uint16(head & 0xffff), nil
+}
+
+// Split carves the first whole frame from a stream buffer.
+func Split(buf []byte) ([]byte, []byte, error) {
+	if len(buf) < headerSize {
+		return nil, buf, &NeedMoreError{Want: headerSize, Have: len(buf)}
+	}
+	head := binary.NativeEndian.Uint32(buf[4:8])
+	size := int(head >> 16)
+	if size < headerSize || size%4 != 0 || size > MaxMessageBytes {
+		return nil, buf, &SizeError{Size: size}
+	}
+	if len(buf) < size {
+		return nil, buf, &NeedMoreError{Want: size, Have: len(buf)}
+	}
+	return buf[:size:size], buf[size:], nil
+}
+
+// Decode decodes one frame against its descriptor.
+func Decode(msg proto.Message, frame []byte, fds []int) ([]Value, error) {
+	out := make([]Value, len(msg.Args))
+	return DecodeInto(msg, frame, fds, out)
+}
+
+type decoder struct {
+	frame []byte
+	fds   []int
+	off   int
+	used  int
+}
+
+// DecodeInto decodes one frame into out without allocating. String, array
+// and generic new_id interface bytes borrow frame.
+func DecodeInto(msg proto.Message, frame []byte, fds []int, out []Value) ([]Value, error) {
+	if len(out) < len(msg.Args) {
+		return nil, &CountError{Want: len(msg.Args), Got: len(out)}
+	}
+	if len(fds) > MaxFdsPerMessage {
+		return nil, &FdError{Want: MaxFdsPerMessage, Got: len(fds)}
+	}
+	if len(fds) != msg.FdCount() {
+		return nil, &FdError{Want: msg.FdCount(), Got: len(fds)}
+	}
+	decode, err := checkFrame(msg, frame, fds)
+	if err != nil {
+		return nil, err
+	}
+	for i := range msg.Args {
+		if err := decode.value(&msg.Args[i], &out[i], i); err != nil {
+			return nil, err
+		}
+	}
+	if decode.off != len(frame) {
+		return nil, &SizeError{Size: len(frame)}
+	}
+	return out[:len(msg.Args)], nil
+}
+
+func checkFrame(msg proto.Message, frame []byte, fds []int) (decoder, error) {
+	if len(frame) < headerSize {
+		return decoder{}, &SizeError{Size: len(frame)}
+	}
+	obj := binary.NativeEndian.Uint32(frame[0:4])
+	if obj == 0 {
+		return decoder{}, &NullError{Index: -1}
+	}
+	head := binary.NativeEndian.Uint32(frame[4:8])
+	size := int(head >> 16)
+	opcode := uint16(head & 0xffff)
+	if size < headerSize || size%4 != 0 || size > MaxMessageBytes || size != len(frame) {
+		return decoder{}, &SizeError{Size: len(frame)}
+	}
+	if opcode != msg.Opcode {
+		return decoder{}, &OpcodeError{Want: msg.Opcode, Got: opcode}
+	}
+	return decoder{frame: frame, fds: fds, off: headerSize}, nil
+}
+
+func (d *decoder) value(a *proto.Arg, v *Value, index int) error {
+	v.Kind = a.Type
+	v.Num = 0
+	v.Ver = 0
+	v.Bytes = nil
+	switch a.Type {
+	case proto.TInt, proto.TUint, proto.TFixed:
+		word, err := d.word()
+		if err != nil {
+			return err
+		}
+		v.Num = uint64(word)
+		return nil
+	case proto.TObject:
+		return d.id(a, v, index)
+	case proto.TNewID:
+		if a.Generic() {
+			return d.generic(v, index)
+		}
+		return d.id(a, v, index)
+	case proto.TString:
+		text, err := d.string(index, a.Nullable)
+		if err != nil {
+			return err
+		}
+		v.Bytes = text
+		return nil
+	case proto.TArray:
+		raw, err := d.array(index)
+		if err != nil {
+			return err
+		}
+		v.Bytes = raw
+		return nil
+	case proto.TFd:
+		return d.fd(v, index)
+	}
+	return &KindError{Index: index, Want: a.Type, Got: v.Kind}
+}
+
+func (d *decoder) fd(v *Value, index int) error {
+	fd := uint64(d.fds[d.used])
+	if fd > math.MaxInt32 {
+		return &RangeError{Index: index, Value: fd}
+	}
+	v.Num = fd
+	d.used++
+	return nil
+}
+
+func (d *decoder) id(a *proto.Arg, v *Value, index int) error {
+	id, err := d.word()
+	if err != nil {
+		return err
+	}
+	if id == 0 && !a.Nullable {
+		return &NullError{Index: index}
+	}
+	v.Num = uint64(id)
+	return nil
+}
+
+func (d *decoder) generic(v *Value, index int) error {
+	text, err := d.string(index, false)
+	if err != nil {
+		return err
+	}
+	ver, err := d.word()
+	if err != nil {
+		return err
+	}
+	id, err := d.word()
+	if err != nil {
+		return err
+	}
+	if len(text) == 0 {
+		return &StringError{Index: index}
+	}
+	if id == 0 {
+		return &NullError{Index: index}
+	}
+	v.Bytes = text
+	v.Ver = ver
+	v.Num = uint64(id)
+	return nil
+}
+
+func (d *decoder) word() (uint32, error) {
+	if len(d.frame)-d.off < 4 {
+		return 0, &SizeError{Size: len(d.frame)}
+	}
+	v := binary.NativeEndian.Uint32(d.frame[d.off : d.off+4])
+	d.off += 4
+	return v, nil
+}
+
+func (d *decoder) string(index int, nullable bool) ([]byte, error) {
+	length, err := d.word()
+	if err != nil {
+		return nil, err
+	}
+	if length == 0 {
+		if !nullable {
+			return nil, &StringError{Index: index, Length: 0}
+		}
+		return nil, nil
+	}
+	rem := uint32(len(d.frame) - d.off)
+	if length > rem {
+		return nil, &StringError{Index: index, Length: uint64(length)}
+	}
+	n := int(length)
+	end := d.off + padded(n)
+	if end > len(d.frame) || d.frame[d.off+n-1] != 0 {
+		return nil, &StringError{Index: index, Length: uint64(length)}
+	}
+	out := d.frame[d.off : d.off+n-1 : d.off+n-1]
+	if !validString(out) {
+		return nil, &StringError{Index: index, Length: uint64(length)}
+	}
+	d.off = end
+	return out, nil
+}
+
+func (d *decoder) array(index int) ([]byte, error) {
+	length, err := d.word()
+	if err != nil {
+		return nil, err
+	}
+	rem := uint32(len(d.frame) - d.off)
+	if length > rem {
+		return nil, &ArrayError{Index: index, Length: uint64(length)}
+	}
+	n := int(length)
+	end := d.off + padded(n)
+	if end > len(d.frame) {
+		return nil, &ArrayError{Index: index, Length: uint64(length)}
+	}
+	out := d.frame[d.off : d.off+n : d.off+n]
+	d.off = end
+	return out, nil
+}

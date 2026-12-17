@@ -1,0 +1,144 @@
+package vt
+
+import (
+	"strconv"
+	"unicode/utf8"
+)
+
+const kittyEvents = [...]uint{KeyRelease: 3, KeyPress: 1, KeyRepeat: 2}
+
+func kittyBits(m Mods) uint {
+	return xtermBits(m) | uint(m&(CapsLock|NumLock))<<2
+}
+
+func printableText(s string) bool {
+	for i := range len(s) {
+		if controlCode(rune(s[i])) {
+			return false
+		}
+	}
+	return s != "" && utf8.ValidString(s)
+}
+
+func (flags KittyFlags) reportsRelease(k Key) bool {
+	legacyCompatible := k == KeyEnter || k == KeyBackspace || k == KeyTab
+	return flags&KittyReportEvents != 0 && (flags&KittyReportAll != 0 || !legacyCompatible)
+}
+
+func appendKitty(dst []byte, flags KittyFlags, e KeyEvent) []byte {
+	if e.Action == KeyRelease && !flags.reportsRelease(e.Key) {
+		return dst
+	}
+	spec := keySpecs[e.Key]
+	if spec.final == 0 && e.Unshifted > 0 {
+		spec.kitty, spec.final = e.Unshifted, 'u'
+	}
+	if out, done := appendKittyShortcut(dst, flags, e, spec); done {
+		return out
+	}
+	switch {
+	case spec.final == 0 && e.Action != KeyRelease:
+		return append(dst, e.Text...)
+	case spec.final == 0 || spec.modifier && flags&KittyReportAll == 0:
+		return dst
+	}
+	return appendKittySequence(dst, flags, e, spec)
+}
+
+func appendKittyShortcut(dst []byte, flags KittyFlags, e KeyEvent, spec keySpec) ([]byte, bool) {
+	switch {
+	case e.Composing:
+		return dst, !spec.modifier
+	case e.Text != "" && !controlText(e.Text) && e.Key == KeyBackspace:
+		return dst, true
+	case e.Text != "" && !controlText(e.Text) && e.Key == KeyEnter:
+		return append(dst, e.Text...), true
+	case flags&KittyReportAll != 0 || e.effective()&bindingMods != 0:
+		return dst, false
+	}
+	switch e.Key {
+	case KeyEnter:
+		return append(dst, '\r'), true
+	case KeyTab:
+		return append(dst, '\t'), true
+	case KeyBackspace:
+		return append(dst, 127), true
+	}
+	if e.Action != KeyRelease && printableText(e.Text) {
+		return append(dst, e.Text...), true
+	}
+	return dst, false
+}
+
+func appendKittySequence(dst []byte, flags KittyFlags, e KeyEvent, spec keySpec) []byte {
+	mods := kittyBits(e.Mods)
+	var event uint
+	if flags&KittyReportEvents != 0 {
+		event = kittyEvents[e.Action]
+	}
+	if spec.final != 'u' && spec.final != '~' {
+		return appendKittySpecial(dst, spec.final, mods, event)
+	}
+	dst = strconv.AppendInt(append(dst, 27, '['), int64(spec.kitty), 10)
+	if flags&KittyReportAlternates != 0 && !controlCode(spec.kitty) {
+		dst = appendAlternates(dst, e, spec)
+	}
+	if event > 1 || mods != 0 {
+		dst = strconv.AppendUint(append(dst, ';'), uint64(mods)+1, 10)
+	}
+	if event > 1 {
+		dst = strconv.AppendUint(append(dst, ':'), uint64(event), 10)
+	}
+	if flags&KittyReportAssociated != 0 && event != 3 && e.Mods&(Alt|Ctrl|Super) == 0 {
+		dst = appendAssociated(dst, e.Text, event > 1 || mods != 0)
+	}
+	return append(dst, spec.final)
+}
+
+func appendKittySpecial(dst []byte, final byte, mods, event uint) []byte {
+	dst = append(dst, 27, '[')
+	if event != 0 || mods != 0 {
+		dst = strconv.AppendUint(append(dst, '1', ';'), uint64(mods)+1, 10)
+	}
+	if event != 0 {
+		dst = strconv.AppendUint(append(dst, ':'), uint64(event), 10)
+	}
+	return append(dst, final)
+}
+
+func appendAlternates(dst []byte, e KeyEvent, spec keySpec) []byte {
+	if !utf8.ValidString(e.Text) {
+		return dst
+	}
+	first, n := utf8.DecodeRuneInString(e.Text)
+	shifted := n > 0 && first != spec.kitty && e.Mods&Shift != 0
+	if shifted {
+		dst = strconv.AppendInt(append(dst, ':'), int64(first), 10)
+	}
+	base := spec.codepoint
+	if base == 0 || base == spec.kitty || n > 0 && (first == base || n < len(e.Text)) {
+		return dst
+	}
+	if !shifted {
+		dst = append(dst, ':')
+	}
+	return strconv.AppendInt(append(dst, ':'), int64(base), 10)
+}
+
+func appendAssociated(dst []byte, text string, prior bool) []byte {
+	if !utf8.ValidString(text) {
+		return dst
+	}
+	separator := byte(';')
+	for _, c := range text {
+		if controlCode(c) {
+			continue
+		}
+		if separator == ';' && !prior {
+			dst = append(dst, ';')
+		}
+		dst = strconv.AppendInt(append(dst, separator), int64(c), 10)
+		separator = ':'
+	}
+	return dst
+}

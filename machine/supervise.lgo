@@ -1,0 +1,598 @@
+package machine
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	supervisorName = "drher-machine-supervisor"
+	probeName      = "drher-machine-probe"
+	linkName       = "drher-machine-link"
+
+	refuseSubreaper        = 1
+	refuseDescriptorOpen   = 2
+	refuseDescriptorSignal = 3
+	refuseTreeView         = 4
+	refuseWait             = 5
+	refusePoll             = 6
+
+	notRun     = -1
+	missingStatus = -2
+	recordSize = 12
+	proofBound = time.Second
+)
+
+var supervisorProgram = "/proc/self/exe"
+
+func init() {
+	if len(os.Args) == 0 {
+		return
+	}
+	switch os.Args[0] {
+	case supervisorName:
+		if len(os.Args) < 2 || !isSocket(0) {
+			os.Exit(1)
+		}
+		report(supervise(os.Args[1:]))
+		os.Exit(0)
+	case probeName:
+		awaitEnd()
+		os.Exit(0)
+	}
+}
+
+type record struct {
+	status  int32
+	refusal int32
+	errno   int32
+}
+
+type outcome struct {
+	status  int32
+	refusal int32
+	err     error
+	stopped bool
+}
+
+func (o *outcome) fail(step int32, err error) {
+	if o.err == nil && err != nil {
+		o.refusal, o.err = step, err
+	}
+}
+
+func supervise(argv []string) outcome {
+	pending := outcome{status: notRun}
+	if pending.stopRequested() {
+		return pending
+	}
+	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+		return outcome{status: notRun, refusal: refuseSubreaper, err: err}
+	}
+	if _, err := unix.FcntlInt(0, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+		return outcome{status: notRun, err: err}
+	}
+	view, err := os.OpenRoot("/proc/self")
+	if err != nil {
+		return outcome{status: notRun, refusal: refuseTreeView, err: err}
+	}
+	result := superviseIn(view, argv)
+	result.fail(0, view.Close())
+	return result
+}
+
+func superviseIn(view *os.Root, argv []string) outcome {
+	if err := checkTreeView(view); err != nil {
+		return outcome{status: notRun, refusal: refuseTreeView, err: err}
+	}
+	pending := outcome{status: notRun}
+	if pending.stopRequested() {
+		return pending
+	}
+	proof := proveStop(view)
+	if proof.err != nil || proof.stopped {
+		return proof
+	}
+	return watchProgram(view, argv)
+}
+
+// Keep this proc directory open for every scan. A matching self PID alone
+// does not rule out a proc mount inherited from an outer PID namespace.
+func checkTreeView(view *os.Root) error {
+	file := view.Open("status")?
+	defer file.Close()?
+	var stat unix.Statfs_t
+	unix.Fstatfs(int(file.Fd()), &stat)?
+	data := io.ReadAll(file)?
+	_, rest, found := strings.Cut(string(data), "\nNSpid:\t")
+	line, _, _ := strings.Cut(rest, "\n")
+	if stat.Type != unix.PROC_SUPER_MAGIC || !found || strings.TrimSpace(line) != strconv.Itoa(os.Getpid()) {
+		return errors.New("foreign process list")
+	}
+	return nil
+}
+
+// The probe must be visible, receive our signal, die of that signal, and
+// leave no child; a failed proof releases the probe, is kept, and the program never starts.
+var proveStop = probeStop
+
+func probeStop(view *os.Root) outcome {
+	d := drain{outcome: outcome{status: notRun}}
+	// Require ECHILD before the first fork: proves this subreaper has no child yet.
+	if _, _, err := waitChild(-1); !errors.Is(err, unix.ECHILD) {
+		if err == nil {
+			err = unix.EIO
+		}
+		return outcome{status: notRun, refusal: refuseWait, err: err}
+	}
+	hold, err := d.startProbe()
+	if err != nil {
+		return outcome{status: notRun, err: err}
+	}
+	if d.program == 0 {
+		d.fail(refuseWait, unix.Close(hold))
+		return d.outcome
+	}
+	d.deadline = time.Now().Add(proofBound)
+	if !d.untilEmpty(view) {
+		d.releaseProbe(hold)
+		d.status = notRun
+		return d.outcome
+	}
+	d.fail(refuseWait, unix.Close(hold))
+	status := unix.WaitStatus(uint32(d.status))
+	d.status = notRun
+	if !d.stopped && (!d.sent || !status.Signaled() || status.Signal() != unix.SIGKILL) {
+		d.fail(refuseDescriptorSignal, unix.EIO)
+	}
+	return d.outcome
+}
+
+// releaseProbe ends a probe whose proof failed. EOF on the hold pipe frees a
+// waiting probe; a stopped probe cannot read it, so SIGKILL goes through its
+// descriptor while it is unreaped. Only ECHILD ends this ownership.
+func (d *drain) releaseProbe(hold int) {
+	d.fail(refuseWait, unix.Close(hold))
+	delay := time.Millisecond
+	for {
+		// d.status stays notRun until the probe is reaped, so its PID is pinned.
+		if d.status == notRun {
+			if fd, err := openChild(d.program, 0); err == nil {
+				endChild(d, child{pid: d.program, fd: fd})
+				d.fail(refuseDescriptorSignal, unix.Close(fd))
+			}
+		}
+		if d.reapReleased() {
+			return
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, 50*time.Millisecond)
+	}
+}
+
+// reapReleased reaps every ended child without blocking. A denied wait falls
+// back to wait4 without __WALL; only ECHILD reports an empty tree.
+func (d *drain) reapReleased() bool {
+	for {
+		pid, status, err := waitChild(-1)
+		if err != nil && !errors.Is(err, unix.ECHILD) {
+			var fallback unix.WaitStatus
+			pid, err = unix.Wait4(-1, &fallback, unix.WNOHANG, nil)
+			status = int32(fallback)
+		}
+		if errors.Is(err, unix.ECHILD) {
+			return true
+		}
+		if err != nil || pid == 0 {
+			return false
+		}
+		d.recordExit(pid, status)
+	}
+}
+
+var forkProgram = syscall.ForkExec
+var openProbePipe = unix.Pipe2
+
+func (d *drain) startProbe() (int, error) {
+	null := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0)?
+	defer func() { d.fail(refuseWait, unix.Close(null)) }()
+	var pipe [2]int
+	openProbePipe(pipe[:], unix.O_CLOEXEC)?
+	errdefer unix.Close(pipe[1])?
+	defer func() { d.fail(refuseWait, unix.Close(pipe[0])) }()
+	argv := []string{probeName}
+	attr := &syscall.ProcAttr{Env: os.Environ(), Files: []uintptr{uintptr(pipe[0]), uintptr(null), uintptr(null)}}
+	if !d.stopRequested() {
+		d.program = forkProgram(supervisorProgram, argv, attr)?
+	}
+	return pipe[1], nil
+}
+
+func watchProgram(view *os.Root, argv []string) outcome {
+	null, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return outcome{status: notRun, err: err}
+	}
+	attr := &syscall.ProcAttr{Env: os.Environ(), Files: []uintptr{uintptr(null), 1, 2}}
+	pending := outcome{status: notRun}
+	if pending.stopRequested() {
+		pending.fail(0, unix.Close(null))
+		return pending
+	}
+	pid, err := forkProgram(argv[0], argv, attr)
+	closeErr := unix.Close(null)
+	if err != nil {
+		return outcome{status: notRun, err: errors.Join(err, closeErr)}
+	}
+	d := drain{program: pid, outcome: outcome{status: notRun, err: closeErr}}
+	// ForkExec returned our own unreaped child. Only this loop can reap it.
+	fd, err := openChild(pid, 0)
+	if err != nil {
+		d.fail(0, err)
+	} else {
+		ownerEnded, watchErr := watch(fd, time.Time{})
+		d.fail(0, watchErr)
+		if watchErr == nil && !ownerEnded {
+			// Confirmed exit: close without signaling.
+			d.exitedUnreaped = pid
+			d.fail(refuseDescriptorSignal, unix.Close(fd))
+		} else {
+			d.end(child{pid: pid, fd: fd})
+		}
+	}
+	d.untilEmpty(view)
+	d.refusal = 0
+	if d.status == notRun {
+		d.status = missingStatus
+		d.fail(0, unix.ECHILD)
+	}
+	return d.outcome
+}
+
+var pollDescriptors = unix.Poll
+
+// poll waits for an event until the deadline, then reports false. Only
+// interruptions lasting proofBound without a completed call report EINTR.
+func poll(events []unix.PollFd, deadline time.Time) (bool, error) {
+	var interrupted time.Time
+	for {
+		timeout := max(0, int((time.Until(deadline)+time.Millisecond-1)/time.Millisecond))
+		n, err := pollDescriptors(events, timeout)
+		if errors.Is(err, unix.EINTR) && keepRetrying(&interrupted) {
+			continue
+		}
+		if err != nil || n == 0 {
+			return false, err
+		}
+		for _, event := range events {
+			if event.Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+				return false, unix.EIO
+			}
+		}
+		return true, nil
+	}
+}
+
+// keepRetrying starts or continues a run of interrupted calls and reports
+// whether the run is still shorter than proofBound.
+func keepRetrying(since *time.Time) bool {
+	if since.IsZero() {
+		*since = time.Now()
+	}
+	return time.Since(*since) < proofBound
+}
+
+func linkEnded() (bool, error) {
+	events := []unix.PollFd{{Fd: 0, Events: unix.POLLIN}}
+	ready := poll(events, time.Now())?
+	return ready && events[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0, nil
+}
+
+func (o *outcome) stopRequested() bool {
+	ended, err := linkEnded()
+	if err != nil {
+		o.fail(refusePoll, err)
+		return true
+	}
+	o.stopped = ended
+	return ended
+}
+
+// watch waits for the owner to end the link (true) or the child descriptor
+// to read (false): a probe watch ends there with EAGAIN, the program watch restarts.
+func watch(fd int, deadline time.Time) (bool, error) {
+	events := []unix.PollFd{{Fd: 0, Events: unix.POLLIN}, {Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		bound := deadline
+		if bound.IsZero() {
+			bound = time.Now().Add(proofBound)
+		}
+		ready := poll(events, bound)?
+		if !ready {
+			if !deadline.IsZero() {
+				return false, unix.EAGAIN
+			}
+			continue
+		}
+		if events[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
+			return true, nil
+		}
+		if events[1].Revents&unix.POLLIN != 0 {
+			return false, nil
+		}
+		return false, unix.EIO
+	}
+}
+
+type drain struct {
+	outcome
+	program        int
+	sent           bool
+	deadline       time.Time
+	exitedUnreaped int
+}
+
+func (d *drain) proofFailed() bool {
+	if d.deadline.IsZero() {
+		return false
+	}
+	if d.err != nil || d.stopped || d.stopRequested() {
+		return true
+	}
+	if !time.Now().Before(d.deadline) {
+		d.fail(refuseDescriptorSignal, unix.EAGAIN)
+		return true
+	}
+	return false
+}
+
+var scanChildren = (*drain).scan
+
+func (d *drain) untilEmpty(view *os.Root) bool {
+	delay := time.Millisecond
+	for !d.proofFailed() {
+		scanChildren(d, view)
+		if d.proofFailed() {
+			break
+		}
+		if d.reapReady() {
+			return true
+		}
+		if !d.deadline.IsZero() && d.err != nil {
+			break
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, 50*time.Millisecond)
+	}
+	return false
+}
+
+// Linux lists children by the thread that adopted them. The list can miss
+// exits or adoptions; it supplies candidates, never authority or completion.
+func (d *drain) scan(view *os.Root) {
+	tasks, err := fs.ReadDir(view.FS(), "task")
+	if err != nil {
+		d.fail(refuseTreeView, err)
+		return
+	}
+	for _, task := range tasks {
+		data, err := view.ReadFile("task/" + task.Name() + "/children")
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+			continue
+		}
+		if err != nil {
+			d.fail(refuseTreeView, err)
+			continue
+		}
+		for field := range strings.FieldsSeq(string(data)) {
+			d.candidate(field)
+		}
+	}
+}
+
+var openChild = unix.PidfdOpen
+
+func (d *drain) candidate(field string) {
+	pid, err := strconv.Atoi(field)
+	if err != nil || pid <= 0 {
+		d.fail(refuseTreeView, unix.EINVAL)
+		return
+	}
+	owned, running, status, err := ownChild(pid)
+	if err != nil {
+		d.fail(refuseWait, err)
+		return
+	}
+	if !owned {
+		return
+	}
+	if !running {
+		d.recordExit(pid, status)
+		return
+	}
+	if pid == d.exitedUnreaped {
+		return
+	}
+	fd, err := openChild(pid, 0)
+	if err != nil {
+		if !errors.Is(err, unix.ESRCH) {
+			d.fail(refuseDescriptorOpen, err)
+		}
+		return
+	}
+	d.end(child{pid: pid, fd: fd})
+}
+
+// WNOHANG returning zero proves a live child in our own namespace. No
+// waiter runs between that proof and pidfd_open, so its PID stays pinned.
+func ownChild(pid int) (bool, bool, int32, error) {
+	wpid, status, err := waitChild(pid)
+	if errors.Is(err, unix.ECHILD) {
+		return false, false, 0, nil
+	}
+	if err != nil {
+		return false, false, 0, err
+	}
+	return true, wpid == 0, status, nil
+}
+
+type child struct {
+	pid int
+	fd  int
+}
+
+func (d *drain) end(c child) {
+	endChild(d, c)
+	if d.sent && !d.deadline.IsZero() {
+		stopped, err := watch(c.fd, d.deadline)
+		if err != nil {
+			d.fail(refusePoll, err)
+		} else {
+			d.stopped = stopped
+		}
+	}
+	d.fail(refuseDescriptorSignal, unix.Close(c.fd))
+}
+
+var endChild = sendKill
+
+func sendKill(d *drain, c child) {
+	err := unix.PidfdSendSignal(c.fd, unix.SIGKILL, nil, 0)
+	if err == nil {
+		d.sent = d.sent || c.pid == d.program
+	} else if !errors.Is(err, unix.ESRCH) {
+		d.fail(refuseDescriptorSignal, err)
+	}
+}
+
+func (d *drain) reapReady() bool {
+	for {
+		pid, status, err := waitChild(-1)
+		if errors.Is(err, unix.ECHILD) {
+			return true
+		}
+		if err != nil {
+			d.fail(refuseWait, err)
+			return false
+		}
+		if pid == 0 {
+			return false
+		}
+		d.recordExit(pid, status)
+	}
+}
+
+func (d *drain) recordExit(pid int, status int32) {
+	if pid == d.program && d.status == notRun {
+		d.status = status
+	}
+	if pid == d.exitedUnreaped {
+		d.exitedUnreaped = 0
+	}
+}
+
+var waitChild = waitReady
+
+var wait4 = unix.Wait4
+
+func waitReady(pid int) (int, int32, error) {
+	var interrupted time.Time
+	for {
+		var status unix.WaitStatus
+		var rusage unix.Rusage
+		wpid, err := wait4(pid, &status, unix.WNOHANG|unix.WALL, &rusage)
+		if errors.Is(err, unix.EINTR) && keepRetrying(&interrupted) {
+			continue
+		}
+		return wpid, int32(status), err
+	}
+}
+
+func report(result outcome) {
+	var data [recordSize]byte
+	binary.LittleEndian.PutUint32(data[0:4], uint32(result.status))
+	binary.LittleEndian.PutUint32(data[4:8], uint32(result.refusal))
+	binary.LittleEndian.PutUint32(data[8:12], uint32(recordErrno(result.err)))
+	for rest := data[:]; len(rest) > 0; {
+		n, err := unix.Write(0, rest)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n == 0 {
+			return
+		}
+		rest = rest[n:]
+	}
+}
+
+func readRecord(link int) (record, error) {
+	var data [recordSize]byte
+	for filled := 0; filled < recordSize; {
+		n, err := unix.Read(link, data[filled:])
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return record{}, err
+		}
+		if n == 0 {
+			return record{}, io.ErrUnexpectedEOF
+		}
+		filled += n
+	}
+	return record{
+		status:  int32(binary.LittleEndian.Uint32(data[0:4])),
+		refusal: int32(binary.LittleEndian.Uint32(data[4:8])),
+		errno:   int32(binary.LittleEndian.Uint32(data[8:12])),
+	}, nil
+}
+
+func capability(refusal int32) string {
+	switch refusal {
+	case refuseSubreaper:
+		return "child subreaper"
+	case refuseDescriptorOpen:
+		return "process descriptor open"
+	case refuseTreeView:
+		return "the process list of this PID namespace"
+	case refuseWait:
+		return "waiting for ended children"
+	case refusePoll:
+		return "process descriptor polling"
+	}
+	return "SIGKILL through a descriptor"
+}
+
+func recordErrno(err error) int32 {
+	if err == nil {
+		return 0
+	}
+	if errno, ok := errors.AsType[unix.Errno](err); ok {
+		return int32(errno)
+	}
+	return int32(unix.EIO)
+}
+
+func awaitEnd() {
+	var buffer [1]byte
+	for {
+		_, err := unix.Read(0, buffer[:])
+		if !errors.Is(err, unix.EINTR) {
+			return
+		}
+	}
+}
+
+func isSocket(fd int) bool {
+	var stat unix.Stat_t
+	return unix.Fstat(fd, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFSOCK
+}

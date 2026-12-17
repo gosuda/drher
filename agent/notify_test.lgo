@@ -1,0 +1,1021 @@
+package agent_test
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+)
+
+type notifyStep struct {
+	view     agent.View
+	vis      agent.Visibility
+	at       time.Duration
+	isTick   bool
+	wantPend agent.Notice
+	wantDue  time.Duration?
+	wantTold agent.Notice
+}
+
+type notifyRuleCase struct {
+	name   string
+	policy agent.NotifyPolicy
+	steps  []notifyStep
+}
+
+func authView(run uint64, label agent.Label, prompt, completion uint64) agent.View {
+	return agent.View{
+		Run:           run,
+		Label:         label,
+		Prompt:        agent.Prompt{Serial: prompt},
+		Completion:    completion,
+		Name:          "omp",
+		Authenticated: true,
+	}
+}
+
+func displayView(run uint64, label agent.Label) agent.View {
+	return agent.View{
+		Run:   run,
+		Label: label,
+		Name:  "omp",
+	}
+}
+
+func askNotice(run, serial uint64) agent.Notice {
+	return agent.Notice{Run: run, Serial: serial, Kind: agent.NoticeNeedsYou}
+}
+
+func doneNotice(run, completion uint64) agent.Notice {
+	return agent.Notice{Run: run, Serial: completion, Kind: agent.NoticeDone}
+}
+
+func newNotifier(t *testing.T, policy agent.NotifyPolicy) agent.Notifier {
+	t.Helper()
+	n, err := agent.NewNotifier(policy)
+	if err != nil {
+		t.Fatalf("NewNotifier(%d): %v", policy, err)
+		return agent.Notifier{}
+	}
+	return n
+}
+
+func sameStampDue(got agent.Stamp?, want time.Duration?) bool {
+	if got == nil {
+		return want == nil
+	}
+	if want == nil {
+		return false
+	}
+	return time.Duration(got) == time.Duration(want)
+}
+
+func stampDueText(d agent.Stamp?) string {
+	if d == nil {
+		return "none"
+	}
+	return time.Duration(d).String()
+}
+
+func collect(told *[]agent.Notice, got agent.Notice) {
+	if got != (agent.Notice{}) {
+		*told = append(*told, got)
+	}
+}
+
+func checkStep(t *testing.T, n *agent.Notifier, idx int, s notifyStep) {
+	t.Helper()
+	if s.isTick {
+		if got := n.Tick(agent.Stamp(s.at), s.vis); got != s.wantTold {
+			t.Fatalf("step %d: Tick(%v, vis %d)=%+v, want %+v", idx, s.at, s.vis, got, s.wantTold)
+		}
+	} else if got := n.Observe(s.view, s.vis, agent.Stamp(s.at)); got != s.wantTold {
+		t.Fatalf("step %d: Observe(%v, vis %d)=%+v, want %+v", idx, s.at, s.vis, got, s.wantTold)
+	}
+	if n.Pending() != s.wantPend {
+		t.Fatalf("step %d: Pending()=%+v, want %+v", idx, n.Pending(), s.wantPend)
+	}
+	if !sameStampDue(n.Due(), s.wantDue) {
+		t.Fatalf("step %d: Due()=%s, want %v", idx, stampDueText(n.Due()), s.wantDue ?? -1)
+	}
+}
+
+func notifyCoreRules() []notifyRuleCase {
+	d, ms, hid, shown := agent.Dwell, time.Millisecond, agent.PaneHidden, agent.PaneVisible
+	work1 := authView(1, agent.Working, 0, 0)
+	ask11 := authView(1, agent.NeedsYou, 1, 0)
+	done11 := authView(1, agent.Done, 0, 1)
+	return []notifyRuleCase{
+		{name: "working_to_needs_you_hidden", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: work1, vis: hid, at: 0},
+			{view: ask11, vis: hid, at: 10 * ms, wantPend: askNotice(1, 1), wantDue: 10*ms + d},
+			{isTick: true, vis: hid, at: 10*ms + d - 1, wantPend: askNotice(1, 1), wantDue: 10*ms + d},
+			{isTick: true, vis: hid, at: 10*ms + d, wantTold: askNotice(1, 1)},
+			{isTick: true, vis: hid, at: 10*ms + 2*d},
+		}},
+		{name: "working_to_done_hidden_enabled", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: work1, vis: hid, at: 0},
+			{view: done11, vis: hid, at: 20 * ms, wantPend: doneNotice(1, 1), wantDue: 20*ms + d},
+			{isTick: true, vis: hid, at: 20*ms + d - 1, wantPend: doneNotice(1, 1), wantDue: 20*ms + d},
+			{isTick: true, vis: hid, at: 20*ms + d, wantTold: doneNotice(1, 1)},
+		}},
+		{name: "working_to_done_hidden_disabled", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: work1, vis: hid, at: 0},
+			{view: done11, vis: hid, at: 20 * ms},
+			{isTick: true, vis: hid, at: 20*ms + d},
+		}},
+		{name: "visible_pane_suppresses_and_no_retroactive_alert", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: work1, vis: shown, at: 0},
+			{view: ask11, vis: shown, at: 10 * ms},
+			{view: ask11, vis: hid, at: 20 * ms},
+			{isTick: true, vis: hid, at: 20*ms + d},
+			{view: done11, vis: shown, at: 30*ms + d},
+			{view: done11, vis: hid, at: 40*ms + d},
+			{isTick: true, vis: hid, at: 40*ms + 2*d},
+		}},
+		{name: "overdue_repeat_waits_for_tick", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask11, vis: hid, at: d + 1, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: hid, at: d + 1, wantTold: askNotice(1, 1)},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+		{name: "repeat_preserves_deadline_and_notifies_once", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask11, vis: hid, at: 50 * ms, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: hid, at: d, wantTold: askNotice(1, 1)},
+			{view: ask11, vis: hid, at: d + 10*ms},
+			{isTick: true, vis: hid, at: 2*d + 10*ms},
+		}},
+	}
+}
+
+func notifySuccessorRules() []notifyRuleCase {
+	d, ms, hid := agent.Dwell, time.Millisecond, agent.PaneHidden
+	work1 := authView(1, agent.Working, 0, 0)
+	ask11 := authView(1, agent.NeedsYou, 1, 0)
+	ask12 := authView(1, agent.NeedsYou, 2, 0)
+	withdrawn1 := authView(1, agent.NeedsYou, 0, 0)
+	return []notifyRuleCase{
+		{name: "successor_inside_dwell_presents_prompt_then_arms", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask12, vis: hid, at: 60 * ms, wantTold: askNotice(1, 1), wantPend: askNotice(1, 2), wantDue: 60*ms + d},
+			{isTick: true, vis: hid, at: d, wantPend: askNotice(1, 2), wantDue: 60*ms + d},
+			{isTick: true, vis: hid, at: 60*ms + d, wantTold: askNotice(1, 2)},
+		}},
+		{name: "matured_successor_presented_by_observe", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask12, vis: hid, at: d, wantTold: askNotice(1, 1), wantPend: askNotice(1, 2), wantDue: 2 * d},
+			{isTick: true, vis: hid, at: d, wantPend: askNotice(1, 2), wantDue: 2 * d},
+			{isTick: true, vis: hid, at: 2 * d, wantTold: askNotice(1, 2)},
+		}},
+		{name: "withdrawal_tree_presents_prompt", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: withdrawn1, vis: hid, at: 50 * ms, wantTold: askNotice(1, 1)},
+			{isTick: true, vis: hid, at: 2 * d},
+			{view: ask12, vis: hid, at: 2*d + 10*ms, wantPend: askNotice(1, 2), wantDue: 3*d + 10*ms},
+			{view: work1, vis: hid, at: 2*d + 20*ms, wantTold: askNotice(1, 2)},
+			{isTick: true, vis: hid, at: 4 * d},
+		}},
+	}
+}
+
+func notifyReplayRules() []notifyRuleCase {
+	d, ms, hid, shown := agent.Dwell, time.Millisecond, agent.PaneHidden, agent.PaneVisible
+	ask73 := authView(7, agent.NeedsYou, 3, 0)
+	ask74 := authView(7, agent.NeedsYou, 4, 0)
+	ask81 := authView(8, agent.NeedsYou, 1, 0)
+	done71 := authView(7, agent.Done, 0, 1)
+	done81 := authView(8, agent.Done, 0, 1)
+	withdrawn7 := authView(7, agent.NeedsYou, 0, 0)
+	return []notifyRuleCase{
+		{name: "replay_timeline_stale_prior_run_and_new_run", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: ask73, vis: hid, at: 0, wantPend: askNotice(7, 3), wantDue: d},
+			{view: withdrawn7, vis: hid, at: 10 * ms, wantTold: askNotice(7, 3)},
+			{view: ask73, vis: hid, at: 20 * ms},
+			{view: ask74, vis: hid, at: 30 * ms, wantPend: askNotice(7, 4), wantDue: 30*ms + d},
+			{view: ask73, vis: hid, at: 40 * ms, wantPend: askNotice(7, 4), wantDue: 30*ms + d},
+			{view: ask73, vis: shown, at: 50 * ms},
+			{view: ask74, vis: hid, at: 60 * ms},
+			{view: ask81, vis: hid, at: 70 * ms, wantPend: askNotice(8, 1), wantDue: 70*ms + d},
+			{view: done71, vis: hid, at: 80 * ms, wantPend: askNotice(8, 1), wantDue: 70*ms + d},
+			{view: withdrawn7, vis: hid, at: 90 * ms, wantPend: askNotice(8, 1), wantDue: 70*ms + d},
+			{isTick: true, vis: hid, at: 70*ms + d, wantTold: askNotice(8, 1)},
+			{view: done81, vis: hid, at: 70*ms + d, wantPend: doneNotice(8, 1), wantDue: 70*ms + 2*d},
+			{view: ask81, vis: hid, at: 80*ms + d, wantPend: doneNotice(8, 1), wantDue: 70*ms + 2*d},
+			{isTick: true, vis: hid, at: 70*ms + 2*d, wantTold: doneNotice(8, 1)},
+		}},
+	}
+}
+
+func notifyEndRules() []notifyRuleCase {
+	d, ms, hid := agent.Dwell, time.Millisecond, agent.PaneHidden
+	ask11 := authView(1, agent.NeedsYou, 1, 0)
+	done11 := authView(1, agent.Done, 0, 1)
+	quiet1 := authView(1, agent.Quiet, 0, 1)
+	return []notifyRuleCase{
+		{name: "matured_prompt_presented_by_done_observe", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: done11, vis: hid, at: d, wantTold: askNotice(1, 1), wantPend: doneNotice(1, 1), wantDue: 2 * d},
+			{isTick: true, vis: hid, at: 2 * d, wantTold: doneNotice(1, 1)},
+		}},
+		{name: "done_preserves_wide_completion", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: authView(1, agent.Done, 0, 1<<32+7), vis: hid, wantPend: doneNotice(1, 1<<32+7), wantDue: d},
+			{isTick: true, vis: hid, at: d, wantTold: doneNotice(1, 1<<32+7)},
+		}},
+		{name: "seen_done_presents_done", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: done11, vis: hid, at: 0, wantPend: doneNotice(1, 1), wantDue: d},
+			{view: quiet1, vis: hid, at: 50 * ms, wantTold: doneNotice(1, 1)},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+		{name: "clear_and_exit_present_pending", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: agent.View{Label: agent.Unknown}, vis: hid, at: 20 * ms, wantTold: askNotice(1, 1)},
+			{isTick: true, vis: hid, at: d},
+			{view: done11, vis: hid, at: d + 10*ms, wantPend: doneNotice(1, 1), wantDue: 2*d + 10*ms},
+			{view: agent.View{Label: agent.Exited}, vis: hid, at: d + 20*ms, wantTold: doneNotice(1, 1)},
+			{isTick: true, vis: hid, at: 3 * d},
+		}},
+	}
+}
+
+func notifyTreeVisibilityRules() []notifyRuleCase {
+	d, ms, hid, shown := agent.Dwell, time.Millisecond, agent.PaneHidden, agent.PaneVisible
+	ask11 := authView(1, agent.NeedsYou, 1, 0)
+	ask12 := authView(1, agent.NeedsYou, 2, 0)
+	return []notifyRuleCase{
+		{name: "becoming_visible_cancels_pending", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask11, vis: shown, at: d / 2},
+			{view: ask11, vis: hid, at: d/2 + ms},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+		{name: "visible_successor_drops_without_presenting", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask12, vis: shown, at: 50 * ms},
+			{view: ask12, vis: hid, at: 60 * ms},
+			{isTick: true, vis: hid, at: 3 * d},
+		}},
+		{name: "unknown_visibility_never_arms", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: agent.Visibility(99), at: 10 * ms},
+			{view: ask11, vis: hid, at: 20 * ms},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+		{name: "unknown_visibility_clears_armed_slot", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask11, vis: agent.Visibility(99), at: 10 * ms},
+			{view: ask11, vis: hid, at: 20 * ms},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+		{name: "unknown_visibility_successor_presents_nothing", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{view: ask12, vis: agent.Visibility(99), at: 10 * ms},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+		{name: "zero_visibility_is_visible", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: agent.Visibility(0), at: 10 * ms},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+	}
+}
+
+func notifyLocalFocusRules() []notifyRuleCase {
+	d, ms, hid, shown := agent.Dwell, time.Millisecond, agent.PaneHidden, agent.PaneVisible
+	ask11 := authView(1, agent.NeedsYou, 1, 0)
+	ask12 := authView(1, agent.NeedsYou, 2, 0)
+	return []notifyRuleCase{
+		{name: "local_focus_cancels_and_keeps_confirmation", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: shown, at: 50 * ms},
+			{isTick: true, vis: hid, at: d},
+			{view: ask11, vis: hid, at: d + 10*ms},
+			{view: ask12, vis: hid, at: d + 20*ms, wantPend: askNotice(1, 2), wantDue: 2*d + 20*ms},
+			{isTick: true, vis: hid, at: 2*d + 20*ms, wantTold: askNotice(1, 2)},
+		}},
+		{name: "show_then_hide_before_next_tree_cancels", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: shown, at: 30 * ms},
+			{isTick: true, vis: hid, at: 40 * ms},
+			{isTick: true, vis: hid, at: d},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+		{name: "visible_through_tick_presents_nothing", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: shown, at: d},
+			{isTick: true, vis: hid, at: d + 1},
+		}},
+		{name: "unknown_local_visibility_clears_armed_slot", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: agent.Visibility(99), at: 10 * ms},
+			{isTick: true, vis: hid, at: d},
+		}},
+		{name: "hidden_local_sample_keeps_deadline", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: 0, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: hid, at: 30 * ms, wantPend: askNotice(1, 1), wantDue: d},
+			{isTick: true, vis: hid, at: d, wantTold: askNotice(1, 1)},
+		}},
+		{name: "earlier_hidden_sample_keeps_deadline", policy: agent.NotifyNeedsYouOnly, steps: []notifyStep{
+			{view: ask11, vis: hid, at: time.Second, wantPend: askNotice(1, 1), wantDue: time.Second + d},
+			{isTick: true, vis: hid, at: time.Second - ms, wantPend: askNotice(1, 1), wantDue: time.Second + d},
+			{isTick: true, vis: hid, at: time.Second + d, wantTold: askNotice(1, 1)},
+		}},
+	}
+}
+
+func notifyAuthRules() []notifyRuleCase {
+	d, ms, hid := agent.Dwell, time.Millisecond, agent.PaneHidden
+	return []notifyRuleCase{
+		{name: "unauthenticated_display_only_never_notifies", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: displayView(1, agent.Working), vis: hid, at: 0},
+			{view: displayView(1, agent.NeedsYou), vis: hid, at: 10 * ms},
+			{view: displayView(1, agent.Done), vis: hid, at: 20 * ms},
+			{view: agent.View{Run: 1, Label: agent.NeedsYou, Prompt: agent.Prompt{Serial: 1}}, vis: hid, at: 30 * ms},
+			{view: agent.View{Run: 1, Label: agent.Done, Completion: 1}, vis: hid, at: 40 * ms},
+			{isTick: true, vis: hid, at: 2 * d},
+		}},
+		{name: "unpublished_prompt_and_zero_identities_suppressed", policy: agent.NotifyNeedsYouAndDone, steps: []notifyStep{
+			{view: authView(1, agent.NeedsYou, 0, 0), vis: hid, at: 0},
+			{view: authView(1, agent.Done, 0, 0), vis: hid, at: 10 * ms},
+			{view: authView(0, agent.NeedsYou, 1, 0), vis: hid, at: 20 * ms},
+			{view: authView(0, agent.Done, 0, 1), vis: hid, at: 30 * ms},
+			{view: authView(1, agent.Working, 1, 1), vis: hid, at: 40 * ms},
+			{isTick: true, vis: hid, at: 2 * d},
+			{view: authView(1, agent.NeedsYou, 1, 0), vis: hid, at: 2 * d, wantPend: askNotice(1, 1), wantDue: 3 * d},
+			{isTick: true, vis: hid, at: 3 * d, wantTold: askNotice(1, 1)},
+		}},
+	}
+}
+
+func runRuleCases(t *testing.T, cases []notifyRuleCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newNotifier(t, tc.policy)
+			for i, s := range tc.steps {
+				checkStep(t, &n, i, s)
+			}
+		})
+	}
+}
+
+func TestNotifierRuleTable(t *testing.T) {
+	runRuleCases(t, notifyCoreRules())
+	runRuleCases(t, notifySuccessorRules())
+	runRuleCases(t, notifyReplayRules())
+	runRuleCases(t, notifyEndRules())
+	runRuleCases(t, notifyTreeVisibilityRules())
+	runRuleCases(t, notifyLocalFocusRules())
+	runRuleCases(t, notifyAuthRules())
+}
+
+func TestNotifierRefusesUnknownPolicy(t *testing.T) {
+	for _, policy := range []agent.NotifyPolicy{agent.NotifyNeedsYouOnly, agent.NotifyNeedsYouAndDone} {
+		if _, err := agent.NewNotifier(policy); err != nil {
+			t.Fatalf("policy %d: NewNotifier returned %v", policy, err)
+		}
+	}
+	for _, policy := range []agent.NotifyPolicy{agent.NotifyPolicy(2), agent.NotifyPolicy(99), agent.NotifyPolicy(255)} {
+		if _, err := agent.NewNotifier(policy); !errors.Is(err, agent.ErrPolicy) {
+			t.Fatalf("policy %d: NewNotifier err=%v, want ErrPolicy", policy, err)
+		}
+	}
+}
+
+func TestNotifierZeroValueDefaultsToNeedsYouOnly(t *testing.T) {
+	var n agent.Notifier
+	hid := agent.PaneHidden
+	want := askNotice(1, 1)
+
+	n.Observe(authView(1, agent.Done, 0, 1), hid, agent.Stamp(0))
+	if n.Pending() != (agent.Notice{}) || n.Tick(agent.Stamp(agent.Dwell), hid) != (agent.Notice{}) {
+		t.Fatalf("zero-value Notifier must not present Done")
+	}
+	n.Observe(authView(1, agent.NeedsYou, 1, 0), hid, agent.Stamp(agent.Dwell))
+	if n.Pending() != want || n.Tick(agent.Stamp(2*agent.Dwell-1), hid) != (agent.Notice{}) {
+		t.Fatalf("zero-value Notifier must arm the fresh prompt: pending=%+v", n.Pending())
+	}
+	if got := n.Tick(agent.Stamp(2*agent.Dwell), hid); got != want || n.Tick(agent.Stamp(3*agent.Dwell), hid) != (agent.Notice{}) {
+		t.Fatalf("zero-value Notifier must present the fresh prompt once: %+v", got)
+	}
+}
+
+func mustStartChannel(t *testing.T, tr *agent.Tracker, name string, at time.Duration) uint64 {
+	t.Helper()
+	run, _, err := tr.ChannelStart(name, at)
+	if err != nil {
+		t.Fatalf("ChannelStart(%q, %v): %v", name, at, err)
+		return 0
+	}
+	return run
+}
+
+func mustChannelUpdate(t *testing.T, tr *agent.Tracker, rep agent.ChannelReport, at time.Duration) {
+	t.Helper()
+	if _, err := tr.ChannelUpdate(rep, at); err != nil {
+		t.Fatalf("ChannelUpdate(%+v, %v): %v", rep, at, err)
+	}
+}
+
+func mustPublishTree(t *testing.T, tr *agent.Tracker, at time.Duration) agent.View {
+	t.Helper()
+	v, pub := tr.StartTree(at, true, 0)
+	if !pub || v.Label != agent.NeedsYou || v.Prompt.Serial == 0 || !v.Authenticated {
+		t.Fatalf("Tree at %v did not publish the prompt: %+v published=%v", at, v, pub)
+		return agent.View{}
+	}
+	return v
+}
+
+func mustPublishedPrompt(t *testing.T, tr *agent.Tracker, question string, at time.Duration) agent.View {
+	t.Helper()
+	mustChannelUpdate(t, tr, agent.ChannelReport{Run: tr.View(0).Run, Label: agent.NeedsYou, Question: question}, at)
+	return mustPublishTree(t, tr, at)
+}
+
+func mustWithdrawalTree(t *testing.T, tr *agent.Tracker, question string, at time.Duration) agent.View {
+	t.Helper()
+	mustChannelUpdate(t, tr, agent.ChannelReport{Run: tr.View(0).Run, Label: agent.NeedsYou, Question: question}, at)
+	v, pub := tr.StartTree(at, true, 0)
+	if pub || v.Label != agent.NeedsYou || v.Prompt.Serial != 0 || !v.Authenticated {
+		t.Fatalf("Tree at %v is not a withdrawal Tree: %+v published=%v", at, v, pub)
+	}
+	return v
+}
+
+func TestNotifierPresentsEveryPromptAcrossWithdrawalTrees(t *testing.T) {
+	hid := agent.PaneHidden
+	tr := agent.NewTracker(agent.LaunchChannel)
+	n := newNotifier(t, agent.NotifyNeedsYouOnly)
+	run := mustStartChannel(t, &tr, "omp", 0)
+	var told []agent.Notice
+	collect(&told, n.Observe(mustPublishedPrompt(t, &tr, "Approve?", 0), hid, tr.Now()))
+	for i, q := range []string{"Delete file?", "Run tests?", "Waiting for you"} {
+		at := time.Duration(i+1) * agent.Dwell
+		collect(&told, n.Observe(mustWithdrawalTree(t, &tr, q, at-agent.Dwell/2), hid, tr.Now()))
+		collect(&told, n.Observe(mustPublishTree(t, &tr, at), hid, tr.Now()))
+	}
+	tr.StartTree(6*agent.Dwell, false, 0)
+	collect(&told, n.Tick(tr.Now(), hid))
+	want := []agent.Notice{askNotice(run, 1), askNotice(run, 2), askNotice(run, 3), askNotice(run, 4)}
+	if !slices.Equal(told, want) {
+		t.Fatalf("presented %v, want %v", told, want)
+	}
+}
+
+func TestNotifierKeepsPromptsConfirmedInsideOneDwell(t *testing.T) {
+	ms, hid := time.Millisecond, agent.PaneHidden
+	tr := agent.NewTracker(agent.LaunchChannel)
+	run := mustStartChannel(t, &tr, "omp", 0)
+	first := mustPublishedPrompt(t, &tr, "Approve?", 0)
+	second := mustPublishedPrompt(t, &tr, "Delete file?", agent.Dwell)
+	n := newNotifier(t, agent.NotifyNeedsYouOnly)
+	var told []agent.Notice
+	collect(&told, n.Observe(first, hid, agent.Stamp(90*ms)))
+	collect(&told, n.Observe(second, hid, agent.Stamp(110*ms)))
+	collect(&told, n.Tick(agent.Stamp(210*ms), hid))
+	want := []agent.Notice{askNotice(run, 1), askNotice(run, 2)}
+	if !slices.Equal(told, want) {
+		t.Fatalf("presented %v, want %v", told, want)
+	}
+}
+
+func TestNotifierDeliversEachConfirmedTuple(t *testing.T) {
+	hid := agent.PaneHidden
+	for _, observeFirst := range []bool{true, false} {
+		tr := agent.NewTracker(agent.LaunchChannel)
+		n := newNotifier(t, agent.NotifyNeedsYouOnly)
+		var told []agent.Notice
+		mustStartChannel(t, &tr, "omp", 0)
+		collect(&told, n.Observe(mustPublishedPrompt(t, &tr, "Approve?", 0), hid, tr.Now()))
+		v2 := mustPublishedPrompt(t, &tr, "Delete file?", agent.Dwell)
+		if observeFirst {
+			collect(&told, n.Observe(v2, hid, tr.Now()))
+			collect(&told, n.Tick(tr.Now(), hid))
+		} else {
+			collect(&told, n.Tick(tr.Now(), hid))
+			collect(&told, n.Observe(v2, hid, tr.Now()))
+		}
+		tr.StartTree(2*agent.Dwell, false, 0)
+		collect(&told, n.Tick(tr.Now(), hid))
+		if want := []agent.Notice{askNotice(1, 1), askNotice(1, 2)}; !slices.Equal(told, want) {
+			t.Fatalf("observeFirst=%v: presented %v, want %v", observeFirst, told, want)
+		}
+	}
+}
+
+func TestNotifierDebounceUsesTrackerClock(t *testing.T) {
+	ms, hid := time.Millisecond, agent.PaneHidden
+	tr := agent.NewTracker(agent.LaunchChannel)
+	n := newNotifier(t, agent.NotifyNeedsYouOnly)
+
+	mustStartChannel(t, &tr, "omp", 100*ms)
+	mustChannelUpdate(t, &tr, agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: "Approve?"}, 100*ms)
+	v := mustPublishTree(t, &tr, 10*ms)
+	if got := n.Observe(v, hid, tr.Now()); got != (agent.Notice{}) {
+		t.Fatalf("first Observe presented %+v, want nothing", got)
+	}
+	if !sameStampDue(n.Due(), 200*ms) {
+		t.Fatalf("Due()=%s, want 200ms", stampDueText(n.Due()))
+	}
+	if got := n.Tick(agent.Stamp(110*ms), hid); got != (agent.Notice{}) {
+		t.Fatalf("Tick(110ms)=%+v, want nothing after 10 ms on the Tracker clock", got)
+	}
+	if got := n.Tick(agent.Stamp(199*ms), hid); got != (agent.Notice{}) {
+		t.Fatalf("Tick(199ms)=%+v, want nothing", got)
+	}
+	tr.StartTree(200*ms, false, 0)
+	if got := n.Tick(tr.Now(), hid); got != askNotice(1, 1) {
+		t.Fatalf("Tick at 200ms=%+v, want %+v", got, askNotice(1, 1))
+	}
+}
+
+func TestNotifierDeadlineKeepsNanoseconds(t *testing.T) {
+	hid := agent.PaneHidden
+	confirmed := 100*time.Millisecond + 1
+	tr := agent.NewTracker(agent.LaunchChannel)
+	run := mustStartChannel(t, &tr, "omp", 0)
+	mustChannelUpdate(t, &tr, agent.ChannelReport{Run: run, Label: agent.NeedsYou, Question: "Approve?"}, 0)
+	n := newNotifier(t, agent.NotifyNeedsYouOnly)
+	if got := n.Observe(mustPublishTree(t, &tr, confirmed), hid, tr.Now()); got != (agent.Notice{}) {
+		t.Fatalf("Observe presented %+v, want nothing", got)
+	}
+	if !sameStampDue(n.Due(), confirmed+agent.Dwell) {
+		t.Fatalf("Due()=%s, want %v", stampDueText(n.Due()), confirmed+agent.Dwell)
+	}
+	if got := n.Tick(agent.Stamp(confirmed+agent.Dwell-1), hid); got != (agent.Notice{}) {
+		t.Fatalf("Tick 1ns before the deadline presented %+v", got)
+	}
+	if got := n.Tick(agent.Stamp(confirmed+agent.Dwell), hid); got != askNotice(run, 1) {
+		t.Fatalf("Tick at the deadline=%+v, want %+v", got, askNotice(run, 1))
+	}
+}
+
+func TestNotifierFirstNegativeSample(t *testing.T) {
+	ms, hid := time.Millisecond, agent.PaneHidden
+	tr := agent.NewTracker(agent.LaunchChannel)
+	n := newNotifier(t, agent.NotifyNeedsYouOnly)
+
+	mustStartChannel(t, &tr, "omp", -50*ms)
+	v := mustPublishedPrompt(t, &tr, "Approve?", -50*ms)
+	if got := n.Observe(v, hid, tr.Now()); got != (agent.Notice{}) {
+		t.Fatalf("first Observe presented %+v, want nothing", got)
+	}
+	if !sameStampDue(n.Due(), 50*ms) {
+		t.Fatalf("Due()=%s, want 50ms", stampDueText(n.Due()))
+	}
+	if got := n.Tick(agent.Stamp(49*ms), hid); got != (agent.Notice{}) {
+		t.Fatalf("Tick(49ms)=%+v, want nothing", got)
+	}
+	tr.StartTree(50*ms, false, 0)
+	if got := n.Tick(tr.Now(), hid); got != askNotice(1, 1) {
+		t.Fatalf("Tick(50ms)=%+v, want %+v", got, askNotice(1, 1))
+	}
+}
+
+func TestNotifierEmptyNamePrompt(t *testing.T) {
+	hid := agent.PaneHidden
+	tr := agent.NewTracker(agent.LaunchChannel)
+	n := newNotifier(t, agent.NotifyNeedsYouOnly)
+
+	mustStartChannel(t, &tr, "", 0)
+	v := mustPublishedPrompt(t, &tr, "Approve?", 0)
+	if v.Name != "" {
+		t.Fatalf("view=%+v, want an empty authenticated name", v)
+	}
+	if got := n.Observe(v, hid, tr.Now()); got != (agent.Notice{}) {
+		t.Fatalf("first Observe presented %+v, want nothing", got)
+	}
+	tr.StartTree(agent.Dwell, false, 0)
+	if got := n.Tick(tr.Now(), hid); got != askNotice(1, 1) {
+		t.Fatalf("Tick=%+v, want %+v", got, askNotice(1, 1))
+	}
+}
+
+func TestNotifierWideIdentities(t *testing.T) {
+	const run = uint64(1)<<33 + 7
+	d, hid := agent.Dwell, agent.PaneHidden
+	tr := agent.NewTracker(agent.LaunchChannel)
+	agent.SetCountersForTest(&tr, run-1, 0)
+	n := newNotifier(t, agent.NotifyNeedsYouAndDone)
+	var told []agent.Notice
+
+	mustStartChannel(t, &tr, "omp", 0)
+	agent.SetCountersForTest(&tr, run, 1<<32-1)
+	collect(&told, n.Observe(mustPublishedPrompt(t, &tr, "Approve?", 0), hid, tr.Now()))
+	collect(&told, n.Observe(mustPublishedPrompt(t, &tr, "Delete file?", d), hid, tr.Now()))
+	mustChannelUpdate(t, &tr, agent.ChannelReport{Run: run, Label: agent.Done}, 2*d)
+	done, _ := tr.StartTree(2*d, true, 0)
+	collect(&told, n.Observe(done, hid, tr.Now()))
+	mustStartChannel(t, &tr, "omp", 3*d)
+	collect(&told, n.Observe(mustPublishedPrompt(t, &tr, "Approve?", 3*d), hid, tr.Now()))
+	tr.StartTree(5*d, false, 0)
+	collect(&told, n.Tick(tr.Now(), hid))
+
+	want := []agent.Notice{askNotice(run, 1<<32), askNotice(run, 1<<32+1), doneNotice(run, 1), askNotice(run+1, 1)}
+	if !slices.Equal(told, want) {
+		t.Fatalf("presented %v, want %v", told, want)
+	}
+}
+
+func TestNotifierDeadlineNearMaxInt64(t *testing.T) {
+	limit := time.Duration(math.MaxInt64)
+	hid := agent.PaneHidden
+	ask := authView(1, agent.NeedsYou, 1, 0)
+	want := askNotice(1, 1)
+
+	nShort := newNotifier(t, agent.NotifyNeedsYouOnly)
+	if got := nShort.Observe(ask, hid, agent.Stamp(limit-1)); got != (agent.Notice{}) {
+		t.Fatal("expected nothing presented at limit-1")
+	}
+	if nShort.Due() != nil || nShort.Tick(agent.Stamp(limit), hid) != (agent.Notice{}) || nShort.Pending() != want {
+		t.Fatalf("short overflow window fired early: due=%v pend=%+v", stampDueText(nShort.Due()), nShort.Pending())
+	}
+
+	nExact := newNotifier(t, agent.NotifyNeedsYouOnly)
+	if got := nExact.Observe(ask, hid, agent.Stamp(limit-agent.Dwell)); got != (agent.Notice{}) {
+		t.Fatal("expected nothing presented at limit-Dwell")
+	}
+	if !sameStampDue(nExact.Due(), limit) {
+		t.Fatalf("exact boundary Due()=%s, want %v", stampDueText(nExact.Due()), limit)
+	}
+	if nExact.Tick(agent.Stamp(limit-1), hid) != (agent.Notice{}) {
+		t.Fatal("fired 1ns before exact boundary")
+	}
+	if got := nExact.Tick(agent.Stamp(limit), hid); got != want || nExact.Due() != nil {
+		t.Fatalf("exact boundary Tick=%+v due=%v, want %+v", got, stampDueText(nExact.Due()), want)
+	}
+}
+
+type notifyEvent struct {
+	tick   bool
+	frame  agent.Notice
+	hidden bool
+	at     time.Duration
+}
+
+type obligation struct {
+	notice   agent.Notice
+	event    int
+	cancel   int
+	due      int
+	deadline time.Duration
+}
+
+type notifyModel struct {
+	events      []notifyEvent
+	obligations []obligation
+	index       map[agent.Notice]int
+	presented   map[agent.Notice]int
+}
+
+func tupleOf(v agent.View, allowDone bool) agent.Notice {
+	if v.Prompt.Serial != 0 {
+		return askNotice(v.Run, v.Prompt.Serial)
+	}
+	if allowDone && v.Authenticated && v.Label == agent.Done && v.Completion != 0 {
+		return doneNotice(v.Run, v.Completion)
+	}
+	return agent.Notice{}
+}
+
+func firstShown(events []notifyEvent, from int) int {
+	for j := from; j < len(events); j++ {
+		if !events[j].hidden {
+			return j
+		}
+	}
+	return len(events)
+}
+
+func newNotifyModel(events []notifyEvent) *notifyModel {
+	m := &notifyModel{events: events, index: make(map[agent.Notice]int), presented: make(map[agent.Notice]int)}
+	processed := make(map[agent.Notice]bool)
+	for i, e := range events {
+		if e.tick || e.frame == (agent.Notice{}) || (processed[e.frame] ?? false) {
+			continue
+		}
+		processed[e.frame] = true
+		if e.hidden {
+			o := obligation{notice: e.frame, event: i, cancel: firstShown(events, i+1), deadline: e.at + agent.Dwell}
+			o.due = dueEvent(events, o)
+			m.index[e.frame] = len(m.obligations)
+			m.obligations = append(m.obligations, o)
+		}
+	}
+	return m
+}
+
+func dueEvent(events []notifyEvent, o obligation) int {
+	for k := o.event + 1; k < o.cancel; k++ {
+		if e := events[k]; e.tick && e.at >= o.deadline || !e.tick && e.frame != o.notice {
+			return k
+		}
+	}
+	return -1
+}
+
+func (m *notifyModel) presentationFault(got agent.Notice, j int) string {
+	i, ok := m.index[got]
+	if !ok {
+		return "no hidden Pane newly confirmed this tuple"
+	}
+	if _, twice := m.presented[got]; twice {
+		return "presented twice"
+	}
+	if due := m.obligations[i].due; j != due {
+		return fmt.Sprintf("due at event %d (-1: the Pane was shown first)", due)
+	}
+	return ""
+}
+
+func idleFault(snap agent.Notifier) string {
+	late := snap
+	if snap.Due() != nil || late.Tick(agent.Stamp(math.MaxInt64), agent.PaneHidden) != (agent.Notice{}) {
+		return "nothing pending, but Due is set or a late Tick presents"
+	}
+	return ""
+}
+
+func (m *notifyModel) snapshotFault(k int, snap agent.Notifier) string {
+	pend := snap.Pending()
+	if pend == (agent.Notice{}) {
+		return idleFault(snap)
+	}
+	i, ok := m.index[pend]
+	if !ok || k < m.obligations[i].event || k >= m.obligations[i].cancel {
+		return "pending tuple has no live hidden confirmation"
+	}
+	if j, done := m.presented[pend]; done && j <= k {
+		return "pending after its presentation"
+	}
+	o := m.obligations[i]
+	if !sameStampDue(snap.Due(), o.deadline) {
+		return "Due is not Dwell after the confirmation"
+	}
+	early, onTime := snap, snap
+	if early.Tick(agent.Stamp(o.deadline-1), agent.PaneHidden) != (agent.Notice{}) || onTime.Tick(agent.Stamp(o.deadline), agent.PaneHidden) != pend {
+		return "Tick does not present Pending exactly at Due"
+	}
+	return ""
+}
+
+type trialID struct {
+	seed   uint64
+	launch agent.Launch
+	policy agent.NotifyPolicy
+}
+
+type notifyTrace struct {
+	events []notifyEvent
+	told   []agent.Notice
+	after  []agent.Notifier
+}
+
+func (trc *notifyTrace) record(n *agent.Notifier, e notifyEvent, told agent.Notice) {
+	trc.events = append(trc.events, e)
+	trc.told = append(trc.told, told)
+	trc.after = append(trc.after, *n)
+}
+
+func (m *notifyModel) missedPresentation() (obligation, bool) {
+	for _, o := range m.obligations {
+		if _, done := m.presented[o.notice]; o.due >= 0 && !done {
+			return o, true
+		}
+	}
+	return obligation{}, false
+}
+
+func (trc *notifyTrace) fault() string {
+	m := newNotifyModel(trc.events)
+	for j, got := range trc.told {
+		if got == (agent.Notice{}) {
+			continue
+		}
+		if fault := m.presentationFault(got, j); fault != "" {
+			return fmt.Sprintf("event %d presented %+v: %s", j, got, fault)
+		}
+		m.presented[got] = j
+	}
+	if o, missed := m.missedPresentation(); missed {
+		return fmt.Sprintf("%+v is never presented; event %d %+v was due to present it", o.notice, o.due, m.events[o.due])
+	}
+	for k, snap := range trc.after {
+		if fault := m.snapshotFault(k, snap); fault != "" {
+			return fmt.Sprintf("after event %d (pending %+v): %s", k, snap.Pending(), fault)
+		}
+	}
+	return ""
+}
+
+func TestNotifierModelRejectsDroppedWithdrawalNotice(t *testing.T) {
+	first := askNotice(7, 3)
+	for _, delay := range []time.Duration{20 * time.Millisecond, 50 * time.Millisecond} {
+		n := newNotifier(t, agent.NotifyNeedsYouOnly)
+		var trace notifyTrace
+		trace.record(&n, notifyEvent{frame: first, hidden: true}, n.Observe(authView(7, agent.NeedsYou, 3, 0), agent.PaneHidden, 0))
+		trace.record(&n, notifyEvent{at: delay, hidden: true}, n.Observe(agent.View{Label: agent.Working}, agent.PaneHidden, agent.Stamp(delay)))
+		show := delay + 10*time.Millisecond
+		trace.record(&n, notifyEvent{tick: true, at: show}, n.Tick(agent.Stamp(show), agent.PaneVisible))
+		trace.record(&n, notifyEvent{tick: true, at: 2 * agent.Dwell, hidden: true}, n.Tick(agent.Stamp(2*agent.Dwell), agent.PaneHidden))
+		if trace.told[1] != first {
+			t.Fatalf("withdrawal at %v presented %+v, want %+v", delay, trace.told[1], first)
+		}
+		if fault := trace.fault(); fault != "" {
+			t.Fatalf("withdrawal at %v: model rejected the Notifier trace: %s", delay, fault)
+		}
+		trace.told[1] = agent.Notice{}
+		if trace.fault() == "" {
+			t.Fatalf("withdrawal at %v: model accepted a trace that drops %+v", delay, first)
+		}
+	}
+}
+
+var notifyRunNames = []string{"omp", "", "pi"}
+
+var notifyQuestions = []string{"", "Approve?", "Run tests?", "Delete file?", "Waiting for you"}
+
+func checkExpectedStartErr(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	if !errors.Is(err, agent.ErrNoChannel) && !errors.Is(err, agent.ErrRunOpen) && !errors.Is(err, agent.ErrExited) {
+		t.Fatalf("unexpected ChannelStart error: %v", err)
+	}
+}
+
+func stepRandomChannelReport(t *testing.T, rng *rand.Rand, tr *agent.Tracker, now time.Duration) bool {
+	t.Helper()
+	v := tr.View(0)
+	switch rng.IntN(7) {
+	case 0:
+		_, _, err := tr.ChannelStart(notifyRunNames[rng.IntN(len(notifyRunNames))], now)
+		checkExpectedStartErr(t, err)
+	case 1:
+		mustChannelUpdate(t, tr, agent.ChannelReport{Run: v.Run, Label: agent.Working}, now)
+	case 2:
+		mustChannelUpdate(t, tr, agent.ChannelReport{Run: v.Run, Label: agent.Quiet}, now)
+	case 3, 4:
+		mustChannelUpdate(t, tr, agent.ChannelReport{Run: v.Run, Label: agent.NeedsYou, Question: notifyQuestions[rng.IntN(len(notifyQuestions))]}, now)
+	case 5:
+		mustChannelUpdate(t, tr, agent.ChannelReport{Run: v.Run, Label: agent.Done}, now)
+	case 6:
+		if rng.IntN(2) == 0 {
+			tr.Seen(0, v.Run, v.Completion)
+			return false
+		}
+		tr.ChannelClear(v.Run, now)
+	}
+	return true
+}
+
+func stepRandomDisplayReport(rng *rand.Rand, tr *agent.Tracker, now time.Duration) {
+	switch rng.IntN(5) {
+	case 0:
+		tr.ObserveTerminal(agent.Report{State: agent.StateWorking, App: "pi", Root: true}, 7, now)
+	case 1:
+		tr.ObserveTerminal(agent.Report{State: agent.StateBlocked, Kind: agent.KindPermission, App: "omp", Msg: "Approve?", Root: true}, 7, now)
+	case 2:
+		tr.ObserveTerminal(agent.Report{State: agent.StateDone, App: "pi", Root: true}, 9, now)
+	case 3:
+		tr.Tick(now)
+	case 4:
+		if rng.IntN(40) == 0 {
+			tr.Exit(now)
+		} else {
+			tr.ObserveMark(now)
+		}
+	}
+}
+
+func randomVisibility(rng *rand.Rand, shownOneIn int) agent.Visibility {
+	if shownOneIn == 0 || rng.IntN(shownOneIn) != 0 {
+		return agent.PaneHidden
+	}
+	if rng.IntN(2) == 0 {
+		return agent.PaneVisible
+	}
+	return agent.Visibility(99)
+}
+
+func nextNominal(rng *rand.Rand, nominal time.Duration) time.Duration {
+	step := time.Duration(rng.IntN(180)-40) * time.Millisecond
+	if rng.IntN(2) == 0 {
+		step = time.Duration(rng.IntN(50)-10) * time.Millisecond
+	}
+	return nominal + step + time.Duration(rng.IntN(int(time.Millisecond)))
+}
+
+type notifyTrial struct {
+	rng        *rand.Rand
+	tr         *agent.Tracker
+	n          *agent.Notifier
+	allowDone  bool
+	shownOneIn int
+	clock      time.Duration
+	started    bool
+	trace      notifyTrace
+}
+
+func (trial *notifyTrial) advance(now time.Duration) time.Duration {
+	if !trial.started || now > trial.clock {
+		trial.clock, trial.started = now, true
+	}
+	return trial.clock
+}
+
+func (trial *notifyTrial) observe(nominal time.Duration) {
+	included := trial.rng.IntN(4) != 0
+	v, _ := trial.tr.StartTree(nominal, included, 0)
+	at := trial.advance(nominal)
+	if !included {
+		return
+	}
+	vis := randomVisibility(trial.rng, trial.shownOneIn)
+	got := trial.n.Observe(v, vis, trial.tr.Now())
+	trial.trace.record(trial.n, notifyEvent{frame: tupleOf(v, trial.allowDone), hidden: vis == agent.PaneHidden, at: at}, got)
+}
+
+func (trial *notifyTrial) tick(nominal time.Duration, vis agent.Visibility) {
+	trial.tr.StartTree(nominal, false, 0)
+	at := trial.advance(nominal)
+	got := trial.n.Tick(trial.tr.Now(), vis)
+	trial.trace.record(trial.n, notifyEvent{tick: true, hidden: vis == agent.PaneHidden, at: at}, got)
+}
+
+func (trial *notifyTrial) step(t *testing.T, nominal time.Duration) {
+	t.Helper()
+	switch trial.rng.IntN(4) {
+	case 0:
+		if stepRandomChannelReport(t, trial.rng, trial.tr, nominal) {
+			trial.advance(nominal)
+		}
+	case 1:
+		stepRandomDisplayReport(trial.rng, trial.tr, nominal)
+		trial.advance(nominal)
+	case 2:
+		trial.observe(nominal)
+	case 3:
+		trial.tick(nominal, randomVisibility(trial.rng, trial.shownOneIn))
+	}
+}
+
+func runNotifyOracleTrial(t *testing.T, id trialID) {
+	t.Helper()
+	rng := rand.New(rand.NewPCG(id.seed, uint64(id.launch)*1000003+uint64(id.policy)*17+29))
+	tr := agent.NewTracker(id.launch)
+	if rng.IntN(3) == 0 {
+		agent.SetCountersForTest(&tr, 1<<32+rng.Uint64N(1<<20), 0)
+	}
+	n := newNotifier(t, id.policy)
+	trial := notifyTrial{rng: rng, tr: &tr, n: &n, allowDone: id.policy == agent.NotifyNeedsYouAndDone, shownOneIn: []int{0, 16, 4}[rng.IntN(3)]}
+	nominal := time.Duration(rng.IntN(201)-150) * time.Millisecond
+	for range 300 {
+		nominal = nextNominal(rng, nominal)
+		trial.step(t, nominal)
+	}
+	trial.tick(trial.clock+2*agent.Dwell, agent.PaneHidden)
+	if fault := trial.trace.fault(); fault != "" {
+		t.Fatalf("%+v: %s", id, fault)
+	}
+}
+
+func TestNotifierMatchesPromptsModel(t *testing.T) {
+	launches := []agent.Launch{agent.LaunchPlain, agent.LaunchApproved, agent.LaunchChannel}
+	policies := []agent.NotifyPolicy{agent.NotifyNeedsYouOnly, agent.NotifyNeedsYouAndDone}
+	for _, launch := range launches {
+		for _, policy := range policies {
+			for seed := range uint64(40) {
+				runNotifyOracleTrial(t, trialID{seed: seed + 1, launch: launch, policy: policy})
+			}
+		}
+	}
+}
+
+func TestNotifierZeroAlloc(t *testing.T) {
+	n := newNotifier(t, agent.NotifyNeedsYouAndDone)
+	hid := agent.PaneHidden
+	var clock time.Duration
+	var run uint64
+	allocs := testing.AllocsPerRun(500, func() {
+		run++
+		clock += agent.Dwell
+		_ = n.Observe(authView(run, agent.NeedsYou, 1, 0), hid, agent.Stamp(clock))
+		_ = n.Pending()
+		_ = n.Due()
+		clock += agent.Dwell
+		_ = n.Tick(agent.Stamp(clock), hid)
+		_ = n.Observe(authView(run, agent.Done, 0, 1), hid, agent.Stamp(clock))
+		_ = n.Tick(agent.Stamp(clock), agent.PaneVisible)
+		clock += agent.Dwell
+		_ = n.Tick(agent.Stamp(clock), hid)
+	})
+	if allocs != 0 {
+		t.Errorf("Notifier steady path: %.2f allocs/run, want 0", allocs)
+	}
+}

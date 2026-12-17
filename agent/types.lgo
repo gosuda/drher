@@ -1,0 +1,132 @@
+package agent
+
+import (
+	"time"
+	"unicode/utf8"
+)
+
+type Launch uint8
+
+const (
+	LaunchPlain Launch = iota
+	LaunchApproved
+	LaunchChannel
+)
+
+func (l Launch) approved() bool {
+	return l == LaunchApproved || l == LaunchChannel
+}
+
+func (l Launch) hasChannel() bool {
+	return l == LaunchChannel
+}
+
+type Label uint8
+
+const (
+	NeedsYou Label = iota
+	Working
+	Done
+	Quiet
+	Unknown
+	Exited
+)
+
+const (
+	WaitingForYou    = "Waiting for you"
+	MaxName          = 255
+	MaxQuestion      = 1024
+	MaxChannelPacket = 4096
+	MaxPersons       = 64
+	Dwell            = 100 * time.Millisecond
+)
+
+type ErrKind string
+
+const (
+	ErrQuery     ErrKind = "agent: OSC 7501 support query"
+	ErrReport    ErrKind = "agent: invalid OSC 7501 report"
+	ErrName      ErrKind = "agent: invalid display name"
+	ErrQuestion  ErrKind = "agent: invalid prompt question"
+	ErrNoChannel ErrKind = "agent: pane has no open report channel"
+	ErrExited    ErrKind = "agent: pane child has exited"
+	ErrRunOpen   ErrKind = "agent: channel run already open"
+	ErrExhausted ErrKind = "agent: serial counter exhausted"
+	ErrUpdate    ErrKind = "agent: invalid channel update"
+)
+
+func (k ErrKind) Error() string {
+	return string(k)
+}
+
+type OpError struct {
+	Op  string
+	Err error
+}
+
+func (e *OpError) Error() string {
+	return $"agent: {e.Op}: {e.Err}"
+}
+
+func (e *OpError) Unwrap() error {
+	return e.Err
+}
+
+func wrapOp(op string, err error) error {
+	return &OpError{Op: op, Err: err}
+}
+
+type Prompt struct {
+	Serial   uint64
+	Question string
+}
+
+type View struct {
+	Run           uint64
+	Completion    uint64
+	Prompt        Prompt
+	Name          string
+	Label         Label
+	Authenticated bool
+}
+
+type ChannelReport struct {
+	Run      uint64
+	Label    Label
+	Question string
+}
+
+func safeText(s string) bool {
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if c <= 0x1f || c == 0x7f {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 || r >= 0x80 && r <= 0x9f {
+			return false
+		}
+		i += size
+	}
+	return true
+}
+
+func NewQuestion(text string) (string, error) {
+	if len(text) > MaxQuestion || !safeText(text) {
+		return "", ErrQuestion
+	}
+	if text == "" {
+		text = WaitingForYou
+	}
+	return text, nil
+}
+
+func NewName(text string) (string, error) {
+	if len(text) > MaxName || !safeText(text) {
+		return "", ErrName
+	}
+	return text, nil
+}

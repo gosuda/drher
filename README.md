@@ -2,14 +2,16 @@
 
 The runtime your coding agents live on: graphical, ergonomic, and lightweight.
 
-drher is being rebuilt from first principles in [LoGOs](https://github.com/gosuda/loGos). This tree holds the foundation and the first package. No program can be installed yet.
+drher is written in [LoGOs](https://github.com/gosuda/LoGOs). This development build includes the session and terminal libraries. The `drher` command prints help and checks arguments. It does not yet start a daemon or attach a terminal.
 
 - **Pure LoGOs**: every product package is `.lgo`, and desktop targets build with cgo forbidden (`logos.toml`).
 - **Pseudo-terminal on Linux**: the `pty` package starts a child on a new terminal, resizes it, and reports its exit status. Its tests check that no descriptor and no child process remain.
 
 ## Development
 
-Development needs Linux today, because the only package is the Linux pseudo-terminal. It needs a [LoGOs](https://github.com/gosuda/LoGOs) checkout at `go1.27.5` that holds both drivers: `bin/logos`, which Go builds (`cd src && ./make.bash`), and `bin/bootstrap/logos`, which LoGOs builds (`./bin/logos build -O=3 -o ./bin/bootstrap/logos cmd/go`). Set `LOGOS_ROOT` to that checkout. It also needs [just](https://github.com/casey/just) and [sloplint](https://github.com/gosuda/sloplint) on `PATH`. The race detector also needs a C compiler or `zig`.
+Development requires Linux for the pseudo-terminal and process supervisor. Run the tests in a cgroup v2 subgroup with a visible `pids.max` limit of 2,000 tasks or fewer. The machine tests read the subgroup and its ancestors under `/sys/fs/cgroup`.
+
+Use a [LoGOs](https://github.com/gosuda/LoGOs) checkout at `go1.27.5` that holds both drivers: `bin/logos`, which Go builds (`cd src && ./make.bash`), and `bin/bootstrap/logos`, which LoGOs builds (`./bin/logos build -O=3 -o ./bin/bootstrap/logos cmd/go`). Set `LOGOS_ROOT` to that checkout. Put [just](https://github.com/casey/just) and [sloplint](https://github.com/gosuda/sloplint) on `PATH`. The race detector needs a C compiler or `zig`.
 
 ```bash
 git clone https://github.com/gosuda/drher
@@ -23,12 +25,16 @@ A commit from a program that does not carry your shell environment needs the pat
 
 `just check` runs the lints, the build, and the tests with the race detector under each of the two drivers, then sloplint. It stops when a driver is missing or when both are the same file. The pre-commit hook runs the same gate on the staged tree.
 
-Two more checks run on demand. `just model` checks the protocol model under `model/` with TLC; it needs Java and the `tlc` command. `just parity` builds the probe under `tools/ghostty-probe` with zig 0.17.x, starting at 0.17.1 and checks a corpus of terminal behavior against the live Ghostty reference tree; it needs `oracle/ghostty` at its pinned commit, and it keeps its caches outside the repository.
+The import check uses `logos list` to check source selection and imports for Linux on amd64 and arm64, with the default, race and parity settings. The check requires each `.lgo` or `.go` file in the module to appear in at least one configuration. The check excludes files and directories whose names start with `_` or `.`, `testdata`, nested modules and `oracle/`. Selection does not prove that a file compiles. Run `just parity` to build and run the parity tests.
 
-Run one test on Linux:
+Two more checks run on demand. `just model` needs Java, `tlc` and a protocol model under `model/`. This branch has no model configurations. `just parity` builds the probe under `tools/ghostty-probe` with Zig 0.17.1 or a later 0.17.x release. It checks a corpus of terminal behavior against the live Ghostty reference tree; it needs `oracle/ghostty` at its pinned commit, and it keeps its caches outside the repository.
+
+Use `just test` to run project tests through the signal filter. It forwards only these flags: `-run`, `-p`, `-count`, `-parallel`, `-timeout`, `-shuffle`, `-cpu`, `-bench`, `-benchtime`, `-list`, `-v`, `-short`, `-failfast`, `-json` and `-benchmem`. It refuses every other flag, such as `-tags` or `-cover`. Package names can precede or follow the flags. With no package names, the recipe selects all packages. It refuses a selection that matches no package, and a temporary directory whose path holds a newline or both quote characters. It always sets `-race`, `-exec` and `-skip`, and always includes the filter self-check.
+
+On Linux 5.3 and later, the recipe probes whether a pidfd can address a process group. If it can, ordinary PTY tests run under the strict filter. Otherwise only the PTY tests and their self-check use the group filter. Run `just test-numeric-route` to exercise the numeric route even on a newer kernel. For example, to run one lifecycle test:
 
 ```bash
-"$LOGOS_ROOT/bin/logos" test -count=1 -run TestLinuxPTYLifecycle ./pty
+just test -run '^TestLinuxPTYLifecycle$' ./pty
 ```
 
 ### Reference trees

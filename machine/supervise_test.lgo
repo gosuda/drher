@@ -1,0 +1,1528 @@
+package machine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	treeProgName      = "drher-machine-tree"
+	sentinelProgName  = "drher-machine-sentinel"
+	ownerProgName     = "drher-machine-owner"
+	namespaceProgName = "drher-machine-namespace"
+
+	treeMarksEnv    = "DRHER_TREE_MARKS"
+	treeSpecEnv     = "DRHER_TREE_SPEC"
+	treeGroupEnv    = "DRHER_TREE_GROUP"
+	treeExpectedEnv = "DRHER_TREE_EXPECTED"
+	treeOverflowEnv = "DRHER_TREE_OVERFLOW"
+	treeProgramEnv  = "DRHER_TREE_PROGRAM"
+
+	sentinelLogEnv   = "DRHER_SENTINEL_LOG"
+	sentinelReadyEnv = "DRHER_SENTINEL_READY"
+
+	ownerModeEnv    = "DRHER_OWNER_MODE"
+	ownerProgramEnv = "DRHER_OWNER_PROGRAM"
+	ownerReadyEnv   = "DRHER_OWNER_READY"
+
+	treeLifetime = 4 * time.Second
+)
+
+type treeNodeKind int8
+
+const (
+	nodePlain treeNodeKind = iota
+	nodeBackground
+	nodeSetsid
+	nodeDoubleFork
+	nodeIgnore
+	nodeJoinGroup
+	nodeStopSelf
+	nodeExitEarly
+	nodeAwaitWatchRetry
+)
+
+type treeNode struct {
+	ID       int32        `json:"id"`
+	Kind     treeNodeKind `json:"kind"`
+	Children []treeNode   `json:"children,omitempty"`
+}
+
+// procMark identifies one process by its number, start time, and
+// process group as the process list shows them.
+type procMark struct {
+	id     int32
+	pid    int
+	group  int
+	start  string
+}
+
+// procStat reads the state, the parent, the process group, and the start time
+// of a process.
+func procStat(pid int) (byte, int, int, string, error) {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, 0, 0, "", err
+	}
+	// The command name sits in parentheses and can hold a space or a ")".
+	end := strings.LastIndexByte(string(data), ')')
+	if end < 0 {
+		return 0, 0, 0, "", errors.New("no command name in the stat of " + strconv.Itoa(pid))
+	}
+	fields := strings.Fields(string(data[end+1:]))
+	if len(fields) < 20 {
+		return 0, 0, 0, "", errors.New("short stat of " + strconv.Itoa(pid))
+	}
+	parent, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, 0, "", err
+	}
+	group, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, 0, 0, "", err
+	}
+	return fields[0][0], parent, group, fields[19], nil
+}
+
+// gone reports whether a failed read of a process entry proves that the
+// process was reaped. Any other failure leaves the question open.
+func gone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH)
+}
+
+// alive reports whether the process of a mark still holds its entry. Only a
+// missing entry or another start time proves that it ended and was reaped;
+// a zombie still holds its number. Every other read failure is an error.
+func (m procMark) alive() (bool, error) {
+	_, _, _, start, err := procStat(m.pid)
+	if gone(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return start == m.start, nil
+}
+
+// A task can transfer a live child to an already visited sibling at exit.
+// PPid is process-wide and survives that transfer. Include unreaped exits;
+// only an entry that actually vanished can be skipped.
+func childrenOf(parent int) ([]procMark, error) {
+	entries := os.ReadDir("/proc")?
+	var marks []procMark
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		_, ppid, group, start, err := procStat(pid)
+		if gone(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if ppid == parent {
+			marks = append(marks, procMark{pid: pid, group: group, start: start})
+		}
+	}
+	return marks, nil
+}
+
+// writeMark records the identity of one tree node.
+func writeMark(dir string, id int32) error {
+	return writeMarkOf(dir, id, os.Getpid())
+}
+
+// writeMarkOf records the identity of a process as a node of the tree.
+func writeMarkOf(dir string, id int32, pid int) error {
+	_, _, group, start, err := procStat(pid)
+	if err != nil {
+		return err
+	}
+	data := strconv.Itoa(pid) + " " + start + " " + strconv.Itoa(group) + "\n"
+	name := "node-" + strconv.Itoa(int(id)) + "-" + strconv.Itoa(pid) + ".marker"
+	partial := filepath.Join(dir, ".partial-"+strconv.Itoa(os.Getpid()))
+	os.WriteFile(partial, []byte(data), 0o600)?
+	return os.Rename(partial, filepath.Join(dir, name))
+}
+
+// readMarks returns the identity of every tree node that recorded itself.
+func readMarks(dir string) ([]procMark, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var marks []procMark
+	for _, entry := range entries {
+		mark, isMark, err := parseMark(dir, entry.Name())
+		if err != nil {
+			return nil, err
+		}
+		if isMark {
+			marks = append(marks, mark)
+		}
+	}
+	return marks, nil
+}
+
+// parseMark reads one file of a mark directory. It reports whether the file
+// is a mark.
+func parseMark(dir string, file string) (procMark, bool, error) {
+	stem, marked := strings.CutSuffix(file, ".marker")
+	if !marked {
+		return procMark{}, false, nil
+	}
+	idText, pidText, found := strings.Cut(strings.TrimPrefix(stem, "node-"), "-")
+	if !found || idText == "" {
+		return procMark{}, false, nil
+	}
+	id, err := strconv.ParseInt(idText, 10, 32)
+	if err != nil {
+		return procMark{}, false, err
+	}
+	pid, err := strconv.Atoi(pidText)
+	if err != nil {
+		return procMark{}, false, err
+	}
+	return markFromFile(dir, file, procMark{id: int32(id), pid: pid})
+}
+
+// markFromFile adds the recorded start time and process group to a mark.
+func markFromFile(dir string, file string, mark procMark) (procMark, bool, error) {
+	data, err := os.ReadFile(filepath.Join(dir, file))
+	if err != nil {
+		return procMark{}, false, err
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) != 3 {
+		return procMark{}, false, fmt.Errorf("malformed mark %s: %q", file, data)
+	}
+	group, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return procMark{}, false, err
+	}
+	mark.start, mark.group = fields[1], group
+	return mark, true, nil
+}
+
+func watchFixture(dir string, mask uint32) (int, error) {
+	fd := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)?
+	errdefer unix.Close(fd)?
+	_ = unix.InotifyAddWatch(fd, dir, mask)?
+	return fd, nil
+}
+
+func awaitFixtureEvent(events []unix.PollFd, deadline time.Time) (bool, error) {
+	var mask *unix.Sigset_t?
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false, nil
+		}
+		timeout := unix.NsecToTimespec(int64(remaining))
+		n, err := unix.Ppoll(events, &timeout, mask)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n == 0 {
+			return false, err
+		}
+		for _, event := range events {
+			if event.Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+				return false, unix.EIO
+			}
+		}
+		return true, nil
+	}
+}
+
+func awaitPublication(dir string, deadline time.Time, owner *ownerRun?, published func() bool) (bool, error) {
+	fd := watchFixture(dir, unix.IN_CLOSE_WRITE|unix.IN_MOVED_TO)?
+	defer unix.Close(fd)?
+	events := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	if owner != nil {
+		events = append(events, unix.PollFd{Fd: int32(owner.handle), Events: unix.POLLIN})
+	}
+	var changes [4096]byte
+	for !published() {
+		ready := awaitFixtureEvent(events, deadline)?
+		if !ready || events[0].Revents&unix.POLLIN == 0 {
+			return published(), nil
+		}
+		_, err := unix.Read(fd, changes[:])
+		if err != nil && !errors.Is(err, unix.EINTR) && !errors.Is(err, unix.EAGAIN) {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// awaitMarks waits until want nodes recorded themselves.
+func awaitMarks(dir string, want int, timeout time.Duration) error {
+	count := 0
+	ready := awaitPublication(dir, time.Now().Add(timeout), nil, func() bool {
+		marks, err := readMarks(dir)
+		if err != nil {
+			return false
+		}
+		count = len(marks)
+		return count >= want
+	})?
+	if !ready {
+		return fmt.Errorf("the tree recorded %d of %d nodes", count, want)
+	}
+	return nil
+}
+
+// joinGroups puts the node into the group or the session that its kind needs.
+func joinGroups(node treeNode) error {
+	switch node.Kind {
+	case nodeSetsid:
+		_, err := unix.Setsid()
+		return err
+	case nodeIgnore:
+		signal.Ignore(unix.SIGHUP, unix.SIGTERM, unix.SIGINT)
+	case nodeStopSelf:
+		return unix.Setpgid(0, 0)
+	case nodeJoinGroup:
+		group, err := strconv.Atoi(os.Getenv(treeGroupEnv))
+		if err != nil {
+			return err
+		}
+		return unix.Setpgid(0, group)
+	}
+	return nil
+}
+
+// hold keeps the node alive until the stop, as its kind needs.
+func hold(node treeNode) error {
+	switch node.Kind {
+	case nodeExitEarly:
+		awaitMarks(os.Getenv(treeMarksEnv), expectedNodes(), 3*time.Second)?
+		return nil
+	case nodeAwaitWatchRetry:
+		dir := os.Getenv(treeMarksEnv)
+		retry := filepath.Join(dir, watchRetryMark)
+		ready := awaitPublication(dir, time.Now().Add(2*time.Second), nil, func() bool {
+			_, err := os.Stat(retry)
+			return err == nil
+		})?
+		if !ready {
+			return errors.New("the supervisor did not retry the program watch")
+		}
+		return os.WriteFile(filepath.Join(dir, "finished"), nil, 0o600)
+	case nodeStopSelf:
+		return stopSelf()
+	}
+	if node.Kind != nodeBackground {
+		waitChildren()?
+	}
+	return holdUntilTeardown(os.Getenv(treeMarksEnv))
+}
+
+func holdUntilTeardown(dir string) error {
+	deadline := time.Now().Add(treeLifetime)
+	fd := watchFixture(dir, unix.IN_DELETE_SELF)?
+	defer unix.Close(fd)?
+	_, err := awaitFixtureEvent([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, deadline)
+	return err
+}
+
+func expectedNodes() int {
+	want, err := strconv.Atoi(os.Getenv(treeExpectedEnv))
+	if err != nil {
+		return 0
+	}
+	return want
+}
+
+// runLeaf is the adopted leaf of a double fork.
+func runLeaf(dir string, id int32) error {
+	writeMark(dir, id)?
+	return holdUntilTeardown(dir)
+}
+
+// waitChildren waits until every child of this process ended.
+func waitChildren() error {
+	for {
+		var status unix.WaitStatus
+		_, err := unix.Wait4(-1, &status, 0, nil)
+		if errors.Is(err, unix.ECHILD) {
+			return nil
+		}
+		if err != nil && !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+// stopSelf stops itself, as a stopped job does.
+func stopSelf() error {
+	fd := unix.PidfdOpen(os.Getpid(), 0)?
+	defer unix.Close(fd)?
+	var info *unix.Siginfo?
+	return unix.PidfdSendSignal(fd, unix.SIGSTOP, info, 0)
+}
+
+// overflow writes more than the output limit after every node recorded itself.
+func overflow(dir string, wantText string) error {
+	want, err := strconv.Atoi(wantText)
+	if err != nil {
+		return err
+	}
+	awaitMarks(dir, want, 3*time.Second)?
+	_, err = os.Stdout.Write(bytes.Repeat([]byte("x"), outputLimit+1))
+	if err != nil {
+		return err
+	}
+	return holdUntilTeardown(dir)
+}
+
+func filterEnv(env []string, drop ...string) []string {
+	kept := make([]string, 0, len(env))
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if !contains(drop, name) {
+			kept = append(kept, entry)
+		}
+	}
+	return kept
+}
+
+func contains(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
+}
+
+// catchableSignals is every signal that a sentinel can record. SIGKILL,
+// SIGSTOP and signals 32 and 34 (left to the C library; Go installs no
+// handler) end or stop it, which assertRunning reports. The Go runtime
+// consumes SIGPROF and signal 33 and sends SIGURG to its own threads, so a
+// log of those could not tell a stray signal from the runtime.
+func catchableSignals() []os.Signal {
+	var signals []os.Signal
+	for number := syscall.Signal(1); number <= 64; number++ {
+		switch number {
+		case unix.SIGKILL, unix.SIGSTOP, unix.SIGPROF, unix.SIGURG, 32, 33, 34:
+			continue
+		}
+		signals = append(signals, number)
+	}
+	return signals
+}
+
+// runSentinel records every catchable signal it receives. It ends at the end
+// of its stdin.
+func runSentinel() error {
+	logPath := os.Getenv(sentinelLogEnv)
+	signals := catchableSignals()
+	received := make(chan os.Signal, 128)
+	signal.Notify(received, signals...)
+	end := make(chan struct{})
+	time.AfterFunc(0, func() {
+		defer close(end)
+		buffer := make([]byte, 1)
+		for {
+			n, err := unix.Read(0, buffer)
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if n <= 0 || err != nil {
+				return
+			}
+		}
+	})
+	_, _, _, start, err := procStat(os.Getpid())
+	if err != nil {
+		return err
+	}
+	os.WriteFile(os.Getenv(sentinelReadyEnv), []byte(strconv.Itoa(os.Getpid())+" "+start+"\n"), 0o600)?
+	for {
+		select {
+		case sig := <-received:
+			logSignal(logPath, sig)?
+		case <-end:
+			return nil
+		}
+	}
+}
+
+func logSignal(path string, sig os.Signal) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()?
+	_, err = fmt.Fprintf(file, "%v\n", sig)
+	return err
+}
+
+// runOwner is the owner process: it runs the tree and dies during the run,
+// by its own exit or by a signal from the test.
+func runOwner() error {
+	mode := os.Getenv(ownerModeEnv)
+	if mode == "deny-waitid" {
+		return runWithoutWaitid()
+	}
+	if mode == "abort-without-waitid" {
+		denyWaitid()?
+	}
+	if mode == "extra-helper" || mode == "adopted-helper" {
+		return runWithOwnerHelper(mode)
+	}
+	return runOwnerTree(mode)
+}
+
+func runOwnerTree(mode string) error {
+	dir := os.Getenv(treeMarksEnv)
+	ready := os.Getenv(ownerReadyEnv)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	launch := observedLaunch{cancel: cancel}
+	startSupervisor = launch.start
+	time.AfterFunc(0, func() {
+		if err := awaitMarks(dir, expectedNodes(), 30*time.Second); err != nil {
+			return
+		}
+		if mode == "exit" || mode == "group" {
+			if mode == "group" {
+				endOwnGroup()
+			}
+			os.Exit(0)
+		}
+		if err := os.WriteFile(ready, []byte("ready\n"), 0o600); err != nil {
+			os.Exit(2)
+		}
+	})
+	env := filterEnv(os.Environ(), ownerModeEnv, ownerProgramEnv)
+	_, _, err := Resolver{Program: os.Getenv(ownerProgramEnv), Env: env}.run(ctx, []string{"root"})
+	return errors.Join(err, launch.confirmReap(dir, err))
+}
+
+// endOwnGroup sends SIGKILL from the isolated group's live leader.
+func endOwnGroup() {
+	if os.Getpid() <= 1 || unix.Getpgrp() != os.Getpid() {
+		os.Exit(2)
+	}
+	if err := unix.Kill(-unix.Getpgrp(), unix.SIGKILL); err != nil {
+		os.Exit(2)
+	}
+}
+
+// runInNamespace runs a program under a supervisor that lives in a PID
+// namespace with the process list of the outer namespace. It reports the
+// result of the run on standard error.
+func runInNamespace() error {
+	env := filterEnv(os.Environ(), treeProgramEnv)
+	sentinel := exec.Command("/bin/cat")
+	sentinel.Env = env
+	var reply bytes.Buffer
+	sentinel.Stdout = &reply
+	input := sentinel.StdinPipe()?
+	if err := startBudgeted(sentinel); err != nil {
+		return errors.Join(err, input.Close())
+	}
+	_, _, err := Resolver{Program: os.Getenv(treeProgramEnv), Env: env}.run(context.Background(), []string{"-c", "echo launched"})
+	_, writeErr := io.WriteString(input, "alive")
+	if checkErr := errors.Join(writeErr, input.Close(), sentinel.Wait()); checkErr != nil {
+		return checkErr
+	}
+	if reply.String() != "alive" {
+		return errors.New("local namespace sentinel did not survive")
+	}
+	if err == nil {
+		log.Print("the program ran")
+		return errors.New("the run did not refuse the foreign process list")
+	}
+	log.Printf("err=%v", err)
+	return nil
+}
+
+// symlinkTestBinary returns a path to the test binary that carries a name.
+func symlinkTestBinary(t *testing.T, name string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), name)
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
+type sentinel struct {
+	*fixtureChild
+	stdin *os.File
+	log   string
+	mark  procMark
+}
+
+// startSentinel starts a sentinel outside every supervisor. A session
+// sentinel starts its own session; the other one stays in the test's group.
+func startSentinel(t *testing.T, session bool) *sentinel {
+	t.Helper()
+	dir := t.TempDir()
+	cmd := exec.Command(symlinkTestBinary(t, sentinelProgName))
+	cmd.Env = append(fixtureBudget(t, dir),
+		sentinelLogEnv+"="+filepath.Join(dir, "signals"),
+		sentinelReadyEnv+"="+filepath.Join(dir, "ready"),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: session}
+	child, input := startFixture(t, cmd)
+	s := &sentinel{fixtureChild: child, stdin: input, log: filepath.Join(dir, "signals")}
+	t.Cleanup(func() { s.end(t) })
+	awaitSentinel(t, s, filepath.Join(dir, "ready"))
+	return s
+}
+
+// A stopped sentinel cannot consume EOF. Bound the graceful wait, then
+// terminate it through the pinned descriptor without dropping the waiter.
+func (s *sentinel) end(t *testing.T) {
+	t.Helper()
+	if err := s.stdin.Close(); err != nil {
+		t.Error(err)
+	}
+	s.finish(t)
+	if s.ended() && s.waitErr != nil {
+		t.Error(s.waitErr)
+	}
+}
+
+// awaitSentinel waits until the sentinel recorded its identity.
+func awaitSentinel(t *testing.T, s *sentinel, ready string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	recorded, err := awaitPublication(filepath.Dir(ready), deadline, nil, func() bool {
+		data, err := os.ReadFile(ready)
+		return err == nil && readSentinelMark(s, data)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recorded {
+		t.Fatal("the sentinel did not become ready")
+	}
+}
+
+// readSentinelMark reads the identity of the sentinel from its ready file.
+// It reports whether the file holds the identity.
+func readSentinelMark(s *sentinel, data []byte) bool {
+	fields := strings.Fields(string(data))
+	if len(fields) != 2 {
+		return false
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid != s.pid {
+		return false
+	}
+	s.mark = procMark{pid: pid, start: fields[1]}
+	return true
+}
+
+// assertRunning fails when the sentinel ended or stopped.
+func (s *sentinel) assertRunning(t *testing.T) {
+	t.Helper()
+	state, _, _, start, err := procStat(s.mark.pid)
+	if err != nil {
+		t.Fatalf("sentinel %d ended: %v", s.mark.pid, err)
+	}
+	if start != s.mark.start {
+		t.Fatalf("process %d is no longer the sentinel", s.mark.pid)
+	}
+	if state != 'S' && state != 'R' {
+		t.Fatalf("sentinel %d is in state %c", s.mark.pid, state)
+	}
+}
+
+// assertUntouched fails when a sentinel ended, stopped, or recorded a signal.
+func (s *sentinel) assertUntouched(t *testing.T) {
+	t.Helper()
+	s.assertRunning(t)
+	signals, err := os.ReadFile(s.log)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if len(signals) != 0 {
+		t.Fatalf("sentinel %d received %q", s.mark.pid, signals)
+	}
+}
+
+func (m procMark) survivesUntil(deadline time.Time) (bool, error) {
+	if !time.Now().Before(deadline) {
+		return m.alive()
+	}
+	fd, err := unix.PidfdOpen(m.pid, 0)
+	if gone(err) {
+		return m.alive()
+	}
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(fd)?
+	alive := m.alive()?
+	if !alive {
+		return false, nil
+	}
+	events := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLHUP}}
+	_ = awaitFixtureEvent(events, deadline)?
+	return m.alive()
+}
+
+// assertNoMarkAlive fails when a recorded node still holds its process entry
+// after the grace, or when the process list cannot be read.
+func assertNoMarkAlive(t *testing.T, dir string, grace time.Duration) {
+	t.Helper()
+	marks, err := readMarks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(marks) == 0 {
+		t.Fatal("no node recorded itself")
+	}
+	deadline := time.Now().Add(grace)
+	for _, mark := range marks {
+		if err := mark.requireGone(deadline); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// assertGone fails when the process of a mark still holds its entry after
+// the grace, or when the process list cannot be read.
+func assertGone(t *testing.T, mark procMark, grace time.Duration) {
+	t.Helper()
+	if err := mark.requireGone(time.Now().Add(grace)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (m procMark) requireGone(deadline time.Time) error {
+	alive := m.survivesUntil(deadline)?
+	if alive {
+		return fmt.Errorf("process %d did not end", m.pid)
+	}
+	return nil
+}
+
+// assertNoMark fails when a node recorded itself.
+func assertNoMark(t *testing.T, dir string) {
+	t.Helper()
+	marks, err := readMarks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(marks) != 0 {
+		t.Fatalf("a program started: %v", marks)
+	}
+}
+
+// nodeKinds maps the id of every node to its kind.
+func nodeKinds(root treeNode) map[int32]treeNodeKind {
+	kinds := map[int32]treeNodeKind{root.ID: root.Kind}
+	for _, child := range root.Children {
+		for id, kind := range nodeKinds(child) {
+			kinds[id] = kind
+		}
+	}
+	return kinds
+}
+
+// joinedIDs returns the ids of every node that has a nodeJoinGroup node as
+// ancestor or self.
+func joinedIDs(root treeNode) map[int32]bool {
+	joined := map[int32]bool{}
+	var walk func(node treeNode, underJoin bool)
+	walk = func(node treeNode, underJoin bool) {
+		underJoin = underJoin || node.Kind == nodeJoinGroup
+		if underJoin {
+			joined[node.ID] = true
+		}
+		for _, child := range node.Children {
+			walk(child, underJoin)
+		}
+	}
+	walk(root, false)
+	return joined
+}
+
+// treeLayout tells the kind of every node and whether a node sits under a
+// node that joined the test's group.
+type treeLayout struct {
+	kinds  map[int32]treeNodeKind
+	joined map[int32]bool
+}
+
+// groupRule names the two groups that no other tree member may run in.
+type groupRule struct {
+	test  int
+	owner int
+}
+
+// countMarks returns how many marks a tree writes. A double fork writes one
+// for its node and one for its adopted leaf.
+func countMarks(root treeNode) int {
+	total := 1
+	if root.Kind == nodeDoubleFork {
+		total = 2
+	}
+	for _, child := range root.Children {
+		total += countMarks(child)
+	}
+	return total
+}
+
+// assertGroups checks where the tree members run: a node that joins a group
+// or starts a session sits there, and every other node sits in a group of
+// its own tree, not in the test's group and not in the owner's.
+func assertGroups(t *testing.T, root treeNode, dir string, rule groupRule) {
+	t.Helper()
+	layout := treeLayout{kinds: nodeKinds(root), joined: joinedIDs(root)}
+	marks, err := readMarks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[int32]int)
+	for _, mark := range marks {
+		seen[mark.id]++
+		assertMarkGroup(t, mark, layout, rule)
+	}
+	for id, kind := range layout.kinds {
+		want := 1
+		if kind == nodeDoubleFork {
+			want++
+		}
+		if got := seen[id] ?? 0; got != want {
+			t.Errorf("node %d: got %d marks, want %d", id, got, want)
+		}
+	}
+}
+
+// assertMarkGroup checks the group of one tree member.
+func assertMarkGroup(t *testing.T, mark procMark, layout treeLayout, rule groupRule) {
+	t.Helper()
+	kind, known := layout.kinds[mark.id]
+	inTestGroup, _ := layout.joined[mark.id]
+	if !known {
+		t.Errorf("a mark names node %d, which is not in the tree", mark.id)
+		return
+	}
+	switch kind {
+	case nodeJoinGroup:
+		if mark.group != rule.test {
+			t.Errorf("node %d did not join the test's group: %d", mark.id, mark.group)
+		}
+	case nodeSetsid, nodeStopSelf:
+		if mark.group != mark.pid {
+			t.Errorf("node %d is not in a group of its own: %d", mark.id, mark.group)
+		}
+	default:
+		foreign := mark.group == rule.owner && rule.owner != 0 || mark.group == rule.test && !inTestGroup
+		if foreign {
+			t.Errorf("node %d runs in a foreign group: %d", mark.id, mark.group)
+		}
+	}
+}
+
+// generateTree builds a random tree from a seed. A node that takes no
+// children ends its branch.
+func generateTree(rng *rand.Rand, next *int32, depth int) treeNode {
+	kinds := []treeNodeKind{
+		nodePlain, nodeBackground, nodeSetsid, nodeDoubleFork,
+		nodeIgnore, nodeJoinGroup, nodeStopSelf, nodeExitEarly,
+	}
+	node := treeNode{ID: *next, Kind: kinds[rng.IntN(len(kinds))]}
+	*next++
+	if depth == 0 || node.Kind == nodeDoubleFork || node.Kind == nodeStopSelf {
+		return node
+	}
+	for range rng.IntN(4) {
+		node.Children = append(node.Children, generateTree(rng, next, depth-1))
+	}
+	return node
+}
+
+// treeEnv is the environment of one tree run.
+func treeEnv(t *testing.T, dir string, root treeNode) []string {
+	t.Helper()
+	spec, err := json.Marshal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(fixtureBudget(t, dir),
+		treeMarksEnv + "=" + dir,
+		treeSpecEnv + "=" + string(spec),
+		treeGroupEnv + "=" + strconv.Itoa(unix.Getpgrp()),
+		treeExpectedEnv + "=" + strconv.Itoa(countMarks(root)),
+	)
+}
+
+func failureKind(err error) (ResolutionFailure, bool) {
+	failure, ok := errors.AsType[*ResolutionError](err)
+	if !ok {
+		return "", false
+	}
+	return failure.Kind, true
+}
+
+// cancelAtMarks runs the tree and ends the context when every node recorded
+// itself.
+func cancelAtMarks(tree string, env []string, dir string, want int) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	settled := make(chan error, 1)
+	go group (context.Background()) {
+		go {
+			_, _, err := Resolver{Program: tree, Env: env}.run(ctx, []string{"root"})
+			settled <- err
+		}
+		go {
+			defer cancel()
+			awaitMarks(dir, want, 5*time.Second)?
+		}
+	}
+	return <-settled
+}
+
+// stage holds what every tree run of a test shares.
+type stage struct {
+	tree      string
+	owner     string
+	testGroup int
+	group     *sentinel
+	session   *sentinel
+}
+
+// newStage prepares the helpers of the tree tests.
+func newStage(t *testing.T) *stage {
+	t.Helper()
+	return &stage{
+		tree:      symlinkTestBinary(t, treeProgName),
+		owner:     symlinkTestBinary(t, ownerProgName),
+		testGroup: unix.Getpgrp(),
+		group:     startSentinel(t, false),
+		session:   startSentinel(t, true),
+	}
+}
+
+// assertIntact fails when a sentinel ended, stopped, or recorded a signal.
+func (s *stage) assertIntact(t *testing.T) {
+	t.Helper()
+	s.group.assertUntouched(t)
+	s.session.assertUntouched(t)
+}
+
+func TestPropertyContainmentAndSentinels(t *testing.T) {
+	s := newStage(t)
+	t.Run("targeted", func(t *testing.T) { targetedTrees(t, s) })
+	t.Run("generated", func(t *testing.T) { generatedTrees(t, s) })
+}
+
+func TestNumericRouteOwnerGroup(t *testing.T) {
+	root := treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeSetsid}, {ID: 3, Kind: nodeDoubleFork}}}
+	stopTree(t, root, "owner-group", newStage(t))
+}
+
+// targetedTrees stops one tree per escape path and stop cause.
+func targetedTrees(t *testing.T, s *stage) {
+	t.Helper()
+	for _, tc := range []struct {
+		name  string
+		root  treeNode
+		cause string
+	}{
+		{"setsid-on-context-end", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeSetsid}}}, "cancel"},
+		{"double-fork-on-program-exit", treeNode{ID: 1, Kind: nodeExitEarly, Children: []treeNode{{ID: 2, Kind: nodeDoubleFork}}}, "exit"},
+		{"test-group-on-context-end", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeJoinGroup}}}, "cancel"},
+		{"stopped-node-on-context-end", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeStopSelf}, {ID: 3, Kind: nodeIgnore}}}, "cancel"},
+		{"ignores-signals-on-overflow", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeIgnore}}}, "overflow"},
+		{"owner-exit", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeSetsid}, {ID: 3, Kind: nodeDoubleFork}}}, "owner-exit"},
+		{"owner-killed", treeNode{ID: 1, Kind: nodePlain, Children: []treeNode{{ID: 2, Kind: nodeSetsid}}}, "owner-killed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopTree(t, tc.root, tc.cause, s)
+		})
+	}
+}
+
+// generatedTrees stops random trees from a seed.
+func generatedTrees(t *testing.T, s *stage) {
+	t.Helper()
+	causes := []string{"exit", "cancel", "overflow", "owner-exit", "owner-killed", "cancel", "exit", "owner-killed"}
+	for seed, cause := range causes {
+		t.Run(fmt.Sprintf("seed-%d-%s", seed, cause), func(t *testing.T) {
+			stopTree(t, seededTree(seed, cause), cause, s)
+		})
+	}
+}
+
+// seededTree builds the tree of a seed. A program-exit cause needs a root
+// that exits early; every other cause needs a root that stays.
+func seededTree(seed int, cause string) treeNode {
+	rng := rand.New(rand.NewPCG(uint64(seed), 1))
+	next := int32(1)
+	root := generateTree(rng, &next, 2+seed%2)
+	if cause == "exit" {
+		root.Kind = nodeExitEarly
+	} else if root.Kind == nodeExitEarly {
+		root.Kind = nodePlain
+	}
+	return root
+}
+
+// stopTree runs the tree once, stops it by the cause, and checks the two
+// properties: nothing that the tree started survives, and no sentinel saw a
+// signal.
+func stopTree(t *testing.T, root treeNode, cause string, s *stage) {
+	t.Helper()
+	dir := t.TempDir()
+	start := ownerStart{tree: s.tree, env: treeEnv(t, dir, root), dir: dir, want: countMarks(root)}
+	owner := 0
+	switch cause {
+	case "exit":
+		exitTree(t, start)
+	case "cancel":
+		cancelTree(t, start)
+	case "overflow":
+		overflowTree(t, start)
+	default:
+		start.mode = strings.TrimPrefix(cause, "owner-")
+		owner = stopByOwner(t, s, start)
+	}
+	assertGroups(t, root, dir, groupRule{test: s.testGroup, owner: owner})
+	s.assertIntact(t)
+}
+
+// exitTree runs the tree until its program exits, then checks the properties.
+func exitTree(t *testing.T, start ownerStart) {
+	t.Helper()
+	_, _, err := Resolver{Program: start.tree, Env: start.env}.run(t.Context(), []string{"root"})
+	if err != nil {
+		t.Fatalf("program exit: %v", err)
+	}
+	assertNoMarkAlive(t, start.dir, 0)
+}
+
+// cancelTree runs the tree, ends the context when every node recorded itself,
+// then checks the properties.
+func cancelTree(t *testing.T, start ownerStart) {
+	t.Helper()
+	err := cancelAtMarks(start.tree, start.env, start.dir, start.want)
+	if kind, ok := failureKind(err); !ok || kind != SSHDeadline {
+		t.Fatalf("context end: want %s, got %v", SSHDeadline, err)
+	}
+	assertNoMarkAlive(t, start.dir, 0)
+}
+
+// overflowTree runs the tree until its output passes the limit, then checks
+// the properties.
+func overflowTree(t *testing.T, start ownerStart) {
+	t.Helper()
+	env := append(start.env, treeOverflowEnv+"=1")
+	_, _, err := Resolver{Program: start.tree, Env: env}.run(t.Context(), []string{"root"})
+	if kind, ok := failureKind(err); !ok || kind != SSHOutputLimit {
+		t.Fatalf("output overflow: want %s, got %v", SSHOutputLimit, err)
+	}
+	assertNoMarkAlive(t, start.dir, 0)
+}
+
+// stopByOwner runs the tree under an owner and ends the owner during the
+// run, by its own exit or by a signal. It returns the process id of the
+// owner.
+func stopByOwner(t *testing.T, s *stage, start ownerStart) int {
+	t.Helper()
+	run := startOwner(t, s.owner, start)
+	killed := start.mode == "killed"
+	if killed {
+		run.awaitReady(t, start.dir)
+		run.kill(t)
+	} else if err := awaitMarks(start.dir, start.want, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	run.wait(t, killed || start.mode == "group")
+	assertNoMarkAlive(t, start.dir, 2*time.Second)
+	assertGone(t, run.supervisor, 5*time.Second)
+	return run.pid
+}
+
+// TestOwnershipProofNeedsTheKernel shows that the proof of a child needs the
+// kernel: a live child of this process passes, and a process that this
+// process did not start fails.
+func TestOwnershipProofNeedsTheKernel(t *testing.T) {
+	sentinel := startSentinel(t, true)
+	owned, running, _, err := ownChild(sentinel.mark.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !owned || !running {
+		t.Fatal("a live child of this process is not proved to be owned")
+	}
+	for _, pid := range []int{1, os.Getppid()} {
+		owned, _, _, err := ownChild(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owned {
+			t.Fatalf("process %d passed as a child of this process", pid)
+		}
+	}
+	sentinel.assertUntouched(t)
+}
+
+// TestProcessListOfAnotherNamespaceIsRefused runs a supervisor in a PID
+// namespace that kept the process list of the outer namespace. The parent
+// numbers of that list name unrelated processes here, so the supervisor must
+// refuse before it looks at the list.
+func TestProcessListOfAnotherNamespaceIsRefused(t *testing.T) {
+	cmd := exec.Command(symlinkTestBinary(t, namespaceProgName))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWPID}
+	cmd.Env = append(fixtureBudget(t, t.TempDir()), treeProgramEnv+"=/bin/sh")
+	if err := reserveLaunch(cmd.Env); err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			t.Skipf("this host refuses a user namespace: %v", err)
+		}
+		t.Fatalf("the namespace helper: %v\n%s", err, out)
+	}
+	text := string(out)
+	if !strings.Contains(text, "the process list of this PID namespace") || strings.Contains(text, "the program ran") {
+		t.Fatalf("the supervisor did not refuse the foreign process list:\n%s", out)
+	}
+}
+
+// TestRefusedStopOperationStartsNothing injects each failure of the proof.
+// The program never starts.
+// A wait refused before the first fork also spends no probe credit.
+func TestRefusedStopOperationStartsNothing(t *testing.T) {
+	tree := symlinkTestBinary(t, treeProgName)
+	for _, tc := range []struct {
+		injected    string
+		capability  string
+		errno       error
+		bounded     bool
+		beforeProbe bool
+	}{
+		{"deny-open", "process descriptor open", unix.EPERM, false, false},
+		{"deny-signal", "SIGKILL through a descriptor", unix.EPERM, false, false},
+		{"deny-wait", "waiting for ended children", unix.EPERM, false, true},
+		{"interrupted-wait", "waiting for ended children", unix.EINTR, true, true},
+		{"deny-link", "process descriptor polling", unix.EPERM, false, false},
+		{"interrupted-link", "process descriptor polling", unix.EINTR, false, false},
+		{"deny-watch", "process descriptor polling", unix.EACCES, false, false},
+		{"no-readiness", "process descriptor polling", unix.EAGAIN, false, false},
+		{"wrong-status", "SIGKILL through a descriptor", unix.EIO, false, false},
+		{"probe-exits", "SIGKILL through a descriptor", unix.EIO, false, false},
+		{"unrecorded-send", "SIGKILL through a descriptor", unix.EIO, false, false},
+	} {
+		t.Run(tc.injected, func(t *testing.T) {
+			dir := t.TempDir()
+			env := append(treeEnv(t, dir, treeNode{ID: 1, Kind: nodePlain}), faultEnv+"="+tc.injected)
+			ctx, cancel := context.WithTimeout(t.Context(), cleanupTimeout)
+			defer cancel()
+			started := time.Now()
+			_, _, err := Resolver{Program: tree, Env: env}.run(ctx, []string{"root"})
+			assertRefusal(t, err, tc.capability, tc.errno)
+			elapsed := time.Since(started)
+			if elapsed >= cleanupTimeout {
+				t.Fatalf("the proof was not bounded: %v", elapsed)
+			}
+			if tc.bounded && elapsed < proofBound {
+				t.Fatalf("interrupted waits escaped the proof bound: %v", elapsed)
+			}
+			assertNoMark(t, dir)
+			if tc.beforeProbe {
+				if left := credits(t, dir); left != maxTreeProcesses-1 {
+					t.Fatalf("the refusal spent a probe credit: %d left, want %d", left, maxTreeProcesses-1)
+				}
+			}
+		})
+	}
+}
+
+// assertRefusal fails when the error is not a kernel refusal with the
+// capability that names the error number.
+func assertRefusal(t *testing.T, err error, capability string, errno error) {
+	t.Helper()
+	failure, ok := errors.AsType[*KernelError](err)
+	if !ok || failure.Capability != capability {
+		t.Fatalf("want a kernel refusal for %s, got %v", capability, err)
+	}
+	if !errors.Is(err, errno) {
+		t.Fatalf("the refusal hides the denial: %v", err)
+	}
+}
+
+// TestUnprovedStopRefusesTheLaunch hides the probe from every pass until the
+// bound of the proof ends. A proof that sent nothing refuses the launch.
+func TestUnprovedStopRefusesTheLaunch(t *testing.T) {
+	tree := symlinkTestBinary(t, treeProgName)
+	for _, mode := range []string{"probe-hidden", "probe-esrch"} {
+		dir := t.TempDir()
+		env := append(treeEnv(t, dir, treeNode{ID: 1, Kind: nodePlain}), faultEnv+"="+mode)
+		started := time.Now()
+		_, _, err := Resolver{Program: tree, Env: env}.run(t.Context(), []string{"root"})
+		elapsed := time.Since(started)
+		assertRefusal(t, err, "SIGKILL through a descriptor", unix.EAGAIN)
+		if elapsed < proofBound || elapsed >= cleanupTimeout {
+			t.Fatalf("%s: the proof was not bounded: %v", mode, elapsed)
+		}
+		assertNoMark(t, dir)
+	}
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe")
+	if err := os.Mkdir(probe, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(treeEnv(t, dir, treeNode{ID: 1}), faultEnv+"=cancel-probe")
+	started := time.Now()
+	err := cancelAtMarks(tree, env, probe, 2)
+	if kind, ok := failureKind(err); !ok || kind != SSHDeadline || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation with a stopped probe: want %s, got %v after %v", SSHDeadline, err, time.Since(started))
+	}
+	assertNoMarkAlive(t, probe, 0)
+	assertNoMark(t, dir)
+}
+
+// TestPreflightCancellationSpendsNoProbeCredit cancels the run during the
+// preflight, before the probe is launched. The program never starts and no
+// probe credit is spent.
+func TestPreflightCancellationSpendsNoProbeCredit(t *testing.T) {
+	tree := symlinkTestBinary(t, treeProgName)
+	dir := t.TempDir()
+	preflight := filepath.Join(dir, "preflight")
+	if err := os.Mkdir(preflight, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(treeEnv(t, dir, treeNode{ID: 1}), faultEnv+"=cancel-preflight")
+	err := cancelAtMarks(tree, env, preflight, 1)
+	if kind, ok := failureKind(err); !ok || kind != SSHDeadline || !errors.Is(err, context.Canceled) {
+		t.Fatalf("preflight cancellation: want %s, got %v", SSHDeadline, err)
+	}
+	assertNoMark(t, dir)
+	if left := credits(t, dir); left != maxTreeProcesses-1 {
+		t.Fatalf("preflight cancellation spent a probe credit: %d left, want %d", left, maxTreeProcesses-1)
+	}
+}
+
+// TestPreparingProbeCancellationSpendsNoProbeCredit ends the link while probe
+// launch arguments are being prepared, before the final pre-fork check. The
+// program never starts and no probe credit is spent.
+func TestPreparingProbeCancellationSpendsNoProbeCredit(t *testing.T) {
+	tree := symlinkTestBinary(t, treeProgName)
+	dir := t.TempDir()
+	preparing := filepath.Join(dir, "preparing")
+	if err := os.Mkdir(preparing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(treeEnv(t, dir, treeNode{ID: 1}), faultEnv+"=cancel-preparing")
+	err := cancelAtMarks(tree, env, preparing, 1)
+	if kind, ok := failureKind(err); !ok || kind != SSHDeadline || !errors.Is(err, context.Canceled) {
+		t.Fatalf("preparing cancellation: want %s, got %v", SSHDeadline, err)
+	}
+	assertNoMark(t, dir)
+	if left := credits(t, dir); left != maxTreeProcesses-1 {
+		t.Fatalf("preparing cancellation spent a probe credit: %d left, want %d", left, maxTreeProcesses-1)
+	}
+}
+
+// TestOwnerDeathBeforeLaunchStartsNothing ends the owner while the supervisor
+// is still proving the stop operation. The program never starts.
+func TestOwnerDeathBeforeLaunchStartsNothing(t *testing.T) {
+	s := newStage(t)
+	dir := t.TempDir()
+	start := ownerStart{tree: s.tree, env: treeEnv(t, dir, treeNode{ID: 1, Kind: nodePlain}), dir: dir, mode: "killed", fault: "before-launch"}
+	run := startOwner(t, s.owner, start)
+	run.awaitReady(t, dir)
+	run.kill(t)
+	run.wait(t, true)
+	if err := os.WriteFile(filepath.Join(dir, "continue"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertGone(t, run.supervisor, 5*time.Second)
+	assertNoMark(t, dir)
+	s.assertIntact(t)
+}
+
+// TestMissedPassDoesNotFreezeTheDrain fails the first ends of the drain while
+// the owner is already dead. A detached helper still dies and the supervisor
+// still ends.
+func TestMissedPassDoesNotFreezeTheDrain(t *testing.T) {
+	s := newStage(t)
+	dir := t.TempDir()
+	root := treeNode{ID: 1, Kind: nodeBackground, Children: []treeNode{{ID: 2, Kind: nodeDoubleFork}, {ID: 3, Kind: nodeSetsid}}}
+	start := ownerStart{tree: s.tree, env: treeEnv(t, dir, root), dir: dir, mode: "killed", fault: "drain-misses=6"}
+	run := startOwner(t, s.owner, start)
+	run.awaitReady(t, dir)
+	run.kill(t)
+	run.wait(t, true)
+	assertNoMarkAlive(t, dir, 2*time.Second)
+	assertGone(t, run.supervisor, 5*time.Second)
+	assertGroups(t, root, dir, groupRule{test: s.testGroup, owner: run.pid})
+	other := t.TempDir()
+	env := append(treeEnv(t, other, root), faultEnv+"=post-wait")
+	err := cancelAtMarks(s.tree, env, other, countMarks(root))
+	if kind, ok := failureKind(err); !ok || kind != SSHCleanup || !errors.Is(err, unix.EPERM) {
+		t.Fatalf("lost post-launch wait failure: %v", err)
+	}
+	assertNoMarkAlive(t, other, 0)
+	s.assertIntact(t)
+}
+
+func TestMatchExecHelperIsContained(t *testing.T) {
+	marks := t.TempDir()
+	tree := symlinkTestBinary(t, treeProgName)
+	root := treeNode{ID: 1, Kind: nodeExitEarly, Children: []treeNode{{ID: 2, Kind: nodeSetsid}}}
+	config := fixture(t, "config", "Match exec \""+tree+" root\"\n  User alice\nHost box\n  HostName box.example\n", 0o600)
+	resolver := Resolver{Program: systemSSH(t), ConfigFile: config, Env: append(treeEnv(t, marks, root), "PATH=/usr/bin:/bin")}
+	if err := reserveLaunch(resolver.Env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.Resolve(t.Context(), "box", "drher connect"); err != nil {
+		t.Fatalf("Resolve with a Match exec helper: %v", err)
+	}
+	assertGroups(t, root, marks, groupRule{test: unix.Getpgrp()})
+	assertNoMarkAlive(t, marks, 0)
+}
+
+// zombieChildren returns the ids of the zombie children of this process. A
+// process list it cannot read is an error, never an empty answer.
+func zombieChildren() ([]int, error) {
+	self := strconv.Itoa(os.Getpid())
+	entries := os.ReadDir("/proc")?
+	var zombies []int
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		data, err := os.ReadFile("/proc/" + entry.Name() + "/status")
+		if gone(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		text := string(data)
+		if strings.Contains(text, "\nState:\tZ") && strings.Contains(text, "\nPPid:\t"+self+"\n") {
+			zombies = append(zombies, pid)
+		}
+	}
+	return zombies, nil
+}
+
+// TestSupervisorWaitIsBoundedAndReapsLater replaces the supervisor with a
+// stand-in that ignores the stop request. The call returns SSHCleanup at
+// the bound, and the waiter still reaps the stand-in when it ends.
+func TestSupervisorWaitIsBoundedAndReapsLater(t *testing.T) {
+	restore := supervisorProgram
+	t.Cleanup(func() { supervisorProgram = restore })
+	supervisorProgram = fixture(t, "standin", "#!/bin/sh\nexec /bin/sleep 3\n", 0o700)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, _, err := Resolver{Program: "/bin/true", Env: []string{}}.run(ctx, nil)
+	elapsed := time.Since(started)
+	if kind, ok := failureKind(err); !ok || kind != SSHCleanup {
+		t.Fatalf("want %s, got %v", SSHCleanup, err)
+	}
+	if elapsed < cleanupTimeout || elapsed > cleanupTimeout+500*time.Millisecond {
+		t.Fatalf("the bounded wait took %v", elapsed)
+	}
+	// The stand-in ends three seconds after it started. Later, every child
+	// of this process is reaped.
+	if err := awaitNoChildren(time.Until(started.Add(3*time.Second + 1500*time.Millisecond))); err != nil {
+		t.Error(err)
+	}
+	zombies, err := zombieChildren()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zombies) != 0 {
+		t.Fatalf("zombie children remain: %v", zombies)
+	}
+}
+
+// TestSupervisorWaitErrorStillReaps runs an owner whose waitid calls are
+// denied while wait4 works. Its Cmd.Wait fails without reaping; the owner
+// must report that first error and still reap the supervisor.
+func TestSupervisorWaitErrorStillReaps(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command(symlinkTestBinary(t, ownerProgName))
+	cmd.Env = ownerEnvironment(ownerStart{tree: "/bin/true", env: fixtureBudget(t, dir), dir: dir, mode: "deny-waitid"})
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := startBudgeted(cmd); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.Wait()
+	if strings.Contains(out.String(), "seccomp unavailable") {
+		t.Skipf("this host cannot deny waitid to a process: %s", out.String())
+	}
+	if err != nil {
+		t.Fatalf("the owner: %v\n%s", err, out.String())
+	}
+}
+
+// TestProgramWatchFaultsAfterProof injects poll faults into the watch of a
+// running program. An interruption at the internal tick keeps a healthy
+// program; a refused poll stops the program and reports its error.
+func TestProgramWatchFaultsAfterProof(t *testing.T) {
+	t.Run("late-eintr", func(t *testing.T) {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "finished")
+		tree := symlinkTestBinary(t, treeProgName)
+		env := append(treeEnv(t, dir, treeNode{ID: 1, Kind: nodeAwaitWatchRetry}), faultEnv+"=late-eintr")
+		_, _, err := Resolver{Program: tree, Env: env}.run(t.Context(), []string{"root"})
+		if _, retryErr := os.Stat(filepath.Join(dir, watchRetryMark)); retryErr != nil {
+			t.Fatalf("no program watch retry after late EINTR: %v (run: %v)", retryErr, err)
+		}
+		if err != nil {
+			t.Fatalf("an interrupted tick stopped a healthy program: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("watch-denied", func(t *testing.T) {
+		dir := t.TempDir()
+		tree := symlinkTestBinary(t, treeProgName)
+		env := append(treeEnv(t, dir, treeNode{ID: 1, Kind: nodePlain}), faultEnv+"=watch-denied")
+		_, _, err := Resolver{Program: tree, Env: env}.run(t.Context(), []string{"root"})
+		if kind, ok := failureKind(err); !ok || kind != SSHCleanup || !errors.Is(err, unix.EACCES) {
+			t.Fatalf("want %s with the poll error, got %v", SSHCleanup, err)
+		}
+		assertNoMarkAlive(t, dir, 0)
+	})
+}
+
+// TestProgramExitNeedsNoSignalAfterProof denies every signal after the
+// probe proof. A program that ends itself still succeeds, because the
+// confirmed exit closes its descriptor without signaling it.
+func TestProgramExitNeedsNoSignalAfterProof(t *testing.T) {
+	dir := t.TempDir()
+	tree := symlinkTestBinary(t, treeProgName)
+	env := append(treeEnv(t, dir, treeNode{ID: 1, Kind: nodeExitEarly}), faultEnv+"=deny-program-signal")
+	resolver := Resolver{Program: tree, Env: env}
+	if _, _, err := resolver.run(t.Context(), []string{"root"}); err != nil {
+		t.Fatalf("a program that ended itself needed a signal to succeed: %v", err)
+	}
+	assertNoMarkAlive(t, dir, 0)
+}
+
+// TestDelayedProgramReapNeedsNoSignal delays the reap of a program that
+// ended itself. The confirmed exit still succeeds without signaling it, and
+// its adopted plain child is ended too.
+func TestDelayedProgramReapNeedsNoSignal(t *testing.T) {
+	dir := t.TempDir()
+	tree := symlinkTestBinary(t, treeProgName)
+	env := append(treeEnv(t, dir, treeNode{ID: 1, Kind: nodeExitEarly, Children: []treeNode{{ID: 2, Kind: nodePlain}}}), faultEnv+"=delayed-program-reap")
+	resolver := Resolver{Program: tree, Env: env}
+	if _, _, err := resolver.run(t.Context(), []string{"root"}); err != nil {
+		t.Fatalf("a confirmed exit with delayed reap needed a signal to succeed: %v", err)
+	}
+	assertNoMarkAlive(t, dir, 0)
+}
+
+// TestProcessOracleRefusesUnreadableProcfs takes away every free descriptor
+// while the oracles read the process list. A read they cannot make fails
+// them; it never reads as an ended process or as no zombie.
+func TestProcessOracleRefusesUnreadableProcfs(t *testing.T) {
+	_, _, _, start, err := procStat(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := procMark{pid: os.Getpid(), start: start}
+	var saved unix.Rlimit
+	if err := unix.Prlimit(0, unix.RLIMIT_NOFILE, nil, &saved); err != nil {
+		t.Fatal(err)
+	}
+	none := unix.Rlimit{Cur: 0, Max: saved.Max}
+	if err := unix.Prlimit(0, unix.RLIMIT_NOFILE, &none, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, aliveErr := self.alive()
+	_, censusErr := childrenOf(os.Getpid())
+	_, zombieErr := zombieChildren()
+	if err := unix.Prlimit(0, unix.RLIMIT_NOFILE, &saved, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(aliveErr, unix.EMFILE) {
+		t.Errorf("an unreadable entry read as an answer: %v", aliveErr)
+	}
+	if !errors.Is(censusErr, unix.EMFILE) {
+		t.Errorf("an unreadable process list read as an empty census: %v", censusErr)
+	}
+	if !errors.Is(zombieErr, unix.EMFILE) {
+		t.Errorf("an unreadable process list read as no zombie: %v", zombieErr)
+	}
+}
+
+// TestSentinelRecordsEveryCatchableSignal is the positive control of the
+// sentinels: each catchable signal sent to one leaves its line in the log,
+// and the sentinel keeps running.
+func TestSentinelRecordsEveryCatchableSignal(t *testing.T) {
+	s := startSentinel(t, true)
+	// One signal at a time: the kernel discards a pending SIGCONT when a stop
+	// signal follows it, and the reverse.
+	var want []string
+	for _, sig := range catchableSignals() {
+		if err := unix.PidfdSendSignal(s.handle, sig.(syscall.Signal), nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, sig.String())
+		got := awaitSignalLog(t, s.log, len(want))
+		if !slices.Equal(got, want) {
+			t.Fatalf("the sentinel recorded %q, want %q", got, want)
+		}
+	}
+	s.assertRunning(t)
+}
+
+// awaitSignalLog waits until a sentinel log holds lines lines and returns them.
+func awaitSignalLog(t *testing.T, path string, lines int) []string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var got []string
+	_, err := awaitPublication(filepath.Dir(path), deadline, nil, func() bool {
+		data, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		got = nil
+		if text := strings.TrimSuffix(string(data), "\n"); text != "" {
+			got = strings.Split(text, "\n")
+		}
+		return len(got) >= lines
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}

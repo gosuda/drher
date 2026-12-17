@@ -1,0 +1,5 @@
+# Source: pi 1.1.0, https://github.com/earendil-works/pi commit e37cdc420669e48b4df4bbce0fb2617fc3c71328.
+# A line that starts with "#" is a comment. Every other line is one test vector. pi writes no newline after a sequence; the newline only separates vectors.
+# Check: on 2026-12-14 each vector was generated again with formatProgramStatus or PROGRAM_STATUS_QUERY from packages/tui/src/program-status.ts (run with bun) and was byte-identical.
+# Origin: formatProgramStatus of the status object in packages/tui/test/program-status.test.ts:30 with app=pi added, as ProgramStatusReporter.report adds it. The test asserts the decoded message "first second [31m third" (:31).
+]7501;state=error:app=pi:msg=Zmlyc3Qgc2Vjb25kIFszMW0gdGhpcmQ=\

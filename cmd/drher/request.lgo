@@ -1,0 +1,143 @@
+package main
+
+type ReqAttach struct {
+	Target Destination
+	Folder string
+}
+
+type ReqOpen struct {
+	Target  Destination
+	Folder  string
+	Program string
+}
+
+type ReqView struct {
+	Target  Destination
+	Project Handle
+	Program string
+}
+
+type ReqSplit struct {
+	Target  Destination
+	Pane    Handle
+	Down    bool
+	Program string
+}
+
+type ReqList struct {
+	Target Destination
+}
+
+type TextEvent struct {
+	Text string
+}
+
+type KeyEvent struct {
+	Press KeyPress
+}
+
+type PasteEvent struct{}
+
+type SendEvent interface {
+	TextEvent | KeyEvent | PasteEvent
+}
+
+type ReqSend struct {
+	Target Destination
+	Pane   Handle
+	Events []SendEvent
+}
+
+type ReqClose struct {
+	Target Destination
+	Handle Handle
+}
+
+type ReqRestore struct {
+	Target Destination
+	Park   Handle
+}
+
+type ReqStop struct {
+	Target Destination
+}
+
+type ReqMachines struct{}
+
+type ReqServe struct{}
+
+type ReqConnect struct{}
+
+type ReqHelp struct {
+	Topic string
+}
+
+type Request interface {
+	ReqAttach | ReqOpen | ReqView | ReqSplit | ReqList | ReqSend |
+		ReqClose | ReqRestore | ReqStop | ReqMachines | ReqServe | ReqConnect | ReqHelp
+}
+
+type OutputMode uint8
+
+const (
+	OutputPlain OutputMode = iota
+	OutputJSON
+)
+
+// Invocation is the one typed value ParseArgv produces: the verb's
+// request (non-nil on success) and the output mode of the whole
+// invocation, decided in the same token scan.
+type Invocation struct {
+	Request Request
+	Mode    OutputMode
+}
+
+// UsageError is the only error the parser returns. Verb is the verb the
+// command settled on ("" for the implicit attach) and Msg the
+// diagnostic. The usage line is derived from Verb, so it always names
+// the final verb.
+type UsageError struct {
+	Verb string
+	Msg  string
+}
+
+func (e *UsageError) Error() string {
+	if e.Verb == "" {
+		return e.Msg
+	}
+	return e.Verb + ": " + e.Msg
+}
+
+func usageErr(verb, msg string) *UsageError {
+	return &UsageError{Verb: verb, Msg: msg}
+}
+
+// destOf is the only read of a request's machine destination: downstream
+// code holds the parsed Destination, never the raw -m string.
+func destOf(req Request) Destination {
+	switch r := req.(type) {
+	case ReqAttach:
+		return r.Target
+	case ReqOpen:
+		return r.Target
+	case ReqView:
+		return r.Target
+	case ReqSplit:
+		return r.Target
+	case ReqList:
+		return r.Target
+	case ReqSend:
+		return r.Target
+	case ReqClose:
+		return r.Target
+	case ReqRestore:
+		return r.Target
+	case ReqStop:
+		return r.Target
+	case ReqMachines, ReqServe, ReqConnect, ReqHelp:
+		return Destination{}
+	case nil:
+		return Destination{}
+	}
+	return Destination{}
+}

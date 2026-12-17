@@ -1,0 +1,536 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestTrustedPeerCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cred      syscall.Ucred
+		callerUID uint32
+		want      bool
+	}{
+		{"root daemon for regular user", syscall.Ucred{Pid: 42, Uid: 0}, 1000, true},
+		{"root daemon across pid namespace", syscall.Ucred{Pid: 0, Uid: 0}, 1000, true},
+		{"root daemon for root caller", syscall.Ucred{Pid: 42, Uid: 0}, 0, true},
+		{"same uid peer", syscall.Ucred{Pid: 99, Uid: 1000}, 1000, true},
+		{"different uid peer", syscall.Ucred{Pid: 99, Uid: 1001}, 1000, false},
+		{"different uid for root caller", syscall.Ucred{Pid: 99, Uid: 1000}, 0, false},
+		{"overflow nobody uid", syscall.Ucred{Pid: 99, Uid: 65534}, 1000, false},
+		{"unconnected invalid uid", syscall.Ucred{Pid: 0, Uid: ^uint32(0)}, 1000, false},
+		{"invalid uid matches nothing", syscall.Ucred{Pid: 0, Uid: ^uint32(0)}, ^uint32(0), false},
+	} {
+		if got := trustedPeer(tc.cred, tc.callerUID); got != tc.want {
+			t.Errorf("%s (%+v, caller=%d): got %t, want %t", tc.name, tc.cred, tc.callerUID, got, tc.want)
+		}
+	}
+}
+
+func tempSocket(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "tn-peer-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return filepath.Join(dir, "s")
+}
+
+func acceptOnceSilent(listener *net.UnixListener, received *atomic.Int64) error {
+	conn, err := listener.AcceptUnix()
+	if err != nil {
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		return err
+	}
+	defer conn.Close()?
+	conn.SetDeadline(time.Now().Add(2 * time.Second))?
+	var buf [64]byte
+	n, err := conn.Read(buf[:])
+	received.Add(int64(n))
+	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+		return nil
+	}
+	return err
+}
+
+func acceptOnceStatus(listener *net.UnixListener) error {
+	conn, err := listener.AcceptUnix()
+	if err != nil {
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		return err
+	}
+	defer conn.Close()?
+	conn.SetDeadline(time.Now().Add(2 * time.Second))?
+	r := bufio.NewReader(conn)
+	for {
+		line := r.ReadString('\n')?
+		if line == "\r\n" {
+			break
+		}
+	}
+	reply := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(validStatus), validStatus)
+	io.WriteString(conn, reply)?
+	return conn.CloseWrite()
+}
+
+func distinctForeignUID(caller uint32) uint32 {
+	if caller != 1 {
+		return 1
+	}
+	return 2
+}
+
+var credSeamPass peerCredFunc = peerCredentials
+
+func withPeerCredSeam(t *testing.T, targetPath string, override func(syscall.Ucred) (syscall.Ucred, error)) *atomic.Bool {
+	t.Helper()
+	var called atomic.Bool
+	var fn peerCredFunc = func(conn *net.UnixConn) (syscall.Ucred, error) {
+		realCred, err := peerCredentials(conn)
+		if conn.RemoteAddr().String() != targetPath {
+			return realCred, err
+		}
+		called.Store(true)
+		if err != nil {
+			return syscall.Ucred{}, err
+		}
+		return override(realCred)
+	}
+	peerCredLookup.Store(&fn)
+	t.Cleanup(func() { peerCredLookup.Store(&credSeamPass) })
+	return &called
+}
+
+func probePublicReadSilent(ctx context.Context, path string) (readErr error, received int64, err error) {
+	listener := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})?
+	defer listener.Close()?
+	listener.SetDeadline(time.Now().Add(2 * time.Second))?
+	var bytesSeen atomic.Int64
+	go group (ctx) {
+		go { acceptOnceSilent(listener, &bytesSeen)? }
+		_, readErr = Read(ctx, path)
+	}
+	return readErr, bytesSeen.Load(), nil
+}
+
+func probePublicReadStatus(ctx context.Context, path string) (status Status, readErr error, err error) {
+	listener := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})?
+	defer listener.Close()?
+	listener.SetDeadline(time.Now().Add(2 * time.Second))?
+	go group (ctx) {
+		go { acceptOnceStatus(listener)? }
+		status, readErr = Read(ctx, path)
+	}
+	return status, readErr, nil
+}
+
+func countFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(entries)
+}
+
+func closeChecked(t *testing.T, closer io.Closer) {
+	t.Helper()
+	if err := closer.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestPeerCredentialsSameUID(t *testing.T) {
+	path := tempSocket(t)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, listener)
+	uid := uint32(os.Geteuid())
+	conn, err := dialUnix(t.Context(), path)
+	if err != nil {
+		t.Fatalf("same-uid dialUnix failed: %v", err)
+	}
+	defer closeChecked(t, conn)
+	cred, err := peerCredentials(conn.(*net.UnixConn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cred.Uid != uid || cred.Pid != int32(os.Getpid()) {
+		t.Fatalf("kernel SO_PEERCRED got %+v, want uid=%d pid=%d", cred, uid, os.Getpid())
+	}
+}
+
+func TestPeerCredentialsUnconnectedRejected(t *testing.T) {
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "unconnected")
+	defer closeChecked(t, file)
+	conn, err := net.FileConn(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, conn)
+	cred, err := peerCredentials(conn.(*net.UnixConn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trustedPeer(cred, 0) || trustedPeer(cred, uint32(os.Geteuid())) {
+		t.Fatalf("unconnected socket credential %+v was trusted", cred)
+	}
+}
+
+func TestReadRejectsForeignPeerUID(t *testing.T) {
+	path := tempSocket(t)
+	foreignUID := distinctForeignUID(uint32(os.Geteuid()))
+	called := withPeerCredSeam(t, path, func(realCred syscall.Ucred) (syscall.Ucred, error) {
+		return syscall.Ucred{Pid: realCred.Pid, Uid: foreignUID, Gid: realCred.Gid}, nil
+	})
+	beforeFDs := countFDs(t)
+	readErr, received, err := probePublicReadSilent(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called.Load() {
+		t.Fatalf("public Read did not invoke peer credential lookup")
+	}
+	if kindOf(readErr) != Denied || !errors.Is(readErr, peerDenied) {
+		t.Fatalf("foreign peer through public Read gave %v (cause %v), want Denied/peerDenied", readErr, errors.Unwrap(readErr))
+	}
+	if received != 0 {
+		t.Fatalf("sent %d request bytes to untrusted peer", received)
+	}
+	if afterFDs := countFDs(t); afterFDs != beforeFDs {
+		t.Fatalf("descriptors leaked on peer denial: before=%d after=%d", beforeFDs, afterFDs)
+	}
+}
+
+func TestReadRejectsCredentialLookupError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		credErr error
+	}{
+		{"EOPNOTSUPP", syscall.EOPNOTSUPP},
+		{"EINVAL", syscall.EINVAL},
+		{"EPERM", syscall.EPERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tempSocket(t)
+			called := withPeerCredSeam(t, path, func(syscall.Ucred) (syscall.Ucred, error) {
+				return syscall.Ucred{}, tc.credErr
+			})
+			beforeFDs := countFDs(t)
+			readErr, received, err := probePublicReadSilent(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !called.Load() {
+				t.Fatalf("public Read did not invoke peer credential lookup")
+			}
+			if kindOf(readErr) != IO {
+				t.Fatalf("credential lookup error %v gave %v, want IO", tc.credErr, readErr)
+			}
+			if received != 0 {
+				t.Fatalf("sent %d request bytes after credential lookup failure", received)
+			}
+			if afterFDs := countFDs(t); afterFDs != beforeFDs {
+				t.Fatalf("descriptors leaked on credential lookup error: before=%d after=%d", beforeFDs, afterFDs)
+			}
+		})
+	}
+}
+
+func TestReadAcceptsRootPeerUID(t *testing.T) {
+	path := tempSocket(t)
+	called := withPeerCredSeam(t, path, func(syscall.Ucred) (syscall.Ucred, error) {
+		return syscall.Ucred{Pid: 0, Uid: 0}, nil
+	})
+	status, readErr, err := probePublicReadStatus(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called.Load() {
+		t.Fatalf("public Read did not invoke peer credential lookup")
+	}
+	if readErr != nil || status.Self().Name().Raw() != "workbox" {
+		t.Fatalf("root peer through public Read gave status=%q err=%v", status.Self().Name().Raw(), readErr)
+	}
+}
+
+func buildPeerDocument(count int, sharee, truncate bool) string {
+	var b strings.Builder
+	b.Grow(count*120 + 256)
+	b.WriteString(`{"BackendState":"Running","Self":`)
+	b.WriteString(fixtureMachine())
+	b.WriteString(`,"Peer":{`)
+	machineText := fixtureMachine()
+	if sharee {
+		machineText = addMember(machineText, `"ShareeNode":true`)
+	}
+	for i := range count {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`"k`)
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(`":`)
+		b.WriteString(machineText)
+	}
+	if !truncate {
+		b.WriteString("}}")
+	}
+	return b.String()
+}
+
+func checkPeerCapRejected(t *testing.T, count int, sharee bool) {
+	t.Helper()
+	_, err := decodeText(buildPeerDocument(count, sharee, false))
+	if kindOf(err) != TooLarge || !errors.Is(err, tooManyPeers) {
+		t.Fatalf("peer count %d (sharee=%t) gave %v (cause %v), want TooLarge/tooManyPeers", count, sharee, err, errors.Unwrap(err))
+	}
+}
+
+func TestPeerCapBoundary(t *testing.T) {
+	const maxPeers = 10000
+	t.Run("at cap accepted", func(t *testing.T) {
+		status, err := decodeText(buildPeerDocument(maxPeers, false, false))
+		if err != nil {
+			t.Fatalf("exact peer cap (%d) rejected: %v", maxPeers, err)
+		}
+		count := 0
+		for range status.Peers() {
+			count++
+		}
+		if count != maxPeers {
+			t.Fatalf("got %d peers, want %d", count, maxPeers)
+		}
+	})
+	t.Run("one over cap rejected", func(t *testing.T) {
+		checkPeerCapRejected(t, maxPeers+1, false)
+	})
+	t.Run("sharee entries count toward cap", func(t *testing.T) {
+		checkPeerCapRejected(t, maxPeers+1, true)
+	})
+	t.Run("truncated at cap is malformed", func(t *testing.T) {
+		_, err := decodeText(buildPeerDocument(maxPeers, false, true))
+		if kindOf(err) != Malformed {
+			t.Fatalf("truncated document at peer cap gave %v, want Malformed", err)
+		}
+	})
+}
+
+func independentSafeDisplay(raw string) string {
+	var out strings.Builder
+	for _, r := range raw {
+		if forbiddenDisplayRune(r) {
+			out.WriteString(fmt.Sprintf("\\u%04x", r))
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
+}
+
+func checkDisplayBatch(t *testing.T, batch string) {
+	t.Helper()
+	encoded, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(validStatus, `"workbox"`, string(encoded), 1)
+	body = strings.Replace(body, `"OS":""`, `"OS":`+string(encoded), 1)
+	status, err := decodeText(body)
+	if err != nil {
+		t.Fatalf("batch %q rejected: %v", batch, err)
+	}
+	wantSafe := independentSafeDisplay(batch)
+	name := status.Self().Name()
+	osName := status.Self().OS()
+	if name.Raw() != batch || osName.Raw() != batch {
+		t.Fatalf("Raw silently altered input: want %q, got name=%q os=%q", batch, name.Raw(), osName.Raw())
+	}
+	if name.String() != wantSafe || osName.String() != wantSafe {
+		t.Fatalf("String mismatch for %q: want %q, got name=%q os=%q", batch, wantSafe, name.String(), osName.String())
+	}
+}
+
+func TestDisplayTextOracle(t *testing.T) {
+	var runes []rune
+	for r := rune(0); r <= 0x20ff; r++ {
+		runes = append(runes, r)
+	}
+	runes = append(runes, 'é', '한', '글', '🚀', '\u200d', '\ufffd')
+	for start := 0; start < len(runes); start += 16 {
+		end := min(start+16, len(runes))
+		checkDisplayBatch(t, string(runes[start:end]))
+	}
+	for _, opt := range []string{"-oProxyCommand=id", "-oPermitLocalCommand=yes", "--", "-"} {
+		checkDisplayBatch(t, opt)
+		dnsBody := strings.Replace(validStatus, "workbox.ts.net.", opt, 1)
+		if _, err := decodeText(dnsBody); !errors.Is(err, badDNS) {
+			t.Fatalf("DNSName accepted leading-dash target %q: %v", opt, err)
+		}
+	}
+}
+
+// stalledReader serves prefix, then behaves like a daemon that went silent:
+// the first read past the prefix records the request and waits stallBudget.
+type stalledReader struct {
+	prefix      string
+	ctx         context.Context
+	stallBudget time.Duration
+	stalled     atomic.Bool
+}
+
+func (r *stalledReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	r.stalled.Store(true)
+	timer := time.NewTimer(r.stallBudget)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-r.ctx.Done():
+	}
+	return 0, os.ErrDeadlineExceeded
+}
+
+// checkExcessOpeningQuote cuts the reply right after the opening quote of the
+// element over the cap. The decoder must refuse without asking for one more
+// byte; the time budget is only a safety net, since the stall budget starts
+// when the decoder asks past the cut, not when the test starts.
+func checkExcessOpeningQuote(t *testing.T, prefix string, want error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	deadline := effectiveDeadline(ctx, time.Now())
+	reader := &stalledReader{prefix: prefix, ctx: ctx, stallBudget: 200 * time.Millisecond}
+	_, err := decodeStatus(func() error { return callEnded(ctx, deadline) }, reader)
+	failure := classify(err)
+	if reader.stalled.Load() {
+		t.Fatalf("decoder asked for bytes past the opening quote of the excess element and got %v (cause %v)", failure, errors.Unwrap(failure))
+	}
+	if failure.Kind != TooLarge || !errors.Is(failure, want) {
+		t.Fatalf("reply cut at the excess opening quote gave %v (cause %v), want TooLarge/%v", failure, errors.Unwrap(failure), want)
+	}
+}
+
+func TestExcessElementRejectedAtOpeningQuote(t *testing.T) {
+	addrPrefix := `{"BackendState":"Running","Self":{"HostName":"workbox","DNSName":"workbox.ts.net.","Online":false,"OS":"","TailscaleIPs":[` + strings.Repeat(`"::",`, 64) + `"`
+	t.Run("address 65 opening quote", func(t *testing.T) {
+		checkExcessOpeningQuote(t, addrPrefix, tooManyAddresses)
+	})
+	peerPrefix := buildPeerDocument(10000, false, true) + `,"`
+	t.Run("peer 10001 opening quote", func(t *testing.T) {
+		checkExcessOpeningQuote(t, peerPrefix, tooManyPeers)
+	})
+	for name, bad := range map[string]string{
+		"address 65 number":         `{"BackendState":"Running","Self":{"HostName":"workbox","DNSName":"workbox.ts.net.","Online":false,"OS":"","TailscaleIPs":[` + strings.Repeat(`"::",`, 64) + `123],"InNetworkMap":true},"Peer":null}`,
+		"address 65 trailing comma": `{"BackendState":"Running","Self":{"HostName":"workbox","DNSName":"workbox.ts.net.","Online":false,"OS":"","TailscaleIPs":[` + strings.Repeat(`"::",`, 64) + `],"InNetworkMap":true},"Peer":null}`,
+		"peer 10001 non-string key": buildPeerDocument(10000, false, true) + `,123:{}}`,
+		"peer 10001 trailing comma": buildPeerDocument(10000, false, true) + `,}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decodeText(bad)
+			if kindOf(err) != Malformed {
+				t.Fatalf("%s gave %v, want Malformed", name, err)
+			}
+		})
+	}
+}
+
+func TestPeerDeniedErrorMessage(t *testing.T) {
+	err := newError(Denied, peerDenied)
+	if err.Kind != Denied {
+		t.Fatalf("peer refusal kind is %q, want %q", err.Kind, Denied)
+	}
+	const want = "drher refused the socket peer"
+	if err.Error() != want {
+		t.Fatalf("peer refusal message is %q, want %q", err.Error(), want)
+	}
+	if err.Error() == string(Denied) {
+		t.Fatalf("peer refusal reuses the daemon message %q", string(Denied))
+	}
+	if !errors.Is(err, Denied) {
+		t.Fatalf("peer refusal %v no longer matches its kind", err)
+	}
+}
+
+func TestReadPeerCredentialsDefaultSlot(t *testing.T) {
+	previous := peerCredLookup.Load()
+	peerCredLookup.Store(nil)
+	t.Cleanup(func() {
+		if previous == nil {
+			peerCredLookup.Store(nil)
+		} else {
+			peerCredLookup.Store(previous)
+		}
+	})
+	if peerCredLookup.Load() != nil {
+		t.Fatal("lookup slot did not clear to the default")
+	}
+	path := tempSocket(t)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, listener)
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, conn)
+	cred, err := readPeerCredentials(conn)
+	if err != nil {
+		t.Fatalf("default slot lookup on a connected socket failed: %v", err)
+	}
+	if cred.Uid != uint32(os.Geteuid()) || cred.Pid != int32(os.Getpid()) {
+		t.Fatalf("default slot gave %+v, want uid=%d pid=%d", cred, os.Geteuid(), os.Getpid())
+	}
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "unconnected")
+	defer closeChecked(t, file)
+	fileConn, err := net.FileConn(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeChecked(t, fileConn)
+	cred, err = readPeerCredentials(fileConn.(*net.UnixConn))
+	if err == nil && (trustedPeer(cred, 0) || trustedPeer(cred, uint32(os.Geteuid()))) {
+		t.Fatalf("default slot trusted unconnected credential %+v", cred)
+	}
+}

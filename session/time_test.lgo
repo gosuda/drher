@@ -1,0 +1,55 @@
+package session_test
+
+import (
+	"math"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestRewoundClockCannotHideAnEarlierDeadline(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	_, b := w.newView(p)
+	w.now = 4 * time.Second
+	later := w.close(session.PaneKind, a)
+	w.now = time.Second
+	earlier := w.close(session.PaneKind, b)
+	fx := w.Expire(w.now + parkFor)
+	next := w.Tree()
+	if next.Park(later) == nil || next.Park(earlier) != nil || !slices.Equal(fx.Disposed, []session.ID{b}) {
+		t.Fatalf("a later-created park came due first: disposals %v, want [%d]", fx.Disposed, b)
+	}
+	fx = w.Expire(0)
+	rewound := w.Tree()
+	if !sameEffects(fx, session.Effects{}) || snapshot(rewound) != snapshot(next) {
+		t.Fatal("rewinding across expiry changed the surviving objects")
+	}
+	if step, _ := w.Prepare(session.Restore{Layout: rewound.Serial(0), Park: earlier}, 0); step.Refusal != session.Denied {
+		t.Fatalf("rewinding revived an expired reservation: %v", step.Refusal)
+	}
+}
+
+func TestCloseNeedsARepresentableDeadline(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	cmd := session.Close{Layout: w.serial(a), Target: a, Kind: session.PaneKind}
+	w.now = math.MaxInt64 - parkFor
+	_, plan := w.Prepare(cmd, w.now)
+	_, latePlan := w.Prepare(cmd, w.now)
+	before := w.Tree()
+	late := w.Commit(latePlan, w.now+1)
+	if late.Refusal != session.Limit || snapshot(w.Tree()) != snapshot(before) {
+		t.Fatalf("Commit crossed the deadline bound: %v", late.Refusal)
+	}
+	w.now++
+	if got := w.refusal(cmd); got != session.Limit {
+		t.Fatalf("a deadline past the clock range: got %v, want Limit", got)
+	}
+	atLimit := w.Commit(plan, w.now-1)
+	if atLimit.Refusal != 0 || (w.Tree().Park(atLimit.Result)?.Deadline ?? 0) != math.MaxInt64 {
+		t.Fatalf("the last representable deadline was lost: %v", atLimit.Refusal)
+	}
+}

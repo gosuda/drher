@@ -1,0 +1,340 @@
+package session_test
+
+import (
+	"math"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestParkLatchesTargetLossEvenAfterRestore(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.LeftRight)
+	_, divide := w.Prepare(session.Divide{Layout: w.serial(a), Pane: a, Start: term}, 0)
+	_, swap := w.Prepare(session.Swap{Layout: w.serial(a), Pane: a, Other: b}, 0)
+	_, reuse := w.Prepare(session.Open{Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}, 0)
+	closed := w.do(session.Close{Layout: w.serial(p), Kind: session.ProjectKind, Target: p})
+	assertDeniedClaims(t, closed.Denied, []session.Claim{divide.Claim(), swap.Claim(), reuse.Claim()})
+	w.do(session.Restore{Layout: w.serial(p), Park: closed.Result})
+	for _, plan := range []session.Plan{divide, swap, reuse} {
+		if step := w.Commit(plan, 0); step.Refusal != session.Denied || len(step.Effects.Denied) != 0 {
+			t.Fatalf("target recovery changed the terminal refusal: %+v", step)
+		}
+	}
+}
+
+func TestRetireNotifiesOnlyClaimsWatchingItsTargets(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	v, b := w.newView(p)
+	_, held := w.Prepare(session.Close{Layout: w.serial(b), Target: v, Kind: session.ViewKind}, 0)
+	other, _ := w.open(1, hostPath("/w/b"))
+	for range 128 {
+		w.Prepare(session.Open{Folder: hostPath("/w/b"), Resolved: hostPath("/w/b"), Start: term}, 0)
+	}
+	cost := session.CountWork(w.Instance)
+	move := w.do(session.Move{Layout: w.serial(a), Pane: b, Beside: a, Edge: session.Left})
+	assertDeniedClaims(t, move.Denied, []session.Claim{held.Claim()})
+	if w.Tree().Project(other) == nil || cost.TargetVisits != 1 || w.Commit(held, 0).Refusal != session.Denied {
+		t.Fatalf("retirement disturbed an unrelated claim or lost refusal: %+v", cost)
+	}
+}
+
+func TestRestoreAndExpiryConsumeReservationTargets(t *testing.T) {
+	for _, restore := range []bool{true, false} {
+		w := roomy(t)
+		_, a := w.open(0, hostPath("/w/a"))
+		park := w.close(session.PaneKind, a)
+		cmd := session.Restore{Layout: w.serial(a), Park: park}
+		_, held := w.Prepare(cmd, 0)
+		var fx session.Effects
+		if restore {
+			fx = w.do(cmd).Effects
+		} else {
+			fx = w.Expire(parkFor)
+		}
+		assertDeniedClaims(t, fx.Denied, []session.Claim{held.Claim()})
+		if got := w.Commit(held, 0).Refusal; got != session.Denied {
+			t.Fatalf("a consumed reservation changed result on clock rewind: %v", got)
+		}
+	}
+}
+
+func assertDeniedClaims(t *testing.T, got, want []session.Claim) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("denied claims = %v, want %v", got, want)
+	}
+}
+
+func TestStepKeepsItsOwnTreeOnSuccessAndRefusal(t *testing.T) {
+	w := roomy(t)
+	cmd := session.Open{Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}
+	prepared, plan := w.Prepare(cmd, 0)
+	opened := w.Commit(plan, 0)
+	if prepared.Refusal != 0 || opened.Refusal != 0 || len(plan.Launches) != 1 {
+		t.Fatalf("Open setup: prep=%v commit=%v launches=%d", prepared.Refusal, opened.Refusal, len(plan.Launches))
+	}
+	pane := plan.Launches[0].Pane
+	park := w.close(session.PaneKind, pane)
+	serial := w.serial(pane)
+	_, undo := w.Prepare(session.Restore{Layout: serial, Park: park}, 0)
+	expired := w.Commit(undo, parkFor)
+	w.do(cmd)
+	if prepared.Tree.Pane(pane) != nil || opened.Tree.Pane(pane) == nil || opened.Tree.Park(park) != nil {
+		t.Fatal("successful step snapshots do not match their own transitions")
+	}
+	if expired.Refusal != session.Denied || expired.Tree.Serial(0) != serial+1 ||
+		!slices.Equal(expired.Effects.Disposed, []session.ID{pane}) || len(expired.Tree.AppendProjects(nil, 0)) != 0 {
+		t.Fatalf("refused step did not retain its expired snapshot: %+v", expired)
+	}
+	refused, _ := w.Prepare(session.Open{}, 0)
+	if refused.Refusal != session.Invalid || snapshot(refused.Tree) != snapshot(w.Tree()) {
+		t.Fatal("refused prepare omitted its current snapshot")
+	}
+}
+
+func TestDeniedClaimsOrderIsDeterministicAndFIFO(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.LeftRight)
+	want := make([]session.Claim, 0, 16)
+	for range 16 {
+		_, plan := w.Prepare(session.Swap{Layout: w.serial(a), Pane: a, Other: b}, 0)
+		want = append(want, plan.Claim())
+	}
+	closed := w.do(session.Close{Layout: w.serial(a), Kind: session.PaneKind, Target: a})
+	assertDeniedClaims(t, closed.Denied, want)
+	park := closed.Result
+	wantRestore := make([]session.Claim, 0, 16)
+	for range 16 {
+		_, plan := w.Prepare(session.Restore{Layout: w.serial(a), Park: park}, 0)
+		wantRestore = append(wantRestore, plan.Claim())
+	}
+	fx := w.Expire(parkFor)
+	assertDeniedClaims(t, fx.Denied, wantRestore)
+
+	checkDualTargetCloseFIFO(t)
+
+	ord1 := runMultiTargetCloseOrdinals(t)
+	ord2 := runMultiTargetCloseOrdinals(t)
+	if !slices.Equal(ord1, []int{0, 1, 2, 3, 4, 5}) || !slices.Equal(ord1, ord2) {
+		t.Fatalf("multi-target denied order is not global FIFO: first=%v second=%v", ord1, ord2)
+	}
+}
+
+// checkDualTargetCloseFIFO reproduces review 11b: X watches B, Y watches both
+// A and B; closing their View must emit [X, Y] in preparation order, and the
+// reverse preparation order must emit [Y, X], each claim once.
+func checkDualTargetCloseFIFO(t *testing.T) {
+	t.Helper()
+	for _, swapFirst := range []bool{false, true} {
+		w := roomy(t)
+		_, a := w.open(0, hostPath("/w/a"))
+		b := w.divide(a, session.LeftRight)
+		view := w.viewOf(a)
+		serial := w.serial(a)
+		divCmd := session.Divide{Layout: serial, Pane: b, Axis: session.LeftRight, Start: term}
+		swapCmd := session.Swap{Layout: serial, Pane: a, Other: b}
+		var first, second session.Plan
+		if swapFirst {
+			_, first = w.Prepare(swapCmd, 0)
+			_, second = w.Prepare(divCmd, 0)
+		} else {
+			_, first = w.Prepare(divCmd, 0)
+			_, second = w.Prepare(swapCmd, 0)
+		}
+		closed := w.do(session.Close{Layout: serial, Kind: session.ViewKind, Target: view})
+		assertDeniedClaims(t, closed.Denied, []session.Claim{first.Claim(), second.Claim()})
+		if w.Commit(first, 0).Refusal != session.Denied || w.Commit(second, 0).Refusal != session.Denied {
+			t.Fatal("lost dual-target claims did not stay Denied")
+		}
+	}
+}
+
+func runMultiTargetCloseOrdinals(t *testing.T) []int {
+	t.Helper()
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	v, b := w.newView(p)
+	claims := make([]session.Claim, 0, 6)
+	_, plan := w.Prepare(session.Divide{Layout: w.serial(a), Pane: a, Start: term}, 0)
+	claims = append(claims, plan.Claim())
+	_, plan = w.Prepare(session.Close{Layout: w.serial(b), Target: v, Kind: session.ViewKind}, 0)
+	claims = append(claims, plan.Claim())
+	_, plan = w.Prepare(session.Close{Layout: w.serial(p), Target: p, Kind: session.ProjectKind}, 0)
+	claims = append(claims, plan.Claim())
+	_, plan = w.Prepare(session.Divide{Layout: w.serial(a), Pane: a, Start: term}, 0)
+	claims = append(claims, plan.Claim())
+	_, plan = w.Prepare(session.Close{Layout: w.serial(b), Target: v, Kind: session.ViewKind}, 0)
+	claims = append(claims, plan.Claim())
+	_, plan = w.Prepare(session.Close{Layout: w.serial(p), Target: p, Kind: session.ProjectKind}, 0)
+	claims = append(claims, plan.Claim())
+	closed := w.do(session.Close{Layout: w.serial(p), Target: p, Kind: session.ProjectKind})
+	ordinals := make([]int, 0, len(closed.Denied))
+	for _, denied := range closed.Denied {
+		ordinal := slices.Index(claims, denied)
+		if ordinal < 0 {
+			t.Fatalf("project close denied an unprepared claim: %v", denied)
+		}
+		ordinals = append(ordinals, ordinal)
+	}
+	return ordinals
+}
+
+func TestAbandonMiddleAndSuccessorPreservesListOrder(t *testing.T) {
+	w := roomy(t)
+	p, _ := w.open(0, hostPath("/w/a"))
+	cmd := session.NewView{Layout: w.serial(p), Project: p, Start: term}
+	plans := make([]session.Plan, 5)
+	for i := range plans {
+		step, plan := w.Prepare(cmd, 0)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare %d: %v", i, step.Refusal)
+		}
+		plans[i] = plan
+	}
+	// Abandon a middle entry, then its successor, then close the target.
+	if r := w.Abandon(plans[1]); r != 0 {
+		t.Fatalf("Abandon middle: %v", r)
+	}
+	if r := w.Abandon(plans[2]); r != 0 {
+		t.Fatalf("Abandon successor: %v", r)
+	}
+	closed := w.do(session.Close{Layout: w.serial(p), Kind: session.ProjectKind, Target: p})
+	assertDeniedClaims(t, closed.Denied, []session.Claim{plans[0].Claim(), plans[3].Claim(), plans[4].Claim()})
+	abandonPlans(t, w, []session.Plan{plans[0], plans[3], plans[4]})
+	if got := session.Outstanding(w.Instance); got != 0 {
+		t.Fatalf("after abandoning surviving claims: %d outstanding, want 0", got)
+	}
+
+	// Also verify abandoning head and tail preserves interior FIFO order.
+	q, _ := w.open(0, hostPath("/w/c"))
+	cmdQ := session.NewView{Layout: w.serial(q), Project: q, Start: term}
+	qPlans := make([]session.Plan, 4)
+	for i := range qPlans {
+		step, plan := w.Prepare(cmdQ, 0)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare Q %d: %v", i, step.Refusal)
+		}
+		qPlans[i] = plan
+	}
+	if r := w.Abandon(qPlans[0]); r != 0 {
+		t.Fatalf("Abandon head: %v", r)
+	}
+	if r := w.Abandon(qPlans[3]); r != 0 {
+		t.Fatalf("Abandon tail: %v", r)
+	}
+	closedQ := w.do(session.Close{Layout: w.serial(q), Kind: session.ProjectKind, Target: q})
+	assertDeniedClaims(t, closedQ.Denied, []session.Claim{qPlans[1].Claim(), qPlans[2].Claim()})
+	abandonPlans(t, w, []session.Plan{qPlans[1], qPlans[2]})
+	if got := session.Outstanding(w.Instance); got != 0 {
+		t.Fatalf("after abandoning Q claims: %d outstanding, want 0", got)
+	}
+}
+
+// preparedTargets names the Panes, Project and Park the limit checks address.
+type preparedTargets struct {
+	p, a, b, park1 session.ID
+}
+
+func checkPreparedLimitRefusals(w *world, ids preparedTargets) {
+	w.t.Helper()
+	s0 := w.serial(ids.a)
+	s1 := w.serial(ids.park1)
+	cmds := []session.Command{
+		session.Open{Layout: s0, Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term},
+		session.Open{Layout: s0, Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: session.Start{Size: session.Size{Columns: 80, Rows: 0}}},
+		session.NewView{Layout: s0, Project: ids.p, Start: term},
+		session.Divide{Layout: s0, Pane: ids.a, Axis: 2, Start: term},
+		session.Move{Layout: s0, Pane: ids.a, Beside: ids.b, Edge: session.Bottom + 1},
+		session.Swap{Layout: s0, Pane: ids.a, Other: ids.b},
+		session.Proportion{Layout: s0, First: ids.a, Second: ids.b, Ratio: 4000},
+		session.Close{Layout: s0, Kind: session.PaneKind, Target: ids.a},
+		session.Restore{Layout: s1, Park: ids.park1},
+	}
+	for _, cmd := range cmds {
+		if got := w.refusal(cmd); got != session.Limit {
+			w.t.Fatalf("at MaxUint64 Prepare(%+v) = %v, want Limit", cmd, got)
+		}
+	}
+}
+
+func checkPreparedLimitPrecedence(w *world, ids preparedTargets) {
+	w.t.Helper()
+	s0 := w.serial(ids.a)
+	s1 := w.serial(ids.park1)
+	for _, tc := range []struct {
+		cmd  session.Command
+		want session.Refusal
+	}{
+		{session.Open{Folder: "relative", Resolved: hostPath("/w/a"), Start: term}, session.Invalid},
+		{session.Divide{Layout: s0, Pane: 999, Start: term}, session.Denied},
+		{session.Divide{Layout: s0 - 1, Pane: ids.a, Start: term}, session.Conflict},
+		{session.Restore{Layout: s1, Park: 999}, session.Denied},
+		{session.Restore{Layout: s1 - 1, Park: ids.park1}, session.Conflict},
+	} {
+		if got := w.refusal(tc.cmd); got != tc.want {
+			w.t.Fatalf("at MaxUint64 precedence Prepare(%+v) = %v, want %v", tc.cmd, got, tc.want)
+		}
+	}
+}
+
+func TestPreparationOrdinalStopsBeforeWrap(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.LeftRight)
+	view := w.viewOf(a)
+	_, c := w.open(1, hostPath("/w/b"))
+	park1 := w.close(session.PaneKind, c)
+	s0 := w.serial(a)
+	closeStep, closePlan := w.Prepare(session.Close{Layout: s0, Kind: session.ViewKind, Target: view}, 0)
+	restoreStep, restorePlan := w.Prepare(session.Restore{Layout: w.serial(park1), Park: park1}, 0)
+	if closeStep.Refusal != 0 || restoreStep.Refusal != 0 {
+		t.Fatalf("setup Prepare: close=%v restore=%v", closeStep.Refusal, restoreStep.Refusal)
+	}
+	session.WithPrepared(w.Instance, math.MaxUint64-2)
+	stepX, planX := w.Prepare(session.Divide{Layout: s0, Pane: b, Axis: session.LeftRight, Start: term}, 0)
+	stepY, planY := w.Prepare(session.Swap{Layout: s0, Pane: a, Other: b}, 0)
+	if stepX.Refusal != 0 || stepY.Refusal != 0 {
+		t.Fatalf("last two ordinals failed: X=%v Y=%v", stepX.Refusal, stepY.Refusal)
+	}
+	ids := preparedTargets{p: p, a: a, b: b, park1: park1}
+	checkPreparedLimitRefusals(w, ids)
+	checkPreparedLimitPrecedence(w, ids)
+	closed := w.Commit(closePlan, 0)
+	if closed.Refusal != 0 {
+		t.Fatalf("Commit held Close at MaxUint64: %v", closed.Refusal)
+	}
+	assertDeniedClaims(t, closed.Effects.Denied, []session.Claim{planX.Claim(), planY.Claim()})
+	if restored := w.Commit(restorePlan, 0); restored.Refusal != 0 {
+		t.Fatalf("Commit held Restore at MaxUint64: %v", restored.Refusal)
+	}
+	if w.Commit(planX, 0).Refusal != session.Denied || w.Commit(planY, 0).Refusal != session.Denied {
+		t.Fatal("denied plans did not stay Denied after Commit")
+	}
+}
+
+func TestCommitSelfDenialOnExpiryConsumesPlan(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	park := w.close(session.PaneKind, a)
+	stepPrep, plan := w.Prepare(session.Restore{Layout: w.serial(a), Park: park}, parkFor-time.Second)
+	if stepPrep.Refusal != 0 {
+		t.Fatalf("Prepare Restore at 7s: %v", stepPrep.Refusal)
+	}
+	step := w.Commit(plan, parkFor)
+	if step.Refusal != session.Denied {
+		t.Fatalf("Commit at 8s = %v, want Denied", step.Refusal)
+	}
+	assertDeniedClaims(t, step.Effects.Denied, []session.Claim{plan.Claim()})
+	if !slices.Equal(step.Effects.Disposed, []session.ID{a}) || session.Outstanding(w.Instance) != 0 {
+		t.Fatalf("self-denied Commit left disposed=%v outstanding=%d", step.Effects.Disposed, session.Outstanding(w.Instance))
+	}
+	if got := w.Abandon(plan); got != session.Failed {
+		t.Fatalf("Abandon after self-denied Commit = %v, want Failed", got)
+	}
+}

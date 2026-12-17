@@ -1,0 +1,193 @@
+package agent_test
+
+import (
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+)
+
+func readOSCLines(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+		return nil
+	}
+	var lines []string
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		t.Fatalf("no test vectors in fixture: %s", path)
+	}
+	return lines
+}
+
+func piAcceptsQueryReply(seq string) bool {
+	rest, ok := strings.CutPrefix(seq, "\x1b]7501;?")
+	if !ok {
+		return false
+	}
+	body, hasST := strings.CutSuffix(rest, "\x1b\\")
+	if !hasST {
+		var hasBEL bool
+		body, hasBEL = strings.CutSuffix(rest, "\x07")
+		if !hasBEL {
+			return false
+		}
+	}
+	return !strings.ContainsAny(body, "\x07\x1b")
+}
+
+func TestPiQueryReplySyntax(t *testing.T) {
+	lines := readOSCLines(t, "testdata/pi/query.osc")
+	if len(lines) != 1 {
+		t.Fatalf("query.osc has %d lines, want 1", len(lines))
+	}
+	body := unwrapOSC7501(t, lines[0])
+	if _, err := agent.ParseOSC7501(body); !errors.Is(err, agent.ErrQuery) {
+		t.Fatalf("ParseOSC7501(%q) = %v, want ErrQuery", body, err)
+	}
+	replyST := "\x1b]7501;" + agent.QueryReply + "\x1b\\"
+	replyBEL := "\x1b]7501;" + agent.QueryReply + "\x07"
+	if !piAcceptsQueryReply(replyST) || !piAcceptsQueryReply(replyBEL) {
+		t.Fatalf("pi rejects drher QueryReply syntax: %q", agent.QueryReply)
+	}
+}
+
+type piExpectedStep struct {
+	report agent.Report
+	label  agent.Label
+	name   string
+}
+
+func piSessionOracle() []piExpectedStep {
+	return []piExpectedStep{
+		{agent.Report{State: agent.StateIdle, App: "pi", Root: true}, agent.Quiet, "pi"},
+		{agent.Report{State: agent.StateWorking, App: "pi", Msg: "Fix login", Root: true}, agent.Working, "pi"},
+		{agent.Report{State: agent.StateWorking, App: "pi", Msg: "Compacting context", Root: true}, agent.Working, "pi"},
+		{agent.Report{State: agent.StateWorking, App: "pi", Msg: "Fix login", Root: true}, agent.Working, "pi"},
+		{agent.Report{State: agent.StateBlocked, Kind: agent.KindPermission, App: "pi", Msg: "Allow bash?", Root: true}, agent.NeedsYou, "pi"},
+		{agent.Report{State: agent.StateBlocked, Kind: agent.KindAuth, App: "pi", Msg: "Log in to Anthropic", Root: true}, agent.NeedsYou, "pi"},
+		{agent.Report{State: agent.StateBlocked, Kind: agent.KindPermission, App: "pi", Msg: "Allow bash?", Root: true}, agent.NeedsYou, "pi"},
+		{agent.Report{State: agent.StateBlocked, Kind: agent.KindQuestion, App: "pi", Msg: "Pick one", Root: true}, agent.NeedsYou, "pi"},
+		{agent.Report{State: agent.StateWorking, App: "pi", Msg: "Fix login", Root: true}, agent.Working, "pi"},
+		{agent.Report{State: agent.StateDone, App: "pi", Msg: "Fix login", Root: true}, agent.Done, "pi"},
+		{agent.Report{State: agent.StateWorking, App: "pi", Root: true}, agent.Working, "pi"},
+		{agent.Report{State: agent.StateError, App: "pi", Msg: "Invalid API key", Root: true}, agent.Done, "pi"},
+		{agent.Report{State: agent.StateWorking, App: "pi", Root: true}, agent.Working, "pi"},
+		{agent.Report{State: agent.StateIdle, App: "pi", Root: true}, agent.Quiet, "pi"},
+		{agent.Report{State: agent.StateClear, Root: true}, agent.Unknown, ""},
+	}
+}
+
+func TestPiSessionFixtures(t *testing.T) {
+	lines := readOSCLines(t, "testdata/pi/session.osc")
+	want := piSessionOracle()
+	if len(lines) != len(want) {
+		t.Fatalf("session.osc lines=%d, oracle=%d", len(lines), len(want))
+	}
+	tr := agent.NewTracker(agent.LaunchApproved)
+	notifyAsk, err := agent.NewNotifier(agent.NotifyNeedsYouOnly)
+	if err != nil {
+		t.Fatalf("NewNotifier(NotifyNeedsYouOnly): %v", err)
+	}
+	notifyAll, err := agent.NewNotifier(agent.NotifyNeedsYouAndDone)
+	if err != nil {
+		t.Fatalf("NewNotifier(NotifyNeedsYouAndDone): %v", err)
+	}
+	var now time.Duration
+	for i, seq := range lines {
+		now += agent.Dwell
+		body := unwrapOSC7501(t, seq)
+		rep, err := agent.ParseOSC7501(body)
+		if err != nil {
+			t.Fatalf("step %d (%q): ParseOSC7501 failed: %v", i, body, err)
+			return
+		}
+		if rep != want[i].report {
+			t.Fatalf("step %d: got %+v, want %+v", i, rep, want[i].report)
+		}
+		tr.ObserveTerminal(rep, 99, now)
+		v := tr.View(0)
+		if v.Label != want[i].label || v.Name != want[i].name || v.Authenticated || v.Prompt.Serial != 0 || v.Completion != 0 {
+			t.Fatalf("step %d: view=%+v, want label=%d name=%q unauthenticated", i, v, want[i].label, want[i].name)
+		}
+		if notifyAsk.Observe(v, agent.PaneHidden, tr.Now()) != (agent.Notice{}) || notifyAll.Observe(v, agent.PaneHidden, tr.Now()) != (agent.Notice{}) {
+			t.Fatalf("step %d: unauthenticated pi display run armed notification", i)
+		}
+		if notifyAsk.Tick(tr.Now()+agent.Stamp(agent.Dwell), agent.PaneHidden) != (agent.Notice{}) || notifyAll.Tick(tr.Now()+agent.Stamp(agent.Dwell), agent.PaneHidden) != (agent.Notice{}) {
+			t.Fatalf("step %d: unauthenticated pi display run delivered notification", i)
+		}
+	}
+}
+
+func TestPiEdgeFixtures(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchApproved)
+
+	ctrlLines := readOSCLines(t, "testdata/pi/edge_controls.osc")
+	if len(ctrlLines) != 1 {
+		t.Fatalf("edge_controls.osc lines=%d, want 1", len(ctrlLines))
+	}
+	ctrlRep, err := agent.ParseOSC7501(unwrapOSC7501(t, ctrlLines[0]))
+	if err != nil {
+		t.Fatalf("edge_controls: %v", err)
+		return
+	}
+	wantCtrl := agent.Report{State: agent.StateError, App: "pi", Msg: "first second [31m third", Root: true}
+	if ctrlRep != wantCtrl {
+		t.Fatalf("edge_controls: got %+v, want %+v", ctrlRep, wantCtrl)
+	}
+	tr.ObserveTerminal(ctrlRep, 101, agent.Dwell)
+	if v := tr.View(0); v.Label != agent.Done || v.Name != "pi" {
+		t.Fatalf("edge_controls view=%+v, want Done/pi", v)
+	}
+
+	maxLines := readOSCLines(t, "testdata/pi/edge_maxutf8.osc")
+	if len(maxLines) != 1 {
+		t.Fatalf("edge_maxutf8.osc lines=%d, want 1", len(maxLines))
+	}
+	maxRep, err := agent.ParseOSC7501(unwrapOSC7501(t, maxLines[0]))
+	if err != nil {
+		t.Fatalf("edge_maxutf8: %v", err)
+		return
+	}
+	wantMax := strings.Repeat("é", 1024)
+	if maxRep.State != agent.StateWorking || maxRep.App != "pi" || !maxRep.Root || len(maxRep.Msg) != agent.MaxMsg || maxRep.Msg != wantMax {
+		t.Fatalf("edge_maxutf8: state=%d app=%q root=%v len=%d", maxRep.State, maxRep.App, maxRep.Root, len(maxRep.Msg))
+	}
+	tr.ObserveTerminal(maxRep, 101, 2*agent.Dwell)
+	if v := tr.View(0); v.Label != agent.Working || v.Name != "pi" {
+		t.Fatalf("edge_maxutf8 view=%+v, want Working/pi", v)
+	}
+}
+
+func TestPiSteadyPathZeroAlloc(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchApproved)
+	var clock time.Duration
+	bodies := []string{
+		"state=idle:app=pi",
+		"state=working:app=pi",
+		"state=clear",
+	}
+	allocs := testing.AllocsPerRun(500, func() {
+		for _, body := range bodies {
+			rep, err := agent.ParseOSC7501(body)
+			if err != nil {
+				t.Fatalf("ParseOSC7501(%q): %v", body, err)
+			}
+			clock += agent.Dwell
+			tr.ObserveTerminal(rep, 7, clock)
+			_ = tr.View(0)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("pi steady path: %.2f allocs/run, want 0", allocs)
+	}
+}

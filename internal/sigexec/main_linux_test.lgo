@@ -1,0 +1,119 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestMain(m *testing.M) {
+	if !errors.Is(unix.Kill(0, 0), unix.EACCES) || !errors.Is(unix.Kill(-1, 0), unix.EACCES) || unix.Kill(os.Getpid(), 0) != nil {
+		fmt.Fprintln(os.Stderr, "test binary is not under the drher signal filter: run tests through just")
+		os.Exit(1)
+	}
+	mode := os.Getenv("DRHER_SIGNAL_MODE")
+	probe := unix.Kill(math.MinInt32, 0)
+	if !((mode == "strict" && errors.Is(probe, unix.EACCES)) || (mode == "group" && errors.Is(probe, unix.ESRCH))) {
+		fmt.Fprintf(os.Stderr, "drher: expected %q signal filter, MinInt32 probe: %v\n", mode, probe)
+		os.Exit(1)
+	}
+	if os.Args[0] == "drher-tsync" {
+		if mode != "strict" || len(os.Args) != 2 || os.Args[1] != "-drher-tsync" {
+			fmt.Fprintln(os.Stderr, "invalid TSYNC helper invocation")
+			os.Exit(2)
+		}
+		if err := checkDivergedThread(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestStrictFilter(t *testing.T) {
+	self := os.Getpid()
+	check := func(target int) {
+		t.Helper()
+		var want error
+		if int32(uint32(target)) <= 0 {
+			want = unix.EACCES
+		}
+		if err := unix.Kill(target, 0); !errors.Is(err, want) {
+			t.Fatalf("kill(%#x, 0) = %v, want %v", target, err, want)
+		}
+	}
+	for _, target := range []int{0, -1, math.MinInt32, 1 << 31, 1 << 32, math.MinInt64, 1<<32 | self, self} {
+		check(target)
+	}
+	rng := rand.New(rand.NewPCG(23, 71))
+	for range 256 {
+		v := int(rng.Uint64())
+		check(v | 1<<31)
+		check(v &^ math.MaxUint32 | self)
+	}
+}
+
+func TestStrictSignalRoutes(t *testing.T) {
+	group, err := os.FindProcess(-2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signalErr := group.Signal(syscall.Signal(0))
+	if err := group.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(signalErr, unix.EACCES) {
+		t.Fatalf("group handle Signal(0) = %v, want EACCES", signalErr)
+	}
+	if _, _, errno := unix.Syscall(unix.SYS_KILL, 1<<32, 0, 0); errno != unix.EACCES {
+		t.Fatalf("kill(1<<32, 0) = %v, want EACCES", errno)
+	}
+}
+
+func TestStrictFilterSurvivesExec(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", "kill -0 $$ || exit 77; kill -0 0")
+	cmd.Env = []string{"LC_ALL=C"}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() == 77 || !bytes.Contains(stderr.Bytes(), []byte("Permission denied")) {
+		t.Fatalf("shell probe = %v, stderr %q, want EACCES", err, stderr.String())
+	}
+}
+
+func TestNumericRouteGroupFilter(t *testing.T) {
+	group, err := unix.Getpgid(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := unix.Getsid(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := map[uint32]bool{0: true, math.MaxUint32: true, uint32(-group): true, uint32(-session): true}
+	check := func(target int) {
+		t.Helper()
+		err := unix.Kill(target, 0)
+		if errors.Is(err, unix.EACCES) != (blocked[uint32(target)] ?? false) {
+			t.Fatalf("kill(%#x, 0) = %v with group %d, session %d", target, err, group, session)
+		}
+	}
+	for _, target := range []int{0, -1, -group, -session, 1<<32 - group, math.MinInt32, -2147483647, os.Getpid()} {
+		check(target)
+	}
+	rng := rand.New(rand.NewPCG(71, 23))
+	for range 256 {
+		check(int(rng.Uint64()))
+	}
+}

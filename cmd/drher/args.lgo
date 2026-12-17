@@ -1,0 +1,308 @@
+package main
+
+import (
+	"strconv"
+	"strings"
+)
+
+// checkText applies the wire byte bound and printable scalar rule to a supplied operand.
+func checkText(s string, max int) string {
+	if s == "" {
+		return "text is empty"
+	}
+	if len(s) > max {
+		return "text exceeds length limit"
+	}
+	for i := 0; i < len(s); {
+		r, size := decodeRune(s[i:])
+		if r < 0 {
+			return "text is not valid UTF-8"
+		}
+		if !isPrintableScalar(r) {
+			return "text contains a control character"
+		}
+		i += size
+	}
+	return ""
+}
+
+func isPathSyntax(s string) bool {
+	return s == "." || s == ".." || strings.Contains(s, "/")
+}
+
+type commandForm uint8
+
+const (
+	explicitVerb commandForm = iota
+	implicitAttach
+	globalHelp
+)
+
+// ParseArgv is total: one token scan yields one Invocation carrying the
+// verb's request and the invocation's output mode, or an Invocation
+// carrying Mode plus one UsageError. If more than one argument is
+// wrong, the UsageError is the one of the leftmost wrong argument. An
+// error between two arguments (a handle and -m, a folder and -h)
+// belongs to the later of the two. An error that no argument shows (a
+// missing operand, no event) comes after all arguments.
+func ParseArgv(argv []string) (Invocation, *UsageError?) {
+	if len(argv) == 0 {
+		return Invocation{Request: ReqAttach{}}, nil
+	}
+	first := argv[0]
+	if spec, ok := lookupVerb(first); ok {
+		return parseVerb(spec, argv[1:], explicitVerb)
+	}
+	name, _, _ := strings.Cut(first, "=")
+	if flag, ok := lookupOption(name); ok && flag == helpFlag {
+		return parseVerb(verbSpec{name: "help"}, argv, globalHelp)
+	}
+	attach, _ := lookupVerb("attach")
+	if first == "" || optionLike(first) || isPathSyntax(first) {
+		return parseVerb(attach, argv, implicitAttach)
+	}
+	f := flagSet{spec: attach}
+	f.scan(argv[1:])
+	return Invocation{Mode: f.mode}, usageErr("", "unknown verb "+quote(first))
+}
+
+func parseVerb(spec verbSpec, argv []string, form commandForm) (Invocation, *UsageError?) {
+	f := flagSet{spec: spec}
+	f.scan(argv)
+	f.recordErr(f.validateOperand(form, len(argv)))
+	if f.firstErr != nil {
+		return Invocation{Mode: f.mode}, f.firstErr
+	}
+	if form == globalHelp {
+		return Invocation{Request: ReqHelp{}}, nil
+	}
+	if f.help {
+		return Invocation{Request: ReqHelp{Topic: spec.name}, Mode: f.mode}, nil
+	}
+	if spec.operand.events && len(f.events) == 0 {
+		return Invocation{Mode: f.mode}, f.fail("nothing to send: give TEXT, --key, or --paste")
+	}
+	return Invocation{Request: spec.request(&f), Mode: f.mode}, nil
+}
+
+type flagSet struct {
+	spec       verbSpec
+	mode       OutputMode
+	at         int
+	target     Destination
+	sawMachine bool
+	machineAt  int
+	program    string
+	sawProgram bool
+	down       bool
+	paste      bool
+	help       bool
+	helpAt     int
+	word       string
+	wordAt     int
+	supplied   bool
+	literal    bool
+	handle     Handle
+	events     []SendEvent
+	firstErr   *UsageError?
+	errAt      int
+}
+
+func (f *flagSet) fail(msg string) *UsageError {
+	return usageErr(f.spec.name, msg)
+}
+
+// recordErr keeps the error of the leftmost wrong argument: at is the
+// index of the token that shows err. At one token, the error recorded
+// first (the token's own) stays.
+func (f *flagSet) recordErr(at int, err *UsageError?) {
+	if err != nil && (f.firstErr == nil || at < f.errAt) {
+		f.firstErr, f.errAt = err, at
+	}
+}
+
+func optionLike(tok string) bool {
+	return len(tok) >= 2 && tok[0] == '-'
+}
+
+// Keep classifying after a refusal: a later bare --json still controls
+// the diagnostic, unless consumed as a value or after the terminator.
+func (f *flagSet) scan(argv []string) {
+	stopped := false
+	send := f.spec.operand.events
+	for i := 0; i < len(argv); i++ {
+		f.at = i
+		tok := argv[i]
+		if stopped || !optionLike(tok) && (!send || tok != "-") {
+			f.recordErr(f.at, f.takeOperand(tok, stopped))
+			continue
+		}
+		if tok == "--" {
+			stopped = true
+			continue
+		}
+		name, val, inline := strings.Cut(tok, "=")
+		arg := flagArg{name: name, val: val, inline: inline, argv: argv, at: &i}
+		f.recordErr(f.at, f.takeFlag(arg))
+	}
+}
+
+type flagArg struct {
+	name   string
+	val    string
+	inline bool
+	argv   []string
+	at     *int
+}
+
+func (f *flagSet) takeFlag(a flagArg) *UsageError? {
+	flag, ok := lookupOption(a.name)
+	if !ok {
+		return f.fail("unknown flag " + quote(a.name))
+	}
+	if flag == jsonFlag && !a.inline {
+		f.mode = OutputJSON
+	}
+	if !f.spec.allows(flag) {
+		return f.fail("flag " + a.name + " not supported for " + f.spec.name)
+	}
+	if options[flag].value != "" {
+		return f.takeValue(flag, a)
+	}
+	if a.inline {
+		return f.fail("flag " + a.name + " takes no value")
+	}
+	switch flag {
+	case downFlag:
+		f.down = true
+	case helpFlag:
+		if !f.help {
+			f.help, f.helpAt = true, f.at
+		}
+	case pasteFlag:
+		if f.paste {
+			return f.fail("flag " + a.name + " given twice")
+		}
+		f.paste = true
+		return f.takeEvent(PasteEvent{})
+	}
+	return nil
+}
+
+func (f *flagSet) takeValue(flag option, a flagArg) *UsageError? {
+	if flag == machineFlag && f.sawMachine || flag == programFlag && f.sawProgram {
+		return f.fail("flag " + a.name + " given twice")
+	}
+	if flag == machineFlag {
+		f.sawMachine, f.machineAt = true, f.at
+	}
+	if flag == programFlag {
+		f.sawProgram = true
+	}
+	if !a.inline {
+		if *a.at+1 >= len(a.argv) {
+			return f.fail("flag " + a.name + " needs a value")
+		}
+		a.val = a.argv[*a.at+1]
+		if flag == programFlag && strings.HasPrefix(a.val, "-") {
+			return f.fail("--program needs a value; a name that starts with - needs --program=NAME")
+		}
+		*a.at++
+	}
+	return f.applyValue(flag, a.val)
+}
+
+func (f *flagSet) applyValue(flag option, value string) *UsageError? {
+	switch flag {
+	case machineFlag:
+		d, err := ParseDestination(value)
+		if err != nil {
+			return f.fail(err.Error())
+		}
+		f.target = d
+	case programFlag:
+		if checkText(value, 255) != "" || strings.ContainsAny(value, " /") {
+			return f.fail("bad program name " + quote(value))
+		}
+		f.program = value
+	case keyFlag:
+		p, err := ParseKeyPress(value)
+		if err != nil {
+			return f.fail(err.Error())
+		}
+		return f.takeEvent(KeyEvent{Press: p})
+	}
+	return nil
+}
+
+func (f *flagSet) takeOperand(tok string, literal bool) *UsageError? {
+	if !f.supplied && f.spec.operand != noOperand {
+		f.word, f.wordAt, f.supplied, f.literal = tok, f.at, true, literal
+		return nil
+	}
+	if !f.spec.operand.events {
+		return f.fail("too many arguments: " + quote(tok))
+	}
+	if reason := checkText(tok, 1<<20); reason != "" {
+		return f.fail("event " + strconv.Itoa(len(f.events)+1) + ": " + reason)
+	}
+	f.events = append(f.events, TextEvent{Text: tok})
+	return nil
+}
+
+func (f *flagSet) takeEvent(event SendEvent) *UsageError? {
+	if !f.supplied {
+		return f.fail("PANE must precede --key and --paste")
+	}
+	f.events = append(f.events, event)
+	return nil
+}
+
+// validateOperand returns the operand's error and the index of the
+// token that shows it; end stands for a missing operand.
+func (f *flagSet) validateOperand(form commandForm, end int) (int, *UsageError?) {
+	operand := f.spec.operand
+	if !f.supplied {
+		if !f.help && (operand.kind != 0 || operand == handleOperand) {
+			return end, f.fail("missing " + operand.label)
+		}
+		return end, nil
+	}
+	switch operand {
+	case folderOperand:
+		return f.validateFolder(form)
+	case topicOperand:
+		if _, ok := lookupVerb(f.word); !ok {
+			return f.wordAt, f.fail("unknown verb " + quote(f.word))
+		}
+		return f.wordAt, nil
+	}
+	h, err := ParseHandle(f.word)
+	if err != nil {
+		return f.wordAt, f.fail(err.Error())
+	}
+	if operand == handleOperand && h.Kind == KindPark {
+		return f.wordAt, f.fail("already parked: " + quote(f.word))
+	}
+	if operand.kind != 0 && h.Kind != operand.kind {
+		return f.wordAt, f.fail("want a " + operand.kind.String() + " handle, got " + quote(f.word))
+	}
+	if err := CheckTargetBinding(h, f.target); err != nil {
+		return max(f.wordAt, f.machineAt), f.fail(err.Error() + ": " + quote(f.word))
+	}
+	f.handle = h
+	return f.wordAt, nil
+}
+
+func (f *flagSet) validateFolder(form commandForm) (int, *UsageError?) {
+	if checkText(f.word, 4096) != "" {
+		return f.wordAt, f.fail("bad folder " + quote(f.word))
+	}
+	if form == implicitAttach && !f.literal && !isPathSyntax(f.word) {
+		return f.wordAt, usageErr("", "unknown verb "+quote(f.word))
+	}
+	if form == implicitAttach && f.help {
+		return max(f.wordAt, f.helpAt), f.fail("use attach --help for help with folder " + quote(f.word))
+	}
+	return f.wordAt, nil
+}

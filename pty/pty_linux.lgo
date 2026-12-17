@@ -82,11 +82,23 @@ func (e *ReapedError) Unwrap() error {
 	return unix.ECHILD
 }
 
-type Session struct {
+type groupRoute uint8
+
+const (
+	pidfdRoute groupRoute = iota
+	numericRoute
+)
+
+type Session struct { *sessionState }
+
+type sessionState struct {
 	master     *os.File
 	slavePath  string
 	cmd        *exec.Cmd
 	pid        int
+	pidfd      int
+	route      groupRoute
+	groupFlag  int
 	closed     atomic.Bool
 	closeOnce  sync.Once
 	closeErr   error
@@ -139,8 +151,35 @@ func unlockAndName(master *os.File) (string, error) {
 	return $"/dev/pts/{ptn}", nil
 }
 
+// Start gives the session sole responsibility for reaping its child. Do not
+// wait for it elsewhere or enable automatic reaping of SIGCHLD. On Linux
+// 5.3 a reap before waitid can let another child take the same PID. On the
+// numeric group route a reap between waitid and the send can let a new
+// group take the number. A pidfd cannot reserve a reaped child's number.
 func Start(name string, args []string, env []string) (*Session, error) {
+	return start(name, args, env, unix.PIDFD_SIGNAL_PROCESS_GROUP)
+}
+
+func probeGroup(flag int) (groupRoute, error) {
+	const requirement = "drher needs pidfd signalling (Linux 5.3 or later)"
+	fd, openErr := unix.PidfdOpen(os.Getpid(), 0)
+	wrapOp("start", requirement, openErr)?
+	defer unix.Close(fd)?
+	switch err := unix.PidfdSendSignal(fd, 0, nil, flag); err {
+	case nil, unix.ESRCH:
+		return pidfdRoute, nil
+	case unix.EINVAL:
+		return numericRoute, nil
+	default:
+		return pidfdRoute, wrapOp("start", requirement, err)
+	}
+}
+
+func start(name string, args []string, env []string, flag int) (*Session, error) {
+	route := probeGroup(flag)?
 	sess, slave := launch(name, args, env)?
+	sess.route = route
+	sess.groupFlag = flag
 	errdefer sess.Close()?
 	closeErr := slave.Close()
 	wrapOp("close", slave.Name(), closeErr)?
@@ -163,19 +202,17 @@ func launch(name string, args []string, env []string) (*Session, *os.File, error
 	cmd.Stdin = slave
 	cmd.Stdout = slave
 	cmd.Stderr = slave
+	sess := &Session{&sessionState{master: master, slavePath: slavePath, cmd: cmd}}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid:  true,
 		Setctty: true,
 		Ctty:    0,
+		PidFD:   &sess.pidfd,
 	}
 	wrapOp("start", name, cmd.Start())?
 
-	return &Session{
-		master:    master,
-		slavePath: slavePath,
-		cmd:       cmd,
-		pid:       cmd.Process.Pid,
-	}, slave, nil
+	sess.pid = cmd.Process.Pid
+	return sess, slave, nil
 }
 
 func (s *Session) Pid() int {
@@ -242,64 +279,102 @@ func (s *Session) Write(p []byte) (int, error) {
 	return n, &OpError{Op: "write", Path: "/dev/ptmx", Err: err}
 }
 
-func (s *Session) killGroup(observation error) {
+func (s *Session) killLeader() error {
+	err := unix.PidfdSendSignal(s.pidfd, unix.SIGKILL, nil, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+	return wrapOp("kill leader", s.cmd.Path, err)
+}
+
+func (s *Session) killGroup(observe func() error) {
 	s.killOnce.Do(func() {
+		observation := observe()
 		if errors.Is(observation, unix.ECHILD) {
 			return
 		}
 		if observation != nil {
-			s.observeErr = errors.Join(observation, s.cmd.Process.Kill())
+			s.observeErr = errors.Join(observation, s.killLeader())
 			return
 		}
-		err := unix.Kill(-s.pid, unix.SIGKILL)
-		if !errors.Is(err, unix.ESRCH) {
-			s.groupErr = wrapOp("kill", s.cmd.Path, err)
+		var err error
+		if s.route == numericRoute {
+			err = unix.Kill(-s.pid, unix.SIGKILL)
+		} else {
+			err = unix.PidfdSendSignal(s.pidfd, unix.SIGKILL, nil, s.groupFlag)
+		}
+		if err != nil && !errors.Is(err, unix.ESRCH) {
+			s.groupErr = errors.Join(wrapOp("kill group", s.cmd.Path, err), s.killLeader())
 		}
 	})
 }
 
 func (s *Session) observeExit(options int) error {
+	return s.observeExitWith(options, waitExited)
+}
+
+func waitExited(kind int, id int, options int) error {
 	var info unix.Siginfo
 	var usage unix.Rusage
+	return unix.Waitid(kind, id, &info, options, &usage)
+}
+
+// EINVAL and EPERM from the pidfd wait fall back to the pinned PID. The
+// pidfd stays owned by the session for signalling. ECHILD does not fall
+// back: the child may already be reaped and its number may be reused.
+func (s *Session) observeExitWith(options int, waitid func(int, int, int) error) error {
+	kind, id := unix.P_PIDFD, s.pidfd
 	for {
-		err := unix.Waitid(unix.P_PID, s.pid, &info, unix.WEXITED|unix.WNOWAIT|options, &usage)
+		err := waitid(kind, id, unix.WEXITED|unix.WNOWAIT|options)
+		if kind == unix.P_PIDFD && (errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EPERM)) {
+			kind, id = unix.P_PID, s.pid
+			continue
+		}
 		if !errors.Is(err, unix.EINTR) {
 			return err
 		}
 	}
 }
 
+func (s *Session) reap(observation error) {
+	err := observation
+	if !errors.Is(observation, unix.ECHILD) {
+		err = s.cmd.Wait()
+	}
+	if errors.Is(err, unix.ECHILD) {
+		s.waitCode = -1
+		s.waitErr = errors.Join(&ReapedError{Pid: s.pid}, s.cmd.Process.Release())
+		return
+	}
+	if cause := cmp.Or(s.observeErr, observation); cause != nil {
+		s.waitCode = -1
+		s.waitErr = &OpError{Op: "waitid", Path: s.cmd.Path, Err: errors.Join(cause, err)}
+		return
+	}
+	if err == nil {
+		s.waitCode = 0
+		return
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		s.waitCode = exitErr.ExitCode()
+		if !exitErr.Exited() {
+			s.waitErr = &SignalError{Pid: s.pid, Err: err}
+		}
+		return
+	}
+	s.waitCode = -1
+	s.waitErr = &OpError{Op: "wait", Path: s.cmd.Path, Err: err}
+}
+
 func (s *Session) Wait() (int, error) {
 	s.waitOnce.Do(func() {
 		observation := s.observeExit(0)
-		s.killGroup(observation)
-		err := observation
-		if !errors.Is(observation, unix.ECHILD) {
-			err = s.cmd.Wait()
+		s.killGroup(func() error { return observation })
+		s.reap(observation)
+		s.groupErr = errors.Join(s.groupErr, wrapOp("close pidfd", s.cmd.Path, unix.Close(s.pidfd)))
+		if s.groupErr != nil {
+			s.waitErr = errors.Join(s.waitErr, s.groupErr)
 		}
-		if errors.Is(err, unix.ECHILD) {
-			s.waitCode = -1
-			s.waitErr = errors.Join(&ReapedError{Pid: s.pid}, s.cmd.Process.Release())
-			return
-		}
-		if cause := cmp.Or(s.observeErr, observation); cause != nil {
-			s.waitCode = -1
-			s.waitErr = &OpError{Op: "waitid", Path: s.cmd.Path, Err: errors.Join(cause, err)}
-			return
-		}
-		if err == nil {
-			s.waitCode = 0
-			return
-		}
-		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-			s.waitCode = exitErr.ExitCode()
-			if !exitErr.Exited() {
-				s.waitErr = &SignalError{Pid: s.pid, Err: err}
-			}
-			return
-		}
-		s.waitCode = -1
-		s.waitErr = &OpError{Op: "wait", Path: s.cmd.Path, Err: err}
 	})
 	return s.waitCode, s.waitErr
 }
@@ -311,16 +386,16 @@ func (s *Session) Close() error {
 		finished := make(chan struct{})
 		timer := time.AfterFunc(hangupGrace, func() {
 			defer close(finished)
-			s.killGroup(s.observeExit(unix.WNOHANG))
+			s.killGroup(func() error { return s.observeExit(unix.WNOHANG) })
 		})
 		_, waitErr := s.Wait()
 		if !timer.Stop() {
 			<-finished
 		}
 		if _, signaled := errors.AsType[*SignalError](waitErr); signaled {
-			waitErr = nil
+			waitErr = s.groupErr
 		}
-		s.closeErr = errors.Join(closeErr, s.groupErr, waitErr)
+		s.closeErr = errors.Join(closeErr, waitErr)
 	})
 	return s.closeErr
 }

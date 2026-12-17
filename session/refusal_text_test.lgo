@@ -1,0 +1,20 @@
+package session_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestRefusalTextsAreDistinct: a refusal's text names that refusal, so no two
+// refusal codes, including a code without a name, share one text.
+func TestRefusalTextsAreDistinct(t *testing.T) {
+	seen := map[string]session.Refusal{}
+	for _, r := range []session.Refusal{session.Invalid, session.Limit, session.Denied, session.Conflict, session.Failed, 99} {
+		text := r.Error()
+		if other, taken := seen[text]; taken {
+			t.Errorf("refusals %d and %d share the text %q", other, r, text)
+		}
+		seen[text] = r
+	}
+}

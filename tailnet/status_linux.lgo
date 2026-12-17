@@ -1,0 +1,352 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"io"
+	"iter"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	Socket      = "/var/run/tailscale/tailscaled.sock"
+	readCeiling = 5 * time.Second
+	invalidUID  = ^uint32(0)
+)
+
+// DisplayText holds untrusted text chosen by a remote machine for human
+// display only, such as a Machine's Name or OS. It is distinct from string so
+// callers cannot pass it directly where a dial target or command argument is
+// expected; pass only Addresses or a non-empty DNSName through package
+// machine's target parser.
+type DisplayText struct {
+	raw string
+}
+
+// Raw returns the exact bytes sent by tailscaled without stripping any
+// characters. Treat it as untrusted data: it may start with '-' or contain
+// control characters and Unicode bidirectional controls. Never display it
+// unescaped or pass it as a dial target or command argument.
+func (t DisplayText) Raw() string {
+	return t.raw
+}
+
+// String returns a display-safe representation of the remote text. Control
+// characters (C0, DEL, C1), Unicode bidirectional format controls, and
+// line/paragraph separators are escaped as \uXXXX rather than stripped; all
+// other runes, including a leading '-', are kept verbatim. Still display-only:
+// never pass the result as a dial target or command argument.
+func (t DisplayText) String() string {
+	if strings.IndexFunc(t.raw, isUnsafeDisplayRune) < 0 {
+		return t.raw
+	}
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, 0, len(t.raw)+8)
+	for _, r := range t.raw {
+		if !isUnsafeDisplayRune(r) {
+			out = utf8.AppendRune(out, r)
+			continue
+		}
+		out = append(out,
+			'\\', 'u',
+			hexDigits[(r>>12)&0xf],
+			hexDigits[(r>>8)&0xf],
+			hexDigits[(r>>4)&0xf],
+			hexDigits[r&0xf],
+		)
+	}
+	return string(out)
+}
+
+func isUnsafeDisplayRune(r rune) bool {
+	if unicode.IsControl(r) {
+		return true
+	}
+	switch r {
+	case 0x061c, 0x200e, 0x200f, 0x2028, 0x2029:
+		return true
+	}
+	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
+}
+
+type Machine struct {
+	name      DisplayText
+	dnsName   string
+	os        DisplayText
+	addresses []netip.Addr
+	online    bool
+	expired   bool
+}
+
+// Name returns the machine's untrusted display name. It is display-only, may
+// start with '-', and must never be used as a dial target or command argument;
+// dial only Addresses or a non-empty DNSName through package machine.
+func (m Machine) Name() DisplayText {
+	return m.name
+}
+
+// DNSName returns the DNS name tailscaled supplied for the machine, validated
+// and at most 253 bytes before its final dot, or "" when it supplied none.
+// This package does not expose TailnetStatus.MagicDNSEnabled from the LocalAPI
+// reply, so a non-empty DNSName alone does not establish that the name
+// resolves. When non-empty, pass it (or one of Addresses) through package
+// machine's target parser to build a dial destination.
+func (m Machine) DNSName() string {
+	return m.dnsName
+}
+
+// OS returns the remote-reported operating system label as untrusted display
+// text. It is display-only and must never be used as a dial target or command
+// argument.
+func (m Machine) OS() DisplayText {
+	return m.os
+}
+
+func (m Machine) Online() bool {
+	return m.online
+}
+
+// Expired reports that the machine's node key expired; tailscaled keeps such a
+// machine in the tailnet until someone renews or removes it.
+func (m Machine) Expired() bool {
+	return m.expired
+}
+
+// Addresses yields the machine's tailnet addresses in the order tailscaled sent
+// them, repeats included. A machine without an address yields none.
+func (m Machine) Addresses() iter.Seq[netip.Addr] {
+	for _, address := range m.addresses {
+		yield address
+	}
+}
+
+type Status struct {
+	self  Machine
+	peers []Machine
+}
+
+// Self returns the machine that tailscaled runs on. It is never a peer.
+func (s Status) Self() Machine {
+	return s.self
+}
+
+// Peers yields the entries of tailscaled's peer table in the order tailscaled
+// sent them; tailscaled sorts the table by node key, so sort for display.
+// It excludes ShareeNode records: these machines belong to a recipient of a
+// share and appear only because they can connect in. They are not targets.
+// Offline, expired and addressless peers remain. Equal records under different
+// keys remain separate. An empty list means there are no visible targets.
+//
+// See [PeerStatus.ShareeNode] and the [upstream status command].
+//
+// [PeerStatus.ShareeNode]: https://github.com/tailscale/tailscale/blob/v1.106.5/ipn/ipnstate/ipnstate.go#L340-L344
+// [upstream status command]: https://github.com/tailscale/tailscale/blob/v1.106.5/cmd/tailscale/cli/status.go#L243-L256
+func (s Status) Peers() iter.Seq[Machine] {
+	for _, peer := range s.peers {
+		yield peer
+	}
+}
+
+// Read asks the tailscaled behind socket, or behind Socket when socket is
+// empty, for the machine list. Every error is an *Error. Read returns no
+// Status once ctx has ended or its effective deadline has passed, and a
+// cancellation of ctx outranks any other failure.
+func Read(ctx context.Context, socket string) (Status, error) {
+	path := cmp.Or(socket, Socket)
+	return readWith(ctx, effectiveDeadline(ctx, time.Now()), func(dialCtx context.Context) (net.Conn, error) {
+		return dialUnix(dialCtx, path)
+	})
+}
+
+type peerCredFunc func(*net.UnixConn) (syscall.Ucred, error)
+
+var peerCredLookup atomic.Pointer[peerCredFunc]
+
+func validSocketPath(path string) bool {
+	return len(path) > 1 && path[0] == '/' && path[len(path)-1] != '/' && strings.IndexByte(path, 0) < 0
+}
+
+func trustedPeer(cred syscall.Ucred, callerUID uint32) bool {
+	return cred.Uid != invalidUID && (cred.Uid == 0 || cred.Uid == callerUID)
+}
+
+func peerCredentials(conn *net.UnixConn) (syscall.Ucred, error) {
+	raw := conn.SyscallConn()?
+	var cred syscall.Ucred
+	var getErr error
+	raw.Control(func(fd uintptr) {
+		peer, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+		if err != nil {
+			getErr = err
+			return
+		}
+		cred = *peer
+	})?
+	return cred, getErr
+}
+
+func readPeerCredentials(conn *net.UnixConn) (syscall.Ucred, error) {
+	if lookup := peerCredLookup.Load(); lookup != nil {
+		return (*lookup)(conn)
+	}
+	return peerCredentials(conn)
+}
+
+func dialUnix(dialCtx context.Context, path string) (net.Conn, error) {
+	if !validSocketPath(path) {
+		return nil, newError(BadSocketPath, socketPathInvalid)
+	}
+	var dialer net.Dialer
+	conn := dialer.DialContext(dialCtx, "unix", path)?
+	errdefer conn.Close()?
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return nil, newError(Denied, peerDenied)
+	}
+	cred, err := readPeerCredentials(unixConn)
+	if err != nil {
+		return nil, newError(IO, operationFailed)
+	}
+	if !trustedPeer(cred, uint32(os.Geteuid())) {
+		return nil, newError(Denied, peerDenied)
+	}
+	return conn, nil
+}
+
+func effectiveDeadline(ctx context.Context, now time.Time) time.Time {
+	deadline := now.Add(readCeiling)
+	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
+		return parent
+	}
+	return deadline
+}
+
+func callEnded(ctx context.Context, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return newError(TimedOut, deadlinePassed)
+		}
+		return newError(Canceled, callerCanceled)
+	}
+	if !time.Now().Before(deadline) {
+		return newError(TimedOut, deadlinePassed)
+	}
+	return nil
+}
+
+type deadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c deadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+type callWatch struct {
+	mu           sync.Mutex
+	conn         net.Conn
+	fired        bool
+	interruptErr error
+	stop         chan struct{}
+	cancel       context.CancelFunc
+}
+
+func (w *callWatch) run(callerDone <-chan struct{}, deadline time.Time) {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-callerDone:
+		w.trigger()
+	case <-timer.C:
+		w.trigger()
+	case <-w.stop:
+	}
+}
+
+func (w *callWatch) trigger() {
+	w.cancel()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.fired = true
+	if w.conn != nil {
+		w.interruptErr = w.conn.SetDeadline(time.Unix(1, 0))
+	}
+}
+
+func (w *callWatch) attach(conn net.Conn) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.fired {
+		return false
+	}
+	w.conn = conn
+	return true
+}
+
+func (w *callWatch) detach() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.conn = nil
+	return w.interruptErr
+}
+
+func readWith(ctx context.Context, deadline time.Time, dial func(context.Context) (net.Conn, error)) (Status, error) {
+	if cause := callEnded(ctx, deadline); cause != nil {
+		return Status{}, cause
+	}
+	status, err := exchange(ctx, deadline, dial)
+	if cause := callEnded(ctx, deadline); cause != nil {
+		return Status{}, cause
+	}
+	if err != nil {
+		return Status{}, classify(err)
+	}
+	return status, nil
+}
+
+func exchange(ctx context.Context, deadline time.Time, dial func(context.Context) (net.Conn, error)) (status Status, err error) {
+	dialCtx, cancelDial := context.WithCancel(context.Background())
+	defer cancelDial()
+	watch := &callWatch{
+		stop:   make(chan struct{}),
+		cancel: cancelDial,
+	}
+	go group (context.Background()) {
+		go { watch.run(ctx.Done(), deadline) }
+		func() {
+			defer close(watch.stop)
+			status, err = watch.exchange(deadlineContext{Context: dialCtx, deadline: deadline}, ctx, deadline, dial)
+		}()
+	}
+	return status, err
+}
+
+func (w *callWatch) exchange(dialCtx, caller context.Context, deadline time.Time, dial func(context.Context) (net.Conn, error)) (status Status, err error) {
+	conn := dial(dialCtx)?
+	defer conn.Close()?
+	conn.SetDeadline(deadline)?
+	if !w.attach(conn) {
+		return Status{}, cmp.Or(callEnded(caller, deadline), error(operationFailed))
+	}
+	defer func() {
+		if interruptErr := w.detach(); interruptErr != nil {
+			err = errors.Join(err, interruptErr)
+		}
+	}()
+	io.WriteString(conn, request)?
+	body := readAnswer(conn)?
+	return decodeStatus(func() error { return callEnded(caller, deadline) }, body)
+}

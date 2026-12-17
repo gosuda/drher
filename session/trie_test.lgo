@@ -1,0 +1,201 @@
+package session
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func hostFolder(path string) string {
+	if hostPaths != windowsPaths || !strings.HasPrefix(path, "/") {
+		return path
+	}
+	return "C:" + strings.ReplaceAll(path, "/", `\`)
+}
+
+func TestSchedulePopYieldsAscendingKeys(t *testing.T) {
+	var keys []ID
+	for j := range 64 {
+		keys = append(keys, deadlineKey(parkTime+time.Duration(j)*time.Millisecond))
+	}
+	keys = append(keys, deadlineKey(1<<33), deadlineKey(0))
+	var schedule trie[deadlineGroup]
+	for i, key := range keys {
+		schedule = scheduling(schedule, Park{Deadline: deadlineOf(key), order: uint64(i)}, nil)
+	}
+	want := slices.Clone(keys)
+	slices.Sort(want)
+	var got []ID
+	for len(got) < len(want) {
+		next, group := schedule.pop(nil)
+		if group == nil {
+			t.Fatalf("emptied after %d of %d", len(got), len(want))
+			continue
+		}
+		got = append(got, group.at)
+		if next.size != schedule.size-1 {
+			t.Fatalf("size %d after a pop from %d", next.size, schedule.size)
+		}
+		schedule = next
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("pop order %v want %v", got, want)
+	}
+	if next, group := schedule.pop(nil); group != nil || next.size != 0 {
+		t.Fatalf("pop on an empty schedule gave %v", group)
+	}
+}
+
+func mustOpenAndDivide(t *testing.T) (Instance, ID, ID) {
+	t.Helper()
+	var shares [Scopes]Counts
+	shares[0] = Counts{Projects: 1, Views: 1, Panes: 2, Parks: 1}
+	inst, err := New(shares, func(string) (int, bool) { return 0, true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := inst.Epoch(Size{Columns: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := hostFolder("/w/a")
+	openStep, openPlan := ep.Prepare(Open{Layout: 1, Folder: folder, Resolved: folder, Start: Start{Size: Size{Columns: 80, Rows: 24}}}, 0)
+	if openStep.Refusal != 0 || len(openPlan.Launches) != 1 {
+		t.Fatalf("Prepare(Open %q): refusal=%v launches=%d", folder, openStep.Refusal, len(openPlan.Launches))
+	}
+	openCommit := inst.Commit(openPlan, 0)
+	if openCommit.Refusal != 0 {
+		t.Fatalf("Commit(Open %q): refusal=%v", folder, openCommit.Refusal)
+	}
+	paneA := openPlan.Launches[0].Pane
+
+	divStep, divPlan := ep.Prepare(Divide{Layout: inst.Tree().Serial(0), Pane: paneA, Axis: LeftRight, Start: Start{Size: Size{Columns: 80, Rows: 24}}}, 0)
+	if divStep.Refusal != 0 || len(divPlan.Launches) != 1 {
+		t.Fatalf("Prepare(Divide %d): refusal=%v launches=%d", paneA, divStep.Refusal, len(divPlan.Launches))
+	}
+	divCommit := inst.Commit(divPlan, 0)
+	if divCommit.Refusal != 0 {
+		t.Fatalf("Commit(Divide %d): refusal=%v", paneA, divCommit.Refusal)
+	}
+	return inst, paneA, divCommit.Result
+}
+
+func TestIndexedRejectsDuplicateLeafSlot(t *testing.T) {
+	inst, paneA, paneB := mustOpenAndDivide(t)
+	var m meter
+
+	// Case 1: Split(A0, A0) with one Pane record and mask {0}.
+	s1 := inst.Tree().scope(0)
+	s1.panes = s1.panes.without(paneB, nil)
+	v1 := s1.views.list(nil)[0]
+	v1.members = v1.members.without(paneB, nil)
+	v1.seats = slots{}
+	v1.seats.take(0)
+	v1.Layout = Layout{root: m.forked(Node{Axis: LeftRight, Ratio: evenRatio}, m.leaf(paneA, 0), m.leaf(paneA, 0))}
+	s1.views = s1.views.with(v1, nil)
+	if Indexed(inst.Tree().with(s1), 0) {
+		t.Fatal("Indexed accepted Split(A0, A0) with duplicate leaf slot 0")
+	}
+
+	// Case 2: Split(A0, B0) where two distinct Panes claim slot 0.
+	s2 := inst.Tree().scope(0)
+	v2 := s2.views.list(nil)[0]
+	pB := s2.panes.get(paneB, nil) ?? Pane{}
+	pB.slot = 0
+	s2.panes = s2.panes.with(pB, nil)
+	v2.seats = slots{}
+	v2.seats.take(0)
+	v2.Layout = Layout{root: m.forked(Node{Axis: LeftRight, Ratio: evenRatio}, m.leaf(paneA, 0), m.leaf(paneB, 0))}
+	s2.views = s2.views.with(v2, nil)
+	if Indexed(inst.Tree().with(s2), 0) {
+		t.Fatal("Indexed accepted Split(A0, B0) with two Panes sharing slot 0")
+	}
+
+	// Case 3: orphan occupied bit left in v.seats after removing a leaf.
+	s3 := inst.Tree().scope(0)
+	v3 := s3.views.list(nil)[0]
+	v3.seats.take(7)
+	s3.views = s3.views.with(v3, nil)
+	if Indexed(inst.Tree().with(s3), 0) {
+		t.Fatal("Indexed accepted an orphan bit in v.seats")
+	}
+}
+
+func TestTrieSingleDescentBounds(t *testing.T) {
+	// Worst-case 64-bit spine: 0 and 1<<0 .. 1<<63 (65 keys, path length 65).
+	var tr trie[ID]
+	keys := make([]ID, 0, 65)
+	keys = append(keys, 0)
+	for b := range 64 {
+		keys = append(keys, ID(uint64(1)<<uint(b)))
+	}
+	for _, k := range keys {
+		var w Work
+		tr = tr.with(k, w.count)
+		if w.IndexVisits > 65 || w.IndexWrites > 65 {
+			t.Fatalf("insert key %#x: visits=%d writes=%d, want <= 65", uint64(k), w.IndexVisits, w.IndexWrites)
+		}
+	}
+	if tr.count() != 65 {
+		t.Fatalf("spine size = %d, want 65", tr.count())
+	}
+
+	// Replace at deepest leaf (0): single descent <= 65 visits and <= 65 writes.
+	var rep Work
+	tr = tr.with(0, rep.count)
+	if rep.IndexVisits != 65 || rep.IndexWrites != 65 {
+		t.Fatalf("replace deepest key 0: visits=%d writes=%d, want 65 and 65", rep.IndexVisits, rep.IndexWrites)
+	}
+
+	// Absent removal near deepest leaf (key 3): single descent <= 65 visits, 0 writes.
+	var miss Work
+	tr = tr.without(3, miss.count)
+	if miss.IndexVisits > 65 || miss.IndexWrites != 0 || tr.count() != 65 {
+		t.Fatalf("absent without(3): visits=%d writes=%d size=%d", miss.IndexVisits, miss.IndexWrites, tr.count())
+	}
+
+	// Present removal of deepest leaf (0): single descent = 65 visits, 63 writes (parent collapses).
+	var del Work
+	tr = tr.without(0, del.count)
+	if del.IndexVisits != 65 || del.IndexWrites != 63 || tr.count() != 64 {
+		t.Fatalf("without(0) on 65-key spine: visits=%d writes=%d size=%d, want 65, 63, 64", del.IndexVisits, del.IndexWrites, tr.count())
+	}
+	if tr.get(0, nil) != nil {
+		t.Fatal("removed key 0 still present")
+	}
+}
+
+func TestUnschedulingDeepSpineUsesOneWalk(t *testing.T) {
+	// Unscheduling the earliest key in the 33-key schedule spine does ONE schedule descent (33) + 1 entry visit = 34.
+	const groups = 33
+	const far = 1 << 33
+	var sched trie[deadlineGroup]
+	first := Park{Deadline: far, order: 0}
+	sched = scheduling(sched, first, nil)
+	for j := range groups - 1 {
+		sched = scheduling(sched, Park{Deadline: far + time.Duration(1)<<uint(j), order: uint64(j + 1)}, nil)
+	}
+	var un Work
+	sched = unscheduling(sched, first, un.count)
+	if un.IndexVisits != groups+1 || un.IndexWrites != groups-2 || sched.count() != groups-1 {
+		t.Fatalf("unscheduling first key in %d-key spine: visits=%d writes=%d size=%d, want %d, %d, %d",
+			groups, un.IndexVisits, un.IndexWrites, sched.count(), groups+1, groups-2, groups-1)
+	}
+}
+
+func TestEffectsThenReusesSliceWhenEmpty(t *testing.T) {
+	denied := make([]Claim, 64)
+	fromRight := (Effects{}).then(Effects{Denied: denied})
+	if len(fromRight.Denied) != 64 || &fromRight.Denied[0] != &denied[0] {
+		t.Fatal("Effects{}.then copied Denied instead of reusing it")
+	}
+	fromLeft := (Effects{Denied: denied}).then(Effects{})
+	if len(fromLeft.Denied) != 64 || &fromLeft.Denied[0] != &denied[0] {
+		t.Fatal("Effects.then(empty) copied Denied instead of reusing it")
+	}
+	both := (Effects{Retired: []ID{1}}).then(Effects{Retired: []ID{2, 3}})
+	if !slices.Equal(both.Retired, []ID{1, 2, 3}) {
+		t.Fatalf("both non-empty Retired = %v, want [1 2 3]", both.Retired)
+	}
+}

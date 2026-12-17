@@ -1,0 +1,177 @@
+package agent
+
+import "time"
+
+type Stamp time.Duration
+
+func (t *Tracker) Now() Stamp {
+	return Stamp(t.clock)
+}
+
+type NoticeKind uint8
+
+const (
+	NoticeNone NoticeKind = iota
+	NoticeNeedsYou
+	NoticeDone
+)
+
+type NotifyPolicy uint8
+
+const (
+	NotifyNeedsYouOnly NotifyPolicy = iota
+	NotifyNeedsYouAndDone
+)
+
+const ErrPolicy ErrKind = "agent: unknown notification policy"
+
+type Visibility uint8
+
+const (
+	PaneVisible Visibility = iota
+	PaneHidden
+)
+
+type Notice struct {
+	Run    uint64
+	Serial uint64
+	Kind   NoticeKind
+}
+
+// Notifier turns the prompt tuples that complete Trees confirm for one Pane
+// into notices (docs/protocol/agent.md:37-40, model/Prompts.tla ProcessTree).
+//
+//   - Observe is the processing of one complete Tree that holds the Pane. It
+//     confirms the tuple that the Tree carries. A tuple that a hidden Pane
+//     newly confirms is armed. An omitted scope and an interrupted frame get
+//     no Observe, so they neither confirm, arm, nor drop a notice.
+//   - Tick is the local sample of the clock and of the Pane's visibility.
+//     The caller calls it at Due and at each local focus or visibility
+//     change, because focus does not change the shared Tree. It never
+//     changes confirmation.
+//   - An armed tuple is presented once: by Tick after Dwell on the Tracker
+//     clock, or by the Observe that confirms another tuple, before that
+//     Observe arms its successor. So a successor never loses a confirmed
+//     tuple.
+//   - Confirmation is monotone for this Pane: one run high water and, in
+//     that run, a separate serial high water for prompts and for Done
+//     completions, kept across withdrawals and presentations. Advancing to
+//     a newer authenticated run resets both serials. A tuple from an older
+//     run, or at or below its kind's serial high water in the current run,
+//     is a replay; likewise a withdrawal identifying an older run. A replay
+//     never displaces an armed tuple: a hidden Observe ignores it and a
+//     non-hidden Observe only drops the armed tuple. A tuple above its
+//     kind's high water is new work, including serial 1 of a new run and a
+//     small serial in the other kind's space.
+//   - Any Visibility other than PaneHidden, in Observe or Tick, drops the
+//     armed tuple without presenting it. Hiding the Pane again never rearms
+//     a tuple that is still confirmed.
+type Notifier struct {
+	current      Notice
+	run          uint64
+	promptSerial uint64
+	doneSerial   uint64
+	since        Stamp
+	policy       NotifyPolicy
+	armed        bool
+	refuse       bool
+}
+
+func NewNotifier(policy NotifyPolicy) (Notifier, error) {
+	if policy != NotifyNeedsYouOnly && policy != NotifyNeedsYouAndDone {
+		return Notifier{refuse: true}, wrapOp("notifier policy", ErrPolicy)
+	}
+	return Notifier{policy: policy}, nil
+}
+
+func (n *Notifier) noticeFor(v View) Notice {
+	if n.refuse || !v.Authenticated || v.Run == 0 {
+		return Notice{}
+	}
+	if v.Label == NeedsYou && v.Prompt.Serial != 0 {
+		return Notice{Run: v.Run, Serial: v.Prompt.Serial, Kind: NoticeNeedsYou}
+	}
+	if n.policy == NotifyNeedsYouAndDone && v.Label == Done && v.Completion != 0 {
+		return Notice{Run: v.Run, Serial: v.Completion, Kind: NoticeDone}
+	}
+	return Notice{}
+}
+
+func (n *Notifier) beginRun(run uint64) {
+	n.run, n.promptSerial, n.doneSerial = run, 0, 0
+}
+
+func (n *Notifier) advance(next Notice) bool {
+	if next.Run < n.run {
+		return false
+	}
+	if next.Run > n.run {
+		n.beginRun(next.Run)
+	}
+	seen := &n.promptSerial
+	if next.Kind == NoticeDone {
+		seen = &n.doneSerial
+	}
+	if next.Serial <= *seen {
+		return false
+	}
+	*seen = next.Serial
+	return true
+}
+
+func (n *Notifier) Observe(v View, vis Visibility, now Stamp) Notice {
+	next := n.noticeFor(v)
+	stale := false
+	if next != (Notice{}) {
+		stale = !n.advance(next)
+	} else if !n.refuse && v.Authenticated && v.Run != 0 {
+		if v.Run < n.run {
+			stale = true
+		} else if v.Run > n.run {
+			n.beginRun(v.Run)
+		}
+	}
+	if stale {
+		if vis != PaneHidden {
+			n.armed = false
+		}
+		return Notice{}
+	}
+	if vis != PaneHidden {
+		n.current, n.armed = next, false
+		return Notice{}
+	}
+	displaced := n.Pending()
+	n.current, n.since, n.armed = next, now, next != (Notice{})
+	return displaced
+}
+
+func (n *Notifier) Pending() Notice {
+	if !n.armed {
+		return Notice{}
+	}
+	return n.current
+}
+
+func (n *Notifier) Due() Stamp? {
+	if !n.armed {
+		return nil
+	}
+	deadline := dwellDeadline(time.Duration(n.since))
+	if deadline == nil {
+		return nil
+	}
+	return Stamp(deadline)
+}
+
+func (n *Notifier) Tick(now Stamp, vis Visibility) Notice {
+	if vis != PaneHidden {
+		n.armed = false
+		return Notice{}
+	}
+	if !n.armed || !dwellElapsed(time.Duration(now), time.Duration(n.since)) {
+		return Notice{}
+	}
+	n.armed = false
+	return n.current
+}

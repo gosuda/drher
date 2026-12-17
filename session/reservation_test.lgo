@@ -1,0 +1,196 @@
+package session_test
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestPreparedIDsStayBurned(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	serial := w.serial(a)
+	copyOfOwner := w.Instance
+	copyEpoch := w.Epoch
+	prep1, first := w.Prepare(session.Divide{Layout: serial, Pane: a, Start: term}, 0)
+	prep2, second := copyEpoch.Prepare(session.NewView{Layout: serial, Project: p, Start: term}, 0)
+	if !(prep1.Refusal == 0 && prep2.Refusal == 0 && len(second.Launches) == 1) {
+		t.Fatalf("Prepare refusals %v and %v, %d launches, want success and one launch", prep1.Refusal, prep2.Refusal, len(second.Launches))
+	}
+	if first.Result == second.Result || w.serial(a) != serial {
+		t.Fatalf("overlapping ID ranges or unexpected layout change: %d and %d", first.Result, second.Result)
+	}
+	committed := w.Commit(second, 0)
+	if committed.Refusal != 0 || w.Tree().View(second.Result) == nil || w.Tree().Pane(second.Launches[0].Pane) == nil {
+		t.Fatalf("Commit did not install the recorded batch: %v", committed.Refusal)
+	}
+	if refused := copyOfOwner.Commit(first, 0); refused.Refusal != session.Conflict {
+		t.Fatalf("superseded plan: %v", refused.Refusal)
+	}
+	third := w.do(session.Divide{Layout: w.serial(a), Pane: a, Start: term})
+	if third.Result <= first.Result || third.Result <= second.Launches[0].Pane || w.Tree().Pane(first.Result) != nil {
+		t.Fatal("reused a refused plan's ID")
+	}
+}
+
+func TestClaimsBelongToOneInstanceAndAreConsumedOnce(t *testing.T) {
+	w, other := roomy(t), roomy(t)
+	cmd := session.Open{Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}
+	_, first := w.Prepare(cmd, 0)
+	_, second := other.Prepare(cmd, 0)
+	if other.Commit(first, 0).Refusal != session.Failed || w.Abandon(second) != session.Failed {
+		t.Fatal("another instance consumed the plan")
+	}
+	if w.Commit(first, 0).Refusal != 0 || w.Commit(first, 0).Refusal != session.Failed || w.Abandon(first) != session.Failed {
+		t.Fatal("commit must consume a plan once")
+	}
+	if other.Abandon(second) != 0 || other.Abandon(second) != session.Failed || other.Commit(second, 0).Refusal != session.Failed {
+		t.Fatal("abandon must consume a plan once")
+	}
+	if w.Commit(session.Plan{}, 0).Refusal != session.Invalid || w.Abandon(session.Plan{}) != session.Invalid {
+		t.Fatal("zero plans must be Invalid")
+	}
+	_, noop := w.Prepare(cmd, 0)
+	if w.Commit(noop, 0).Refusal != 0 || w.Commit(noop, 0).Refusal != session.Failed {
+		t.Fatal("a no-op plan must also be single-use")
+	}
+}
+
+func TestAbandonReleasesOnlyItsOwnClaim(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	cmd := session.Divide{Layout: w.serial(a), Pane: a, Start: term}
+	_, held := w.Prepare(cmd, 0)
+	previous := held.Result
+	cost := session.CountWork(w.Instance)
+	for range 1024 {
+		_, discard := w.Prepare(cmd, 0)
+		if discard.Result <= previous || w.Abandon(discard) != 0 || session.Outstanding(w.Instance) != 1 {
+			t.Fatalf("ID %d after %d; %d outstanding", discard.Result, previous, session.Outstanding(w.Instance))
+		}
+		previous = discard.Result
+	}
+	if !(cost.ClaimRegistrations == 1024 && cost.ClaimLookups == 1024 && cost.LinkVisits == 1024) {
+		t.Fatalf("1024 prepared and abandoned plans registered %d claims and made %d lookups and %d link visits, want 1024 each", cost.ClaimRegistrations, cost.ClaimLookups, cost.LinkVisits)
+	}
+	*cost = session.Work{}
+	if got := w.Commit(held, 0); got.Refusal != 0 || w.Tree().Pane(held.Result) == nil || session.Outstanding(w.Instance) != 0 {
+		t.Fatal("the outstanding Divide was lost, renumbered or retained after commit")
+	}
+	if cost.ClaimLookups != 1 || cost.LinkVisits != 1 {
+		t.Fatalf("commit examined %d claims and %d link visits after 1,024 abandonments, want one each", cost.ClaimLookups, cost.LinkVisits)
+	}
+	if next := w.close(session.PaneKind, a); next <= previous {
+		t.Fatalf("Close reused a burned ID: %d <= %d", next, previous)
+	}
+}
+
+func TestAbandonedPlansExhaustIDBudget(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	session.WithCounters(w.Instance, 0, serialLimit-1, w.serial(a))
+	cmd := session.Divide{Layout: w.serial(a), Pane: a, Start: term}
+	_, p := w.Prepare(cmd, 0)
+	_, q := w.Prepare(cmd, 0)
+	if uint64(p.Result) != serialLimit-1 || uint64(q.Result) != serialLimit || w.Abandon(q) != 0 {
+		t.Fatalf("last two issued IDs: %d %d", p.Result, q.Result)
+	}
+	if step, _ := w.Prepare(cmd, 0); step.Refusal != session.Limit {
+		t.Fatalf("abandoned plans did not count against ID budget: %v", step.Refusal)
+	}
+	if committed := w.Commit(p, 0); committed.Refusal != 0 || w.Tree().Pane(p.Result) == nil {
+		t.Fatalf("Commit counted the already-issued ID twice: %v", committed.Refusal)
+	}
+}
+
+func TestNoIDPlanCannotUndoExpiry(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.LeftRight)
+	_, x := w.open(1, hostPath("/w/b"))
+	park := w.close(session.PaneKind, x)
+	before := w.Tree()
+	step, plan := w.Prepare(session.Swap{Layout: w.serial(a), Pane: a, Other: b}, parkFor)
+	if !slices.Equal(step.Effects.Disposed, []session.ID{x}) || w.Tree().Park(park) != nil || before.Park(park) == nil {
+		t.Fatalf("Prepare missed expiry or edited an earlier snapshot: %+v", step)
+	}
+	if got := w.Commit(plan, 7*time.Second); got.Refusal != 0 || w.Tree().Pane(x) != nil || w.Tree().Park(park) != nil {
+		t.Fatal("Commit on a rewound clock undid an earlier expiry")
+	}
+}
+
+func TestCloseAndLaunchCannotInstallTheSameID(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	serial := w.serial(a)
+	_, closePlan := w.Prepare(session.Close{Layout: serial, Target: a}, 0)
+	_, split := w.Prepare(session.Divide{Layout: serial, Pane: a, Start: term}, 0)
+	if closePlan.Result != 0 || len(closePlan.Launches) != 0 {
+		t.Fatal("Close issued a reservation before commit")
+	}
+	closed := w.Commit(closePlan, 0)
+	if closed.Refusal != 0 || closed.Result <= split.Result || w.Tree().Park(closed.Result) == nil {
+		t.Fatalf("Close allocated %d after a pending launch of %d: %v", closed.Result, split.Result, closed.Refusal)
+	}
+	if got := w.Commit(split, 0); got.Refusal != session.Denied || session.Outstanding(w.Instance) != 0 {
+		t.Fatalf("lost launch target: %v", got.Refusal)
+	}
+}
+
+type planOp uint8
+
+const (
+	opCommit planOp = iota
+	opAbandon
+)
+
+func (op planOp) run(inst session.Instance, plan session.Plan) session.Refusal {
+	if op == opAbandon {
+		return inst.Abandon(plan)
+	}
+	return inst.Commit(plan, 0).Refusal
+}
+
+type foreignRace struct {
+	owner, foreign   session.Instance
+	plan             session.Plan
+	ownerOp, otherOp planOp
+}
+
+func runForeignRace(ctx context.Context, r foreignRace) (session.Refusal, session.Refusal, error) {
+	var own, other session.Refusal
+	go group (ctx, limit = 2) {
+		go {
+			own = r.ownerOp.run(r.owner, r.plan)
+		}
+		go {
+			other = r.otherOp.run(r.foreign, r.plan)
+		}
+	}
+	return own, other, nil
+}
+
+func TestConcurrentForeignCommitAndAbandonDoNotRace(t *testing.T) {
+	a, b := roomy(t), roomy(t)
+	a.open(0, hostPath("/w/a"))
+	b.open(0, hostPath("/w/a"))
+	cmd := session.Open{Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}
+	pairs := [][2]planOp{{opCommit, opCommit}, {opCommit, opAbandon}, {opAbandon, opCommit}, {opAbandon, opAbandon}}
+	for round := range 128 {
+		step, plan := a.Prepare(cmd, 0)
+		if step.Refusal != 0 {
+			t.Fatalf("Prepare round %d: %v", round, step.Refusal)
+		}
+		ops := pairs[round%len(pairs)]
+		own, other, err := runForeignRace(t.Context(), foreignRace{owner: a.Instance, foreign: b.Instance, plan: plan, ownerOp: ops[0], otherOp: ops[1]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if own != 0 || other != session.Failed {
+			t.Fatalf("round %d ops %v: owner=%v foreign=%v, want 0 and Failed", round, ops, own, other)
+		}
+	}
+}

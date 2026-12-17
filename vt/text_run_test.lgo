@@ -1,0 +1,62 @@
+package vt_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestC0ControlInsideTextKeepsStreamOrder(t *testing.T) {
+	const ascii = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"
+	for at := range 33 {
+		for _, c := range []byte{0x00, 0x07, 0x0a, 0x0d, 0x1f} {
+			input := append(append([]byte(ascii[:at]), c), ascii[at:]...)
+			want := recording{{kind: "text", data: ascii[:at]}, {kind: "execute", arg: c}, {kind: "text", data: ascii[at:]}}
+			if at == 0 {
+				want = want[1:]
+			}
+			if got := tokenize(input); !slices.Equal(got, want) {
+				t.Errorf("DEC ground state: execute each C0 control in place; control %#x after %d letters gave %+v", c, at, got)
+			}
+		}
+	}
+}
+
+func greedyRuns(input string) recording {
+	var runs recording
+	var run []byte
+	for _, r := range input {
+		if len(run)+len(string(r)) > 4096 {
+			runs = append(runs, token{kind: "text", data: string(run)})
+			run = run[:0]
+		}
+		run = append(run, string(r)...)
+	}
+	return append(runs, token{kind: "text", data: string(run)})
+}
+
+func runLengths(stream recording) []int {
+	lengths := make([]int, len(stream))
+	for i, item := range stream {
+		lengths[i] = len(item.data)
+	}
+	return lengths
+}
+
+func TestTextRunsFillTo4096BytesBeforeFlushing(t *testing.T) {
+	for n := 4088; n <= 4096; n++ {
+		input := strings.Repeat("a", n) + "한b"
+		if got, want := tokenize([]byte(input)), greedyRuns(input); !slices.Equal(got, want) {
+			t.Errorf("a full text run flushes without splitting a UTF-8 scalar (4096-byte runs); %d ASCII bytes then a Korean scalar gave runs of %v bytes, want %v", n, runLengths(got), runLengths(want))
+		}
+	}
+}
+
+func TestBytesThatNeverStartUTF8BecomeOneReplacementEach(t *testing.T) {
+	want := recording{{kind: "text", data: strings.Repeat("\ufffd", 4) + "abcd"}}
+	for _, lead := range []byte{0xc0, 0xc1, 0xf5, 0xf6, 0xf7, 0xf8, 0xfb, 0xfc, 0xfe, 0xff} {
+		if got := tokenize([]byte{lead, 0x80, 0x80, 0x80, 'a', 'b', 'c', 'd'}); !slices.Equal(got, want) {
+			t.Errorf("Unicode 3.9, Table 3-7: %#x never occurs in well-formed UTF-8, so it and each following continuation byte are maximal subparts of one byte; got %+v", lead, got)
+		}
+	}
+}

@@ -269,12 +269,17 @@ func TestStartFailureClosesFDs(t *testing.T) {
 	}
 }
 
-func startSleeper(t *testing.T) *Session {
+func startSleeper(t *testing.T, flag int, wantClose error) *Session {
 	t.Helper()
-	sess, err := startChild(t, "/bin/sh", []string{"-c", "trap '' HUP; printf 'ready\\n'; exec sleep 600"})
+	sess, err := start("/bin/sh", []string{"-c", "trap '' HUP; printf 'ready\\n'; exec sleep 600"}, nil, flag)
 	if err != nil {
 		t.Fatalf("Start sleeper: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := sess.Close(); !errors.Is(err, wantClose) {
+			t.Errorf("cleanup Close = %v, want %v", err, wantClose)
+		}
+	})
 	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
 		t.Fatalf("wait for HUP trap: %v", err)
 	}
@@ -294,8 +299,6 @@ func killedStatus(code int, err error) error {
 }
 
 func closeWithin(ctx context.Context, sess *Session) error {
-	child := os.FindProcess(sess.Pid())?
-	defer child.Release()?
 	done := make(chan error, 1)
 	go group (ctx) {
 		go { done <- sess.Close() }
@@ -303,7 +306,7 @@ func closeWithin(ctx context.Context, sess *Session) error {
 		case err := <-done:
 			return err
 		case <-time.After(5 * time.Second):
-			child.Kill()?
+			sess.cmd.Process.Kill()?
 			return errors.New("Close did not return within 5s")
 		}
 	}
@@ -332,7 +335,7 @@ func TestCloseAllowsHangupTrapToExit(t *testing.T) {
 }
 
 func TestCloseReapsHangupResistantChild(t *testing.T) {
-	sess := startSleeper(t)
+	sess := startSleeper(t, unix.PIDFD_SIGNAL_PROCESS_GROUP, nil)
 	if err := closeWithin(t.Context(), sess); err != nil {
 		t.Fatal(err)
 	}
@@ -344,11 +347,18 @@ func TestCloseReapsHangupResistantChild(t *testing.T) {
 	}
 }
 
-func processStart(t *testing.T, pid int) string {
+// gone reports whether a failed read of a process entry proves that the
+// process exited and was reaped: the entry is missing (ENOENT), or it
+// vanished between the open and the read (ESRCH).
+func gone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH)
+}
+
+func processStart(t *testing.T, pid int) (string, bool) {
 	t.Helper()
 	data, err := os.ReadFile($"/proc/{pid}/stat")
-	if errors.Is(err, os.ErrNotExist) {
-		return ""
+	if gone(err) {
+		return "", false
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -358,12 +368,63 @@ func processStart(t *testing.T, pid int) string {
 		t.Fatalf("incomplete stat for pid %d: %q", pid, data)
 	}
 	if fields[0] == "Z" || fields[0] == "X" {
-		return ""
+		return "", false
 	}
-	return fields[19]
+	return fields[19], true
 }
 
-func startGroup(t *testing.T, wantClose error) (*Session, int, string, *os.File) {
+// running reports whether pid still names the process that started at born.
+// An exited process never matches, and neither does a later process that
+// reuses the pid: its start time differs.
+func running(t *testing.T, pid int, born string) bool {
+	t.Helper()
+	start, ok := processStart(t, pid)
+	return ok && start == born
+}
+
+func TestRunningRejectsReusedPid(t *testing.T) {
+	pid := os.Getpid()
+	born, ok := processStart(t, pid)
+	if !ok || !running(t, pid, born) {
+		t.Fatalf("test process %d does not run with its own start %q", pid, born)
+	}
+	start, err := strconv.ParseUint(born, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, earlier := range []uint64{0, start - 1} {
+		if running(t, pid, strconv.FormatUint(earlier, 10)) {
+			t.Fatalf("pid %d matched the start %d of an earlier owner; its own start is %s", pid, earlier, born)
+		}
+	}
+}
+
+func TestReapedProcessStatReadsAsGone(t *testing.T) {
+	cmd := exec.Command("/bin/true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	stat, err := os.Open($"/proc/{pid}/stat")
+	if err != nil {
+		t.Fatal(errors.Join(err, cmd.Wait()))
+	}
+	t.Cleanup(func() {
+		if err := stat.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stat.Read(make([]byte, 512)); !gone(err) {
+		t.Fatalf("read of the stat of reaped child %d = %v, want ESRCH or ENOENT", pid, err)
+	}
+}
+
+type sessionStarter func(string, []string, []string) (*Session, error)
+
+func startGroup(t *testing.T, open sessionStarter, wantClose error) (*Session, int, string, *os.File) {
 	t.Helper()
 	path := t.TempDir() + "/release"
 	if err := unix.Mkfifo(path, 0600); err != nil {
@@ -379,7 +440,7 @@ func startGroup(t *testing.T, wantClose error) (*Session, int, string, *os.File)
 		}
 	})
 	script := `trap '' HUP; exec 3<"$1"; (read stop <&3 && : >"$1.done") & printf '%s\n' "$!"; read quit; exit 19`
-	sess, err := Start("/bin/sh", []string{"-c", script, "sh", path}, nil)
+	sess, err := open("/bin/sh", []string{"-c", script, "sh", path}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,8 +464,8 @@ func startGroup(t *testing.T, wantClose error) (*Session, int, string, *os.File)
 	if err != nil || group != sess.Pid() {
 		t.Fatalf("grandchild %d group = (%d, %v), want %d", pid, group, err, sess.Pid())
 	}
-	born := processStart(t, pid)
-	if born == "" {
+	born, ok := processStart(t, pid)
+	if !ok {
 		t.Fatalf("grandchild %d not alive", pid)
 	}
 	if err := writeAll(sess, "exit\n"); err != nil {
@@ -414,7 +475,11 @@ func startGroup(t *testing.T, wantClose error) (*Session, int, string, *os.File)
 }
 
 func TestCloseKillsGroupAfterLeaderExits(t *testing.T) {
-	sess, pid, born, _ := startGroup(t, nil)
+	checkGroupShutdown(t, Start)
+}
+
+func checkExitedLeader(t *testing.T, sess *Session, pid int, born string) {
+	t.Helper()
 	var info unix.Siginfo
 	var usage unix.Rusage
 	for {
@@ -427,18 +492,35 @@ func TestCloseKillsGroupAfterLeaderExits(t *testing.T) {
 		}
 		break
 	}
-	if processStart(t, pid) != born {
+	if !running(t, pid, born) {
 		t.Fatalf("grandchild %d exited before Close", pid)
 	}
+}
+
+func awaitGroupChange(done func() bool) bool {
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for !done() {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return done()
+		}
+	}
+	return true
+}
+
+func checkGroupShutdown(t *testing.T, open sessionStarter) {
+	t.Helper()
+	sess, pid, born, _ := startGroup(t, open, nil)
+	checkExitedLeader(t, sess, pid, born)
 	if err := sess.Close(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for processStart(t, pid) == born {
-		if time.Now().After(deadline) {
-			t.Fatalf("grandchild %d survived group shutdown", pid)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !awaitGroupChange(func() bool { return !running(t, pid, born) }) {
+		t.Fatalf("grandchild %d survived group shutdown", pid)
 	}
 	code, err := sess.Wait()
 	if err != nil {
@@ -450,7 +532,12 @@ func TestCloseKillsGroupAfterLeaderExits(t *testing.T) {
 }
 
 func TestCloseAfterExternalReap(t *testing.T) {
-	sess, pid, born, gate := startGroup(t, unix.ECHILD)
+	checkExternalReap(t, Start)
+}
+
+func checkExternalReap(t *testing.T, open sessionStarter) {
+	t.Helper()
+	sess, pid, born, gate := startGroup(t, open, unix.ECHILD)
 	var status unix.WaitStatus
 	var usage unix.Rusage
 	for {
@@ -463,7 +550,7 @@ func TestCloseAfterExternalReap(t *testing.T) {
 		}
 		break
 	}
-	if status.ExitStatus() != 19 || processStart(t, pid) != born {
+	if status.ExitStatus() != 19 || !running(t, pid, born) {
 		t.Fatalf("leader status %v, expected exit 19 with a live grandchild", status)
 	}
 	closeErr := sess.Close()
@@ -474,8 +561,12 @@ func TestCloseAfterExternalReap(t *testing.T) {
 	if err := sess.Close(); err != closeErr {
 		t.Fatalf("second Close = %v, want same error as first Close", err)
 	}
-	if _, err := sess.Wait(); !errors.Is(err, unix.ECHILD) {
-		t.Fatalf("Wait = %v, want ECHILD", err)
+	_, waitErr := sess.Wait()
+	if _, ok := errors.AsType[*ReapedError](waitErr); !ok || !errors.Is(waitErr, unix.ECHILD) {
+		t.Fatalf("Wait = %v, want *ReapedError wrapping ECHILD", waitErr)
+	}
+	if !running(t, pid, born) {
+		t.Fatalf("grandchild %d did not survive external reap", pid)
 	}
 	checkGroupResponsive(t, gate, sess.Pid())
 }
@@ -485,16 +576,21 @@ func checkGroupResponsive(t *testing.T, gate *os.File, group int) {
 	if _, err := gate.WriteString("continue\n"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		_, err := os.Stat(gate.Name() + ".done")
+	marker := gate.Name() + ".done"
+	var statErr error
+	responded := func() bool {
+		_, err := os.Stat(marker)
 		if err == nil {
-			break
+			return true
 		}
-		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+		if !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("group %d did not respond after external reap: %v", group, err)
 		}
-		time.Sleep(10 * time.Millisecond)
+		statErr = err
+		return false
+	}
+	if !awaitGroupChange(responded) {
+		t.Fatalf("group %d did not respond after external reap: %v", group, statErr)
 	}
 }
 
@@ -521,7 +617,7 @@ func TestConcurrentCloseAndWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess := startSleeper(t)
+	sess := startSleeper(t, unix.PIDFD_SIGNAL_PROCESS_GROUP, nil)
 	if err := raceCloseAndWait(t.Context(), sess); err != nil {
 		t.Fatal(err)
 	}
@@ -626,7 +722,7 @@ func interruptRead(ctx context.Context, sess *Session) error {
 }
 
 func TestCloseInterruptsBlockedRead(t *testing.T) {
-	sess := startSleeper(t)
+	sess := startSleeper(t, unix.PIDFD_SIGNAL_PROCESS_GROUP, nil)
 	if err := interruptRead(t.Context(), sess); err != nil {
 		t.Fatal(err)
 	}
@@ -636,5 +732,194 @@ func TestCloseInterruptsBlockedRead(t *testing.T) {
 	}
 	if _, err := sess.Write(buf[:]); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("Write after Close = %v, want os.ErrClosed", err)
+	}
+}
+
+type observeExitCase struct {
+	name         string
+	unsupported  error
+	wantFallback bool
+	wantErr      error
+}
+
+func checkObserveExitRealChild(t *testing.T, tc observeExitCase) {
+	t.Helper()
+	sess, err := startChild(t, "/bin/sh", []string{"-c", "printf 'ready\\n'; exit 7"})
+	if err != nil {
+		t.Fatalf("%s: Start: %v", tc.name, err)
+	}
+	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
+		t.Fatalf("%s: readUntil(ready): %v", tc.name, err)
+	}
+	calls, injected, fallback, nativeUnsupported := 0, false, false, false
+	waitid := func(kind int, id int, options int) error {
+		calls++
+		if calls == 1 {
+			return unix.EINTR
+		}
+		if kind == unix.P_PIDFD && tc.unsupported != nil && !injected {
+			injected = true
+			return tc.unsupported
+		}
+		if kind == unix.P_PID {
+			fallback = true
+			if id != sess.Pid() {
+				t.Fatalf("%s: genuine P_PID wait id = %d, want real child %d", tc.name, id, sess.Pid())
+			}
+		}
+		err := waitExited(kind, id, options)
+		if kind == unix.P_PIDFD && (errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EPERM)) {
+			nativeUnsupported = true
+		}
+		return err
+	}
+	err = sess.observeExitWith(0, waitid)
+	if !errors.Is(err, tc.wantErr) {
+		t.Fatalf("%s: observeExitWith = %v, want %v", tc.name, err, tc.wantErr)
+	}
+	if injected != (tc.unsupported != nil) {
+		t.Fatalf("%s: injected unsupported P_PIDFD = %v, want %v", tc.name, injected, tc.unsupported != nil)
+	}
+	wantFallback := tc.wantFallback || nativeUnsupported
+	if fallback != wantFallback {
+		t.Fatalf("%s: fell back to P_PID = %v, want %v", tc.name, fallback, wantFallback)
+	}
+	code, err := sess.Wait()
+	if err != nil {
+		t.Fatalf("%s: Wait: %v", tc.name, err)
+	}
+	if code != 7 {
+		t.Fatalf("%s: exit status = %d, want 7", tc.name, code)
+	}
+	if err := checkReaped(sess.Pid()); err != nil {
+		t.Fatalf("%s: %v", tc.name, err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("%s: Close: %v", tc.name, err)
+	}
+}
+
+func TestObserveExitWithRealChild(t *testing.T) {
+	for _, tc := range []observeExitCase{
+		{name: "eperm", unsupported: unix.EPERM, wantFallback: true},
+		{name: "einval", unsupported: unix.EINVAL, wantFallback: true},
+		{name: "eintr-then-pidfd"},
+		{name: "echild", unsupported: unix.ECHILD, wantErr: unix.ECHILD},
+	} {
+		checkObserveExitRealChild(t, tc)
+	}
+}
+
+func checkChildStillRunning(sess *Session) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fds := []unix.PollFd{{Fd: int32(sess.pidfd), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, 0)
+		if errors.Is(err, unix.EINTR) {
+			if time.Now().Before(deadline) {
+				continue
+			}
+			return fmt.Errorf("child %d pidfd Poll interrupted until deadline: %w", sess.Pid(), err)
+		}
+		if err != nil {
+			return fmt.Errorf("child %d pidfd Poll: %w", sess.Pid(), err)
+		}
+		if n != 0 || fds[0].Revents != 0 {
+			return fmt.Errorf("child %d pidfd Poll = %d revents %#x, want 0 while running", sess.Pid(), n, fds[0].Revents)
+		}
+		return nil
+	}
+}
+
+func TestObserveExitEPERMFallbackOnLiveChild(t *testing.T) {
+	sess, err := startChild(t, "/bin/sh", []string{"-c", "printf 'ready\\n'; read request; exit 7"})
+	if err != nil {
+		t.Fatalf("Start live child: %v", err)
+	}
+	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
+		t.Fatalf("readUntil(ready): %v", err)
+	}
+	sawEPERM, sawGenuineFallback := false, false
+	waitid := func(kind int, id int, options int) error {
+		if kind == unix.P_PIDFD {
+			sawEPERM = true
+			return unix.EPERM
+		}
+		if kind != unix.P_PID {
+			t.Fatalf("fallback kind = %d, want P_PID (%d)", kind, unix.P_PID)
+		}
+		if id != sess.Pid() {
+			t.Fatalf("fallback id = %d, want real child %d", id, sess.Pid())
+		}
+		if options != unix.WEXITED|unix.WNOWAIT|unix.WNOHANG {
+			t.Fatalf("fallback options = %#b, want WEXITED|WNOWAIT|WNOHANG before real P_PID wait", options)
+		}
+		sawGenuineFallback = true
+		return waitExited(kind, id, options)
+	}
+	for range 2 {
+		sawEPERM, sawGenuineFallback = false, false
+		if err := sess.observeExitWith(unix.WNOHANG, waitid); err != nil {
+			t.Fatalf("observeExitWith(WNOHANG) on live child: %v", err)
+		}
+		if !sawEPERM || !sawGenuineFallback {
+			t.Fatalf("sawEPERM = %v, sawGenuineFallback = %v, want both true", sawEPERM, sawGenuineFallback)
+		}
+	}
+	if err := checkChildStillRunning(sess); err != nil {
+		t.Fatalf("negative waits reaped or lost the live child: %v", err)
+	}
+	if err := writeAll(sess, "go\n"); err != nil {
+		t.Fatalf("write release input: %v", err)
+	}
+	code, err := sess.Wait()
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if code != 7 {
+		t.Fatalf("exit status = %d, want 7", code)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := checkReaped(sess.Pid()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckChildStillRunningDetectsEarlyExit(t *testing.T) {
+	sess, err := startChild(t, "/bin/sh", []string{"-c", "exit 7"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := waitExited(unix.P_PID, sess.Pid(), unix.WEXITED|unix.WNOWAIT)
+		if errors.Is(err, unix.EINTR) {
+			if time.Now().Before(deadline) {
+				continue
+			}
+			t.Fatalf("waitExited interrupted until deadline: %v", err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	if err := checkChildStillRunning(sess); err == nil {
+		t.Fatalf("checkChildStillRunning = nil, want non-nil after child exit")
+	}
+	code, err := sess.Wait()
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if code != 7 {
+		t.Fatalf("exit status = %d, want 7", code)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := checkReaped(sess.Pid()); err != nil {
+		t.Fatal(err)
 	}
 }

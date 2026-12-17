@@ -1,0 +1,39 @@
+package session_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestSelectionFollowsTheTree(t *testing.T) {
+	w := roomy(t)
+	p, x := w.open(0, hostPath("/w/a"))
+	v1 := w.viewOf(x)
+	y := w.divide(x, session.LeftRight)
+	v2, z := w.newView(p)
+	sel := session.Selection{Place: session.Place{Project: p, View: v1, Focus: y}, Zoom: y, Previous: session.Place{Project: p, View: v2, Focus: z}}
+	steps := []struct {
+		name   string
+		change func()
+		want   session.Selection
+	}{
+		{"focusMoves", func() { w.do(session.Move{Layout: w.serial(p), Pane: y, Beside: z, Edge: session.Right}) },
+			session.Selection{Place: session.Place{Project: p, View: v2, Focus: y}, Zoom: y, Previous: session.Place{Project: p, View: v2, Focus: z}}},
+		{"focusParks", func() { w.close(session.PaneKind, y) },
+			session.Selection{Place: session.Place{Project: p, View: v2}, Previous: session.Place{Project: p, View: v2, Focus: z}}},
+		{"refocus", func() { sel.Focus, sel.View = x, v2 },
+			session.Selection{Place: session.Place{Project: p, View: v1, Focus: x}, Previous: session.Place{Project: p, View: v2, Focus: z}}},
+		{"viewParks", func() { w.close(session.ViewKind, v1) },
+			session.Selection{Place: session.Place{Project: p}, Previous: session.Place{Project: p, View: v2, Focus: z}}},
+		{"wrongKinds", func() { sel.Place = session.Place{Project: v2, View: z, Focus: p} },
+			session.Selection{Previous: session.Place{Project: p, View: v2, Focus: z}}},
+	}
+	for _, step := range steps {
+		step.change()
+		sel = sel.Follow(w.Tree())
+		if sel != step.want {
+			t.Fatalf("%s: selection %+v, want %+v", step.name, sel, step.want)
+		}
+	}
+}

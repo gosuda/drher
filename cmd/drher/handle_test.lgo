@@ -1,0 +1,259 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestParseHandleRoundTripKinds(t *testing.T) {
+	for _, s := range []string{testPane1, testProj, testPark, "view-11." + testInst1} {
+		h, err := ParseHandle(s)
+		if err != nil {
+			t.Fatalf("ParseHandle(%q): %v", s, err)
+		}
+		if FormatHandle(h) != s {
+			t.Fatalf("round trip: %q -> %q", s, FormatHandle(h))
+		}
+	}
+}
+
+func TestParseHandleTargetForm(t *testing.T) {
+	h, err := ParseHandle(testPane1 + "@host.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.HasTarget || h.Dest.String() != "host.example" {
+		t.Fatalf("got %#v", h)
+	}
+	if FormatHandle(h) != testPane1+"@host.example" {
+		t.Fatalf("round trip: %q", FormatHandle(h))
+	}
+}
+
+func TestParseHandleUserQualifiedTarget(t *testing.T) {
+	s := testPane1 + "@alice@host.example:22"
+	h, err := ParseHandle(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Dest.User != "alice" || h.Dest.Host != "host.example" || h.Dest.Port != 22 {
+		t.Fatalf("got %#v", h.Dest)
+	}
+	if FormatHandle(h) != s {
+		t.Fatalf("round trip: %q", FormatHandle(h))
+	}
+}
+
+func TestParseHandleTargetCanonicalizesCase(t *testing.T) {
+	h, err := ParseHandle(testPane1 + "@ALICE@EXAMPLE.COM:22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if FormatHandle(h) != testPane1+"@ALICE@example.com:22" {
+		t.Fatalf("round trip: %q", FormatHandle(h))
+	}
+}
+
+func TestParseHandleRejects(t *testing.T) {
+	for _, s := range []string{
+		"", "pane", "pane-", "bogus-7." + testInst1,
+		"pane-" + testInst1, "pane-." + testInst1,
+		"pane-7" + testInst1, "pane-7." + testInst1[:31],
+		"pane-7." + testInst1 + "00", "pane-7." + testInst1 + ".1",
+		"pane-x." + testInst1, "pane-7." + "zz" + testInst1[2:],
+		"pane-7." + testInst1 + "@", "pane-7." + testInst1 + "@a@b@c",
+		"pane-0." + testInst1,
+		"pane-18446744073709551616." + testInst1,
+	} {
+		if _, err := ParseHandle(s); err == nil {
+			t.Fatalf("ParseHandle(%q): want error", s)
+		}
+	}
+}
+
+func TestHandlePrefixDistinguishes(t *testing.T) {
+	t.Run("fifteen byte prefix stays distinct", func(t *testing.T) {
+		a, err := ParseHandle(testPane1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := ParseHandle(testPane2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Instance == b.Instance {
+			t.Fatal("instances compare equal")
+		}
+		same := 0
+		for i := 0; i < 15; i++ {
+			if a.Instance[i] == b.Instance[i] {
+				same++
+			}
+		}
+		if same != 15 {
+			t.Fatalf("want 15 shared prefix bytes, got %d", same)
+		}
+	})
+}
+
+func TestTargetBinding(t *testing.T) {
+	for _, tc := range []struct{ verb, handle string }{
+		{"view", testProj}, {"split", testPane1}, {"send", testPane1},
+		{"close", testPane1}, {"close", testProj}, {"close", "view-4." + testInst1},
+		{"restore", testPark},
+	} {
+		checkTargetBinding(t, tc.verb, tc.handle, nil)
+		if tc.verb == "send" {
+			checkTargetBinding(t, tc.verb, tc.handle, []string{"--json"})
+		}
+	}
+}
+
+func checkTargetBinding(t *testing.T, verb, handle string, flags []string) {
+	t.Helper()
+	const target = "ALICE@example.com:22"
+	for _, pair := range []struct{ suffix, machine string; valid bool }{
+		{"", "", true},
+		{"@ALICE@EXAMPLE.COM:22", target, true},
+		{"@a.example", "b.example", false},
+		{"@a.example", "", false},
+		{"", "a.example", false},
+		{"@alice@example.com:22", target, false},
+		{"@ALICE@example.com:23", target, false},
+	} {
+		argv := []string{verb, handle + pair.suffix}
+		if pair.machine != "" {
+			argv = append(argv, "-m", pair.machine)
+		}
+		if verb == "send" {
+			argv = append(argv, "hi")
+		}
+		argv = append(argv, flags...)
+		inv, ue := ParseArgv(argv)
+		if pair.valid {
+			if ue != nil || inv.Request == nil {
+				t.Fatalf("%q: valid binding rejected: %v", argv, ue)
+			}
+			continue
+		}
+		if ue == nil {
+			t.Fatalf("%q: mismatched binding reached dispatch", argv)
+			continue
+		}
+		if ue.Msg != "handle is for another machine: \""+handle+pair.suffix+"\"" || inv.Request != nil || (inv.Mode == OutputJSON) != (len(flags) != 0) {
+			t.Fatalf("%q: want binding error in requested mode, got %+v, %v", argv, inv, ue)
+		}
+	}
+}
+
+// TestDestinationTable pins the -m syntax against machine's destination
+// vectors (machine/target_test.lgo TestExplicitTarget) plus the C1
+// superset (bare hosts, missing user or port) that C3 canonicalizes.
+// machine.Parse requires user@host:port; ParseDestination accepts the
+// full C.1 [user@]host[:port] form.
+func TestDestinationMachineVectorsAccepted(t *testing.T) {
+	cases := []struct {
+		raw        string
+		user, host string
+		port       uint16
+	}{
+		{"alice@lab:1", "alice", "lab", 1},
+		{"alice@127.0.0.1:22", "alice", "127.0.0.1", 22},
+		{"alice@[2001:0db8:0:0:0:0:0:1]:65535", "alice", "2001:db8::1", 65535},
+	}
+	for _, tc := range cases {
+		d := mustDest(t, tc.raw)
+		if d.User != tc.user || d.Host != tc.host || d.Port != tc.port || !d.HasPort {
+			t.Fatalf("%q: got %#v", tc.raw, d)
+		}
+	}
+}
+
+func TestDestinationMachineRejects(t *testing.T) {
+	for _, raw := range []string{
+		"alice@2130706433:22", "alice@010.0.0.1:22", "alice@0x7f.0.0.1:22",
+		"alice@::1:22", "alice@host:0", "alice@host:65536",
+		"alice@host:+22", "a@b,c:2", "a@*:22", "a@[::1%zone]:22",
+	} {
+		if _, err := ParseDestination(raw); err == nil {
+			t.Fatalf("ParseDestination(%q): want error", raw)
+		}
+	}
+}
+
+func TestDestinationC1SupersetAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		raw        string
+		user, host string
+		port       uint16
+		hasPort    bool
+	}{
+		{"lab", "", "lab", 0, false},
+		{"host.example", "", "host.example", 0, false},
+		{"alice@host", "alice", "host", 0, false},
+		{"host:22", "", "host", 22, true},
+		{"alice@host.example:22", "alice", "host.example", 22, true},
+		{"[::1]", "", "::1", 0, false},
+		{"alice@[::1]:22", "alice", "::1", 22, true},
+	} {
+		d := mustDest(t, tc.raw)
+		if d.User != tc.user || d.Host != tc.host || d.Port != tc.port || d.HasPort != tc.hasPort {
+			t.Fatalf("%q: got %#v", tc.raw, d)
+		}
+	}
+}
+
+func TestDestinationCliRejects(t *testing.T) {
+	for _, raw := range []string{
+		"", "not a host", "a b", "ho\tst", "ho\x7fst",
+		"host:", ":22", "host:22:33", "host:-1", "host: 22", "host:0x16",
+		"-host", "--json", "@host", "alice@", "a@b@c",
+		"[]:22", "[host]:22", "[::1", "[::1]x", "[::1]:", "[::1]:0",
+		strings.Repeat("h", 254), "ho\u202ey", "host\xff",
+		"alice@host.example:65536", "alice@host.example:0",
+	} {
+		if _, err := ParseDestination(raw); err == nil {
+			t.Fatalf("ParseDestination(%q): want error", raw)
+		}
+	}
+}
+
+// rfc1035Octets is the size of a host name in the wire form of RFC 1035
+// section 3.1: each label takes one length octet plus its bytes, and the
+// root label takes one zero octet. Section 2.3.4 limits a name to 255
+// octets and a label to 63 octets.
+func rfc1035Octets(name string) int {
+	octets := 1
+	for label := range strings.SplitSeq(name, ".") {
+		octets += 1 + len(label)
+	}
+	return octets
+}
+
+func TestDestinationHostOctetBound(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	for _, last := range []int{60, 61, 62} {
+		host := strings.Join([]string{label, label, label, strings.Repeat("b", last)}, ".")
+		if rfc1035Octets(host) <= 255 {
+			checkCLILiteral(t, []cliRow{{[]string{"list", "-m", host}, 5, "", machineUnavailable}})
+			continue
+		}
+		checkRejection(t, rejected{[]string{"list", "-m", host}, `list: bad machine target "` + host + `"`, listUsage})
+	}
+}
+
+func TestDestinationCanonicalString(t *testing.T) {
+	cases := []struct {
+		raw, want string
+	}{
+		{"host.example", "host.example"},
+		{"ALICE@EXAMPLE.COM:22", "ALICE@example.com:22"},
+		{"alice@[2001:0DB8::1]:22", "alice@[2001:db8::1]:22"},
+		{"[::1]", "[::1]"},
+	}
+	for _, tc := range cases {
+		if got := mustDest(t, tc.raw).String(); got != tc.want {
+			t.Fatalf("%q: got %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

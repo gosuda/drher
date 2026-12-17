@@ -1,0 +1,208 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+)
+
+// meteredReader serves data and records the furthest offset that any read
+// asked for, whether or not data reached that far. A read that starts at the
+// end of data marks stalled and fails, as a peer would that sends nothing
+// more.
+type meteredReader struct {
+	data    string
+	served  int
+	asked   int
+	stalled bool
+}
+
+func (r *meteredReader) Read(p []byte) (int, error) {
+	r.asked = max(r.asked, r.served+len(p))
+	if r.served == len(r.data) {
+		r.stalled = true
+		return 0, os.ErrDeadlineExceeded
+	}
+	n := copy(p, r.data[r.served:])
+	r.served += n
+	return n, nil
+}
+
+type statusVerdict struct {
+	reply   string
+	decided int
+	kind    Kind
+	cause   error
+}
+
+// statusVerdicts pairs replies with the offset just past the byte that
+// decides them: the LF of a refused final status line, or the first byte its
+// grammar refuses. A head follows every status line.
+func statusVerdicts() []statusVerdict {
+	const head = "X-A: 1\r\nContent-Length: 0\r\n\r\n"
+	var rows []statusVerdict
+	for code := range 1000 {
+		line := fmt.Sprintf("HTTP/1.1 %03d R\r\n", code)
+		switch {
+		case code == 200:
+		case code == 401 || code == 403:
+			rows = append(rows, statusVerdict{line + head, len(line), Denied, httpDenied})
+		case code == 101:
+			rows = append(rows, statusVerdict{line + head, len(line), Malformed, httpUpgrade})
+		case code >= 100 && code < 200:
+			interim := line + "X-A: 1\r\n\r\nHTTP/1.1 403 F\r\n"
+			rows = append(rows, statusVerdict{interim + head, len(interim), Denied, httpDenied})
+		default:
+			rows = append(rows, statusVerdict{line + head, len(line), Malformed, httpRejected})
+		}
+	}
+	for _, bad := range []struct {
+		line    string
+		decider string
+		cause   error
+	}{
+		{"HTTP/1.1 2X0 OK\r\n", "X", badStatus},
+		{"HTTP/1.0 200 OK\r\n", "0 ", badStatus},
+		{"HTTP/1.1 200\r\n", "\r", badStatus},
+		{"HTTP/1.1 403 X\rY\n", "Y", badLine},
+		{"HTTP/1.1 403 X\n", "\n", badLine},
+	} {
+		rows = append(rows, statusVerdict{bad.line + head, strings.Index(bad.line, bad.decider) + 1, Malformed, bad.cause})
+	}
+	interim := strings.Repeat("HTTP/1.1 100 C\r\n\r\n", 5) + "HTTP/1.1 100 C\r\n"
+	rows = append(rows, statusVerdict{interim + "\r\n" + okLine + head, len(interim), Malformed, tooManyInterim})
+	return rows
+}
+
+// Until a 200 final status is accepted, each read asks the socket for one
+// byte, so the furthest byte asked for is the byte that decided. The head
+// behind it stays in the socket, and a peer that stalls right after that
+// byte leaves no read pending.
+func TestStatusPhaseAsksForNoByteAfterItsVerdict(t *testing.T) {
+	for _, row := range statusVerdicts() {
+		reader := &meteredReader{data: row.reply}
+		_, err := readAnswer(reader)
+		if reader.asked != row.decided || classify(err).Kind != row.kind || !errors.Is(err, row.cause) {
+			t.Errorf("%q: asked up to byte %d, decided at byte %d; got %v (cause %v), want %v/%v", row.reply, reader.asked, row.decided, err, errors.Unwrap(err), row.kind, row.cause)
+		}
+	}
+}
+
+type boundedString struct {
+	name    string
+	field   func(spelling string) string
+	legal   string
+	decided int
+	cause   error
+	kind    Kind
+}
+
+// A bounded JSON string is read in requests that never reach past its
+// longest legal spelling, counted from its opening quote: two quotes and a
+// six-byte \u00XX escape for each byte of the longest legal value. A long
+// member read first grows the decoder's buffer, so without that bound one
+// read could ask for thousands of bytes of the string. The longest legal
+// spelling itself is accepted, so the bound is exact, and a peer that stalls
+// right after the deciding byte leaves no read pending.
+func TestBoundedStringRequestsStopAtLongestSpelling(t *testing.T) {
+	const marker = "\x00"
+	pad := `{"Pad":"` + strings.Repeat("p", 16<<10) + `",`
+	a63 := strings.Repeat("a", 63)
+	for _, row := range []boundedString{
+		{"BackendState", func(v string) string { return strings.Replace(validStatus, `"Running"`, `"`+v+`"`, 1) }, "NeedsMachineAuth", 17, badState, AwaitingApproval},
+		{"HostName", func(v string) string { return textField("HostName", "workbox", v) }, strings.Repeat("a", 256), 257, badName, ""},
+		{"OS", func(v string) string { return textField("OS", "", v) }, strings.Repeat("a", 64), 65, badName, ""},
+		{"DNSName", func(v string) string { return textField("DNSName", "workbox.ts.net.", v) }, a63 + "." + a63 + "." + a63 + "." + strings.Repeat("a", 61) + ".", 64, badDNS, ""},
+		{"address", func(v string) string { return strings.Replace(validStatus, `"TailscaleIPs":null`, `"TailscaleIPs":["`+v+`"]`, 1) }, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", 46, badAddress, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			spelling := `"` + jsonEscaped(row.legal) + `"`
+			_, err := decodeStatus(func() error { return nil }, strings.NewReader(pad+row.field(jsonEscaped(row.legal))[1:]))
+			if row.kind == "" && err != nil || row.kind != "" && classify(err).Kind != row.kind {
+				t.Fatalf("longest legal spelling (%d bytes) gave %v, want %q", len(spelling), err, row.kind)
+			}
+			opened := pad + row.field(marker)[1:]
+			opened = opened[:strings.Index(opened, marker)]
+			quote := len(opened) - 1
+			endless := &meteredReader{data: opened + strings.Repeat("x", 64<<10)}
+			_, err = decodeStatus(func() error { return nil }, endless)
+			if !errors.Is(err, row.cause) || endless.asked-quote > len(spelling) {
+				t.Fatalf("endless value gave %v and asked for %d bytes from its opening quote, longest legal spelling %d", err, endless.asked-quote, len(spelling))
+			}
+			cut := &meteredReader{data: opened + strings.Repeat("x", row.decided)}
+			_, err = decodeStatus(func() error { return nil }, cut)
+			if cut.stalled || !errors.Is(err, row.cause) {
+				t.Fatalf("value cut after its deciding byte: stalled=%t, got %v, want %v", cut.stalled, err, row.cause)
+			}
+		})
+	}
+}
+
+// framedReply returns the complete wire bytes for payload under the named
+// framing and the offset at which the payload starts in those bytes. For
+// "fixed" the head carries a Content-Length and the payload ends the reply;
+// for "chunked" the head carries Transfer-Encoding and a single hex size
+// line, and the payload is followed by CRLF, a zero chunk and a blank line.
+func framedReply(mode string, payload string) (string, int) {
+	switch mode {
+	case "fixed":
+		head := okLine + fmt.Sprintf("Content-Length: %d\r\n\r\n", len(payload))
+		return head + payload, len(head)
+	case "chunked":
+		head := okLine + "Transfer-Encoding: chunked\r\n\r\n" + fmt.Sprintf("%x\r\n", len(payload))
+		return head + payload + "\r\n0\r\n\r\n", len(head)
+	default:
+		panic(fmt.Sprintf("framedReply: unknown mode %q", mode))
+	}
+}
+
+// TestFullResponseBoundedStringStopsAtLongestSpelling mirrors the
+// BackendState row of TestBoundedStringRequestsStopAtLongestSpelling, but
+// with the JSON carried as a full fixed-length or chunked response read
+// through readAnswer. The framing reader must not ask the socket for more
+// than decodeStatus asks of it, and a peer that stalls right after the byte
+// that decides the value leaves no read pending, in either framing.
+func TestFullResponseBoundedStringStopsAtLongestSpelling(t *testing.T) {
+	const marker = "\x00"
+	pad := `{"Pad":"` + strings.Repeat("p", 16<<10) + `",`
+	field := func(v string) string { return strings.Replace(validStatus, `"Running"`, `"`+v+`"`, 1) }
+	opened := pad + field(marker)[1:]
+	opened = opened[:strings.Index(opened, marker)]
+	quote := len(opened) - 1
+	spelling := `"` + jsonEscaped("NeedsMachineAuth") + `"`
+	for _, mode := range []string{"fixed", "chunked"} {
+		t.Run(mode, func(t *testing.T) {
+			endlessPayload := opened + strings.Repeat("x", 64<<10)
+			wire, start := framedReply(mode, endlessPayload)
+			metered := &meteredReader{data: wire}
+			body, err := readAnswer(metered)
+			if err != nil {
+				t.Fatalf("readAnswer gave %v, want a body reader", err)
+			}
+			_, err = decodeStatus(func() error { return nil }, body)
+			if !errors.Is(err, badState) || metered.asked-(start+quote) > len(spelling) {
+				t.Fatalf("endless value gave %v and asked for %d bytes from its opening quote, longest legal spelling %d", err, metered.asked-(start+quote), len(spelling))
+			}
+
+			cutPayload := opened + strings.Repeat("x", 17)
+			wire, start = framedReply(mode, cutPayload)
+			// Trim the chunked seam so the wire ends at the payload
+			// end (for fixed there is nothing past the payload): any
+			// read past the deciding byte would stall.
+			wire = wire[:start+len(cutPayload)]
+			cut := &meteredReader{data: wire}
+			body, err = readAnswer(cut)
+			if err != nil {
+				t.Fatalf("readAnswer gave %v, want a body reader", err)
+			}
+			_, err = decodeStatus(func() error { return nil }, body)
+			if cut.stalled || !errors.Is(err, badState) {
+				t.Fatalf("value cut after its deciding byte: stalled=%t, got %v, want %v", cut.stalled, err, badState)
+			}
+		})
+	}
+}

@@ -1,0 +1,168 @@
+package session
+
+import (
+	"cmp"
+	"slices"
+)
+
+type Claim struct {
+	pending *claim?
+}
+
+func (p Plan) Claim() Claim {
+	return Claim{pending: p.pending}
+}
+
+type watchLink struct {
+	owner  *claim?
+	target ID
+	prev   *watchLink?
+	next   *watchLink?
+}
+
+type watchBucket struct {
+	head *watchLink?
+	tail *watchLink?
+	len  int
+}
+
+func (b *watchBucket) push(link *watchLink) {
+	tail := b.tail
+	link.prev = tail
+	link.next = nil
+	if tail != nil {
+		tail.next = link
+	} else {
+		b.head = link
+	}
+	b.tail = link
+	b.len++
+}
+
+func (b *watchBucket) unlink(link *watchLink, m meter) {
+	m.count(linkVisit, 1)
+	prev, next := link.prev, link.next
+	if prev != nil {
+		prev.next = next
+	} else {
+		b.head = next
+	}
+	if next != nil {
+		next.prev = prev
+	} else {
+		b.tail = prev
+	}
+	link.prev, link.next, link.target, link.owner = nil, nil, 0, nil
+	b.len--
+}
+
+func watchTargets(c Command, next change) [2]ID {
+	var targets [2]ID
+	switch x := c.(type) {
+	case Open:
+		if len(next.launches) == 0 {
+			targets[0] = next.result
+		}
+	case NewView:
+		targets[0] = x.Project
+	case Divide:
+		targets[0] = x.Pane
+	case Move:
+		targets = [2]ID{x.Pane, x.Beside}
+	case Swap:
+		targets = [2]ID{x.Pane, x.Other}
+	case Proportion:
+		targets = [2]ID{x.First, x.Second}
+	case Close:
+		targets[0] = x.Target
+	case Restore:
+		targets[0] = x.Park
+	case nil:
+	}
+	return targets
+}
+
+func (a *authority) track(ticket *claim, targets [2]ID) {
+	a.outstanding++
+	for index, id := range targets {
+		if id == 0 {
+			continue
+		}
+		a.meter.count(claimRegister, 1)
+		bucket, ok := a.watching[id]
+		if !ok {
+			bucket = &watchBucket{}
+			a.watching[id] = bucket
+		}
+		link := &ticket.links[index]
+		link.owner = ticket
+		link.target = id
+		bucket.push(link)
+	}
+}
+
+func (a *authority) untrack(ticket *claim) {
+	for index := range ticket.links {
+		link := &ticket.links[index]
+		id := link.target
+		if id == 0 {
+			continue
+		}
+		bucket, ok := a.watching[id]
+		if !ok {
+			continue
+		}
+		bucket.unlink(link, a.meter)
+		if bucket.len == 0 {
+			delete(a.watching, id)
+		}
+	}
+}
+
+func (a *authority) lose(id ID, fx *Effects) bool {
+	bucket, ok := a.watching[id]
+	if !ok || bucket.len == 0 {
+		return false
+	}
+	fx.Denied = slices.Grow(fx.Denied, bucket.len)
+	for {
+		link := bucket.head
+		if link == nil {
+			break
+		}
+		ticket := link.owner
+		if ticket == nil {
+			break
+		}
+		a.meter.count(targetVisit, 1)
+		a.untrack(ticket)
+		ticket.lost = true
+		fx.Denied = append(fx.Denied, Claim{pending: ticket})
+	}
+	return true
+}
+
+func compareClaims(a, b Claim) int { return cmp.Compare(a.pending?.order ?? 0, b.pending?.order ?? 0) }
+
+func (a *authority) invalidate(fx *Effects, extra ...ID) {
+	start := len(fx.Denied)
+	buckets := 0
+	for _, id := range extra {
+		if a.lose(id, fx) {
+			buckets++
+		}
+	}
+	for _, id := range fx.Parked {
+		if a.lose(id, fx) {
+			buckets++
+		}
+	}
+	for _, id := range fx.Retired {
+		if a.lose(id, fx) {
+			buckets++
+		}
+	}
+	if buckets > 1 {
+		slices.SortFunc(fx.Denied[start:], compareClaims)
+	}
+}

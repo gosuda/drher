@@ -1,0 +1,1214 @@
+package agent_test
+
+import (
+	"errors"
+	"math"
+	"math/big"
+	"math/rand/v2"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/agent"
+)
+
+type refOwner uint8
+
+const (
+	refNone refOwner = iota
+	refTerm
+	refChan
+)
+
+type refModel struct {
+	launch         agent.Launch
+	channelOpen    bool
+	exited         bool
+	owner          refOwner
+	active         bool
+	lastRun        uint64
+	run            uint64
+	name           string
+	label          agent.Label
+	group          int32
+	lastPrompt     uint64
+	prompt         agent.Prompt
+	completion     uint64
+	seen           map[uint8]bool
+	clock          time.Duration
+	hasClock       bool
+	hasPublished   bool
+	published      bool
+	lastPublished  time.Duration
+	notifiedElig   bool
+	hasDisp        bool
+	dispSince      time.Duration
+	dispPending    bool
+	dispShown      agent.View
+	hiddenPrompts  map[[2]uint64]bool
+	lastDispChange time.Duration
+	hasDispChange  bool
+}
+
+func newRefModel(launch agent.Launch) *refModel {
+	return &refModel{
+		launch:        launch,
+		channelOpen:   launch == agent.LaunchChannel,
+		seen:          make(map[uint8]bool),
+		hiddenPrompts: make(map[[2]uint64]bool),
+		dispShown:     agent.View{Label: agent.Unknown},
+	}
+}
+
+func refSafeText(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x1f || r == 0x7f || r >= 0x80 && r <= 0x9f {
+			return false
+		}
+	}
+	return true
+}
+
+func refName(text string) (string, error) {
+	if len(text) > 255 || !refSafeText(text) {
+		return "", agent.ErrName
+	}
+	return text, nil
+}
+
+func refQuestion(text string) (string, error) {
+	if len(text) > 1024 || !refSafeText(text) {
+		return "", agent.ErrQuestion
+	}
+	if text == "" {
+		return "Waiting for you", nil
+	}
+	return text, nil
+}
+
+func (m *refModel) advance(now time.Duration) time.Duration {
+	if !m.hasClock || now > m.clock {
+		m.clock = now
+		m.hasClock = true
+	}
+	return m.clock
+}
+
+func refDwellElapsed(now, since time.Duration) bool {
+	if now < since {
+		return false
+	}
+	gap := new(big.Int).Sub(big.NewInt(int64(now)), big.NewInt(int64(since)))
+	return gap.Cmp(big.NewInt(int64(agent.Dwell))) >= 0
+}
+
+func refDeadline(since time.Duration) time.Duration? {
+	limit := new(big.Int).Sub(big.NewInt(math.MaxInt64), big.NewInt(int64(agent.Dwell)))
+	if big.NewInt(int64(since)).Cmp(limit) > 0 {
+		return nil
+	}
+	return since + agent.Dwell
+}
+
+func sameDur(a, b time.Duration?) bool {
+	if a == nil {
+		return b == nil
+	}
+	if b == nil {
+		return false
+	}
+	return a == b
+}
+
+func sameGroup(a, b int32?) bool {
+	if a == nil {
+		return b == nil
+	}
+	if b == nil {
+		return false
+	}
+	return a == b
+}
+
+func (m *refModel) rawView(includePrompt bool, person uint8) agent.View {
+	if m.exited {
+		return agent.View{Label: agent.Exited}
+	}
+	if m.owner != refChan {
+		return m.dispShown
+	}
+	v := agent.View{
+		Run:           m.run,
+		Name:          m.name,
+		Label:         m.label,
+		Completion:    m.completion,
+		Authenticated: true,
+	}
+	if includePrompt {
+		v.Prompt = m.prompt
+	}
+	if v.Label == agent.Done && person < agent.MaxPersons && (m.seen[person] ?? false) {
+		v.Label = agent.Quiet
+	}
+	return v
+}
+
+func (m *refModel) settleDisplay(t *testing.T, now time.Duration) bool {
+	if m.exited || m.owner == refChan {
+		m.dispPending = false
+		return false
+	}
+	raw := agent.View{Label: agent.Unknown}
+	if m.owner == refTerm {
+		raw = agent.View{Run: m.run, Name: m.name, Label: m.label}
+	}
+	if raw == m.dispShown {
+		m.dispPending = false
+		return false
+	}
+	if m.hasDisp && !refDwellElapsed(now, m.dispSince) {
+		m.dispPending = true
+		return false
+	}
+	if m.hasDispChange && !refDwellElapsed(now, m.lastDispChange) {
+		t.Fatalf("display published faster than Dwell: delta=%v", now-m.lastDispChange)
+	}
+	m.dispShown = raw
+	m.hasDisp = true
+	m.dispSince = now
+	m.dispPending = false
+	m.hasDispChange = true
+	m.lastDispChange = now
+	return true
+}
+
+func (m *refModel) recordHidden() {
+	if m.owner == refChan && m.prompt.Serial != 0 && !m.published {
+		m.hiddenPrompts[[2]uint64{m.run, m.prompt.Serial}] = true
+	}
+}
+
+func (m *refModel) clearSlot(now time.Duration) {
+	m.recordHidden()
+	m.owner = refNone
+	m.active = false
+	m.run = 0
+	m.name = ""
+	m.label = agent.Unknown
+	m.lastPrompt = 0
+	m.prompt = agent.Prompt{}
+	m.completion = 0
+	clear(m.seen)
+	m.published = false
+	m.notifiedElig = false
+	m.dispShown = agent.View{Label: agent.Unknown}
+	m.hasDisp = true
+	m.dispSince = now
+	m.dispPending = false
+	m.hasDispChange = false
+}
+
+func (m *refModel) eligible(now time.Duration) bool {
+	return !m.hasPublished || refDwellElapsed(now, m.lastPublished)
+}
+
+func (m *refModel) due() time.Duration? {
+	if m.exited {
+		return nil
+	}
+	if m.dispPending {
+		if d := refDeadline(m.dispSince); d != nil {
+			return d
+		}
+	}
+	if m.owner == refChan && m.prompt.Serial != 0 && !m.published && !m.notifiedElig && m.hasPublished {
+		return refDeadline(m.lastPublished)
+	}
+	return nil
+}
+
+func (m *refModel) checkViewFor(t *testing.T, tr *agent.Tracker, p uint8) {
+	t.Helper()
+	got := tr.View(p)
+	want := m.rawView(m.published, p)
+	if got != want {
+		t.Fatalf("View(%d):\n got %+v\nwant %+v", p, got, want)
+	}
+	if got.Authenticated != (m.owner == refChan && !m.exited) {
+		t.Fatalf("auth invariant violated: %+v", got)
+	}
+	if !got.Authenticated && (got.Prompt.Serial != 0 || got.Completion != 0) {
+		t.Fatalf("unauthenticated view carries authority: %+v", got)
+	}
+	if m.exited && got != (agent.View{Label: agent.Exited}) {
+		t.Fatalf("exited invariant violated: %+v", got)
+	}
+}
+
+func (m *refModel) checkInvariants(t *testing.T, tr *agent.Tracker) {
+	t.Helper()
+	wantOpen := m.owner == refChan && m.active && !m.exited
+	wantCh := m.channelOpen && !m.exited
+	if tr.Exited() != m.exited || tr.Open() != wantOpen || tr.HasChannel() != wantCh {
+		t.Fatalf("status mismatch: exited=%v/%v open=%v/%v ch=%v/%v", tr.Exited(), m.exited, tr.Open(), wantOpen, tr.HasChannel(), wantCh)
+	}
+	for _, p := range []uint8{0, 1, 63, 64} {
+		m.checkViewFor(t, tr, p)
+	}
+	if got := tr.Due(); !sameDur(got, m.due()) {
+		t.Fatalf("Due()=%v, want %v (dispPending=%v since=%v prompt=%+v)", got, m.due(), m.dispPending, m.dispSince, m.prompt)
+	}
+	var wantGroup int32?
+	if !m.exited && m.owner == refTerm && m.label != agent.Done {
+		wantGroup = m.group
+	}
+	if got := tr.WatchedGroup(); !sameGroup(got, wantGroup) {
+		t.Fatalf("WatchedGroup()=%v, want %v", got, wantGroup)
+	}
+}
+
+type slotSnapshot struct {
+	v0   agent.View
+	v1   agent.View
+	due  time.Duration?
+	open bool
+}
+
+type harness struct {
+	t   *testing.T
+	rng *rand.Rand
+	m   *refModel
+	tr  *agent.Tracker
+}
+
+func (h *harness) snapshot() slotSnapshot {
+	return slotSnapshot{
+		v0:   h.tr.View(0),
+		v1:   h.tr.View(1),
+		due:  h.tr.Due(),
+		open: h.tr.Open(),
+	}
+}
+
+func (h *harness) assertUnchanged(before slotSnapshot, err, want error) {
+	h.t.Helper()
+	after := h.snapshot()
+	if !errors.Is(err, want) || after.v0 != before.v0 || after.v1 != before.v1 || after.open != before.open || !sameDur(after.due, before.due) {
+		h.t.Fatalf("invalid report changed state: err=%v want=%v before=%+v after=%+v", err, want, before, after)
+	}
+}
+
+func randName(rng *rand.Rand) string {
+	names := []string{
+		"omp", "pi", "", "bad\nname", "a\x7fb",
+		string([]byte{0xc2, 0x9b}),
+		strings.Repeat("a", 255),
+		strings.Repeat("a", 256),
+	}
+	return names[rng.IntN(len(names))]
+}
+
+func randQuestion(rng *rand.Rand) string {
+	texts := []string{
+		"", "Run?", "Apply?", "Waiting for you",
+		"bad\ntext", "a\x7fb", string([]byte{0xc2, 0x85}),
+		strings.Repeat("q", 1024),
+		strings.Repeat("q", 1025),
+	}
+	return texts[rng.IntN(len(texts))]
+}
+
+func randReport(rng *rand.Rand) agent.Report {
+	states := []agent.State{
+		agent.StateInvalid, agent.StateClear, agent.StateIdle,
+		agent.StateWorking, agent.StateDone, agent.StateBlocked, agent.StateError,
+		agent.State(7), agent.State(8), agent.State(255),
+	}
+	return agent.Report{
+		State: states[rng.IntN(len(states))],
+		App:   randName(rng),
+		Root:  rng.IntN(5) != 0,
+	}
+}
+
+func mapTermLabel(s agent.State) agent.Label {
+	switch s {
+	case agent.StateIdle:
+		return agent.Quiet
+	case agent.StateWorking:
+		return agent.Working
+	case agent.StateBlocked:
+		return agent.NeedsYou
+	case agent.StateDone, agent.StateError:
+		return agent.Done
+	}
+	return agent.Unknown
+}
+
+var stepOps = [...]func(*harness, time.Duration){
+	func(h *harness, now time.Duration) { h.stepTerminal(now) },
+	func(h *harness, now time.Duration) { h.stepMark(now) },
+	func(h *harness, now time.Duration) { h.stepReset(now) },
+	func(h *harness, now time.Duration) { h.stepGroupEnded(now) },
+	func(h *harness, now time.Duration) { h.stepChannelStart(now) },
+	func(h *harness, now time.Duration) { h.stepChannelUpdate(now) },
+	func(h *harness, now time.Duration) { h.stepChannelClear(now) },
+	func(h *harness, now time.Duration) { h.stepChannelEnd(now) },
+	func(h *harness, now time.Duration) { h.stepStartTree(now) },
+	func(h *harness, now time.Duration) { h.stepTick(now) },
+	func(h *harness, _ time.Duration) { h.stepSeen() },
+	func(h *harness, now time.Duration) { h.stepMaybeExit(now) },
+}
+
+func (h *harness) step(now time.Duration) {
+	h.t.Helper()
+	stepOps[h.rng.IntN(len(stepOps))](h, now)
+	h.m.checkInvariants(h.t, h.tr)
+}
+
+func (h *harness) stepMaybeExit(now time.Duration) {
+	if h.rng.IntN(25) == 0 {
+		h.stepExit(now)
+	}
+}
+
+func (h *harness) applyRefTerminal(rep agent.Report, grp int32, now time.Duration) bool {
+	if h.m.exited || h.m.launch == agent.LaunchPlain || h.m.owner == refChan || !rep.Root || rep.State < agent.StateClear || rep.State > agent.StateError {
+		return false
+	}
+	valid, err := refName(rep.App)
+	if err != nil {
+		return false
+	}
+	if rep.State == agent.StateClear {
+		if h.m.owner == refTerm {
+			h.m.owner = refNone
+			h.m.run = 0
+			h.m.name = ""
+			h.m.label = agent.Unknown
+		}
+		return h.m.settleDisplay(h.t, now)
+	}
+	if h.m.owner != refTerm || h.m.group != grp {
+		h.m.lastRun++
+		h.m.owner = refTerm
+		h.m.group = grp
+		h.m.run = h.m.lastRun
+	}
+	h.m.name = valid
+	h.m.label = mapTermLabel(rep.State)
+	return h.m.settleDisplay(h.t, now)
+}
+
+func (h *harness) stepTerminal(now time.Duration) {
+	rep := randReport(h.rng)
+	grp := int32(1 + h.rng.IntN(3))
+	got := h.tr.ObserveTerminal(rep, grp, now)
+	now = h.m.advance(now)
+	if want := h.applyRefTerminal(rep, grp, now); got != want {
+		h.t.Fatalf("ObserveTerminal(%+v, %d): got %v, want %v", rep, grp, got, want)
+	}
+}
+
+func (h *harness) stepMark(now time.Duration) {
+	got := h.tr.ObserveMark(now)
+	now = h.m.advance(now)
+	want := false
+	if !h.m.exited && h.m.owner == refTerm {
+		if h.m.label == agent.Working || h.m.label == agent.NeedsYou {
+			h.m.label = agent.Unknown
+		}
+		want = h.m.settleDisplay(h.t, now)
+	}
+	if got != want {
+		h.t.Fatalf("ObserveMark: got %v, want %v", got, want)
+	}
+}
+
+func (h *harness) stepReset(now time.Duration) {
+	got := h.tr.ObserveReset(now)
+	now = h.m.advance(now)
+	want := false
+	if !h.m.exited && h.m.owner == refTerm {
+		h.m.owner = refNone
+		h.m.run = 0
+		h.m.name = ""
+		h.m.label = agent.Unknown
+		want = h.m.settleDisplay(h.t, now)
+	}
+	if got != want {
+		h.t.Fatalf("ObserveReset: got %v, want %v", got, want)
+	}
+}
+
+func (h *harness) stepGroupEnded(now time.Duration) {
+	grp := int32(1 + h.rng.IntN(3))
+	got := h.tr.GroupEnded(grp, now)
+	now = h.m.advance(now)
+	want := false
+	if !h.m.exited && h.m.owner == refTerm && h.m.group == grp && h.m.label != agent.Done {
+		h.m.owner = refNone
+		h.m.run = 0
+		h.m.name = ""
+		h.m.label = agent.Unknown
+		want = h.m.settleDisplay(h.t, now)
+	}
+	if got != want {
+		h.t.Fatalf("GroupEnded: got %v, want %v", got, want)
+	}
+}
+
+func (h *harness) expectedStartErr(name string) error {
+	if h.m.exited {
+		return agent.ErrExited
+	}
+	if !h.m.channelOpen {
+		return agent.ErrNoChannel
+	}
+	if h.m.owner == refChan && h.m.active {
+		return agent.ErrRunOpen
+	}
+	if _, err := refName(name); err != nil {
+		return agent.ErrName
+	}
+	return nil
+}
+
+func (h *harness) stepChannelStart(now time.Duration) {
+	name := randName(h.rng)
+	run, changed, err := h.tr.ChannelStart(name, now)
+	h.m.advance(now)
+	if wantErr := h.expectedStartErr(name); wantErr != nil {
+		if !errors.Is(err, wantErr) {
+			h.t.Fatalf("ChannelStart(%q): err %v, want %v", name, err, wantErr)
+		}
+		return
+	}
+	h.m.lastRun++
+	h.m.owner = refChan
+	h.m.active = true
+	h.m.run = h.m.lastRun
+	h.m.name = name
+	h.m.label = agent.Working
+	h.m.lastPrompt = 0
+	h.m.prompt = agent.Prompt{}
+	h.m.completion = 0
+	clear(h.m.seen)
+	h.m.published = false
+	h.m.notifiedElig = false
+	h.m.dispPending = false
+	h.m.dispShown = agent.View{Label: agent.Unknown}
+	h.m.hasDispChange = false
+	if err != nil {
+		h.t.Fatalf("ChannelStart: err %v", err)
+		return
+	}
+	if !changed || run != h.m.run {
+		h.t.Fatalf("ChannelStart: got (%d, %v), want (%d, true)", run, changed, h.m.run)
+	}
+}
+
+func (h *harness) stepChannelUpdate(now time.Duration) {
+	run := h.m.run
+	if h.rng.IntN(4) == 0 {
+		run = uint64(h.rng.IntN(4))
+	}
+	labels := []agent.Label{agent.NeedsYou, agent.Working, agent.Done, agent.Quiet, agent.Unknown, agent.Exited}
+	rep := agent.ChannelReport{Run: run, Label: labels[h.rng.IntN(len(labels))], Question: randQuestion(h.rng)}
+	if h.m.exited || !h.m.channelOpen || h.m.owner != refChan || rep.Run == 0 || rep.Run != h.m.run || !h.m.active {
+		got, err := h.tr.ChannelUpdate(rep, now)
+		h.m.advance(now)
+		if err != nil {
+			h.t.Fatalf("ignored ChannelUpdate(%+v): err %v", rep, err)
+			return
+		}
+		if got {
+			h.t.Fatalf("ignored ChannelUpdate(%+v): got true", rep)
+		}
+		return
+	}
+	switch rep.Label {
+	case agent.Working, agent.Quiet:
+		h.checkSteadyUpdate(rep, now)
+	case agent.Done:
+		h.checkDoneUpdate(rep, now)
+	case agent.NeedsYou:
+		h.checkPromptUpdate(rep, now)
+	default:
+		before := h.snapshot()
+		_, err := h.tr.ChannelUpdate(rep, now)
+		h.m.advance(now)
+		h.assertUnchanged(before, err, agent.ErrUpdate)
+	}
+}
+
+func (h *harness) checkSteadyUpdate(rep agent.ChannelReport, now time.Duration) {
+	before := h.snapshot()
+	got, err := h.tr.ChannelUpdate(rep, now)
+	h.m.advance(now)
+	if rep.Question != "" {
+		h.assertUnchanged(before, err, agent.ErrQuestion)
+		return
+	}
+	want := h.m.label != rep.Label || h.m.prompt.Serial != 0
+	h.m.recordHidden()
+	h.m.label = rep.Label
+	h.m.prompt = agent.Prompt{}
+	h.m.completion = 0
+	clear(h.m.seen)
+	h.m.published = false
+	h.m.notifiedElig = false
+	if err != nil {
+		h.t.Fatalf("ChannelUpdate steady: err %v", err)
+		return
+	}
+	if got != want {
+		h.t.Fatalf("ChannelUpdate steady: got %v, want %v", got, want)
+	}
+}
+
+func (h *harness) checkDoneUpdate(rep agent.ChannelReport, now time.Duration) {
+	before := h.snapshot()
+	got, err := h.tr.ChannelUpdate(rep, now)
+	h.m.advance(now)
+	if rep.Question != "" {
+		h.assertUnchanged(before, err, agent.ErrQuestion)
+		return
+	}
+	h.m.recordHidden()
+	h.m.active = false
+	h.m.label = agent.Done
+	h.m.prompt = agent.Prompt{}
+	h.m.completion = 1
+	clear(h.m.seen)
+	h.m.published = false
+	h.m.notifiedElig = false
+	if err != nil {
+		h.t.Fatalf("ChannelUpdate Done: err %v", err)
+		return
+	}
+	if !got {
+		h.t.Fatalf("ChannelUpdate Done: got false")
+	}
+}
+
+func (h *harness) applyFreshPrompt(valid string, now time.Duration) bool {
+	prevLabel := h.m.label
+	wasPub := h.m.prompt.Serial != 0 && h.m.published
+	h.m.recordHidden()
+	h.m.lastPrompt++
+	h.m.label = agent.NeedsYou
+	h.m.prompt = agent.Prompt{Serial: h.m.lastPrompt, Question: valid}
+	h.m.completion = 0
+	clear(h.m.seen)
+	h.m.published = false
+	if h.m.eligible(now) {
+		h.m.notifiedElig = true
+		return true
+	}
+	h.m.notifiedElig = false
+	return wasPub || prevLabel != agent.NeedsYou
+}
+
+func (h *harness) checkPromptUpdate(rep agent.ChannelReport, now time.Duration) {
+	before := h.snapshot()
+	got, err := h.tr.ChannelUpdate(rep, now)
+	now = h.m.advance(now)
+	valid, qErr := refQuestion(rep.Question)
+	if qErr != nil {
+		h.assertUnchanged(before, err, agent.ErrQuestion)
+		return
+	}
+	if err != nil {
+		h.t.Fatalf("ChannelUpdate NeedsYou: err %v", err)
+		return
+	}
+	if h.m.label == agent.NeedsYou && h.m.prompt.Serial != 0 && h.m.prompt.Question == valid {
+		if got {
+			h.t.Fatalf("ChannelUpdate repeat prompt: got true")
+		}
+		return
+	}
+	if want := h.applyFreshPrompt(valid, now); got != want {
+		h.t.Fatalf("ChannelUpdate NeedsYou: got %v, want %v", got, want)
+	}
+}
+
+func (h *harness) stepChannelClear(now time.Duration) {
+	run := h.m.run
+	if h.rng.IntN(3) == 0 {
+		run = uint64(h.rng.IntN(5))
+	}
+	got := h.tr.ChannelClear(run, now)
+	now = h.m.advance(now)
+	want := false
+	if !h.m.exited && h.m.channelOpen && h.m.owner == refChan && run != 0 && run == h.m.run {
+		h.m.clearSlot(now)
+		want = true
+	}
+	if got != want {
+		h.t.Fatalf("ChannelClear(%d): got %v, want %v", run, got, want)
+	}
+}
+
+func (h *harness) stepChannelEnd(now time.Duration) {
+	got := h.tr.ChannelEnd(now)
+	now = h.m.advance(now)
+	want := false
+	if !h.m.exited && h.m.channelOpen {
+		h.m.channelOpen = false
+		if h.m.owner == refChan {
+			h.m.clearSlot(now)
+			want = true
+		}
+	}
+	if got != want {
+		h.t.Fatalf("ChannelEnd: got %v, want %v", got, want)
+	}
+}
+
+func (h *harness) stepStartTree(now time.Duration) {
+	included := h.rng.IntN(4) != 0
+	person := uint8(h.rng.IntN(3))
+	gotView, gotPub := h.tr.StartTree(now, included, person)
+	now = h.m.advance(now)
+	wantPub := false
+	if included && !h.m.exited && h.m.owner == refChan && h.m.prompt.Serial != 0 && !h.m.published && h.m.eligible(now) {
+		pair := [2]uint64{h.m.run, h.m.prompt.Serial}
+		if h.m.hiddenPrompts[pair] ?? false {
+			h.t.Fatalf("replaced unpublished prompt %v was published", pair)
+		}
+		h.m.published = true
+		h.m.notifiedElig = true
+		h.m.hasPublished = true
+		h.m.lastPublished = now
+		wantPub = true
+	}
+	wantView := h.m.rawView(included && h.m.published, person)
+	if gotPub != wantPub || gotView != wantView {
+		h.t.Fatalf("StartTree(inc=%v, p=%d): got (%+v, %v), want (%+v, %v)", included, person, gotView, gotPub, wantView, wantPub)
+	}
+}
+
+func (h *harness) stepTick(now time.Duration) {
+	got := h.tr.Tick(now)
+	now = h.m.advance(now)
+	want := false
+	if !h.m.exited {
+		want = h.m.settleDisplay(h.t, now)
+		if h.m.owner == refChan && h.m.prompt.Serial != 0 && !h.m.published && !h.m.notifiedElig && h.m.eligible(now) {
+			h.m.notifiedElig = true
+			want = true
+		}
+	}
+	if got != want {
+		h.t.Fatalf("Tick(%v): got %v, want %v", now, got, want)
+	}
+}
+
+func (h *harness) stepSeen() {
+	person := uint8(h.rng.IntN(3))
+	run := h.m.run
+	comp := h.m.completion
+	if h.rng.IntN(3) == 0 && run > 0 {
+		run--
+	}
+	if h.rng.IntN(3) == 0 {
+		comp = uint64(h.rng.IntN(3))
+	}
+	got := h.tr.Seen(person, run, comp)
+	want := false
+	if !h.m.exited && person < agent.MaxPersons && h.m.owner == refChan && h.m.label == agent.Done && h.m.completion != 0 && run == h.m.run && comp == h.m.completion {
+		if !(h.m.seen[person] ?? false) {
+			h.m.seen[person] = true
+			want = true
+		}
+	}
+	if got != want {
+		h.t.Fatalf("Seen(%d, %d, %d): got %v, want %v", person, run, comp, got, want)
+	}
+}
+
+func (h *harness) stepExit(now time.Duration) {
+	got := h.tr.Exit(now)
+	now = h.m.advance(now)
+	want := !h.m.exited
+	if !h.m.exited {
+		h.m.exited = true
+		h.m.channelOpen = false
+		h.m.clearSlot(now)
+	}
+	if got != want {
+		h.t.Fatalf("Exit: got %v, want %v", got, want)
+	}
+}
+
+func advanceTestClock(rng *rand.Rand, now *time.Duration) time.Duration {
+	switch rng.IntN(5) {
+	case 0:
+		*now += 25 * time.Millisecond
+	case 1:
+		*now += agent.Dwell
+	case 2:
+		if *now >= 10*time.Millisecond {
+			return *now - 10 * time.Millisecond
+		}
+	}
+	return *now
+}
+
+func runTrace(t *testing.T, rng *rand.Rand, launch agent.Launch) {
+	tr := agent.NewTracker(launch)
+	h := harness{t: t, rng: rng, m: newRefModel(launch), tr: &tr}
+	now := time.Duration(0)
+	for range 250 {
+		h.step(advanceTestClock(rng, &now))
+	}
+}
+
+func TestTrackerMatchesDisplayModel(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1972, 1978))
+	launches := []agent.Launch{agent.LaunchPlain, agent.LaunchApproved, agent.LaunchChannel}
+	for trace := range 400 {
+		runTrace(t, rng, launches[trace%len(launches)])
+	}
+}
+
+func mustParse(t *testing.T, body string) agent.Report {
+	t.Helper()
+	rep, err := agent.ParseOSC7501(body)
+	if err != nil {
+		t.Fatalf("ParseOSC7501(%q): %v", body, err)
+		return agent.Report{}
+	}
+	return rep
+}
+
+type displayCase struct {
+	next agent.Report
+	want agent.Label
+	included bool
+	name string
+}
+
+func checkDisplayCase(t *testing.T, work agent.Report, tc displayCase) {
+	t.Helper()
+	tr := agent.NewTracker(agent.LaunchApproved)
+	if !tr.ObserveTerminal(work, 1, 0) {
+		t.Fatalf("%s: first report did not publish", tc.name)
+	}
+	if tr.ObserveTerminal(tc.next, 1, 10*time.Millisecond) {
+		t.Fatalf("%s: second report published inside Dwell", tc.name)
+	}
+	deadline := agent.Dwell
+	if got := tr.Due(); !sameDur(got, deadline) {
+		t.Fatalf("%s: Due()=%v before Tree, want %v", tc.name, got, deadline)
+	}
+	if v, pub := tr.StartTree(agent.Dwell, tc.included, 0); pub || v.Label != agent.Working {
+		t.Fatalf("%s: StartTree at deadline: %+v %v", tc.name, v, pub)
+	}
+	if got := tr.Due(); !sameDur(got, deadline) {
+		t.Fatalf("%s: Tree start consumed pending display change: Due()=%v", tc.name, got)
+	}
+	if !tr.Tick(agent.Dwell) {
+		t.Fatalf("%s: Tick at deadline returned false after StartTree", tc.name)
+	}
+	if v := tr.View(0); v.Label != tc.want || tr.Due() != nil {
+		t.Fatalf("%s: view %+v due %v, want label %d and nil due", tc.name, v, tr.Due(), tc.want)
+	}
+	if tr.Tick(agent.Dwell) {
+		t.Fatalf("%s: second Tick returned true after settlement", tc.name)
+	}
+}
+
+func TestDisplayChangeSurvivesTreeStart(t *testing.T) {
+	work := mustParse(t, "state=working:app=omp")
+	blocked := mustParse(t, "state=blocked:app=omp")
+	done := mustParse(t, "state=done:app=omp")
+	checkDisplayCase(t, work, displayCase{next: done, want: agent.Done, included: false, name: "omitted_done_at_dwell"})
+	checkDisplayCase(t, work, displayCase{next: blocked, want: agent.NeedsYou, included: false, name: "omitted_blocked_at_dwell"})
+	checkDisplayCase(t, work, displayCase{next: blocked, want: agent.NeedsYou, included: true, name: "included_blocked_at_dwell"})
+}
+
+func mustStartPrompt(t *testing.T, tr *agent.Tracker, q string, at time.Duration) uint64 {
+	t.Helper()
+	run, _, err := tr.ChannelStart("omp", at)
+	if err != nil {
+		t.Fatalf("ChannelStart: %v", err)
+		return 0
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run, Label: agent.NeedsYou, Question: q}, at+5*time.Millisecond); err != nil {
+		t.Fatalf("ChannelUpdate: %v", err)
+	}
+	return run
+}
+
+func TestPromptPublicationAndCooldownWitnesses(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchChannel)
+	mustStartPrompt(t, &tr, "", 0)
+	if v, pub := tr.StartTree(15*time.Millisecond, false, 0); pub || v.Prompt.Serial != 0 {
+		t.Fatalf("omitted scope disclosed prompt: %+v %v", v, pub)
+	}
+	if v, pub := tr.StartTree(20*time.Millisecond, true, 0); !pub || v.Prompt != (agent.Prompt{Serial: 1, Question: agent.WaitingForYou}) {
+		t.Fatalf("first Tree failed to publish default question: %+v %v", v, pub)
+	}
+	changed, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: agent.WaitingForYou}, 30*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if changed || tr.View(0).Prompt.Serial != 1 {
+		t.Fatalf("repeat prompt changed state: %v %v %+v", changed, err, tr.View(0))
+	}
+	changed, err = tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: "Apply?"}, 40*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if !changed || !sameDur(tr.Due(), 120*time.Millisecond) {
+		t.Fatalf("replacement state wrong: %v %v due=%v", changed, err, tr.Due())
+	}
+	if v, pub := tr.StartTree(50*time.Millisecond, true, 0); pub || v.Prompt.Serial != 0 || !sameDur(tr.Due(), 120*time.Millisecond) {
+		t.Fatalf("withdrawal snapshot broke cooldown: %+v %v due=%v", v, pub, tr.Due())
+	}
+	if tr.Tick(119*time.Millisecond) || !tr.Tick(120*time.Millisecond) {
+		t.Fatal("eligibility Tick timing mismatch")
+	}
+	if v, pub := tr.StartTree(125*time.Millisecond, true, 0); !pub || v.Prompt.Serial != 2 {
+		t.Fatalf("replacement did not publish: %+v %v", v, pub)
+	}
+	if _, pub := tr.StartTree(250*time.Millisecond, true, 0); pub {
+		t.Fatal("redisclosure reported newlyPublished")
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: "Third?"}, 260*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if v, pub := tr.StartTree(265*time.Millisecond, true, 0); !pub || v.Prompt.Serial != 3 {
+		t.Fatalf("redisclosure extended cooldown: %+v %v", v, pub)
+	}
+}
+
+func TestReplacedUnpublishedPromptNeverPublishes(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchChannel)
+	mustStartPrompt(t, &tr, "Run?", 0)
+	if _, pub := tr.StartTree(10*time.Millisecond, true, 0); !pub {
+		t.Fatal("initial publish failed")
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: "Two?"}, 20*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: "Three?"}, 30*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if tr.Tick(109 * time.Millisecond) {
+		t.Fatal("eligibility fired early")
+	}
+	if !tr.Tick(110 * time.Millisecond) {
+		t.Fatal("surviving prompt never became eligible")
+	}
+	if v, pub := tr.StartTree(115*time.Millisecond, true, 0); !pub || v.Prompt != (agent.Prompt{Serial: 3, Question: "Three?"}) {
+		t.Fatalf("replaced unpublished prompt leaked: %+v %v", v, pub)
+	}
+}
+
+func TestMalformedReportLeavesSlotUnchanged(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchChannel)
+	mustStartPrompt(t, &tr, "Run?", 0)
+	if _, pub := tr.StartTree(10*time.Millisecond, true, 0); !pub {
+		t.Fatal("publish failed")
+	}
+	before, dueBefore := tr.View(0), tr.Due()
+	for _, tc := range []struct {
+		name string
+		rep  agent.ChannelReport
+		want error
+	}{
+		{"done_newline", agent.ChannelReport{Run: 1, Label: agent.Done, Question: "bad\ntext"}, agent.ErrQuestion},
+		{"working_newline", agent.ChannelReport{Run: 1, Label: agent.Working, Question: "bad\ntext"}, agent.ErrQuestion},
+		{"working_text", agent.ChannelReport{Run: 1, Label: agent.Working, Question: "leftover"}, agent.ErrQuestion},
+		{"quiet_del", agent.ChannelReport{Run: 1, Label: agent.Quiet, Question: "a\x7fb"}, agent.ErrQuestion},
+		{"needsyou_newline", agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: "bad\ntext"}, agent.ErrQuestion},
+		{"needsyou_oversize", agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: strings.Repeat("a", 1025)}, agent.ErrQuestion},
+		{"unknown_label", agent.ChannelReport{Run: 1, Label: agent.Unknown}, agent.ErrUpdate},
+	} {
+		_, err := tr.ChannelUpdate(tc.rep, 20*time.Millisecond)
+		if !errors.Is(err, tc.want) || tr.View(0) != before || !sameDur(tr.Due(), dueBefore) {
+			t.Fatalf("%s: err=%v view=%+v due=%v", tc.name, err, tr.View(0), tr.Due())
+		}
+	}
+	if !tr.Open() || tr.View(0).Prompt.Serial != 1 {
+		t.Fatalf("valid prompt lost after malformed reports: %+v", tr.View(0))
+	}
+	if changed, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.Done}, 25*time.Millisecond); err != nil { t.Fatalf("bare Done err: %v", err) } else if !changed {
+		t.Fatalf("bare Done rejected: %v %v", changed, err)
+	}
+}
+
+func TestOutOfRangeTerminalStateIgnored(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchApproved)
+	work := mustParse(t, "state=working:app=omp")
+	if !tr.ObserveTerminal(work, 7, 0) {
+		t.Fatal("initial working report rejected")
+	}
+	before, dueBefore := tr.View(0), tr.Due()
+	for _, st := range []agent.State{agent.State(0), agent.State(7), agent.State(8), agent.State(255)} {
+		rep := agent.Report{State: st, App: "omp", Root: true}
+		if tr.ObserveTerminal(rep, 7, agent.Dwell) {
+			t.Fatalf("State(%d) published a change", uint8(st))
+		}
+		if tr.View(0) != before || !sameDur(tr.Due(), dueBefore) {
+			t.Fatalf("State(%d) mutated slot: view=%+v due=%v", uint8(st), tr.View(0), tr.Due())
+		}
+	}
+	var wantGroup int32? = 7
+	if got := tr.WatchedGroup(); !sameGroup(got, wantGroup) {
+		t.Fatalf("WatchedGroup=%v, want %v", got, wantGroup)
+	}
+}
+
+func TestTerminalClearValidatesAppFirst(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchApproved)
+	work := mustParse(t, "state=working:app=omp")
+	if !tr.ObserveTerminal(work, 7, 0) {
+		t.Fatal("initial working report rejected")
+	}
+	before := tr.View(0)
+	bad := agent.Report{State: agent.StateClear, App: "bad\nname", Root: true}
+	if tr.ObserveTerminal(bad, 7, agent.Dwell) {
+		t.Fatal("clear with invalid app published a change")
+	}
+	if tr.View(0) != before || tr.Due() != nil {
+		t.Fatalf("invalid clear mutated slot: view=%+v due=%v", tr.View(0), tr.Due())
+	}
+	var wantGroup int32? = 7
+	if got := tr.WatchedGroup(); !sameGroup(got, wantGroup) {
+		t.Fatalf("WatchedGroup=%v, want %v", got, wantGroup)
+	}
+	if !tr.ObserveTerminal(mustParse(t, "state=clear"), 7, agent.Dwell) {
+		t.Fatal("valid clear rejected")
+	}
+	if tr.View(0) != (agent.View{Label: agent.Unknown}) {
+		t.Fatalf("valid clear did not reset view: %+v", tr.View(0))
+	}
+}
+
+func TestSeenPerson63MarksOnly63(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchChannel)
+	run, _, err := tr.ChannelStart("omp", 0)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run, Label: agent.Done}, time.Millisecond); err != nil {
+		t.Fatal(err)
+		return
+	}
+	if tr.Seen(63, run, 0) || tr.Seen(63, run, 2) {
+		t.Fatal("Seen accepted a noncurrent completion")
+	}
+	if !tr.Seen(63, run, 1) {
+		t.Fatal("Seen(63) rejected")
+	}
+	if v := tr.View(63); v.Label != agent.Quiet || v.Completion != 1 {
+		t.Fatalf("person 63 view %+v, want Quiet with completion 1", v)
+	}
+	if v := tr.View(0); v.Label != agent.Done {
+		t.Fatalf("person 0 view %+v, want Done", v)
+	}
+	if tr.Seen(64, run, 1) {
+		t.Fatal("Seen(64) accepted")
+	}
+}
+
+func TestChannelTextRejectsLone0xFF(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchChannel)
+	bad := string([]byte{0xff})
+	if _, _, err := tr.ChannelStart(bad, 0); !errors.Is(err, agent.ErrName) {
+		t.Fatalf("ChannelStart(0xff): err %v, want ErrName", err)
+	}
+	if tr.Open() || tr.View(0) != (agent.View{Label: agent.Unknown}) {
+		t.Fatalf("rejected start mutated slot: open=%v view=%+v", tr.Open(), tr.View(0))
+	}
+	run, _, err := tr.ChannelStart("omp", time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run, Label: agent.NeedsYou, Question: "Run?"}, 2*time.Millisecond); err != nil {
+		t.Fatal(err)
+		return
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run, Label: agent.NeedsYou, Question: bad}, 3*time.Millisecond); !errors.Is(err, agent.ErrQuestion) {
+		t.Fatalf("prompt update(0xff): err %v, want ErrQuestion", err)
+	}
+	if v, pub := tr.StartTree(4*time.Millisecond, true, 0); !pub || v.Prompt.Serial != 1 || v.Prompt.Question != "Run?" {
+		t.Fatalf("surviving prompt wrong after rejected question: %+v %v", v, pub)
+	}
+}
+
+func TestChannelQuestionRejectsC1Edges(t *testing.T) {
+	for _, text := range []string{"a\u0080b", "a\u009fb"} {
+		if _, err := agent.NewQuestion(text); !errors.Is(err, agent.ErrQuestion) {
+			t.Errorf("question %q: err %v, want ErrQuestion", text, err)
+		}
+	}
+}
+
+func TestDwellElapsedAtMinInt64(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchApproved)
+	work := mustParse(t, "state=working:app=omp")
+	done := mustParse(t, "state=done:app=omp")
+	if !tr.ObserveTerminal(work, 1, time.Duration(math.MinInt64)) {
+		t.Fatal("publish at MinInt64 rejected")
+	}
+	if !tr.ObserveTerminal(done, 1, 0) {
+		t.Fatal("different display state at zero wrongly deferred")
+	}
+	if v := tr.View(0); v.Label != agent.Done {
+		t.Fatalf("view %+v, want Done", v)
+	}
+}
+
+type limitCase struct { name string; publish time.Duration; at time.Duration; wantPub bool; wantDue time.Duration? }
+
+func checkPromptLimitCase(t *testing.T, tc limitCase) {
+	t.Helper()
+	tr := agent.NewTracker(agent.LaunchChannel)
+	if _, _, err := tr.ChannelStart("omp", tc.publish); err != nil {
+		t.Fatalf("%s: start: %v", tc.name, err)
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: "One?"}, tc.publish); err != nil {
+		t.Fatalf("%s: prompt 1: %v", tc.name, err)
+	}
+	if v, pub := tr.StartTree(tc.publish, true, 0); !pub || v.Prompt.Serial != 1 {
+		t.Fatalf("%s: publish 1: %+v %v", tc.name, v, pub)
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.NeedsYou, Question: "Two?"}, tc.publish); err != nil {
+		t.Fatalf("%s: prompt 2: %v", tc.name, err)
+	}
+	if got := tr.Due(); !sameDur(got, tc.wantDue) {
+		t.Fatalf("%s: Due()=%v, want %v", tc.name, got, tc.wantDue)
+	}
+	if v, pub := tr.StartTree(tc.at, true, 0); pub != tc.wantPub || (v.Prompt.Serial == 2) != tc.wantPub {
+		t.Fatalf("%s: at %v pub=%v want %v view=%+v", tc.name, tc.at, pub, tc.wantPub, v)
+	}
+}
+
+func TestDeadlineArithmeticNearMaxInt64(t *testing.T) {
+	limit := time.Duration(math.MaxInt64)
+	checkPromptLimitCase(t, limitCase{name: "prompt_1ns_after_max_minus_1", publish: limit-1, at: limit, wantPub: false, wantDue: nil})
+	checkPromptLimitCase(t, limitCase{name: "prompt_1ns_short_of_dwell", publish: limit-agent.Dwell+1, at: limit, wantPub: false, wantDue: nil})
+	checkPromptLimitCase(t, limitCase{name: "prompt_exact_boundary", publish: limit-agent.Dwell, at: limit, wantPub: true, wantDue: limit})
+
+	work := mustParse(t, "state=working:app=omp")
+	done := mustParse(t, "state=done:app=omp")
+	trShort := agent.NewTracker(agent.LaunchApproved)
+	trShort.ObserveTerminal(work, 1, limit-1)
+	if trShort.ObserveTerminal(done, 1, limit) || trShort.Due() != nil || trShort.Tick(limit) || trShort.View(0).Label != agent.Working {
+		t.Fatalf("display settled after 1ns near MaxInt64: view=%+v due=%v", trShort.View(0), trShort.Due())
+	}
+	trExact := agent.NewTracker(agent.LaunchApproved)
+	trExact.ObserveTerminal(work, 1, limit-agent.Dwell)
+	trExact.ObserveTerminal(done, 1, limit-1)
+	if !sameDur(trExact.Due(), limit) || !trExact.Tick(limit) || trExact.View(0).Label != agent.Done {
+		t.Fatalf("display exact boundary near MaxInt64 failed: view=%+v due=%v", trExact.View(0), trExact.Due())
+	}
+}
+
+func TestSeenCrossRunAndChannelLifecycle(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchChannel)
+	tr.ObserveTerminal(mustParse(t, "state=working:app=omp"), 1, 0)
+	run1, _, err := tr.ChannelStart("omp", 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if run1 != 2 {
+		t.Fatalf("run1=%d, want 2", run1)
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run1, Label: agent.Done}, 20*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	run2, _, err := tr.ChannelStart("omp", 30*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if run2 != 3 {
+		t.Fatalf("run2=%d, want 3", run2)
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run2, Label: agent.Done}, 40*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if tr.Seen(0, run1, 1) {
+		t.Fatal("stale run Seen marked newer run with same completion serial")
+	}
+	if !tr.Seen(0, run2, 1) || tr.View(0).Label != agent.Quiet || tr.View(0).Completion != 1 || tr.View(1).Label != agent.Done {
+		t.Fatalf("Seen failed per-person Quiet: p0=%+v p1=%+v", tr.View(0), tr.View(1))
+	}
+	if tr.ChannelClear(run1, 50*time.Millisecond) || tr.View(1).Run != run2 {
+		t.Fatalf("stale Clear disturbed run2: %+v", tr.View(1))
+	}
+	if !tr.ChannelEnd(60*time.Millisecond) || tr.HasChannel() || tr.View(0) != (agent.View{Label: agent.Unknown}) {
+		t.Fatalf("ChannelEnd did not clear projection: %+v", tr.View(0))
+	}
+	if !tr.Exit(70*time.Millisecond) || tr.View(0) != (agent.View{Label: agent.Exited}) || tr.Exit(80*time.Millisecond) {
+		t.Fatalf("Exit permanence failed: %+v", tr.View(0))
+	}
+}
+
+func TestExhaustionNeverWraps(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchChannel)
+	agent.SetCountersForTest(&tr, math.MaxUint64-1, 0)
+	run, _, err := tr.ChannelStart("omp", 0)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if run != math.MaxUint64 {
+		t.Fatalf("last legal run: %d", run)
+	}
+	agent.SetCountersForTest(&tr, math.MaxUint64, math.MaxUint64)
+	_, err = tr.ChannelUpdate(agent.ChannelReport{Run: run, Label: agent.NeedsYou, Question: "Next?"}, time.Millisecond)
+	if !errors.Is(err, agent.ErrExhausted) || tr.Open() || tr.View(0) != (agent.View{Label: agent.Unknown}) {
+		t.Fatalf("prompt exhaustion must end run without wrap: %v view=%+v", err, tr.View(0))
+	}
+	if _, _, err := tr.ChannelStart("omp", 2*time.Millisecond); !errors.Is(err, agent.ErrExhausted) {
+		t.Fatalf("run exhaustion must refuse new run: %v", err)
+	}
+	if tr.ObserveTerminal(mustParse(t, "state=working:app=omp"), 1, 200*time.Millisecond) || tr.View(0) != (agent.View{Label: agent.Unknown}) {
+		t.Fatalf("run exhaustion allowed display-only run wrap: %+v", tr.View(0))
+	}
+}
+
+func TestSplitInvarianceAndPaneIsolation(t *testing.T) {
+	paneA := agent.NewTracker(agent.LaunchApproved)
+	paneB := agent.NewTracker(agent.LaunchApproved)
+	seq := []string{
+		"state=working:app=omp",
+		"state=blocked:kind=permission:app=omp",
+		"state=working:app=omp",
+		"state=done:app=omp",
+	}
+	for i, body := range seq {
+		paneA.ObserveTerminal(mustParse(t, body), 10, time.Duration(i)*10*time.Millisecond)
+	}
+	if paneB.View(0) != (agent.View{Label: agent.Unknown}) {
+		t.Fatalf("Pane A observations affected Pane B: %+v", paneB.View(0))
+	}
+	if !sameDur(paneA.Due(), agent.Dwell) {
+		t.Fatalf("pending batch Due()=%v, want %v", paneA.Due(), agent.Dwell)
+	}
+	if !paneA.Tick(agent.Dwell) || paneA.View(0).Label != agent.Done || paneA.Due() != nil {
+		t.Fatalf("coalesced batch did not converge to Done: view=%+v due=%v", paneA.View(0), paneA.Due())
+	}
+	var opErr *agent.OpError?
+	_, _, err := paneA.ChannelStart("omp", 2*agent.Dwell)
+	if !errors.Is(err, agent.ErrNoChannel) || !errors.As(err, &opErr) || (opErr?.Op ?? "") != "channel start" {
+		t.Fatalf("expected wrapped OpError(ErrNoChannel), got %v", err)
+	}
+}

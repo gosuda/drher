@@ -1,0 +1,826 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math/rand/v2"
+	"slices"
+	"testing"
+)
+
+var errQueueBoom = errors.New("queue boom")
+
+type fdRecorder struct {
+	closed []int
+}
+
+func (r *fdRecorder) closer() FdCloser {
+	return func(fd int) {
+		r.closed = append(r.closed, fd)
+	}
+}
+
+func (r *fdRecorder) count(fd int) int {
+	n := 0
+	for _, got := range r.closed {
+		if got == fd {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *fdRecorder) checkAccounting(t *testing.T, fds []int, released bool) {
+	t.Helper()
+	want := 0
+	if released {
+		want = 1
+	}
+	for _, fd := range fds {
+		if got := r.count(fd); got != want {
+			t.Fatalf("fd %d closed %d times, want %d", fd, got, want)
+		}
+	}
+}
+
+func TestDescriptorOwnersRequireCloser(t *testing.T) {
+	for name, construct := range map[string]func(){
+		"input":  func() { NewInQueue(0, 0, nil) },
+		"output": func() { NewOutQueue(0, 0, nil) },
+		"map":    func() { NewObjectMap(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("accepted descriptor ownership without a closer")
+				}
+			}()
+			construct()
+		})
+	}
+}
+
+func TestEndStopsNext(t *testing.T) {
+	for _, frame := range [][]byte{
+		makeRawFrame(7, 0, putNative32(nil, 2)),
+		putNative32(putNative32(nil, 7), 4<<16),
+	} {
+		rec := &fdRecorder{}
+		q := NewInQueue(0, 0, rec.closer())
+		if err := q.Push(frame, []int{41}, false); err != nil {
+			t.Fatal(err)
+		}
+		first := q.End()
+		if _, ok := errors.AsType[*TruncatedError](first); !ok {
+			t.Fatalf("End with %d buffered bytes: %v", len(frame), first)
+		}
+		if _, err := q.Next(); err == nil || q.End() != first || rec.count(41) != 1 {
+			t.Errorf("Next after End: %v, End now %v, closed %v", err, q.End(), rec.closed)
+		}
+	}
+}
+
+func TestFailCannotReopenCleanEnd(t *testing.T) {
+	rec := &fdRecorder{}
+	q := NewInQueue(0, 0, rec.closer())
+	if err := q.End(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := errors.AsType[*QueueStateError](q.Fail(errQueueBoom)); !ok || q.End() != nil {
+		t.Fatal("Fail after clean EOF must report a state error and preserve EOF")
+	}
+}
+
+func TestSentPastLiveOfferClosesRights(t *testing.T) {
+	rec := &fdRecorder{}
+	q := NewOutQueue(0, 0, rec.closer())
+	frame := makeRawFrame(3, 0, putNative32(putNative32(nil, 4), 4096))
+	if err := q.Push(frame, []int{41}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := q.Offer()
+	if err := q.Sent(len(data)+1); !isSize(err) || rec.count(41) != 1 || q.Sent(0) != err {
+		t.Fatalf("accepted over-acknowledgement or lost rights: %v, closed %v", err, rec.closed)
+	}
+}
+
+func TestOutQueueCapsAreInclusiveAndTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bytes, fds, pools int
+	}{
+		{"default", 0, 0, 28},
+		{"oversized", 0, 64, 28},
+		{"fd", 0, 2, 2},
+		{"bytes", 32, 8, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.mustRequest(1, 1, []Value{newIDArg(2)})
+			h.bind(2, 1, "wl_shm", 2)
+			q := NewOutQueue(tc.bytes, tc.fds, h.rec.closer())
+			var held []int
+			for i := range tc.pools {
+				fd := 40+i
+				held = append(held, fd)
+				frame, fds, err := h.m.Request(3, 0, []Value{newIDArg(uint32(4+i)), fdArg(fd), intArg(4096)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := q.Push(frame, fds); err != nil {
+					t.Fatalf("refused pool %d: %v", i+1, err)
+				}
+			}
+			data, offered := q.Offer()
+			if len(data) != 16*tc.pools || !slices.Equal(offered, held) {
+				t.Fatalf("offered %d bytes, fds %v", len(data), offered)
+			}
+			frame, fds, err := h.m.Request(3, 0, []Value{newIDArg(uint32(4+tc.pools)), fdArg(90), intArg(4096)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := q.Push(frame, fds)
+			if _, ok := errors.AsType[*OverflowError](first); !ok {
+				_, rights := q.Offer()
+				t.Fatalf("one over cap: %v, offered %d descriptors", first, len(rights))
+			}
+			if !q.Empty() || q.PendingFds() != 0 || q.Sent(1) != first || q.Push(frame, []int{91}) != first {
+				t.Fatalf("continued after refusing create_pool: %v", first)
+			}
+			h.rec.checkAccounting(t, append(held, 90, 91), true)
+		})
+	}
+}
+
+func TestOutQueueCannotAcknowledgeUnofferedRights(t *testing.T) {
+	rec := &fdRecorder{}
+	q := NewOutQueue(0, 0, rec.closer())
+	a := makeRawFrame(3, 0, nil)
+	b := makeRawFrame(4, 0, nil)
+	if err := q.Push(a, []int{41}); err != nil {
+		t.Fatal(err)
+	}
+	q.Offer()
+	if err := q.Sent(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Push(b, []int{42}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Sent(len(a)+len(b)); !isSize(err) {
+		t.Fatalf("acknowledged bytes past the offer: %v", err)
+	}
+	if rec.count(41) != 1 || rec.count(42) != 1 {
+		t.Fatalf("invalid send closed %v", rec.closed)
+	}
+}
+
+func randFrameBytes(r *rand.Rand, obj uint32, fill byte) []byte {
+	payload := make([]byte, r.IntN(5)*4)
+	for i := range payload {
+		payload[i] = fill
+	}
+	return makeRawFrame(obj, uint16(r.IntN(3)), payload)
+}
+
+func drainFrames(t *testing.T, q *InQueue, emitted *[][]byte) {
+	t.Helper()
+	for {
+		frame, err := q.Next()
+		if err != nil {
+			if _, ok := errors.AsType[*NeedMoreError](err); ok {
+				return
+			}
+			t.Fatalf("Next: %v", err)
+		}
+		*emitted = append(*emitted, frame)
+	}
+}
+
+type inPushCtx struct {
+	t       *testing.T
+	q       *InQueue
+	r       *rand.Rand
+	wantFds *[]int
+	nextFd  *int
+	emitted *[][]byte
+}
+
+func (w *inPushCtx) step(pos int, stream []byte) int {
+	w.t.Helper()
+	length := 1 + w.r.IntN(11)
+	if pos+length > len(stream) {
+		length = len(stream) - pos
+	}
+	var pushFds []int
+	if w.r.IntN(3) == 0 {
+		pushFds = []int{*w.nextFd, *w.nextFd + 1}
+		*w.nextFd += 2
+		*w.wantFds = append(*w.wantFds, pushFds...)
+	}
+	if err := w.q.Push(stream[pos:pos+length], pushFds, false); err != nil {
+		w.t.Fatalf("push at %d: %v", pos, err)
+	}
+	next := pos + length
+	drainFrames(w.t, w.q, w.emitted)
+	return next
+}
+
+type emittedCheck struct {
+	t       *testing.T
+	seed    int
+	emitted [][]byte
+	frames  [][]byte
+	stream  []byte
+}
+
+func (c emittedCheck) run() {
+	c.t.Helper()
+	if len(c.emitted) != len(c.frames) {
+		c.t.Fatalf("seed %d emitted %d frames, want %d", c.seed, len(c.emitted), len(c.frames))
+	}
+	var concat []byte
+	for i := range c.frames {
+		if !bytes.Equal(c.emitted[i], c.frames[i]) {
+			c.t.Fatalf("seed %d frame %d differs", c.seed, i)
+		}
+		concat = append(concat, c.emitted[i]...)
+	}
+	if !bytes.Equal(concat, c.stream) {
+		c.t.Fatalf("seed %d concat differs from pushed stream", c.seed)
+	}
+}
+
+func checkTakenFds(t *testing.T, seed int, q *InQueue, want []int) {
+	t.Helper()
+	r := rand.New(rand.NewPCG(uint64(seed+7), 13))
+	var got []int
+	for len(got) < len(want) {
+		batch := 1 + r.IntN(3)
+		if batch > len(want)-len(got) {
+			batch = len(want) - len(got)
+		}
+		fds, err := q.TakeFds(batch)
+		if err != nil {
+			t.Fatalf("seed %d TakeFds(%d): %v", seed, batch, err)
+		}
+		got = append(got, fds...)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("seed %d fd %d is %d, want %d", seed, i, got[i], want[i])
+		}
+	}
+}
+
+func inModelCase(t *testing.T, seed int) {
+	t.Helper()
+	r := rand.New(rand.NewPCG(uint64(seed+1), uint64(seed*97+3)))
+	rec := &fdRecorder{}
+	q := NewInQueue(1<<20, 10000, rec.closer())
+	nFrames := 1 + r.IntN(8)
+	var frames [][]byte
+	var stream []byte
+	for i := range nFrames {
+		fr := randFrameBytes(r, uint32(2+i), byte(i+1))
+		frames = append(frames, fr)
+		stream = append(stream, fr...)
+	}
+	var emitted [][]byte
+	var wantFds []int
+	nextFd := 1000
+	ctx := inPushCtx{t: t, q: q, r: r, wantFds: &wantFds, nextFd: &nextFd, emitted: &emitted}
+	pos := 0
+	for pos < len(stream) {
+		pos = ctx.step(pos, stream)
+	}
+	drainFrames(t, q, &emitted)
+	emittedCheck{t: t, seed: seed, emitted: emitted, frames: frames, stream: stream}.run()
+	checkTakenFds(t, seed, q, wantFds)
+	if len(rec.closed) != 0 {
+		t.Fatalf("seed %d closed %v, want none", seed, rec.closed)
+	}
+}
+
+func TestInQueueModelConcatFIFO(t *testing.T) {
+	for seed := range 1000 {
+		inModelCase(t, seed)
+	}
+}
+
+func TestInQueueFrameStaysValidAcrossPush(t *testing.T) {
+	rec := &fdRecorder{}
+	q := NewInQueue(1<<20, 64, rec.closer())
+	first := makeRawFrame(9, 0, []byte{1, 2, 3, 4})
+	second := makeRawFrame(9, 1, []byte{5, 6, 7, 8})
+	both := append(bytes.Clone(first), second...)
+	if err := q.Push(both, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	held, err := q.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 64 {
+		if err := q.Push(makeRawFrame(9, 1, []byte{9, 9, 9, 9}), nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(held, first) {
+		t.Fatalf("held frame overwritten by later pushes: %x, want %x", held, first)
+	}
+}
+
+func TestInQueueMovesBoundAndCaps(t *testing.T) {
+	rec := &fdRecorder{}
+	q := NewInQueue(1<<20, 10000, rec.closer())
+	frame := makeRawFrame(3, 0, make([]byte, 8))
+	for range 1024 {
+		if err := q.Push(frame, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkMovesScenario(t, q, frame)
+}
+
+func checkMovesScenario(t *testing.T, q *InQueue, frame []byte) {
+	t.Helper()
+	received := 1024 * len(frame)
+	for range 1024 {
+		if _, err := q.Next(); err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if err := q.Push(frame, nil, false); err != nil {
+			t.Fatalf("Push: %v", err)
+		}
+		received += len(frame)
+	}
+	if q.moves > received {
+		t.Fatalf("compaction moved %d bytes, received %d", q.moves, received)
+	}
+}
+
+func errKind(err error) string {
+	switch err.(type) {
+	case nil:
+		return "nil"
+	case *NeedMoreError:
+		return "need"
+	case *SizeError:
+		return "size"
+	case *OverflowError:
+		return "overflow"
+	case *TruncatedError:
+		return "truncated"
+	case *LeftoverFdsError:
+		return "leftover"
+	case *ControlTruncatedError:
+		return "ctrunc"
+	case *QueueStateError:
+		return "state"
+	}
+	if errors.Is(err, errQueueBoom) {
+		return "boom"
+	}
+	return "other " + err.Error()
+}
+
+// inModel restates Q2 and Q3: a byte list, a FIFO descriptor list, caps that
+// count held plus incoming values, one final result, and one close of every
+// held or refused descriptor.
+type inModel struct {
+	pending  []byte
+	fds      []int
+	closed   map[int]int
+	received int
+	state    string
+	result   string
+	maxBytes int
+	maxFds   int
+}
+
+type inCase struct {
+	t      *testing.T
+	seed   int
+	r      *rand.Rand
+	q      *InQueue
+	rec    *fdRecorder
+	m      inModel
+	supply []byte
+	nextFd int
+}
+
+func (c *inCase) closeAll(fds []int) {
+	for _, fd := range fds {
+		c.m.closed[fd]++
+	}
+}
+
+func (c *inCase) terminate(state, result string) string {
+	c.closeAll(c.m.fds)
+	c.m.fds = nil
+	c.m.pending = nil
+	c.m.state = state
+	c.m.result = result
+	return result
+}
+
+func (c *inCase) terminalKind() string {
+	if c.m.result == "nil" {
+		return "state"
+	}
+	return c.m.result
+}
+
+func (c *inCase) expectPush(data []byte, fds []int, truncated bool) string {
+	switch {
+	case c.m.state == "failed":
+		c.closeAll(fds)
+		return c.m.result
+	case c.m.state == "ended":
+		c.closeAll(fds)
+		return "state"
+	case truncated:
+		c.closeAll(fds)
+		return c.terminate("failed", "ctrunc")
+	case len(c.m.pending)+len(data) > c.m.maxBytes || len(c.m.fds)+len(fds) > c.m.maxFds:
+		c.closeAll(fds)
+		return c.terminate("failed", "overflow")
+	}
+	c.m.pending = append(c.m.pending, data...)
+	c.m.fds = append(c.m.fds, fds...)
+	c.m.received += len(data)
+	return "nil"
+}
+
+func (c *inCase) expectNext() ([]byte, string) {
+	if c.m.state != "open" {
+		return nil, c.terminalKind()
+	}
+	if len(c.m.pending) < 8 {
+		return nil, "need"
+	}
+	size := int(binary.NativeEndian.Uint32(c.m.pending[4:8]) >> 16)
+	if size < 8 || size > 4096 || size%4 != 0 {
+		return nil, c.terminate("failed", "size")
+	}
+	if len(c.m.pending) < size {
+		return nil, "need"
+	}
+	frame := c.m.pending[:size:size]
+	c.m.pending = c.m.pending[size:]
+	return frame, "nil"
+}
+
+func (c *inCase) expectTake(n int) ([]int, string) {
+	if c.m.state != "open" {
+		return nil, c.terminalKind()
+	}
+	if len(c.m.fds) < n {
+		return nil, "need"
+	}
+	out := c.m.fds[:n:n]
+	c.m.fds = c.m.fds[n:]
+	return out, "nil"
+}
+
+func (c *inCase) expectEnd() string {
+	if c.m.state != "open" {
+		return c.m.result
+	}
+	switch {
+	case len(c.m.pending) > 0:
+		return c.terminate("ended", "truncated")
+	case len(c.m.fds) > 0:
+		return c.terminate("ended", "leftover")
+	}
+	return c.terminate("ended", "nil")
+}
+
+func (c *inCase) expectFail() string {
+	if c.m.state != "open" {
+		return c.terminalKind()
+	}
+	return c.terminate("failed", "boom")
+}
+
+func (c *inCase) check(op, got, want string) {
+	c.t.Helper()
+	if got != want {
+		c.t.Fatalf("seed %d %s: got %s, want %s", c.seed, op, got, want)
+	}
+}
+
+func (c *inCase) frame() []byte {
+	fr := makeRawFrame(uint32(2+c.r.IntN(9)), 0, make([]byte, 4*c.r.IntN(5)))
+	switch c.r.IntN(50) {
+	case 0:
+		binary.NativeEndian.PutUint32(fr[4:8], 4<<16)
+	case 1:
+		binary.NativeEndian.PutUint32(fr[4:8], 4100<<16)
+	}
+	return fr
+}
+
+func (c *inCase) push() {
+	for len(c.supply) < 16 {
+		c.supply = append(c.supply, c.frame()...)
+	}
+	data := slices.Clone(c.supply[:1+c.r.IntN(16)])
+	c.supply = c.supply[len(data):]
+	var fds []int
+	for range c.r.IntN(3) {
+		fds = append(fds, c.nextFd)
+		c.nextFd++
+	}
+	truncated := c.r.IntN(40) == 0
+	want := c.expectPush(data, fds, truncated)
+	c.check("push", errKind(c.q.Push(data, fds, truncated)), want)
+}
+
+func (c *inCase) next() {
+	want, wantKind := c.expectNext()
+	got, err := c.q.Next()
+	if err != nil {
+		c.check("next", errKind(err), wantKind)
+		return
+	}
+	c.check("next", "nil", wantKind)
+	if !bytes.Equal(got, want) {
+		c.t.Fatalf("seed %d next frame %x, want %x", c.seed, got, want)
+	}
+}
+
+func (c *inCase) take() {
+	n := c.r.IntN(3)
+	want, wantKind := c.expectTake(n)
+	got, err := c.q.TakeFds(n)
+	if err != nil {
+		c.check("take", errKind(err), wantKind)
+		return
+	}
+	c.check("take", "nil", wantKind)
+	if !slices.Equal(got, want) {
+		c.t.Fatalf("seed %d took %v, want %v", c.seed, got, want)
+	}
+}
+
+func (c *inCase) step() {
+	switch k := c.r.IntN(100); {
+	case k < 45:
+		c.push()
+	case k < 75:
+		c.next()
+	case k < 95:
+		c.take()
+	case k < 97:
+		c.check("fail", errKind(c.q.Fail(errQueueBoom)), c.expectFail())
+	default:
+		c.check("end", errKind(c.q.End()), c.expectEnd())
+	}
+}
+
+func (c *inCase) checkState() {
+	c.t.Helper()
+	q := c.q
+	if q.PendingBytes() != len(c.m.pending) || q.PendingFds() != len(c.m.fds) {
+		c.t.Fatalf("seed %d holds %d bytes %d fds, model %d %d", c.seed, q.PendingBytes(), q.PendingFds(), len(c.m.pending), len(c.m.fds))
+	}
+	if q.PendingBytes() > c.m.maxBytes || q.PendingFds() > c.m.maxFds || q.moves > c.m.received {
+		c.t.Fatalf("seed %d bound broken: moves %d received %d", c.seed, q.moves, c.m.received)
+	}
+	closed := map[int]int{}
+	for _, fd := range c.rec.closed {
+		closed[fd]++
+	}
+	for fd := 1000; fd < c.nextFd; fd++ {
+		got, want := closed[fd] ?? 0, c.m.closed[fd] ?? 0
+		if got != want {
+			c.t.Fatalf("seed %d fd %d closed %d times, model %d", c.seed, fd, got, want)
+		}
+	}
+}
+
+func TestInQueueTerminalModel(t *testing.T) {
+	for seed := range 1000 {
+		r := rand.New(rand.NewPCG(uint64(seed), 0x51))
+		rec := &fdRecorder{}
+		m := inModel{closed: map[int]int{}, state: "open", result: "nil", maxBytes: 24 + r.IntN(100), maxFds: 1 + r.IntN(6)}
+		q := NewInQueue(m.maxBytes, m.maxFds, rec.closer())
+		c := &inCase{t: t, seed: seed, r: r, q: q, rec: rec, m: m, nextFd: 1000}
+		for range 80 {
+			c.step()
+			c.checkState()
+		}
+	}
+}
+
+// outCase restates Q4 apart from the queue: the unsent bytes and descriptors
+// that the next offer must show, under pushes interleaved with short sends.
+type outCase struct {
+	t         *testing.T
+	seed      int
+	r         *rand.Rand
+	q         *OutQueue
+	rec       *fdRecorder
+	unsent    []byte
+	unsentFds []int
+	pushed    []byte
+	sent      []byte
+	rode      map[int]int
+	nextFd    int
+}
+
+func (c *outCase) push() {
+	fr := randFrameBytes(c.r, uint32(3+c.r.IntN(5)), byte(1+c.r.IntN(250)))
+	var fds []int
+	for range c.r.IntN(3) {
+		fds = append(fds, c.nextFd)
+		c.nextFd++
+	}
+	if err := c.q.Push(fr, fds); err != nil {
+		c.t.Fatalf("seed %d push: %v", c.seed, err)
+	}
+	c.unsent = append(c.unsent, fr...)
+	c.unsentFds = append(c.unsentFds, fds...)
+	c.pushed = append(c.pushed, fr...)
+}
+
+func (c *outCase) send(full bool) {
+	c.t.Helper()
+	data, fds := c.q.Offer()
+	if !bytes.Equal(data, c.unsent) || !slices.Equal(fds, c.unsentFds) {
+		c.t.Fatalf("seed %d offer %x %v, model %x %v", c.seed, data, fds, c.unsent, c.unsentFds)
+	}
+	n := len(data)
+	if !full {
+		n = c.r.IntN(len(data) + 1)
+	}
+	c.sent = append(c.sent, data[:n]...)
+	if err := c.q.Sent(n); err != nil {
+		c.t.Fatalf("seed %d Sent(%d): %v", c.seed, n, err)
+	}
+	if n == 0 {
+		c.rec.checkAccounting(c.t, c.unsentFds, false)
+		return
+	}
+	if !slices.Equal(fds, c.unsentFds) {
+		c.t.Fatalf("seed %d: Sent(%d) changed the sender's descriptors: %v, want %v", c.seed, n, fds, c.unsentFds)
+	}
+	closeFd := c.rec.closer()
+	for _, fd := range fds {
+		c.rode[fd]++
+		closeFd(fd)
+	}
+	c.rec.checkAccounting(c.t, c.unsentFds, true)
+	c.unsent = c.unsent[n:]
+	c.unsentFds = nil
+}
+
+func (c *outCase) finish() {
+	c.t.Helper()
+	if !bytes.Equal(c.sent, c.pushed) {
+		c.t.Fatalf("seed %d sent bytes differ from pushed bytes", c.seed)
+	}
+	if err := c.q.Fail(errQueueBoom); err != errQueueBoom {
+		c.t.Fatalf("seed %d: failed to terminate the drained queue: %v", c.seed, err)
+	}
+	for fd := 5000; fd < c.nextFd; fd++ {
+		if rode := c.rode[fd] ?? 0; rode != 1 {
+			c.t.Fatalf("seed %d fd %d rode %d sends, want 1", c.seed, fd, rode)
+		}
+		if got := c.rec.count(fd); got != 1 {
+			c.t.Fatalf("seed %d fd %d closed %d times, want 1", c.seed, fd, got)
+		}
+	}
+	if len(c.rec.closed) != c.nextFd-5000 {
+		c.t.Fatalf("seed %d: unexpected descriptor closes: %v", c.seed, c.rec.closed)
+	}
+}
+
+func TestOutQueueInterleavedModel(t *testing.T) {
+	for seed := range 1000 {
+		rec := &fdRecorder{}
+		r := rand.New(rand.NewPCG(uint64(seed), 0x0b))
+		c := &outCase{t: t, seed: seed, r: r, q: NewOutQueue(1<<20, 10000, rec.closer()), rec: rec, rode: map[int]int{}, nextFd: 5000}
+		for range 40 {
+			if r.IntN(2) == 0 {
+				c.push()
+			} else {
+				c.send(false)
+			}
+		}
+		for !c.q.Empty() {
+			c.send(true)
+		}
+		c.finish()
+	}
+}
+
+func TestSentRightsSurviveTheNextPush(t *testing.T) {
+	frame := makeRawFrame(3, 0, nil)
+	for _, n := range []int{1, len(frame)} {
+		rec := &fdRecorder{}
+		q := NewOutQueue(0, 0, rec.closer())
+		if err := q.Push(frame, []int{41, 42}); err != nil {
+			t.Fatal(err)
+		}
+		_, handed := q.Offer()
+		if err := q.Sent(n); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Push(frame, []int{43}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(handed, []int{41, 42}) {
+			t.Fatalf("Sent(%d): returned rights changed to %v", n, handed)
+		}
+		if err := q.Fail(errQueueBoom); err != errQueueBoom || !slices.Equal(rec.closed, []int{43}) {
+			t.Fatalf("Sent(%d): failure %v closed %v, want only 43", n, err, rec.closed)
+		}
+		closeFd := rec.closer()
+		for _, fd := range handed {
+			closeFd(fd)
+		}
+		rec.checkAccounting(t, []int{41, 42, 43}, true)
+	}
+}
+
+func TestOutQueueFailLatchesAndCloses(t *testing.T) {
+	rec := &fdRecorder{}
+	q := NewOutQueue(4096, 64, rec.closer())
+	if err := q.Push(makeRawFrame(3, 0, nil), []int{31}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Fail(errQueueBoom); !errors.Is(err, errQueueBoom) || rec.count(31) != 1 {
+		t.Fatalf("Fail gave %v and closed %v, want boom and 31 once", err, rec.closed)
+	}
+	err := q.Push(makeRawFrame(3, 0, nil), []int{32})
+	if !errors.Is(err, errQueueBoom) || rec.count(32) != 1 {
+		t.Fatalf("push after Fail gave %v and closed %v, want boom and 32 once", err, rec.closed)
+	}
+}
+
+func assertQueueTyped(t *testing.T, err error) {
+	t.Helper()
+	switch err.(type) {
+	case nil,
+		*NeedMoreError, *SizeError, *OverflowError, *TruncatedError,
+		*LeftoverFdsError, *ControlTruncatedError, *QueueStateError:
+	default:
+		t.Fatalf("untyped queue failure %T (%v)", err, err)
+	}
+}
+
+func checkFuzzInQueue(t *testing.T, b []byte) {
+	t.Helper()
+	rec := &fdRecorder{}
+	q := NewInQueue(4096, 64, rec.closer())
+	assertQueueTyped(t, q.Push(b, []int{71, 72}, false))
+	var taken []int
+	for range 64 {
+		frame, nerr := q.Next()
+		assertQueueTyped(t, nerr)
+		if nerr != nil {
+			break
+		}
+		if len(frame) < headerSize {
+			t.Fatalf("carved short frame %x", frame)
+		}
+	}
+	for range 4 {
+		fds, terr := q.TakeFds(1)
+		assertQueueTyped(t, terr)
+		if terr != nil {
+			break
+		}
+		taken = append(taken, fds...)
+	}
+	assertQueueTyped(t, q.End())
+	checkFuzzFdExits(t, rec, taken)
+}
+
+func checkFuzzFdExits(t *testing.T, rec *fdRecorder, taken []int) {
+	t.Helper()
+	for _, fd := range []int{71, 72} {
+		held := 0
+		for _, got := range taken {
+			if got == fd {
+				held++
+			}
+		}
+		if held+rec.count(fd) != 1 {
+			t.Fatalf("fd %d taken %d closed %d, want exactly one exit", fd, held, rec.count(fd))
+		}
+	}
+}
+
+func FuzzInQueue(f *testing.F) {
+	f.Add(makeRawFrame(3, 0, []byte{1, 2, 3, 4}))
+	f.Add(append(makeRawFrame(3, 0, nil), makeRawFrame(4, 1, []byte{9, 9, 9, 9})...))
+	f.Add(makeRawFrame(3, 0, nil)[:5])
+	f.Fuzz(func(t *testing.T, b []byte) {
+		checkFuzzInQueue(t, b)
+	})
+}

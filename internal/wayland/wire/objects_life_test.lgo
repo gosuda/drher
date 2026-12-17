@@ -1,0 +1,357 @@
+package wire
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+func (h mapHarness) requestBytes(id uint32, op uint16, args []Value, payload []byte) {
+	h.t.Helper()
+	got, fds, err := h.m.Request(id, op, args)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	want := makeRawFrame(id, op, payload)
+	if !bytes.Equal(got, want) || len(fds) != 0 {
+		h.t.Fatalf("request %x fds %v, want %x without rights", got, fds, want)
+	}
+}
+
+func TestCancelFrameWithoutDone(t *testing.T) {
+	for _, order := range []string{"cancel first", "delete first"} {
+		t.Run(order, func(t *testing.T) {
+			h := newHarness(t)
+			h.mustRequest(1, 1, []Value{newIDArg(2)})
+			h.bind(2, 1, "wl_compositor", 6)
+			h.requestBytes(3, 0, []Value{newIDArg(4)}, putNative32(nil, 4))
+			h.requestBytes(4, 3, []Value{newIDArg(5)}, putNative32(nil, 5))
+			h.requestBytes(4, 0, nil, nil)
+			out := make([]Value, 1)
+			ack := makeRawFrame(1, 1, putNative32(nil, 5))
+			if order == "delete first" {
+				h.received(ack, nil, out)
+			}
+			if err := h.m.Cancel(5); err != nil {
+				t.Fatal(err)
+			}
+			if order == "cancel first" {
+				h.checkReuseBlocked(5)
+				h.received(ack, nil, out)
+			}
+			h.received(makeRawFrame(1, 1, putNative32(nil, 4)), nil, out)
+			if _, live := h.m.Lookup(5); live || h.m.Zombie(5) || h.m.NextClientID() != 4 {
+				t.Fatal("pending callback outlived both cancellation and delete_id")
+			}
+			h.mustRequest(3, 0, []Value{newIDArg(4)})
+			if h.m.NextClientID() != 5 {
+				t.Fatal("teardown leaked callback id 5")
+			}
+			h.mustRequest(4, 3, []Value{newIDArg(5)})
+		})
+	}
+}
+
+func TestServerArgumentNeedsLiveProxy(t *testing.T) {
+	h := newHarness(t)
+	device := h.deviceScene()
+	const offer = 0xff000000
+	out := make([]Value, 5)
+	h.received(makeRawFrame(device, 0, putNative32(nil, offer)), nil, out)
+	h.requestBytes(offer, 2, nil, nil)
+	enter := putNative32(putNative32(nil, 1), offer)
+	enter = append(enter, make([]byte, 12)...)
+	for _, frame := range [][]byte{makeRawFrame(device, 1, enter), makeRawFrame(device, 5, putNative32(nil, offer))} {
+		if _, err := h.m.Received(frame, nil, out); !isProtocol(err) {
+			t.Errorf("retired server argument %x: want ProtocolError, got %v", frame, err)
+		}
+	}
+	h.mustRequest(device, 2, nil)
+	h.received(makeRawFrame(device, 0, putNative32(nil, offer)), nil, out)
+	_, mismatch := h.m.Received(makeRawFrame(device, 1, enter), nil, out)
+	if _, ok := errors.AsType[*InterfaceMismatchError](mismatch); !ok {
+		t.Fatalf("discard-only offer as surface in a dropped stream: %v", mismatch)
+	}
+}
+
+func TestDiscardedDataOfferDestroyRetiresAndReusesID(t *testing.T) {
+	h := newHarness(t)
+	device := h.deviceScene()
+	h.mustRequest(device, 2, nil)
+	const offer = ServerIDMin
+	out := make([]Value, 1)
+	if !h.received(makeRawFrame(device, 0, putNative32(nil, offer)), nil, out) {
+		t.Fatal("data_offer on retired device was not dropped")
+	}
+	if _, live := h.m.Lookup(offer); live {
+		t.Fatal("discarded data_offer is live")
+	}
+	for _, tc := range []struct {
+		op   uint16
+		args []Value
+	}{
+		{0, []Value{uintArg(1), stringArg("text/plain")}},
+		{1, []Value{stringArg("text/plain"), fdArg(91)}},
+		{3, nil},
+		{4, []Value{uintArg(1), uintArg(1)}},
+		{99, nil},
+	} {
+		frame, fds, err := h.m.Request(offer, tc.op, tc.args)
+		if err == nil {
+			t.Fatalf("opcode %d on discarded offer: frame %x fds %v, want *UnknownObjectError", tc.op, frame, fds)
+		}
+		if _, ok := errors.AsType[*UnknownObjectError](err); !ok {
+			t.Fatalf("opcode %d on discarded offer: %v, want *UnknownObjectError", tc.op, err)
+		}
+	}
+	if !h.received(makeRawFrame(offer, 0, makeStringPayload([]byte("text/plain"))), nil, out) {
+		t.Fatal("mime event on discarded offer was not dropped")
+	}
+	h.requestBytes(offer, 2, nil, nil)
+	if _, live := h.m.Lookup(offer); live || h.m.Zombie(offer) {
+		t.Fatal("destroyed discarded offer retained Lookup/Zombie")
+	}
+	if _, _, err := h.m.Request(offer, 2, nil); err == nil {
+		t.Fatal("second destroy on discarded offer succeeded")
+	} else if _, ok := errors.AsType[*UnknownObjectError](err); !ok {
+		t.Fatalf("second destroy on discarded offer: %v, want *UnknownObjectError", err)
+	}
+	liveDevice := h.m.NextClientID()
+	h.mustRequest(4, 1, []Value{newIDArg(liveDevice), objectArg(3)})
+	h.offer(liveDevice, offer)
+	if got, live := h.m.Lookup(offer); !live || got != (Object{Interface: "wl_data_offer", Version: 3}) {
+		t.Fatalf("reused offer = %+v, live %t; want wl_data_offer@3", got, live)
+	}
+	if err := h.requestErr(offer, 99, nil); err == nil {
+		t.Fatal("opcode 99 on live offer: want *proto.UnknownOpcodeError, got nil")
+	} else if _, ok := errors.AsType[*proto.UnknownOpcodeError](err); !ok {
+		t.Fatalf("opcode 99 on live offer: %v, want *proto.UnknownOpcodeError", err)
+	}
+	h.requestBytes(offer, 2, nil, nil)
+	if _, live := h.m.Lookup(offer); live {
+		t.Fatal("replacement offer still live after destroy")
+	}
+}
+
+func TestServerReuseTakesNewVersion(t *testing.T) {
+	h := newHarness(t)
+	device := h.deviceScene()
+	manager := h.bind(2, 3, "wl_data_device_manager", 1)
+	h.mustRequest(manager, 1, []Value{newIDArg(7), objectArg(3)})
+	const id = 0xff000000
+	h.received(makeRawFrame(device, 0, putNative32(nil, id)), nil, make([]Value, 1))
+	h.requestBytes(id, 2, nil, nil)
+	h.received(makeRawFrame(7, 0, putNative32(nil, id)), nil, make([]Value, 1))
+	if got, live := h.m.Lookup(id); !live || got != (Object{Interface: "wl_data_offer", Version: 1}) {
+		t.Fatalf("replacement = %+v, live %t; want wl_data_offer@1", got, live)
+	}
+	frame, _, err := h.m.Request(id, 4, []Value{uintArg(1), uintArg(1)})
+	if err == nil {
+		t.Fatalf("v1 set_actions emitted %x", frame)
+	} else if _, ok := errors.AsType[*VersionError](err); !ok {
+		t.Fatalf("v1 set_actions: %v", err)
+	}
+}
+
+func installLifeInterface(t *testing.T) {
+	t.Helper()
+	original := proto.Interfaces
+	t.Cleanup(func() { proto.Interfaces = original })
+	proto.Interfaces = append(slices.Clip(original), proto.Interface{
+		Name: "life", Version: 9,
+		Requests: []proto.Message{
+			{Name: "send", Since: 1},
+			{Name: "destroy", Opcode: 1, Since: 1, Destructor: true},
+			{Name: "legacy", Opcode: 2, Since: 5, DeprecatedSince: 8},
+		},
+		Events: []proto.Message{
+			{Name: "tick", Since: 1},
+			{Name: "child", Opcode: 1, Since: 1, Args: []proto.Arg{{Type: proto.TNewID, Iface: "life"}}},
+			{Name: "reference", Opcode: 2, Since: 1, Args: []proto.Arg{{Type: proto.TObject, Iface: "life"}}},
+			{Name: "end", Opcode: 3, Since: 1, Destructor: true},
+		},
+	})
+}
+
+func TestObjectLifeTable(t *testing.T) {
+	installLifeInterface(t)
+	actions := [...]string{"event", "child", "argument", "dropped argument", "delete_id", "end", "request", "destroy", "cancel"}
+	for _, row := range []struct {
+		state string
+		want  [9]string
+	}{
+		{"client L", [9]string{"+", "+L", "typed", "typed", "A", "+Z", "+", "Z", "Z"}},
+		{"client A", [9]string{"+", "+L", "typed", "typed", "A", "+F", "+", "F", "F"}},
+		{"client Z", [9]string{"-", "-D", "null", "null", "F", "-Z", "!", "!", "!"}},
+		{"client F", [9]string{"!", "!", "!", "!", "!", "!", "!", "!", "!"}},
+		{"server L", [9]string{"+", "+L", "typed", "typed", "!", "+F", "+", "R", "R"}},
+		{"server R", [9]string{"-", "-D", "!", "typed", "!", "-F", "!", "!", "!"}},
+		{"server D", [9]string{"-", "-D", "!", "typed", "!", "-F", "!", "!", "!"}},
+		{"server F", [9]string{"!", "!", "!", "!", "!", "!", "!", "!", "!"}},
+	} {
+		for i, action := range actions {
+			t.Run(row.state+"/"+action, func(t *testing.T) {
+				h := newHarness(t)
+				id := h.lifeState(row.state)
+				h.checkAction(id, action, row.want[i])
+			})
+		}
+	}
+}
+
+func (h mapHarness) lifeState(state string) uint32 {
+	h.t.Helper()
+	h.deviceScene()
+	h.bind(2, 3, "life", 7)
+	h.bind(2, 4, "life", 7)
+	h.mustRequest(7, 1, nil)
+	out := make([]Value, 1)
+	if state[0] == 'c' {
+		id := h.bind(2, 5, "life", 7)
+		if state == "client Z" || state == "client F" {
+			h.mustRequest(id, 1, nil)
+		}
+		if state == "client A" || state == "client F" {
+			h.received(makeRawFrame(1, 1, putNative32(nil, id)), nil, out)
+		}
+		return id
+	}
+	const id = 0xff000000
+	parent := uint32(6)
+	if state == "server D" {
+		parent = 7
+	}
+	h.received(makeRawFrame(parent, 1, putNative32(nil, id)), nil, out)
+	switch state {
+	case "server R":
+		h.mustRequest(id, 1, nil)
+	case "server F":
+		h.received(makeRawFrame(id, 3, nil), nil, out)
+	}
+	return id
+}
+
+func (h mapHarness) checkAction(id uint32, action, want string) {
+	h.t.Helper()
+	var err error
+	switch action {
+	case "request":
+		err = h.requestErr(id, 0, nil)
+	case "destroy":
+		err = h.requestErr(id, 1, nil)
+	case "cancel":
+		err = h.m.Cancel(id)
+	default:
+		h.checkIncoming(id, action, want)
+		return
+	}
+	if want == "!" {
+		if !isUnknownObjErr(err) {
+			h.t.Fatalf("%s on unavailable id: %v", action, err)
+		}
+		return
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.checkLife(id, want)
+}
+
+func lifeFrame(id, child uint32, action string) []byte {
+	switch action {
+	case "event":
+		return makeRawFrame(id, 0, nil)
+	case "child":
+		return makeRawFrame(id, 1, putNative32(nil, child))
+	case "argument":
+		return makeRawFrame(6, 2, putNative32(nil, id))
+	case "dropped argument":
+		return makeRawFrame(7, 2, putNative32(nil, id))
+	case "delete_id":
+		return makeRawFrame(1, 1, putNative32(nil, id))
+	case "end":
+		return makeRawFrame(id, 3, nil)
+	}
+	panic("unknown life table action")
+}
+
+func (h mapHarness) checkIncoming(id uint32, action, want string) {
+	h.t.Helper()
+	child := uint32(0xff000000)
+	if id == child {
+		child++
+	}
+	frame := lifeFrame(id, child, action)
+	out := make([]Value, 1)
+	drop, err := h.m.Received(frame, nil, out)
+	if want == "!" {
+		if !isProtocol(err) {
+			h.t.Fatalf("%x: expected ProtocolError, got %v", frame, err)
+		}
+		return
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if drop != (want[0] == '-' || action == "dropped argument") {
+		h.t.Fatalf("%x: drop %t, want %s", frame, drop, want)
+	}
+	switch want {
+	case "typed", "null":
+		if want == "null" {
+			id = 0
+		}
+		if out[0].Uint() != id {
+			h.t.Fatalf("%x: argument %#x, want %#x", frame, out[0].Uint(), id)
+		}
+	case "+L", "-D":
+		h.checkLife(child, want[1:])
+	case "+Z", "-Z", "+F", "-F":
+		h.checkLife(id, want[1:])
+	case "A", "F":
+		h.checkLife(id, want)
+	}
+}
+
+func (h mapHarness) checkLife(id uint32, want string) {
+	h.t.Helper()
+	obj, live := h.m.Lookup(id)
+	if live != (want == "A" || want == "L" || want == "+") || h.m.Zombie(id) != (want == "Z") {
+		h.t.Fatalf("%#x: live %t zombie %t, want %s", id, live, h.m.Zombie(id), want)
+	}
+	if live && obj != (Object{Interface: "life", Version: 7}) {
+		h.t.Fatalf("%#x: expected life@7, got %+v", id, obj)
+	}
+	if want == "A" {
+		h.mustRequest(id, 1, nil)
+		want = "F"
+	}
+	if id < ServerIDMin {
+		if (h.m.NextClientID() == id) != (want == "F") {
+			h.t.Fatalf("client %#x: next id %d, want %s", id, h.m.NextClientID(), want)
+		}
+		return
+	}
+	out := make([]Value, 1)
+	if want == "D" || want == "R" {
+		if !h.received(makeRawFrame(id, 0, nil), nil, out) {
+			h.t.Fatalf("delivered event on %s slot", want)
+		}
+	}
+	_, err := h.m.Received(makeRawFrame(5, 0, putNative32(nil, id)), nil, out)
+	if want != "F" && want != "R" {
+		if !isNewIDErr(err) {
+			h.t.Fatalf("reuse of %s: %v", want, err)
+		}
+		return
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if got, ok := h.m.Lookup(id); !ok || got != (Object{Interface: "wl_data_offer", Version: 3}) {
+		h.t.Fatalf("revived slot retained stale metadata: %+v", got)
+	}
+}

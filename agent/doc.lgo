@@ -1,0 +1,167 @@
+// Package agent implements the pure per-Pane display-only agent status core
+// for drher. It performs no I/O and reads no clock; every observation, channel
+// report, seen notice, and monotonic timestamp enters as an explicit argument.
+//
+// Display-only scope.
+//   - No trusted atomic answer-acceptance operation exists in the protocol yet,
+//     so this package exposes no Reply admission/commit/abort path, no
+//     structured prompt kinds (1/2), no action masks, and no ordinary-Input
+//     fence. Every channel prompt published by Tracker is informational
+//     (protocol kind 0, actions 0) with a monotonic prompt serial for client
+//     tuple confirmation.
+//
+// Preconditions.
+//   - One Tracker owns one Pane's status slot and is not safe for concurrent
+//     use; the runtime core serializes all calls for a Pane.
+//   - Timestamps are monotonic time.Duration values; backward samples are
+//     clamped to the highest timestamp previously observed and never revive
+//     expired timers or shift deadlines.
+//   - Launch encodes the launch capability invariant (channel => approved) so
+//     an unapproved Pane with a private report channel is unrepresentable.
+//   - Caller verifies sender process-descriptor identity (SO_PASSPIDFD /
+//     SCM_PIDFD) and the 4096-byte packet bound (MaxChannelPacket) before
+//     calling ChannelStart, ChannelUpdate, or ChannelClear.
+//   - OSC 7501 framing (ESC ] 7501 ; <body> ST/BEL) and terminal marks
+//     (OSC 133;A, RIS) are extracted by vt; ParseOSC7501 validates the body
+//     after "7501;". Framing across reads belongs to vt; no production caller
+//     of ParseOSC7501 exists yet. ParseOSC7501 accepts the wire grammar that
+//     omp and pi emit; the two programs differ in negotiation, message use,
+//     and timing. pi sends the 7501 query before its device attributes
+//     query and reports only if the QueryReply arrives before the last
+//     device attributes answer (unless PI_PROGRAM_STATUS forces the
+//     reports on or off), so the terminal that owns negotiation must
+//     reply in that order; no terminal implementation is part of this
+//     package.
+//
+// OSC 7501 body grammar (not yet specified in docs/protocol/agent.md; stated
+// here for the protocol owner to adopt or correct).
+//   - Sequence length <= 4096 bytes ("ESC ] 7501 ;" + body + ST), so body <=
+//     4087 bytes.
+//   - Query: exact body "?" returns ErrQuery; caller replies with QueryReply.
+//   - Report:
+//       body     = segment *( ":" segment )
+//       segment  = pair / bare
+//       pair     = ws key ws "=" ws value ws
+//       bare     = *<byte other than ":" / "=">
+//       ws       = *( SP / HTAB / LF / VT / FF / CR )
+//       key      = *16keychar
+//       keychar  = <byte other than ":" / "=" / SP / HTAB / LF / VT / FF / CR>
+//       value    = *valchar
+//       valchar  = ALPHA / DIGIT / "_" / "." / "+" / "-" / "," / "/" / "="
+//       name     = 1*namechar
+//       namechar = ALPHA / DIGIT / "_" / "." / "+" / "-"
+//   - A body that does not match this grammar is discarded whole with
+//     ErrReport. The parser checks the key and the value of every pair before
+//     it looks up the key: a key of more than 16 bytes, whitespace inside a
+//     key, or a value byte that is not a valchar discards the report, also
+//     when the key is not a field below. After that check, a pair with an
+//     unknown key is ignored, and a bare segment is ignored.
+//   - Every occurrence of every known field is also validated against its
+//     field rule when it is read, so any invalid occurrence discards the
+//     whole report with ErrReport and, among valid occurrences, the last wins.
+//   - Field rules:
+//       state    (required): "idle" | "working" | "done" | "blocked" | "error"
+//                | "clear"; every occurrence must name a listed state and any
+//                other occurrence, missing state included, discards the report.
+//       kind     (projected only when blocked): every occurrence must be
+//                "permission" | "question" | "auth" even when the state is not
+//                blocked; any other occurrence discards the report; absent
+//                kind leaves KindNone.
+//       progress (projected only when working or blocked): every occurrence
+//                must be ASCII decimal 0..100 (leading zeros allowed) even when
+//                the state ignores it; any other occurrence discards the report;
+//                absent progress leaves HasProgress false.
+//       app      (optional): every occurrence must be a name of <= 32 bytes,
+//                so any non-name or over-long occurrence discards the report;
+//                the last valid occurrence populates App.
+//       id       (optional, sets Root = false): 1..128 bytes, 1..8 "/"-split
+//                segments, each a name of 1..32 bytes; any invalid "id"
+//                discards the report.
+//       title    (optional, <= 256 encoded bytes): strict RFC 4648 standard
+//                Base64 (optional "=" / "==" padding, canonical zero unused
+//                bits), decoded <= 192 bytes, valid UTF-8 with no C0, DEL, or
+//                C1 controls; every occurrence is validated before it may replace an earlier one, and any invalid occurrence discards the whole report.
+//       msg      (optional, <= 2732 encoded bytes): same strict Base64 and control-free UTF-8 rules, decoded <= 2048 bytes; every occurrence is validated before it may replace an earlier one, and any invalid occurrence discards the whole report; projected into Report.Msg.
+//   - Validation-only decision: the protocol AgentStatus carries only run,
+//     name, label, completion, prompt, and authenticated
+//     (docs/protocol/agent.md:6), and a display-only run built from OSC 7501
+//     (docs/protocol/agent.md:32) therefore projects only the name and the
+//     mapped label; raw reports never reach peers (docs/protocol/agent.md:36).
+//     So no per-Pane terminal record is kept: title is validated per occurrence
+//     but never stored or returned, msg is decoded into Report.Msg but the
+//     Tracker slot drops it, and kind/progress occurrences are validated even
+//     when the state ignores them, because an invalid observation must be
+//     ignored whole (docs/protocol/agent.md:34).
+//
+// Invariants (from docs/protocol/agent.md and model/Prompts.tla).
+//   - I1 (Permanent exit): after Exit, Label is Exited forever with zero run,
+//     prompt, completion, empty name, and Authenticated false; all subsequent
+//     observations and channel reports are ignored.
+//   - I2 (Display-only isolation): OSC 7501 is ignored unless approved and
+//     never modifies a channel run, creates a prompt or completion serial, or
+//     sets Authenticated.
+//   - I3 (Channel authentication): Authenticated is true iff the slot projects
+//     a private-channel run (open or retained Done); clearing or ending a
+//     channel run never restores an earlier display-only run.
+//   - I4 (Run and serial monotonicity): run numbers strictly increase per Pane
+//     across all sources and never wrap; prompt serials strictly increase per
+//     channel run and never wrap (prompt serial exhaustion ends the run, clears
+//     the slot, and returns ErrExhausted so the caller marks a Tree change; all
+//     other errors leave the slot unchanged; run exhaustion stops accepting new
+//     runs).
+//   - I5 (Report validation before state change): ChannelUpdate rejects any
+//     invalid label, any non-empty question attached to a non-NeedsYou update,
+//     and any malformed question text (length > MaxQuestion or invalid/control
+//     UTF-8) before mutating any slot state.
+//   - I6 (Informational prompt publication and 100 ms cooldown): every channel
+//     prompt is kind 0 with empty actions; each fresh prompt starts
+//     unpublished; before eligibility (immediate on first publication, else
+//     actual elapsed time >= Dwell without saturating near math.MaxInt64) Tree
+//     views carry zero prompt fields; only the first authorized StartTree with
+//     included == true at or after eligibility publishes the prompt and starts
+//     the 100 ms cooldown; redisclosure never extends cooldown; replacing an
+//     unpublished prompt consumes its serial without publication.
+//   - I7 (Per-person Seen): Seen records at most 64 person slots in one uint64
+//     bitmask, swaps Done to Quiet only for that person while retaining
+//     Completion nonzero, permits parked Panes, and ignores noncurrent pairs.
+//   - I8 (Display coalescing and scheduler preservation): display-only updates
+//     publish at most once per Dwell (100 ms) with newest-wins semantics and
+//     overflow-free elapsed checks; StartTree never consumes a pending display
+//     change, leaving it armed in Due() until Tick or a later observation/exit/
+//     channel transition publishes it; Exit and channel transitions are never
+//     delayed by display dwell.
+//   - I9 (OSC 7501 totality and bounds): ParseOSC7501 never panics, enforces
+//     every limit in the body grammar above, and discards violating reports
+//     whole.
+//   - I10 (Bounded memory and steady-path zero allocation): Tracker has fixed
+//     size with no slices, maps, or logs; ParseOSC7501 validates Base64 syntax
+//     before decoding so it allocates nothing when msg is absent and on all
+//     queries and invalid reports (including late Base64 errors past byte 256);
+//     all Tracker methods allocate nothing on steady paths.
+//   - I11 (Per-Pane Notifier): Notifier is one per-Pane value with one
+//     slot. Observe is the processing of one complete Tree that holds the
+//     Pane (docs/protocol/agent.md:37-40): it confirms the tuple that the
+//     Tree carries, an authenticated Needs you with a nonzero prompt
+//     serial, or an authenticated Done with a nonzero completion when the
+//     policy admits it. A tuple that a hidden Pane newly confirms is
+//     presented once (model/Prompts.tla FirstProcessedPromptNotified): by
+//     Tick when Dwell passed on the Tracker clock (Stamp), or by the
+//     Observe that confirms another tuple, a withdrawal included, before
+//     that Observe arms its successor. A successor therefore never loses
+//     a confirmed tuple, also when Trees arrive closer together than the
+//     Host's 100 ms publication interval. Tick(now, visibility) is the
+//     local sample: the caller calls it at Due and at each local focus or
+//     visibility change, because focus does not change the shared Tree
+//     (docs/protocol/tree-and-layout.md:143-144). Any Visibility other
+//     than PaneHidden drops the armed tuple without presenting it: in
+//     Tick it keeps confirmation, in Observe it confirms the Tree's tuple
+//     without arming it. Hiding the Pane again, also before the next
+//     Tree, never presents a tuple that is still confirmed. Only a completely
+//     processed Tree that holds the Pane updates confirmation, so an
+//     interrupted frame, a disconnect, or an omitted scope neither arms
+//     nor drops a notice: the caller omits Observe for them. NewNotifier
+//     refuses a NotifyPolicy outside its two declared values with
+//     ErrPolicy, identities keep all 64 bits, the deadline keeps
+//     nanoseconds and is overflow-free, and the steady path allocates
+//     nothing.
+package agent

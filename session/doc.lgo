@@ -1,0 +1,215 @@
+// Package session owns a Host's structural state. It implements protocol
+// commands 10 through 15, 17, and 18 (Open, NewView, Divide, Move, Swap,
+// Proportion, Close, Restore; operation 16 is unassigned), child Exit status
+// updates, park Expire, active Tree.Layout projection, and Client
+// Selection.Follow.
+//
+// Protocol boundary. Operations 1 through 5 (negotiation, framing, tree
+// transmission), 19 through 29 (Detach, Watch, Unwatch, Input, Bounds, Range,
+// Acquire, Resize, Release, Reply, Seen), and 30 through 36 (pictures,
+// credit, history results, Lease and LeaseEnded) are outside this package.
+// Peer registries, epoch retirement and plan abandonment on disconnect,
+// public handle and layout translation, folder grant policy, current Pane
+// terminal sizes, size leases and 30-second lease expiry, child processes,
+// screens, and history belong to runtime, wire, vt, and screen.
+//
+// Runtime assumptions. The runtime serializes every call on one Instance,
+// enforces Peer registration, request ordering, and command windows, fences
+// and retires epochs, and abandons pending plans on disconnect or grant
+// loss. It translates namespace handles and public layout bindings, checks
+// folder grants and path resolution at both prepare and commit, and retains
+// stable command strings if its decoder recycles frames. It prepares and
+// cleans up child processes, buffers early exits until installation, drives
+// one monotonic clock and expiry timers, applies Step.Effects on every
+// return path (including refusals), manages subscriptions, 30-second size
+// leases, status, screens, and history, and publishes only authorized
+// current projections. Session owns eight-second structural parks only, not
+// size leases or configurable point quotas.
+//
+// Copies of Instance and Epoch
+// share that authority; it is not safe for concurrent use. Instance.Tree
+// returns an immutable snapshot that remains valid across all later
+// transitions. Every Prepare and Commit Step carries its own resulting Tree,
+// including on refusal.
+//
+// New creates a Host Instance with no negotiated grid. Instance.Epoch binds
+// one Peer epoch's negotiated maximum Start grid (1..1024 by 1..512, else
+// ErrGrid) to that Host, so Peers with different negotiated maxima prepare
+// against one shared tree. Epoch.Prepare checks Start against that epoch's
+// grid and saves it on the claim for Instance.Commit. A Start with a positive
+// size above the epoch's grid is Limit at step 9, before a zero size or bad
+// program text is Invalid at step 10.
+//
+// Epoch.Prepare checks the command and reserves any launch IDs; once the
+// preparation ordinal reaches math.MaxUint64, further Prepare calls refuse
+// with Limit without wrapping while already-prepared plans still commit.
+// Commit consumes the plan on its owning Instance, even on refusal, and
+// returns the result ID in Step.Result; a failed foreign Commit or Abandon
+// does not consume the rightful owner's plan and checks ownership before
+// reading mutable plan state. If the runtime cannot proceed, it calls
+// Abandon instead. Every new ID belongs to one scope and one instance and is
+// issued once, even if the launch fails. A plan leaves the registry when it
+// is consumed. A zero plan is Invalid; foreign, abandoned and consumed plans
+// give Failed. All plans, including no-ops and Close, bind the exact private
+// revision of their scope. Close issues its Park ID at commit. Exit and
+// activity in other scopes do not change a scope's structural revision. When
+// a required target parks or retires, its claims become Denied at that
+// transition and remain Denied after a Restore. Each transition lists its
+// affected claims in Effects.Denied once in global FIFO preparation order
+// across all targets lost in that transition, removing both links of a
+// two-target claim when emitted; on a Commit Step where expiry runs before
+// the command, expiry denials precede command denials regardless of
+// preparation order. Consuming a notified plan with Abandon releases its
+// entry and the lost plan no longer watches any targets, except when expiry
+// during Commit denies the plan being committed: expiry records that claim
+// in Step.Effects.Denied before Commit consumes it and returns Denied, so a
+// later Abandon returns Failed.
+//
+// Partition must be a pure, fixed function of a Host path. The runtime
+// checks the supplied absolute path and its grants before resolving inside
+// the assigned scope, and rechecks grants before commit. Session checks
+// that both spellings belong to that scope before looking up a Project.
+// A nil partition assigns no folders. The runtime translates public layout
+// numbers in their Peer and epoch before calling session. A folder is
+// lexically valid only when it is absolute for the host and has no empty,
+// dot or parent component anywhere, including inside a UNC server and share.
+// On Windows either separator is legal. Invalid folder syntax is Invalid
+// before assignment, lookup or Start checks. Commands use private serials;
+// Open also carries the scope in the high six bits. Only Open accepts zero
+// to omit the client's revision precondition.
+//
+// A new Project takes its display name from the last nonempty component of
+// the supplied folder. Both slash and backslash separate display components
+// on every host. If there is no such component, the name is "/".
+// Use the longest complete UTF-8 prefix that fits in 255 bytes.
+// These display rules do not change the resolved folder used for launch.
+//
+// First applicable failure wins. A check needs its operands: an invalid
+// leaf relationship defines no Move or Proportion geometry, Divide's depth is
+// independent of its axis, and Move checks destination depth after source
+// removal with zero extent computations before validating the edge, then
+// computes one shape on the actual axis. Refused commands and Prepare checks
+// evaluate candidate minimum extent from pure shape summaries without
+// allocating layout nodes; the persistent split tree is materialized only on
+// a successful Commit.
+//
+// The Host supplies monotonic time. Prepare and Commit first apply expiry,
+// including on refusal. Handle their Step.Effects even on failure. Call
+// Expire separately on timer and before publishing a fresh snapshot. A
+// backward sample cannot revive an expired reservation or shift a deadline.
+// Each reservation lasts eight seconds from Close commit. Expiry processes
+// due reservations by deadline then Close order across scopes, spending one
+// revision per park. A Close keeps its Park ordered at insertion: in a trie
+// keyed by deadline and, inside that deadline, by close ordinal. Retired
+// lists the park, its retired Views, then the Project if its last child went
+// away. Disposed lists the Panes to reap.
+// No reservation is visited before the earliest deadline.
+//
+// Layout uses one-based coordinates; origin, extent, and last cell must
+// each be within 1 through MaxExtent, else the call is Invalid. A valid
+// viewport that cannot fit the leaves is ErrArea. Each Pane needs at least
+// one cell. A split gives the first child floor(extent * ratio / 10000), the
+// second the rest, with no separator. A hidden subtree gives its space to
+// its sibling. For successful projections of existing Views, exact
+// single-pass layout node visits (always 1 View index lookup and 0 Pane
+// lookups): 0 for a parked View; 2L - 1 for an unparked
+// View with L live Panes and no parked leaf; 2L for an unparked View with
+// L >= 1 live Panes and one parked leaf (every fork including the collapsed
+// parent plus every live leaf; the hidden leaf is skipped); and 1 for an
+// unparked single-Pane View whose sole leaf is parked (hidden singleton
+// root). An error returns the original buffer. A structural edit cannot
+// resize a child.
+//
+// Cost contract. A View's layout is a persistent split tree. Every Pane of a
+// View holds a slot, and every fork carries the slots and minimum-extent
+// shape of the leaves below it, so a leaf is found by one walk from the root
+// of at most maxDepth steps. Divide, Move, and Proportion check depth and
+// minimum extent from shape summaries with zero layout allocations and
+// materialize copied forks only on a successful Commit. When a leaf leaves,
+// its parent gives way to the other child, which is shared as it stands.
+//
+// Slots are local to a View. Three facts hold in every snapshot: the Panes
+// of a View hold different slots, each fork carries exactly the slots of the
+// leaves below it (with disjoint child masks), and every Pane is a leaf of
+// exactly one View, the one its record names. A Pane that changes View takes
+// the slot a Pane left there, or the View's lowest free slot, so both Views
+// keep the slots they occupy.
+//
+// Projects, Views, Panes, Parks and the deadline schedule are persistent
+// crit-bit tries over 64-bit IDs. Any root-to-leaf path tests strictly
+// decreasing bit positions (at most 64 internal forks) and ends at 1 leaf, so
+// every point operation (get, with, update, without, head, pop) makes one
+// descent visiting at most 65 nodes and writing at most 65 nodes (0 on reads
+// or absent removals, at most 63 on removals and pops). Enumerating a trie of
+// K items visits 2K - 1 nodes. Each command runs a fixed number of trie
+// operations per object it changes, so the table below bounds work by the
+// sizes in its second column. Prepare and Commit both run a command's
+// checks, so a counter test of one do sees the work of both. Installing a
+// scope copies the fixed array of 64 scopes, a constant that is not listed.
+//
+// Claim tracking uses per-target intrusive doubly-linked lists embedded in
+// each claim and no claim map. Registration on Prepare is worst-case O(1) per
+// watched target (at most 2 links, independent of the number of existing
+// watchers W, with zero bucket growth or copies). Commit and Abandon consume
+// and unlink in worst-case O(1): one link visit per watched target, without
+// scanning the bucket. Every transition that parks or retires a
+// target (Move View retirement, Close, Restore, Expire) invalidates only the
+// claims watching those targets in global FIFO preparation order across all
+// affected targets (single-bucket transitions drain directly with zero
+// sorting; multi-bucket transitions sort the emitted slice in place by
+// preparation ordinal; always independent of unrelated claims). When no
+// expiry ran on Commit, Effects slices are returned directly without copying.
+//
+// One-Pane View expiry derivation: expiring a View park of P Panes runs
+// 6 + 2P point trie operations: remove park from s.parks (1), read owner
+// from s.projects (1), read View from s.views (1), drop each Pane from
+// s.panes and owner.panes (2P), retire View from s.views and owner.views (2),
+// and update or remove owner in s.projects (1); plus 2P - 1 node visits to
+// enumerate view.members. For P = 1 that is 8 point operations plus 1 member
+// visit, alongside 2G - 1 entry visits for a due group of G parks and two
+// schedule walks (pop + next minimum, at most 65 schedule visits each).
+//
+// Reads allocate nothing on reuse: AppendProjects, AppendViews, AppendPanes,
+// AppendParks, Layout.AppendNodes, and Tree.Layout append into the caller's
+// buffer.
+//
+//	Transition        May depend on                                          Must not depend on                   Counter test
+//	Trie operation    one descent: at most 65 nodes read, 65 written         size of any trie                     TestTrieSingleDescentBounds, TestCostClosePaneTouchesNoOtherPane
+//	Prepare (claim)   worst-case O(1) link per watched target (<= 2)         watcher count W, unrelated claims    TestClaimRegistrationIsWorstCaseConstant, TestAbandonReleasesOnlyItsOwnClaim
+//	Open, new Project Projects of its scope (ProjectVisits)                  Views, Panes, Parks of any scope     TestCostOpenNewProjectScansOnlyItsScope
+//	Open, existing    Projects of its scope up to the match                  any Pane, View or Park               TestCostOpenExistingFolderStopsAtItsProject
+//	NewView           fixed index work, one leaf node                        Panes and Views of other Views       TestCostNewViewTouchesNoPane
+//	Divide            Commit only: depth D forks, one split, 2 leaves        other Views, other scopes;           TestCostDivideCopiesOnlyTheLeafPath,
+//	                  (0 layout copies on Prepare or refusal)                0 allocs on refused geometry         TestRefusedGeometryDoesNotAllocate
+//	Move              Commit only: max(sourceDepth-1, 0) + destDepth + 3     other Views, unrelated claims;       TestCostMoveCopiesTheTwoLeafPaths,
+//	                  split nodes; watching claims if source View retires;   0 allocs and 0 extent calcs before   TestMoveDecidesDepthAndEdgeBeforeBuildingGeometry,
+//	                  one extent check on the actual axis after valid edge   valid edge                           TestRefusedGeometryDoesNotAllocate,
+//	                                                                                                              TestRetireNotifiesOnlyClaimsWatchingItsTargets,
+//	                                                                                                              TestMoveSameViewDepthBeforeEdgeAndUnchangedAtLimit
+//	Swap              Commit only: depth of both leaf paths and 2 leaves     other Views                          TestCostSwapCopiesTheTwoLeafPaths
+//	Proportion        Commit only: shared forks above separating split       other Views;                         TestCostProportionCopiesOnlyTheSharedForks,
+//	                  (0 layout copies on Prepare or refusal)                0 allocs on refused geometry         TestRefusedGeometryDoesNotAllocate
+//	Close Pane        fixed index work, no layout copy, watching claims      other Panes, Views, unrelated claims TestCostClosePaneTouchesNoOtherPane, TestCostRestoreAndCloseNotifyOnlyAffectedClaims
+//	Close View        Panes of that View (PaneVisits), watching claims       other Views, unrelated claims        TestCloseAndRestoreOfOneViewCostOnlyItsOwnPanes, TestDeniedClaimsOrderIsDeterministicAndFIFO
+//	Close Project     Panes and Views of that Project, watching claims       other Projects, unrelated claims     TestCostCloseProjectVisitsItsPanesOnly, TestDeniedClaimsOrderIsDeterministicAndFIFO
+//	Restore           fixed index work, one schedule unschedule walk and     Panes of the parked object,          TestCloseAndRestoreOfOneViewCostOnlyItsOwnPanes,
+//	                  one entry walk (<= 65 each), schedule minimum (<= 65), other Parks, unrelated claims        TestCostRestoreOfAProjectWritesItsViewsAndNoPanes,
+//	                  one write per View of a parked Project, watching claims                                     TestCostRestoreFirstParkInDeepSpineIsBounded,
+//	                                                                                                              TestCostRestoreAndCloseNotifyOnlyAffectedClaims
+//	Exit              one Pane record read and write                         other Panes                          TestCostExitWritesOnePaneRecord
+//	Expire, none due  nothing                                                any Park, Pane or scope              TestBeforeDeadlineCommandsDoNotVisitParks
+//	Expire, Pane park max(depth - 1, 0) forks copied, watching claims        the View's other Panes               TestCostExpireOfOnePanePark
+//	Expire, Q parks   two schedule walks per due group (<= 65 each),         Parks that are not due (a future     TestExpiryOfOneDueGroupAmongManyIsOutputSensitive,
+//	                  2G - 1 entry visits per group of G parks, 6 + 2P point group is looked at once and left),   TestExpiryTakesDueParksInDeadlineThenCloseOrder,
+//	                  ops + 2P - 1 member visits per P-Pane View park        plans watching any other object      TestExpiryOrdersManyDeadlinesAcrossScopes,
+//	                  (8 point ops + 1 member visit for P = 1), watching claims                                   TestCostExpireOnePaneViewPointOperations,
+//	                                                                                                              TestCostExpiryNotifiesWatchingClaims
+//	Reads             appended to caller buffer; layout visits: 0 parked,    nothing allocated on reuse;          TestSnapshotReadsReuseTheCallerBuffer,
+//	                  2L - 1 unparked, 2L with 1 hidden leaf, 1 hidden root  1 View lookup, 0 Pane lookups        TestLayoutOfAParkedViewReadsNothing,
+//	                                                                                                              TestAppendPanesPreservesPopulatedPrefixAcrossScopes
+//
+// Expiry pops the earliest group with one walk down the left edge, then
+// walks once more to learn the next earliest deadline. A group that is not
+// due ends the walk. Schedule expiry sorts nothing; only multi-bucket claim
+// invalidation sorts its emitted Denied slice by preparation ordinal.
+package session

@@ -1,0 +1,936 @@
+package machine
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	cryptorand "crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+	"golang.org/x/sys/unix"
+)
+
+func hostKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func hostOffer(t *testing.T, trust *Trust, target Target, key ssh.PublicKey) *UnknownHost {
+	t.Helper()
+	verify, _, err := trust.HostKeys(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = verify(target.Address(), &net.TCPAddr{}, key)
+	offer, ok := errors.AsType[*UnknownHost](err)
+	if !ok || !offer.NeedsPerson() {
+		t.Fatalf("first key was not held for the person: %v", err)
+	}
+	return offer
+}
+
+func fileBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return contents
+}
+
+func TestTrustRequiresDecisionAndPreservesUserFile(t *testing.T) {
+	requireKeygen(t)
+	root := t.TempDir()
+	own := filepath.Join(root, "drher", "known_hosts")
+	user := filepath.Join(root, "known_hosts")
+	original := append([]byte("other "), ssh.MarshalAuthorizedKey(hostKey(t))...)
+	if err := os.WriteFile(user, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trust, err := OpenTrust(own, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := Target{Name: "lab", Host: "2001:db8::1", Port: 2222}
+	key := hostKey(t)
+	offer := hostOffer(t, trust, target, key)
+	if _, err := os.Stat(own); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("wrote before approval: %v", err)
+	}
+	digest := sha256.Sum256(key.Marshal())
+	if offer.Fingerprint != "SHA256:"+base64.RawStdEncoding.EncodeToString(digest[:]) {
+		t.Fatal("fingerprint does not describe the offered wire key")
+	}
+	if err := trust.Accept(offer); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(fileBytes(t, user), original) {
+		t.Fatal("changed the user file")
+	}
+	for path, want := range map[string]os.FileMode{own: 0o600, filepath.Dir(own): 0o700} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != want {
+			t.Fatalf("%s mode is %o", path, info.Mode().Perm())
+		}
+	}
+	line := append([]byte("[2001:db8::1]:2222 "), ssh.MarshalAuthorizedKey(key)...)
+	if !bytes.Equal(fileBytes(t, own), line) {
+		t.Fatal("expected a single bracketed, port-specific entry")
+	}
+	checkKeygen(t, own, offer.Fingerprint)
+}
+
+func checkKeygen(t *testing.T, own, fingerprint string) {
+	t.Helper()
+	tool := Resolver{Program: requireKeygen(t)}
+	out, _, err := tool.run(t.Context(), []string{"-F", "[2001:db8::1]:2222", "-f", own})
+	if err != nil {
+		t.Fatalf("ssh-keygen did not recognize the entry: %v", err)
+	}
+	if !bytes.Contains([]byte(out), []byte("ssh-ed25519")) {
+		t.Fatalf("ssh-keygen did not recognize the entry: %s", out)
+	}
+	out, _, err = tool.run(t.Context(), []string{"-l", "-f", own})
+	if err != nil {
+		t.Fatalf("ssh-keygen fingerprint disagrees: %v", err)
+	}
+	if !slices.Contains(strings.Fields(out), fingerprint) {
+		t.Fatalf("ssh-keygen fingerprint disagrees: %s", out)
+	}
+}
+
+func TestChangedKeyCannotBeApprovedThroughStaleOrAlteredOffers(t *testing.T) {
+	own := filepath.Join(t.TempDir(), "drher", "known_hosts")
+	first, err := OpenTrust(own, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := OpenTrust(own, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := Target{Name: "alpha", Host: "host", Port: 22}
+	accepted, impostor := hostKey(t), hostKey(t)
+	stale := hostOffer(t, second, target, impostor)
+	verify, _, err := second.HostKeys(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	altered := *stale
+	altered.Target.Host = "elsewhere"
+	if second.Accept(&altered) == nil {
+		t.Fatal("approval moved to a different address")
+	}
+	if err := first.Accept(hostOffer(t, first, target, accepted)); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{second.Accept(stale), verify("host:22", &net.TCPAddr{}, impostor)} {
+		changed, ok := errors.AsType[*HostKeyChanged](err)
+		if !ok || !changed.NeedsPerson() || changed.Known != ssh.FingerprintSHA256(accepted) || changed.Offered != stale.Fingerprint {
+			t.Fatalf("did not report changed identity: %v", err)
+		}
+	}
+	if err := verify("host:22", &net.TCPAddr{}, accepted); err != nil {
+		t.Fatal(err)
+	}
+	if verify("other:22", &net.TCPAddr{}, accepted) == nil {
+		t.Fatal("verified a different dial address")
+	}
+	if bytes.Contains(fileBytes(t, own), ssh.MarshalAuthorizedKey(impostor)) {
+		t.Fatal("stale offer replaced pinned key")
+	}
+}
+
+func TestHashedAndMultipleKeysAreScopedAndPreferred(t *testing.T) {
+	requireKeygen(t)
+	root := t.TempDir()
+	user := filepath.Join(root, "u")
+	one, two := hostKey(t), hostKey(t)
+	address := "[box.test]:2200"
+	row := knownhosts.HashHostname(address) + " " + string(ssh.MarshalAuthorizedKey(one))
+	row += "[*.test]:2200,![bad.test]:2200 " + string(ssh.MarshalAuthorizedKey(two))
+	if err := os.WriteFile(user, []byte(row), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trust, err := OpenTrust(filepath.Join(root, "d", "db"), nil, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify, algorithms, err := trust.HostKeys(Target{Host: "box.test", Port: 2200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(algorithms, []string{ssh.KeyAlgoED25519}) {
+		t.Fatalf("known key not preferred, or SHA-1 negotiated: %q", algorithms)
+	}
+	for _, key := range []ssh.PublicKey{one, two} {
+		if err := verify("box.test:2200", &net.TCPAddr{}, key); err != nil {
+			t.Fatalf("matching known key rejected: %v", err)
+		}
+	}
+	hostOffer(t, trust, Target{Host: "box.test", Port: 22}, one)
+	hostOffer(t, trust, Target{Host: "bad.test", Port: 2200}, two)
+}
+
+func TestTrustWithUnsupportedPinsCannotRestoreDefaults(t *testing.T) {
+	requireKeygen(t)
+	root := t.TempDir()
+	user := filepath.Join(root, "known_hosts")
+	blob := ssh.Marshal(struct {
+		Algorithm string
+		Public []byte
+		Application string
+	}{ssh.KeyAlgoSKED25519, make([]byte, ed25519.PublicKeySize), "ssh:"})
+	entry := "box " + ssh.KeyAlgoSKED25519 + " " + base64.StdEncoding.EncodeToString(blob) + "\n"
+	if err := os.WriteFile(user, []byte(entry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trust, err := OpenTrust(filepath.Join(root, "d", "db"), user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = trust.HostKeys(Target{Host: "box", Port: 22})
+	if _, refused := errors.AsType[*TrustError](err); !refused {
+		t.Fatalf("unsupported pin silently restored defaults: %v", err)
+	}
+}
+
+func requireKeygen(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		if os.Getenv("DRHER_SKIP_SSH_KEYGEN") == "1" {
+			t.Skip("ssh-keygen tests explicitly disabled")
+		}
+		t.Fatal("ssh-keygen is required; set DRHER_SKIP_SSH_KEYGEN=1 to opt out")
+	}
+	return path
+}
+
+func TestUnpinnedHostOffersSupportedPlainAlgorithmsOnly(t *testing.T) {
+	trust, err := OpenTrust(filepath.Join(t.TempDir(), "d", "db"), nil)
+	if err != nil { t.Fatal(err) }
+	_, algorithms, err := trust.HostKeys(Target{Host:"box", Port:22})
+	if err != nil { t.Fatal(err) }
+	if !slices.Contains(algorithms, ssh.KeyAlgoED25519) || slices.Contains(algorithms, ssh.KeyAlgoRSA) {
+		t.Fatalf("first contact permits unsafe fallback: %q", algorithms)
+	}
+	for _, algo := range algorithms {
+		if strings.Contains(algo, "-cert") { t.Fatalf("first contact advertises a certificate: %s", algo) }
+	}
+}
+
+func TestKeygenDefinesWildcardAndNegationScope(t *testing.T) {
+	for _, tc := range []struct { name string; pattern string; target Target }{
+		{"negated", "[*.test]:2200,!*bad*", Target{Host:"bad.test",Port:2200}},
+		{"bare", "*", Target{Host:"lab",Port:2200}},
+		{"bracketed-default", "[lab]:22", Target{Host:"lab",Port:22}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := hostKey(t)
+			path := fixture(t, "known_hosts", tc.pattern+" "+string(ssh.MarshalAuthorizedKey(key)), 0o600)
+			compareKeygen(t, path, tc.target, []ssh.PublicKey{key, hostKey(t)})
+		})
+	}
+}
+
+func TestGeneratedKnownHostsAgreeWithOpenSSH(t *testing.T) {
+	rng := rand.New(rand.NewPCG(138, 721))
+	for i := range 6 {
+		target := Target{Host:fmt.Sprintf("box%d.test", i),Port:uint16(2200+rng.IntN(100))}
+		name := "["+target.Host+"]:"+fmt.Sprint(target.Port)
+		patterns := []string{knownhosts.HashHostname(name), "*test*", "[*.test]:*,!*box?*", "*.other"}
+		var rows strings.Builder
+		var keys []ssh.PublicKey
+		for _, pattern := range patterns {
+			key := hostKey(t)
+			keys = append(keys,key)
+			rows.WriteString(pattern+" "+string(ssh.MarshalAuthorizedKey(key)))
+		}
+		path := fixture(t, "known_hosts", rows.String(), 0o600)
+		compareKeygen(t, path, target, keys)
+	}
+}
+
+func compareKeygen(t *testing.T, path string, target Target, keys []ssh.PublicKey) {
+	t.Helper()
+	name := target.Host
+	if target.Port != 22 { name = "["+target.Host+"]:"+fmt.Sprint(target.Port) }
+	found := ""
+	listed, _, err := Resolver{Program: requireKeygen(t), Env: []string{}}.run(t.Context(), []string{"-F", name, "-f", path})
+	if err == nil {
+		found = listed
+	} else if exited, ok := errors.AsType[*exitStatusError](err); !ok || exited.status.ExitStatus() != 1 {
+		t.Fatal(err)
+	}
+	trust, err := OpenTrust(filepath.Join(t.TempDir(),"d","known_hosts"), path)
+	if err != nil { t.Fatal(err) }
+	verify, _, err := trust.HostKeys(target)
+	if err != nil { t.Fatal(err) }
+	for _, key := range keys {
+		err := verify(target.Address(), &net.TCPAddr{}, key)
+		if bytes.Contains([]byte(found), ssh.MarshalAuthorizedKey(key)) {
+			if err != nil { t.Errorf("%s: OpenSSH matched this key: %v", name,err) }
+			continue
+		}
+		_, changed := errors.AsType[*HostKeyChanged](err)
+		_, unknown := errors.AsType[*UnknownHost](err)
+		if changed != (len(found) != 0) || unknown != (len(found) == 0) {
+			t.Errorf("%s: disagreement with ssh-keygen: %v", name,err)
+		}
+	}
+}
+
+func TestReadOnlyLinksAndMalformedRowsDoNotHideValidPins(t *testing.T) {
+	requireKeygen(t)
+	key := hostKey(t)
+	pinned := "box "+string(ssh.MarshalAuthorizedKey(key))
+	raw := key.Marshal()
+	for _, size := range []int{len(raw)-4-ed25519.PublicKeySize, len(raw)-1} {
+		damaged := "box ssh-ed25519 " + base64.StdEncoding.EncodeToString(raw[:size]) + "\n"
+		path := fixture(t, "known_hosts", damaged+pinned, 0o600)
+		listed, _, err := Resolver{Program: requireKeygen(t), Env: []string{}}.run(t.Context(), []string{"-F", "box", "-f", path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(listed, pinned) {
+			t.Fatalf("ssh-keygen did not return the following pin: %s", listed)
+		}
+		t.Logf("ssh-keygen -F returned damaged row of %d bytes: %t", size, strings.Contains(listed, damaged))
+		if err := verifyPolicy(filepath.Join(t.TempDir(), "d", "db"), path, key); err != nil { t.Errorf("pin returned by ssh-keygen was hidden by %d-byte key: %v", size, err) }
+	}
+	for _, invalid := range []string{"broken\n", "@unknown "+pinned, "box ssh-ed25519 invalid\n", "box ssh-ed25519 aGVsbG8=\n"} {
+		path := fixture(t,"known_hosts",invalid+pinned,0o600)
+		if err := verifyPolicy(filepath.Join(t.TempDir(),"d","db"),path,key); err != nil {
+			t.Errorf("valid pin hidden by malformed row: %v",err)
+		}
+	}
+	path := fixture(t,"known_hosts",pinned,0o600)
+	link := path+".link"
+	if err := os.Symlink(path,link); err != nil { t.Fatal(err) }
+	own := filepath.Join(t.TempDir(),"d","db")
+	if err := verifyPolicy(own,link,key); err != nil { t.Fatal(err) }
+	store, err := OpenTrust(own,link)
+	if err != nil { t.Fatal(err) }
+	if err := store.Accept(hostOffer(t,store,Target{Host:"new",Port:22},hostKey(t))); err != nil { t.Fatal(err) }
+	if string(fileBytes(t,path)) != pinned { t.Fatal("read-only symlink target changed") }
+}
+
+func TestMissingKeygenNeverSilentlyDropsExternalTrust(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	own := filepath.Join(t.TempDir(), "d", "known_hosts")
+	store, err := OpenTrust(own,nil)
+	if err != nil { t.Fatal(err) }
+	key := hostKey(t)
+	target := Target{Host:"box",Port:22}
+	if err := store.Accept(hostOffer(t,store,target,key)); err != nil { t.Fatal(err) }
+	verify, _, err := store.HostKeys(target)
+	if err != nil { t.Fatal(err) }
+	if err := verify("box:22", &net.TCPAddr{}, key); err != nil { t.Fatal(err) }
+	user := fixture(t,"external","box "+string(ssh.MarshalAuthorizedKey(key)),0o600)
+	err = verifyPolicy(own,user,key)
+	if _, failed := errors.AsType[*TrustFileError](err); !failed {
+		t.Fatalf("missing keygen should prevent using a user store: %v",err)
+	}
+}
+
+type hostDecision int
+
+const (
+	hostAccept hostDecision = iota
+	hostPrompt
+	hostChanged
+	hostRefused
+)
+
+func (d hostDecision) String() string {
+	switch d {
+	case hostAccept:
+		return "accept"
+	case hostPrompt:
+		return "prompt"
+	case hostChanged:
+		return "changed"
+	default:
+		return "refused"
+	}
+}
+
+func classifyHostError(t *testing.T, err error) hostDecision {
+	t.Helper()
+	if err == nil {
+		return hostAccept
+	}
+	if _, ok := errors.AsType[*UnknownHost](err); ok {
+		return hostPrompt
+	}
+	if _, ok := errors.AsType[*HostKeyChanged](err); ok {
+		return hostChanged
+	}
+	if !errors.Is(err, errTrustOffer) && !errors.Is(err, errHostRevoked) {
+		t.Fatalf("unexpected host error: %v", err)
+	}
+	return hostRefused
+}
+
+// TestBareHostEntryMatchesLikeOpenSSH compares host-key decisions for port
+// 2222 with OpenSSH's. A revocation under the bare name makes OpenSSH warn
+// before it asks; the oracle reads that warning as a refusal, which drher
+// gives.
+func TestBareHostEntryMatchesLikeOpenSSH(t *testing.T) {
+	requireKeygen(t)
+	server := newSSHDFixture(t, "")
+	other := hostKey(t)
+	host := string(ssh.MarshalAuthorizedKey(server.host))
+	alien := string(ssh.MarshalAuthorizedKey(other))
+	bareHost := strings.TrimSuffix(host, "\n")
+	patterns := make([]string, 3000)
+	for i := range patterns {
+		patterns[i] = "[h" + strconv.Itoa(i) + ".test]:2222,"
+	}
+	long := strings.Join(patterns, "")
+	for _, tc := range []struct {
+		name, rows string
+	}{
+		{name: "bare name", rows: "box.test " + host},
+		{name: "hashed bare name", rows: knownhosts.HashHostname("box.test") + " " + host},
+		{name: "bare name with another key", rows: "box.test " + alien},
+		{name: "port entry wins over bare", rows: "[box.test]:2222 " + alien + "box.test " + host},
+		{name: "nothing", rows: ""},
+		{name: "changed port pin", rows: "[box.test]:2222 " + alien},
+		{name: "revoked offered key", rows: "@revoked [box.test]:2222 " + host},
+		{name: "bare revoked offered key", rows: "@revoked box.test " + host},
+		{name: "hashed bare revoked offered key", rows: "@revoked " + knownhosts.HashHostname("box.test") + " " + host},
+		{name: "CRLF lines", rows: "# history\r\n[box.test]:2222 " + bareHost + "\r\n"},
+		{name: "long line", rows: long + "[box.test]:2222 " + host},
+		{name: "no trailing newline", rows: "[box.test]:2222 " + bareHost},
+		{name: "key type change", rows: "[box.test]:2222 " + string(ssh.MarshalAuthorizedKey(ecdsaHostKey(t)))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			known := fixture(t, "known_hosts", tc.rows, 0o600)
+			want := openSSHHostKeyDecision(t, server, known)
+			t.Logf("OpenSSH decides %s", want)
+			for _, policy := range []sshPolicy{{}, {strict: true}, {batch: true}} {
+				got := productionHostKeyDecision(t, known, server.host, policy)
+				expected := want
+				if (policy.strict || policy.batch) && want == hostPrompt {
+					expected = hostRefused
+				}
+				if got != expected {
+					t.Fatalf("production (strict %v, batch %v) decides %s, want %s", policy.strict, policy.batch, got, expected)
+				}
+			}
+		})
+	}
+}
+
+func ecdsaHostKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	private, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(&private.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func openSSHHostKeyDecision(t *testing.T, server sshdFixture, known string) hostDecision {
+	t.Helper()
+	if out := openSSHProbe(t, server, known, "ask"); strings.Contains(out, "Permission denied") {
+		return hostAccept
+	} else if strings.Contains(out, "REMOTE HOST IDENTIFICATION HAS CHANGED") {
+		return hostChanged
+	} else if strings.Contains(out, "REVOKED HOST KEY") {
+		return hostRefused
+	}
+	second := fixture(t, "known_hosts-copy", string(fileBytes(t, known)), 0o600)
+	if strings.Contains(openSSHProbe(t, server, second, "accept-new"), "Permission denied") {
+		return hostPrompt
+	}
+	return hostRefused
+}
+
+func withOracleTerminal(t *testing.T) {
+	t.Helper()
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { if err := master.Close(); err != nil { t.Error(err) } })
+	fd := int(master.Fd())
+	if err := unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0); err != nil {
+		t.Fatal(err)
+	}
+	index, err := unix.IoctlGetInt(fd, unix.TIOCGPTN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tty, err := os.OpenFile("/dev/pts/"+strconv.Itoa(index), os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { if err := tty.Close(); err != nil { t.Error(err) } })
+	startSupervisor = func(cmd *exec.Cmd) error {
+		cmd.ExtraFiles = []*os.File{tty}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 3}
+		return startBudgeted(cmd)
+	}
+}
+
+func openSSHProbe(t *testing.T, server sshdFixture, known, checking string) string {
+	t.Helper()
+	// The oracle needs a session of its own, as before: setsid starts the
+	// client in a new session and waits for it, under the supervisor.
+	detach, err := exec.LookPath("setsid")
+	if err != nil {
+		t.Skip("setsid is not installed; the OpenSSH oracle needs a session of its own")
+	}
+	withOracleTerminal(t)
+	defer func() { startSupervisor = startBudgeted }()
+	if err := reserveLaunch(supervisorEnvironment(nil)); err != nil { t.Fatal(err) }
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	out, errs, err := Resolver{Program: "/bin/sh", Env: []string{"PATH=/usr/bin:/bin"}}.run(ctx, []string{
+		"-c", `: </dev/tty || exit 71; exec "$@"`, "with-tty",
+		detach, "/bin/sh", "-c", `if { true </dev/tty; } 2>/dev/null; then exit 72; fi; exec "$@"`, "detached",
+		systemSSH(t), "-F", "/dev/null", "-p", "2222",
+		"-o", "ProxyCommand=" + server.daemon + " -i -f " + server.config,
+		"-o", "UserKnownHostsFile=" + known,
+		"-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "StrictHostKeyChecking=" + checking,
+		"-o", "BatchMode=no",
+		"-o", "PreferredAuthentications=none",
+		"-o", "IdentityAgent=none",
+		"-o", "IdentitiesOnly=yes",
+		"box.test",
+	})
+	text := ""
+	if err != nil {
+		if exited, ok := errors.AsType[*exitStatusError](err); ok {
+			text = exited.stderr
+		}
+	} else {
+		text = out + errs
+	}
+	if err != nil && !strings.Contains(text, "Permission denied") && !strings.Contains(text, "Host key verification failed") {
+		t.Fatalf("OpenSSH gave no host-key verdict: %v:\n%s", err, text)
+	}
+	return text
+}
+
+func productionHostKeyDecision(t *testing.T, known string, key ssh.PublicKey, policy sshPolicy) hostDecision {
+	t.Helper()
+	own := filepath.Join(t.TempDir(), "d", "db")
+	trust, err := OpenTrust(own, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := Target{Host: "box.test", Port: 2222, policy: policy}
+	verify, _, err := trust.HostKeys(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision := classifyHostError(t, verify(target.Address(), &net.TCPAddr{}, key))
+	if decision == hostAccept {
+		if _, err := os.Stat(own); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("accepting a bare-name entry wrote the private store: %v", err)
+		}
+	}
+	return decision
+}
+
+func TestAcceptNewStillRequiresPerson(t *testing.T) {
+	requireKeygen(t)
+	path := fixture(t, "config", "StrictHostKeyChecking accept-new\nUserKnownHostsFile none\nGlobalKnownHostsFile none\n", 0o600)
+	target, err := Resolver{Program: systemSSH(t), ConfigFile: path}.Resolve(t.Context(), "alice@lab:22", "drher connect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.policy.strict || target.policy.batch {
+		t.Fatalf("accept-new parsed as a refusal policy: %+v", target.policy)
+	}
+	trust, err := OpenTrust(filepath.Join(t.TempDir(), "d", "db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify, _, err := trust.HostKeys(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(target.Address(), &net.TCPAddr{}, hostKey(t)); err == nil {
+		t.Fatal("accept-new auto-added a first-use key")
+	} else if _, offer := errors.AsType[*UnknownHost](err); !offer {
+		t.Fatalf("accept-new did not hold the first-use key for a person: %v", err)
+	}
+}
+
+func TestResolvedAbsolutePathsReachThePrintedPin(t *testing.T) {
+	requireKeygen(t)
+	dir := t.TempDir()
+	linked := filepath.Join(dir, "real", "child")
+	if err := os.MkdirAll(linked, 0o700); err != nil { t.Fatal(err) }
+	if err := os.Symlink(linked, filepath.Join(dir, "link")); err != nil { t.Fatal(err) }
+	pin := hostKey(t)
+	for path, key := range map[string]ssh.PublicKey{"real/hosts": pin, "hosts": hostKey(t)} {
+		row := append([]byte("lab "), ssh.MarshalAuthorizedKey(key)...)
+		if err := os.WriteFile(filepath.Join(dir,path), row, 0o600); err != nil { t.Fatal(err) }
+	}
+	paths := "UserKnownHostsFile "+dir+"/./missing\nGlobalKnownHostsFile "+dir+"/link/../hosts\n"
+	config := fixture(t, "config", paths, 0o600)
+	target, err := Resolver{Program: systemSSH(t), ConfigFile: config}.Resolve(t.Context(), "lab", "drher connect")
+	if err != nil { t.Fatal(err) }
+	store, err := target.OpenTrust(filepath.Join(dir,"own","hosts"))
+	if err != nil { t.Fatal(err) }
+	client, err := target.ClientConfig(store)
+	if err != nil { t.Fatal(err) }
+	if err := client.HostKeyCallback(target.Address(), &net.TCPAddr{}, pin); err != nil {
+		t.Fatalf("ignored pin in the file named by OpenSSH: %v",err)
+	}
+}
+
+func TestKnownHostsFlattenedPathsCheckOwnershipAndMode(t *testing.T) {
+	requireKeygen(t)
+	first := fixture(t, "first", "", 0o600)
+	second := fixture(t, "second", "", 0o664)
+	setting := "UserKnownHostsFile \""+first+" "+second+"\"\nGlobalKnownHostsFile none\n"
+	path := fixture(t, "config", setting, 0o600)
+	if err := os.Chmod(second, 0o664); err != nil { t.Fatal(err) }
+	target, err := Resolver{Program:systemSSH(t),ConfigFile:path}.Resolve(t.Context(), "alice@lab:22", "drher connect")
+	if err != nil { t.Fatal(err) }
+	trust, err := target.OpenTrust(filepath.Join(t.TempDir(),"state","trust"))
+	if err != nil { t.Fatal(err) }
+	_, err = target.ClientConfig(trust)
+	failure, ok := errors.AsType[*TrustFileError](err)
+	if !ok || failure.Path != second || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("ambiguous second path bypassed file policy: %v", err)
+	}
+}
+
+func TestConfiguredTrustRefusesNewKeyWhenPersonCannotApprove(t *testing.T) {
+	for _, setting := range []string{"BatchMode yes", "StrictHostKeyChecking yes"} {
+		path := fixture(t, "config", setting+"\nUserKnownHostsFile none\nGlobalKnownHostsFile none\n", 0o600)
+		target, err := Resolver{Program: systemSSH(t), ConfigFile: path}.Resolve(t.Context(), "alice@lab:22", "drher connect")
+		if err != nil {
+			t.Fatal(err)
+		}
+		trust, err := target.OpenTrust(filepath.Join(t.TempDir(), "d", "db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, err := target.ClientConfig(trust)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = config.HostKeyCallback("lab:22", &net.TCPAddr{}, hostKey(t))
+		if _, refused := errors.AsType[*TrustError](err); !refused || !errors.Is(err, errTrustOffer) {
+			t.Fatalf("%s did not refuse unknown host: %v", setting, err)
+		}
+	}
+}
+
+func TestTrustMarkersRetainOpenSSHMatchingLine(t *testing.T) {
+	key := hostKey(t)
+	for _, marker := range []string{"@revoked", "@cert-authority"} {
+		for _, plain := range []bool{true, false} {
+			checkMarkerRefusal(t, marker, plain, key)
+		}
+	}
+}
+
+func checkMarkerRefusal(t *testing.T, marker string, plain bool, key ssh.PublicKey) {
+	t.Helper()
+	program := requireKeygen(t)
+	pinned := "box " + string(ssh.MarshalAuthorizedKey(key))
+	contents := "# history\n"
+	line := 2
+	if plain {
+		contents += pinned + marker + " other " + string(ssh.MarshalAuthorizedKey(key))
+		line = 4
+	}
+	contents += marker + " " + pinned
+	path := fixture(t, "user", contents, 0o600)
+	out, _, err := Resolver{Program: program, Env: []string{}}.run(t.Context(), []string{"-F", "box", "-f", path})
+	if err != nil { t.Fatal(err) }
+	if !bytes.Contains([]byte(out), []byte("found: line "+strconv.Itoa(line))) || !bytes.Contains([]byte(out), []byte(marker+" "+pinned)) {
+		t.Fatalf("OpenSSH marker not present at line %d: %s", line, out)
+	}
+	err = verifyPolicy(filepath.Join(t.TempDir(),"d","db"), path, key)
+	refusal, ok := errors.AsType[*TrustEntryError](err)
+	if !ok || refusal.Path != path || refusal.Line != line {
+		t.Fatalf("%s: lost refusal or location: %v", marker,err)
+	}
+	want := errHostRevoked
+	if marker == "@cert-authority" {
+		want = errHostCertificate
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("%s: wrong refusal cause: %v", marker,err)
+	}
+}
+
+func TestUnsupportedKnownHostKeyIsNamedNotDropped(t *testing.T) {
+	const dss = "AAAAB3NzaC1kc3MAAACBANG8v8D+SnUmuyzcL/p30+MbIxoKwtbv8f9v3i/jzmlfuQ7daHvkGTzxeCoW3hyKibu1tKOGy/xVqvPGhiDGmSiRHG/tGZd4wFqpxW74mXaNXxtJahY1PINlZXxLMSt0W0TVPp51Sy+bziKkU/J2XH6h/UJAw3zaf766/PNY5yabAAAAFQCs7RcKSXlmqgjfp5LTrIhj7p3UiwAAAIEAyxh/F/1XjRHdthGXyjeBXLjSM2I72OMerALx/0X32dOtiTTuFFASmagG0G6tPok+LijESHVWhHITHYT4r2NvniTh1QkrQvZs/xdpmtHyJTCnHlibw3SWe5KHNqq7zpXpdMY5dRZSZamGLoAnJJW+5+QtjrEy5I2LycTJMru+C8sAAACALNETaluzTXcv8zU0RNVVgCHDMjRV4y15ejBnA4VuNUhxWMuWbg0A3sH6BvhJVI/5S+CBnhYSPUvhOde+yl8pHOfgjo3sATXxDYd381NPd4dkqtF6RRMWka3po71YXqt1h3EvWooVX2uXAl+P5eIx2ZleMdVFojIhIOwi5ubiAPE="
+	root := t.TempDir()
+	row := "[box.test]:2222 ssh-dss " + dss
+	if err := os.WriteFile(filepath.Join(root, "known_hosts"), []byte(row+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stub := "#!/bin/sh\nprintf '# Host %s found: line 1\\n" + row + "\\n' \"$2\"\n"
+	if err := os.WriteFile(filepath.Join(root, "ssh-keygen"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", root+":"+os.Getenv("PATH"))
+	trust, err := OpenTrust(filepath.Join(root, "d", "db"), filepath.Join(root, "known_hosts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = trust.HostKeys(Target{Host: "box.test", Port: 2222})
+	refusal, ok := errors.AsType[*TrustEntryError](err)
+	if !ok || refusal.Line != 1 || !errors.Is(err, errHostUnsupportedKey) {
+		t.Fatalf("unreadable pin was not refused by name: %v", err)
+	}
+}
+
+func TestMissingKeygenOptOutIsExplicit(t *testing.T) {
+	program := symlinkTestBinary(t, keygenCheckName)
+	for _, optOut := range []string{"0","1"} {
+		out, errs, err := Resolver{Program: program, Env: []string{"PATH=" + t.TempDir(), "TMPDIR=" + t.TempDir(), "DRHER_SKIP_SSH_KEYGEN=" + optOut}}.run(t.Context(), keygenCheckArgs)
+		if optOut == "1" {
+			if err != nil {
+				t.Fatalf("explicit opt-out was not reported: %v", err)
+			}
+			if !bytes.Contains([]byte(out+errs), []byte("--- SKIP: TestTrustRequiresDecisionAndPreservesUserFile")) {
+				t.Fatalf("explicit opt-out was not reported: %s", out+errs)
+			}
+			continue
+		}
+		if err == nil {
+			t.Fatal("missing oracle passed silently")
+		}
+		exited, ok := errors.AsType[*exitStatusError](err)
+		if !ok || !bytes.Contains([]byte(exited.stdout+exited.stderr), []byte("ssh-keygen is required")) {
+			t.Fatalf("missing oracle passed silently: %v", err)
+		}
+	}
+}
+
+func verifyPolicy(own, user string, key ssh.PublicKey) error {
+	trust := OpenTrust(own, user)?
+	verify, _ := trust.HostKeys(Target{Host: "box", Port: 22})?
+	return verify("box:22", &net.TCPAddr{}, key)
+}
+
+func TestOwnTrustCannotWriteThroughLinks(t *testing.T) {
+	requireKeygen(t)
+	root := t.TempDir()
+	own, user := filepath.Join(root, "own"), filepath.Join(root, "user")
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(user, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range []func(string, string) error{os.Link, os.Symlink} {
+		trust, err := OpenTrust(own, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offer := hostOffer(t, trust, Target{Host: "box", Port: 22}, hostKey(t))
+		if err := link(user, own); err != nil {
+			t.Fatal(err)
+		}
+		if trust.Accept(offer) == nil || len(fileBytes(t, user)) != 0 {
+			t.Fatal("accepted a link to an unrelated file as its own store")
+		}
+		if err := os.Remove(own); err != nil {
+			t.Fatal(err)
+		}
+	}
+	own += ".separate"
+	lockAlias := own + ".lock"
+	trust, err := OpenTrust(own, lockAlias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := hostOffer(t, trust, Target{Host: "box", Port: 22}, hostKey(t))
+	if trust.Accept(offer) == nil {
+		t.Fatal("used the read-only trust file as a lock")
+	}
+	if _, err := os.Stat(lockAlias); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("accept created a read-only trust path: %v", err)
+	}
+}
+
+func TestConcurrentApprovalsKeepEveryDecisionAndPriorLine(t *testing.T) {
+	own := filepath.Join(t.TempDir(), "drher", "known_hosts")
+	if err := os.MkdirAll(filepath.Dir(own), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prior := hostKey(t)
+	priorLine := "prior.test " + strings.TrimSuffix(string(ssh.MarshalAuthorizedKey(prior)), "\n")
+	if err := os.WriteFile(own, []byte(priorLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trust, err := OpenTrust(own, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writers = 8
+	var keys []ssh.PublicKey
+	var offers []*UnknownHost
+	for i := range writers {
+		keys = append(keys, hostKey(t))
+		offers = append(offers, hostOffer(t, trust, Target{Host: fmt.Sprintf("h%d.test", i), Port: 22}, keys[i]))
+	}
+	results := make([]error, writers)
+	if err := approveTogether(t.Context(), trust, offers, results); err != nil {
+		t.Fatal(err)
+	}
+	for i, err := range results {
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			t.Fatalf("concurrent approval failed for another reason: %v", err)
+		}
+		if err := trust.Accept(offers[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkKnownHosts(t, own, append([]ssh.PublicKey{prior}, keys...))
+}
+
+func approveTogether(ctx context.Context, trust *Trust, offers []*UnknownHost, results []error) error {
+	start := make(chan struct{})
+	go group (ctx) {
+		for i, offer := range offers {
+			go {
+				<-start
+				results[i] = trust.Accept(offer)
+			}
+		}
+		go { close(start) }
+	}
+	return nil
+}
+
+func checkKnownHosts(t *testing.T, path string, keys []ssh.PublicKey) {
+	t.Helper()
+	callback, err := knownhosts.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range keys {
+		host := fmt.Sprintf("h%d.test:22", i-1)
+		if i == 0 {
+			host = "prior.test:22"
+		}
+		if err := callback(host, &net.TCPAddr{}, key); err != nil {
+			t.Fatalf("%s lost its key: %v", host, err)
+		}
+	}
+	lines := strings.Split(strings.TrimSuffix(string(fileBytes(t, path)), "\n"), "\n")
+	if len(lines) != len(keys) {
+		t.Fatalf("expected %d entries, found %d", len(keys), len(lines))
+	}
+}
+
+func TestApprovalRespectsAHeldStoreLock(t *testing.T) {
+	own := filepath.Join(t.TempDir(), "drher", "known_hosts")
+	trust, err := OpenTrust(own, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := trust.Accept(hostOffer(t, trust, Target{Host: "h0.test", Port: 22}, hostKey(t))); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(own+".lock", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := lock.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	before := fileBytes(t, own)
+	offer := hostOffer(t, trust, Target{Host: "h1.test", Port: 22}, hostKey(t))
+	if err := trust.Accept(offer); !errors.Is(err, unix.EWOULDBLOCK) || !bytes.Equal(fileBytes(t, own), before) {
+		t.Fatalf("approval wrote while another writer held the store: %v", err)
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := trust.Accept(offer); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRSAPinsNegotiateOnlySHA2AndHonorTheFloor(t *testing.T) {
+	requireKeygen(t)
+	private, err := rsa.GenerateKey(cryptorand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(&private.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := fixture(t, "known_hosts", "rsa.test "+string(ssh.MarshalAuthorizedKey(key)), 0o600)
+	trust, err := OpenTrust(filepath.Join(t.TempDir(), "d", "db"), user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := Target{Host: "rsa.test", Port: 22}
+	verify, algorithms, err := trust.HostKeys(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(algorithms, []string{ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512}) {
+		t.Fatalf("RSA pin negotiated %q", algorithms)
+	}
+	if err := verify("rsa.test:22", &net.TCPAddr{}, key); err != nil {
+		t.Fatal(err)
+	}
+	target.policy.minimumRSA = 2048
+	target.policy.trustPaths = []string{user}
+	if _, _, err := trust.HostKeys(target); !errors.Is(err, errHostAlgorithms) {
+		t.Fatalf("undersized RSA pin was negotiable: %v", err)
+	}
+}

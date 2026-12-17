@@ -1,0 +1,690 @@
+package session_test
+
+import (
+	"math"
+	"math/big"
+	"math/bits"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/session"
+)
+
+const (
+	scopeShift  = 58
+	serialLimit = 1<<58 - 1
+	parkFor     = 8 * time.Second
+	splitLimit  = 32
+)
+
+type mnode struct {
+	pane   session.ID
+	axis   session.Axis
+	ratio  uint16
+	first  int
+	second int
+}
+
+type mproject struct {
+	id     session.ID
+	name   string
+	folder string
+	park   session.ID
+}
+
+type mview struct {
+	id      session.ID
+	project session.ID
+	number  int
+	root    int
+	park    session.ID
+}
+
+type mpane struct {
+	id      session.ID
+	project session.ID
+	status  session.Status
+	park    session.ID
+}
+
+type mpark struct {
+	id       session.ID
+	project  session.ID
+	kind     session.Kind
+	target   session.ID
+	deadline time.Duration
+	charge   session.Counts
+	made     uint64
+}
+
+type mscope struct {
+	share    session.Counts
+	serial   uint64
+	next     uint64
+	projects []mproject
+	views    []mview
+	panes    []mpane
+	parks    []mpark
+}
+
+type model struct {
+	arena  []mnode
+	scopes [session.Scopes]mscope
+	closes uint64
+}
+
+type mcall struct {
+	now  time.Duration
+	base uint64
+	grid session.Size
+}
+
+type outcome struct {
+	result   session.ID
+	launches []session.Launch
+	fx       session.Effects
+	err      error
+}
+
+type rule struct {
+	code   session.Refusal
+	broken func() bool
+}
+
+// verdict returns the code of the first rule that applies. The rules are
+// listed in the order docs/protocol.md states the checks, so the model keeps
+// no priority of its own: a rule for a check whose operands are undefined
+// answers false.
+func verdict(rules ...rule) error {
+	for _, r := range rules {
+		if r.broken() {
+			return r.code
+		}
+	}
+	return nil
+}
+
+// newModel takes the grid the test negotiated: the size limit comes from the
+// test's own negotiation, not from production constants.
+func newModel(shares [session.Scopes]session.Counts) *model {
+	m := &model{}
+	for n := range m.scopes {
+		m.scopes[n] = mscope{share: shares[n], serial: 1, next: 1}
+	}
+	return m
+}
+
+func (m *model) clone() *model {
+	c := &model{arena: slices.Clone(m.arena), scopes: m.scopes, closes: m.closes}
+	for n := range c.scopes {
+		s := &c.scopes[n]
+		s.projects, s.views = slices.Clone(s.projects), slices.Clone(s.views)
+		s.panes, s.parks = slices.Clone(s.panes), slices.Clone(s.parks)
+	}
+	return c
+}
+
+func idScope(id session.ID) int {
+	return int(uint64(id) >> scopeShift)
+}
+
+func (s *mscope) issue(n int) session.ID {
+	id := session.ID(uint64(n)<<scopeShift | s.next)
+	s.next++
+	return id
+}
+
+func (s *mscope) fits(add session.Counts) bool {
+	return len(s.projects)+add.Projects <= s.share.Projects && len(s.views)+add.Views <= s.share.Views &&
+		len(s.panes)+add.Panes <= s.share.Panes && len(s.parks)+add.Parks <= s.share.Parks
+}
+
+func (s *mscope) exhausted(created, reservations int) bool {
+	lastID := s.next - 1 + uint64(created)
+	lastLayout := s.serial + 1 + uint64(len(s.parks)+reservations)
+	return lastID > serialLimit || lastLayout > serialLimit
+}
+
+func (s *mscope) stale(layout uint64, call mcall) bool {
+	return layout != s.serial || call.base != 0 && call.base != s.serial
+}
+
+func (s *mscope) projectAt(id session.ID) int {
+	return slices.IndexFunc(s.projects, func(p mproject) bool { return p.id == id })
+}
+
+func (s *mscope) viewAt(id session.ID) int {
+	return slices.IndexFunc(s.views, func(v mview) bool { return v.id == id })
+}
+
+func (s *mscope) paneAt(id session.ID) int {
+	return slices.IndexFunc(s.panes, func(p mpane) bool { return p.id == id })
+}
+
+func (s *mscope) parkAt(id session.ID) int {
+	return slices.IndexFunc(s.parks, func(p mpark) bool { return p.id == id })
+}
+
+func (m *model) leaf(pane session.ID) int {
+	m.arena = append(m.arena, mnode{pane: pane, first: -1, second: -1})
+	return len(m.arena) - 1
+}
+
+func (m *model) split(at int, axis session.Axis, first, second session.ID) {
+	a := m.leaf(first)
+	b := m.leaf(second)
+	m.arena[at] = mnode{axis: axis, ratio: 5000, first: a, second: b}
+}
+
+func (m *model) find(at int, pane session.ID) int {
+	if at < 0 {
+		return -1
+	}
+	n := m.arena[at]
+	if n.first < 0 {
+		if n.pane == pane {
+			return at
+		}
+		return -1
+	}
+	if f := m.find(n.first, pane); f >= 0 {
+		return f
+	}
+	return m.find(n.second, pane)
+}
+
+func (m *model) path(at, target int) []int {
+	if at < 0 {
+		return nil
+	}
+	if at == target {
+		return []int{at}
+	}
+	n := m.arena[at]
+	if n.first < 0 {
+		return nil
+	}
+	for _, child := range []int{n.first, n.second} {
+		if p := m.path(child, target); p != nil {
+			return append([]int{at}, p...)
+		}
+	}
+	return nil
+}
+
+func (m *model) flatten(dst []session.Node, at int) []session.Node {
+	if at < 0 {
+		return dst
+	}
+	n := m.arena[at]
+	if n.first < 0 {
+		return append(dst, session.Node{Pane: n.pane})
+	}
+	dst = append(dst, session.Node{Axis: n.axis, Ratio: n.ratio})
+	dst = m.flatten(dst, n.first)
+	return m.flatten(dst, n.second)
+}
+
+func (m *model) holder(s *mscope, pane session.ID) int {
+	return slices.IndexFunc(s.views, func(v mview) bool { return m.find(v.root, pane) >= 0 })
+}
+
+func (m *model) reserved(s *mscope, view int) bool {
+	root := s.views[view].root
+	return slices.ContainsFunc(s.panes, func(p mpane) bool { return p.park != 0 && m.find(root, p.id) >= 0 })
+}
+
+func (m *model) depth(root int, pane session.ID) int {
+	return len(m.path(root, m.find(root, pane))) - 1
+}
+
+func (m *model) remove(v *mview, pane session.ID) {
+	at := m.find(v.root, pane)
+	p := m.path(v.root, at)
+	if len(p) == 1 {
+		v.root = -1
+		return
+	}
+	parent := p[len(p)-2]
+	sibling := m.arena[parent].first
+	if sibling == at {
+		sibling = m.arena[parent].second
+	}
+	if len(p) == 2 {
+		v.root = sibling
+		return
+	}
+	grand := &m.arena[p[len(p)-3]]
+	if grand.first == parent {
+		grand.first = sibling
+		return
+	}
+	grand.second = sibling
+}
+
+func (m *model) fitsAfter(change func(trial *model) []session.Node) bool {
+	return renders(change(m.clone()), math.MaxInt32, math.MaxInt32)
+}
+
+func leftmostFits(depth int64) bool {
+	minimum := new(big.Int).Exp(big.NewInt(10000), big.NewInt(depth), new(big.Int))
+	return minimum.Cmp(big.NewInt(math.MaxInt32)) <= 0
+}
+
+func exactShare(extent uint64, ratio uint16) uint64 {
+	hi, lo := bits.Mul64(extent, uint64(ratio))
+	quotient, _ := bits.Div64(hi, lo, 10000)
+	return quotient
+}
+
+func renders(nodes []session.Node, columns, rows uint64) bool {
+	ok, _ := rendersAt(nodes, 0, columns, rows)
+	return ok
+}
+
+func rendersAt(nodes []session.Node, at int, columns, rows uint64) (bool, int) {
+	n := nodes[at]
+	if n.Pane != 0 {
+		return columns >= 1 && rows >= 1, at + 1
+	}
+	firstColumns, firstRows := columns, rows
+	secondColumns, secondRows := columns, rows
+	if n.Axis == session.LeftRight {
+		firstColumns = exactShare(columns, n.Ratio)
+		secondColumns = columns - firstColumns
+	}
+	if n.Axis == session.TopBottom {
+		firstRows = exactShare(rows, n.Ratio)
+		secondRows = rows - firstRows
+	}
+	first, second := rendersAt(nodes, at+1, firstColumns, firstRows)
+	rest, end := rendersAt(nodes, second, secondColumns, secondRows)
+	return first && rest, end
+}
+
+func (s *mscope) occupied(project session.ID) bool {
+	return slices.ContainsFunc(s.panes, func(p mpane) bool { return p.project == project }) ||
+		slices.ContainsFunc(s.parks, func(p mpark) bool { return p.project == project })
+}
+
+func (m *model) commit(n int) []session.ID {
+	s := &m.scopes[n]
+	var retired []session.ID
+	var views []mview
+	for _, v := range s.views {
+		if v.root < 0 {
+			retired = append(retired, v.id)
+			continue
+		}
+		views = append(views, v)
+	}
+	s.views = views
+	var projects []mproject
+	for _, p := range s.projects {
+		if !s.occupied(p.id) {
+			retired = append(retired, p.id)
+			continue
+		}
+		projects = append(projects, p)
+	}
+	s.projects = projects
+	s.serial++
+	return retired
+}
+
+func (m *model) addView(n int, project session.ID) (session.ID, session.ID) {
+	s := &m.scopes[n]
+	view := s.issue(n)
+	pane := s.issue(n)
+	number := 1
+	for slices.ContainsFunc(s.views, func(v mview) bool { return v.number == number }) {
+		number++
+	}
+	s.views = append(s.views, mview{id: view, project: project, number: number, root: m.leaf(pane)})
+	s.panes = append(s.panes, mpane{id: pane, project: project})
+	return view, pane
+}
+
+// oversized is the protocol's step 9 for a Start: a positive size above the
+// negotiated maximum.
+func (m *model) oversized(size, grid session.Size) bool { return size.Columns > grid.Columns || size.Rows > grid.Rows }
+
+func okText(text string, limit int) bool {
+	return text != "" && len(text) <= limit && utf8.ValidString(text)
+}
+
+func okStart(st session.Start) bool {
+	return st.Size.Columns >= 1 && st.Size.Rows >= 1 && len(st.Program) <= 255 && utf8.ValidString(st.Program)
+}
+
+func nameOf(folder string) string {
+	parts := strings.FieldsFunc(folder, func(r rune) bool { return r == '/' || r == '\\' })
+	if len(parts) == 0 {
+		return "/"
+	}
+	var b strings.Builder
+	for _, r := range parts[len(parts)-1] {
+		if b.Len()+utf8.RuneLen(r) > 255 {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func folderScope(resolved string) int {
+	for _, f := range folders {
+		if f.resolved == resolved || f.folder == resolved {
+			return f.scope
+		}
+	}
+	return -1
+}
+
+func (m *model) command(c session.Command, call mcall) outcome {
+	var out outcome
+	switch x := c.(type) {
+	case session.Open:
+		out = m.open(x, call)
+	case session.NewView:
+		out = m.newView(x, call)
+	case session.Divide:
+		out = m.divide(x, call)
+	case session.Move:
+		out = m.move(x, call)
+	case session.Swap:
+		out = m.swap(x, call)
+	case session.Proportion:
+		out = m.proportion(x, call)
+	case session.Close:
+		out = m.close(x, call)
+	case session.Restore:
+		out = m.restore(x, call)
+	case nil:
+		out = outcome{err: session.Invalid}
+	}
+	return out
+}
+
+func (m *model) open(c session.Open, call mcall) outcome {
+	n := folderScope(c.Folder)
+	s := &m.scopes[min(max(n, 0), session.Scopes-1)]
+	pi := slices.IndexFunc(s.projects, func(p mproject) bool { return p.folder == c.Resolved })
+	err := verdict(
+		rule{session.Invalid, func() bool {
+			return !okText(c.Folder, 4096) || !modelAbsolute(c.Folder) || strings.ContainsRune(c.Folder, 0)
+		}},
+		rule{session.Denied, func() bool {
+			return n < 0 || n >= session.Scopes || !modelAbsolute(c.Resolved) || folderScope(c.Resolved) != n
+		}},
+		rule{session.Invalid, func() bool { return c.Layout != 0 && (int(c.Layout>>scopeShift) != n || c.Layout&serialLimit == 0) }},
+		rule{session.Denied, func() bool { return pi >= 0 && s.projects[pi].park != 0 }},
+		rule{session.Conflict, func() bool { return call.base != 0 && call.base != s.serial || c.Layout != 0 && c.Layout&serialLimit != s.serial }},
+		rule{session.Limit, func() bool {
+			return m.oversized(c.Start.Size, call.grid) || pi < 0 && (!s.fits(session.Counts{Projects: 1, Views: 1, Panes: 1}) || s.exhausted(3, 0))
+		}},
+		rule{session.Invalid, func() bool { return !okStart(c.Start) }},
+	)
+	if err != nil {
+		return outcome{err: err}
+	}
+	if pi >= 0 {
+		return outcome{result: s.projects[pi].id}
+	}
+	project := s.issue(n)
+	s.projects = append(s.projects, mproject{id: project, name: nameOf(c.Folder), folder: c.Resolved})
+	_, pane := m.addView(n, project)
+	launch := session.Launch{Pane: pane, Folder: c.Resolved, Start: c.Start}
+	return outcome{result: project, launches: []session.Launch{launch}, fx: session.Effects{Retired: m.commit(n)}}
+}
+
+func (m *model) newView(c session.NewView, call mcall) outcome {
+	n := idScope(c.Project)
+	s := &m.scopes[n]
+	pi := s.projectAt(c.Project)
+	err := verdict(
+		rule{session.Denied, func() bool { return pi < 0 || s.projects[pi].park != 0 }},
+		rule{session.Conflict, func() bool { return s.stale(c.Layout, call) }},
+		rule{session.Limit, func() bool {
+			return m.oversized(c.Start.Size, call.grid) || !s.fits(session.Counts{Views: 1, Panes: 1}) || s.exhausted(2, 0)
+		}},
+		rule{session.Invalid, func() bool { return !okStart(c.Start) }},
+	)
+	if err != nil {
+		return outcome{err: err}
+	}
+	view, pane := m.addView(n, c.Project)
+	launch := session.Launch{Pane: pane, Folder: s.projects[pi].folder, Start: c.Start}
+	return outcome{result: view, launches: []session.Launch{launch}, fx: session.Effects{Retired: m.commit(n)}}
+}
+
+func (m *model) divide(c session.Divide, call mcall) outcome {
+	n := idScope(c.Pane)
+	s := &m.scopes[n]
+	pi := s.paneAt(c.Pane)
+	vi := m.holder(s, c.Pane)
+	err := verdict(
+		rule{session.Denied, func() bool { return pi < 0 || s.panes[pi].park != 0 }},
+		rule{session.Conflict, func() bool { return s.stale(c.Layout, call) || m.reserved(s, vi) }},
+		rule{session.Limit, func() bool {
+			return m.oversized(c.Start.Size, call.grid) || !s.fits(session.Counts{Panes: 1}) || s.exhausted(1, 0)
+		}},
+		rule{session.Limit, func() bool { return m.depth(s.views[vi].root, c.Pane) >= splitLimit }},
+		rule{session.Limit, func() bool { return m.splitFails(c, s.views[vi].root) }},
+		rule{session.Invalid, func() bool { return uint8(c.Axis) > 1 || !okStart(c.Start) }},
+	)
+	if err != nil {
+		return outcome{err: err}
+	}
+	project := s.panes[pi].project
+	pane := s.issue(n)
+	s.panes = append(s.panes, mpane{id: pane, project: project})
+	m.split(m.find(s.views[vi].root, c.Pane), c.Axis, c.Pane, pane)
+	folder := s.projects[s.projectAt(project)].folder
+	launch := session.Launch{Pane: pane, Folder: folder, Start: c.Start}
+	return outcome{result: pane, launches: []session.Launch{launch}, fx: session.Effects{Retired: m.commit(n)}}
+}
+
+func (m *model) splitFails(c session.Divide, root int) bool {
+	if c.Axis > 1 {
+		return false
+	}
+	trial := m.clone()
+	trial.split(trial.find(root, c.Pane), c.Axis, c.Pane, c.Pane)
+	return !renders(trial.flatten(nil, root), math.MaxInt32, math.MaxInt32)
+}
+
+type mpair struct {
+	n       int
+	other   int
+	va      int
+	vb      int
+	same    bool
+}
+
+func (m *model) pair(layout uint64, a, b session.ID, call mcall) (mpair, error) {
+	n, other := idScope(a), idScope(b)
+	sa, sb := &m.scopes[n], &m.scopes[other]
+	ia, ib := sa.paneAt(a), sb.paneAt(b)
+	va, vb := m.holder(sa, a), m.holder(sb, b)
+	err := verdict(
+		rule{session.Denied, func() bool { return ia < 0 || ib < 0 || sa.panes[ia].park != 0 || sb.panes[ib].park != 0 }},
+		rule{session.Conflict, func() bool { return sa.stale(layout, call) || m.reserved(sa, va) || m.reserved(sb, vb) }},
+		rule{session.Limit, func() bool { return sa.exhausted(0, 0) }},
+	)
+	return mpair{n: n, other: other, va: va, vb: vb, same: err == nil && sa.panes[ia].project == sb.panes[ib].project}, err
+}
+
+func (m *model) move(c session.Move, call mcall) outcome {
+	p, err := m.pair(c.Layout, c.Pane, c.Beside, call)
+	if err != nil {
+		return outcome{err: err}
+	}
+	err = verdict(
+		rule{session.Invalid, func() bool { return !moveDefined(c, p) }},
+		rule{session.Limit, func() bool { return m.moveTooDeep(c, p) }},
+		rule{session.Invalid, func() bool { return c.Edge > session.Bottom }},
+		rule{session.Limit, func() bool { return m.moveTooWide(c, p) }},
+	)
+	if err != nil {
+		return outcome{err: err}
+	}
+	before := m.flatten(nil, m.scopes[p.n].views[p.vb].root)
+	after := m.flatten(nil, m.moved(c, p))
+	if p.va == p.vb && slices.Equal(before, after) {
+		return outcome{}
+	}
+	return outcome{fx: session.Effects{Retired: m.commit(p.n)}}
+}
+
+func (m *model) moved(c session.Move, p mpair) int {
+	m.remove(&m.scopes[p.n].views[p.va], c.Pane)
+	root := m.scopes[p.other].views[p.vb].root
+	m.place(m.find(root, c.Beside), c.Edge, c.Pane, c.Beside)
+	return root
+}
+
+// moveDefined says whether the leaves make a move: distinct Panes of one Project.
+func moveDefined(c session.Move, p mpair) bool {
+	return c.Pane != c.Beside && p.same
+}
+
+// afterMove is the model with c.Pane taken out of its View; root is the host View's root after that.
+func (m *model) afterMove(c session.Move, p mpair) (*model, int) {
+	trial := m.clone()
+	trial.remove(&trial.scopes[p.n].views[p.va], c.Pane)
+	return trial, trial.scopes[p.other].views[p.vb].root
+}
+
+// moveTooDeep is the edge-independent depth check: it needs the move to be defined.
+func (m *model) moveTooDeep(c session.Move, p mpair) bool {
+	if !moveDefined(c, p) {
+		return false
+	}
+	trial, root := m.afterMove(c, p)
+	return trial.depth(root, c.Beside) == splitLimit
+}
+
+// moveTooWide is the extent check: it also needs a defined edge.
+func (m *model) moveTooWide(c session.Move, p mpair) bool {
+	if !moveDefined(c, p) || c.Edge > session.Bottom {
+		return false
+	}
+	trial, root := m.afterMove(c, p)
+	trial.place(trial.find(root, c.Beside), c.Edge, c.Pane, c.Beside)
+	return !renders(trial.flatten(nil, root), math.MaxInt32, math.MaxInt32)
+}
+
+func (m *model) place(at int, edge session.Edge, pane, beside session.ID) {
+	axis := session.Axis(0)
+	if edge == 2 || edge == 3 {
+		axis = 1
+	}
+	if edge == 1 || edge == 3 {
+		m.split(at, axis, beside, pane)
+		return
+	}
+	m.split(at, axis, pane, beside)
+}
+
+func (m *model) swap(c session.Swap, call mcall) outcome {
+	p, err := m.pair(c.Layout, c.Pane, c.Other, call)
+	if err != nil {
+		return outcome{err: err}
+	}
+	if c.Pane == c.Other || !p.same {
+		return outcome{err: session.Invalid}
+	}
+	s := &m.scopes[p.n]
+	a := m.find(s.views[p.va].root, c.Pane)
+	b := m.find(s.views[p.vb].root, c.Other)
+	m.arena[a].pane, m.arena[b].pane = c.Other, c.Pane
+	return outcome{fx: session.Effects{Retired: m.commit(p.n)}}
+}
+
+func (m *model) proportion(c session.Proportion, call mcall) outcome {
+	p, err := m.pair(c.Layout, c.First, c.Second, call)
+	if err != nil {
+		return outcome{err: err}
+	}
+	s := &m.scopes[p.n]
+	if c.Ratio < 1 || c.Ratio > 9999 {
+		return outcome{err: session.Invalid}
+	}
+	if !p.same || p.va != p.vb || c.First == c.Second {
+		return outcome{err: session.Invalid}
+	}
+	root := s.views[p.va].root
+	pa := m.path(root, m.find(root, c.First))
+	pb := m.path(root, m.find(root, c.Second))
+	k := 0
+	for pa[k+1] == pb[k+1] {
+		k++
+	}
+	split := pa[k]
+	if m.arena[split].first != pa[k+1] {
+		return outcome{err: session.Invalid}
+	}
+	if !m.fitsAfter(func(trial *model) []session.Node {
+		trial.arena[split].ratio = c.Ratio
+		return trial.flatten(nil, root)
+	}) {
+		return outcome{err: session.Limit}
+	}
+	if m.arena[split].ratio == c.Ratio {
+		return outcome{}
+	}
+	m.arena[split].ratio = c.Ratio
+	return outcome{fx: session.Effects{Retired: m.commit(p.n)}}
+}
+
+// expectedTargets is what a plan requires, stated once as a rule: every
+// target the command names by ID, except the layout revision, which is not
+// an ID. An Open names a folder; it requires the Project when it reuses one.
+// The fields come from the command value, so this does not repeat
+// production's per-command table.
+func expectedTargets(c session.Command, result session.ID, launches []session.Launch) [2]session.ID {
+	var targets [2]session.ID
+	if _, open := c.(session.Open); open {
+		if len(launches) == 0 {
+			targets[0] = result
+		}
+		return targets
+	}
+	fields := reflect.ValueOf(c)
+	if fields.Kind() != reflect.Struct {
+		return targets
+	}
+	for i := range fields.NumField() {
+		if id, isID := fields.Field(i).Interface().(session.ID); isID && id != 0 {
+			targets[countTargets(targets)] = id
+		}
+	}
+	return targets
+}
+
+func countTargets(targets [2]session.ID) int {
+	for at, id := range targets {
+		if id == 0 {
+			return at
+		}
+	}
+	return 2
+}
+
+func (m *model) targetLost(targets [2]session.ID) bool {
+	for _, target := range targets {
+		if target == 0 {
+			continue
+		}
+		s := &m.scopes[idScope(target)]
+		_, active := s.kindOf(target)
+		if !active && s.parkAt(target) < 0 {
+			return true
+		}
+	}
+	return false
+}

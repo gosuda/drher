@@ -1,0 +1,399 @@
+//go:build linux
+
+package tailnet_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/tailnet"
+)
+
+func serveRejectProbe(listener *net.UnixListener, accepted *atomic.Bool) error {
+	conn, err := listener.AcceptUnix()
+	if err != nil {
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		return err
+	}
+	accepted.Store(true)
+	defer conn.Close()?
+	conn.SetDeadline(time.Now().Add(serverBudget))?
+	reader := bufio.NewReader(conn)
+	checkRequest(reader)?
+	writeResponse(conn, fixed(running))?
+	return conn.CloseWrite()
+}
+
+func probeRejectedPath(ctx context.Context, listener *net.UnixListener, path string) (readErr error, accepted bool, err error) {
+	var saw atomic.Bool
+	go group (ctx) {
+		go { serveRejectProbe(listener, &saw)? }
+		_, readErr = tailnet.Read(ctx, path)
+		listener.Close()?
+	}
+	return readErr, saw.Load(), nil
+}
+
+func checkRejectedListener(t *testing.T, listener *net.UnixListener, path string) {
+	t.Helper()
+	readErr, accepted, err := probeRejectedPath(t.Context(), listener, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accepted {
+		t.Fatalf("Read connected through rejected path %q", path)
+	}
+	if failureKind(t, readErr) != tailnet.BadSocketPath {
+		t.Fatalf("path %q: got %v, want BadSocketPath", path, readErr)
+	}
+}
+
+func TestSameUIDSocketAccepted(t *testing.T) {
+	status, err := ask(t, fixed(running))
+	if err != nil {
+		t.Fatalf("same-uid Unix socket rejected: %v", err)
+	}
+	if status.Self().Name().Raw() != "workbox" || status.Self().Name().String() != "workbox" {
+		t.Fatalf("unexpected self name: raw=%q display=%q", status.Self().Name().Raw(), status.Self().Name().String())
+	}
+}
+
+func TestAbstractSocketsRejected(t *testing.T) {
+	nonce := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	for name, addr := range map[string]string{
+		"abstract at":  "@drher-tailnet-abs-" + nonce,
+		"abstract nul": "\x00drher-tailnet-nul-" + nonce,
+	} {
+		t.Run(name, func(t *testing.T) {
+			listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: addr, Net: "unix"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkRejectedListener(t, listener, addr)
+		})
+	}
+}
+
+func checkRelativeLiveSocket(t *testing.T) {
+	path := socketPath(t)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(wd, path)
+	if err != nil || filepath.IsAbs(rel) || len(rel) >= 100 {
+		t.Fatalf("could not form short relative path from %q to %q: %q (%v)", wd, path, rel, err)
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRejectedListener(t, listener, rel)
+}
+
+func checkDatagramSocket(t *testing.T) {
+	dgramPath := socketPath(t)
+	dgram, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: dgramPath, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := dgram.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}()
+	_, err = tailnet.Read(t.Context(), dgramPath)
+	if failureKind(t, err) != tailnet.BadSocketPath {
+		t.Fatalf("datagram socket: got %v, want BadSocketPath", err)
+	}
+}
+
+func TestSocketPathFormRejected(t *testing.T) {
+	t.Run("embedded nul", func(t *testing.T) {
+		path := socketPath(t)
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRejectedListener(t, listener, path+"\x00ignored")
+	})
+
+	t.Run("relative live socket", func(t *testing.T) {
+		checkRelativeLiveSocket(t)
+	})
+
+	t.Run("datagram socket", func(t *testing.T) {
+		checkDatagramSocket(t)
+	})
+}
+
+func TestNonAbsoluteSocketPathsRejected(t *testing.T) {
+	for name, bad := range map[string]string{
+		"bare relative":   "tailscaled.sock",
+		"dot relative":    "./tailscaled.sock",
+		"parent relative": "../tailscaled.sock",
+		"root dir":        "/",
+		"trailing slash":  filepath.Dir(socketPath(t)) + "/",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := tailnet.Read(t.Context(), bad)
+			if failureKind(t, err) != tailnet.BadSocketPath {
+				t.Fatalf("path %q: got %v, want BadSocketPath", bad, err)
+			}
+		})
+	}
+}
+
+func headerOverWireCap(wireCap int) string {
+	probe := fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, wireCap)
+	totalLen := wireCap + 1 - len(probe)
+	for {
+		candidate := fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, totalLen)
+		if len(candidate)+totalLen == wireCap+1 {
+			return candidate
+		}
+		totalLen = wireCap + 1 - len(candidate)
+	}
+}
+
+func checkImmediateTooLarge(t *testing.T, head string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	started := time.Now()
+	result, err := exchange(t, ctx, func(conn *net.UnixConn) error {
+		writeResponse(conn, head)?
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failureKind(t, result.err) != tailnet.TooLarge {
+		t.Fatalf("oversized fixed Content-Length gave %v, want TooLarge", result.err)
+	}
+	if elapsed := result.returned.Sub(started); elapsed >= 500*time.Millisecond {
+		t.Fatalf("oversized fixed Content-Length stalled for %v", elapsed)
+	}
+}
+
+func TestOversizedContentLengthRejectedImmediately(t *testing.T) {
+	const wireCap = 128 << 20
+	for name, head := range map[string]string{
+		"above wire cap":       fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, wireCap+1),
+		"header plus body cap": headerOverWireCap(wireCap),
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkImmediateTooLarge(t, head)
+		})
+	}
+}
+
+func sendAddressAmplification(conn *net.UnixConn, targetWire int) error {
+	conn.SetDeadline(time.Now().Add(replyBudget))?
+	const prefix = `{"BackendState":"Running","Self":{"HostName":"workbox","DNSName":"workbox.example.ts.net.","Online":false,"OS":"","TailscaleIPs":[`
+	const suffix = `"::"],"InNetworkMap":true},"Peer":null}`
+	const elem = `"::",`
+	probeHead := fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, targetWire)
+	avail := targetWire - len(probeHead) - len(prefix) - len(suffix)
+	count := avail / len(elem)
+	bodyLen := len(prefix) + count*len(elem) + len(suffix)
+	head := fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, bodyLen)
+	w := bufio.NewWriterSize(conn, 64<<10)
+	w.WriteString(head)?
+	w.WriteString(prefix)?
+	block := bytes.Repeat([]byte(elem), 12800)
+	for remaining := count; remaining > 0; {
+		batch := min(remaining, 12800)
+		w.Write(block[:batch*len(elem)])?
+		remaining -= batch
+	}
+	w.WriteString(suffix)?
+	w.Flush()?
+	return conn.CloseWrite()
+}
+
+func appendPeerKey(dst []byte, index int) []byte {
+	var digitBuf [16]byte
+	digits := strconv.AppendInt(digitBuf[:0], int64(index), 10)
+	dst = append(dst, '"', 'p')
+	for pad := 7 - len(digits); pad > 0; pad-- {
+		dst = append(dst, '0')
+	}
+	return append(dst, digits...)
+}
+
+func sendPeerAmplification(conn *net.UnixConn, targetWire int) error {
+	conn.SetDeadline(time.Now().Add(replyBudget))?
+	const prefix = `{"BackendState":"Running","Self":{"HostName":"workbox","DNSName":"workbox.example.ts.net.","Online":false,"OS":"","TailscaleIPs":null,"InNetworkMap":true},"Peer":{`
+	const suffix = `}}`
+	const peerBody = `":{"HostName":"","DNSName":"","OS":"","Online":false,"TailscaleIPs":null,"InNetworkMap":true}`
+	const entryBytes = 9 + len(peerBody) + 1
+	probeHead := fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, targetWire)
+	avail := targetWire - len(probeHead) - len(prefix) - len(suffix)
+	count := (avail + 1) / entryBytes
+	bodyLen := len(prefix) + count*entryBytes - 1 + len(suffix)
+	head := fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, bodyLen)
+	w := bufio.NewWriterSize(conn, 64<<10)
+	w.WriteString(head)?
+	w.WriteString(prefix)?
+	var key [16]byte
+	for i := range count {
+		if i > 0 {
+			w.WriteByte(',')?
+		}
+		w.Write(appendPeerKey(key[:0], i))?
+		w.WriteString(peerBody)?
+	}
+	w.WriteString(suffix)?
+	w.Flush()?
+	return conn.CloseWrite()
+}
+
+func checkHostileRetained(t *testing.T, send func(*net.UnixConn, int) error) {
+	t.Helper()
+	const hostileWireCap = (128 << 20) - 1024
+	const allocatedCeiling = 32 << 20
+	const retainedCeiling = 64 << 20
+	var before, during, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	result, err := exchangeWith(t, t.Context(), readBefore(time.Now().Add(time.Hour)), func(conn *net.UnixConn) error {
+		return send(conn, hostileWireCap)
+	})
+	runtime.ReadMemStats(&during)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(result.status)
+	allocated := during.TotalAlloc - before.TotalAlloc
+	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	t.Logf("wire=%d cumulative_alloc=%d retained=%d err=%v", hostileWireCap, allocated, retained, result.err)
+	if allocated > allocatedCeiling {
+		t.Fatalf("hostile reply under %d-byte wire cap allocated %d bytes during decode (limit %d)", hostileWireCap, allocated, allocatedCeiling)
+	}
+	if retained > retainedCeiling {
+		t.Fatalf("hostile reply under %d-byte wire cap retained %d bytes (limit %d)", hostileWireCap, retained, retainedCeiling)
+	}
+	if failureKind(t, result.err) != tailnet.TooLarge {
+		t.Fatalf("hostile reply gave %v, want TooLarge", result.err)
+	}
+}
+
+func TestHostileReplyRetainedMemoryBounded(t *testing.T) {
+	for name, send := range map[string]func(*net.UnixConn, int) error{
+		"address amplification": sendAddressAmplification,
+		"peer amplification":    sendPeerAmplification,
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkHostileRetained(t, send)
+		})
+	}
+}
+
+func sendMaxEnvelope(conn *net.UnixConn) error {
+	conn.SetDeadline(time.Now().Add(replyBudget))?
+	addrs := "[" + strings.Repeat(`"::",`, 63) + `"::"]`
+	machineJSON := `{"HostName":"","DNSName":"","OS":"","Online":false,"TailscaleIPs":` + addrs + `,"InNetworkMap":true}`
+	w := bufio.NewWriterSize(conn, 64<<10)
+	w.WriteString(chunkedHead)?
+	chunk := make([]byte, 0, 32<<10)
+	chunk = append(chunk, `{"BackendState":"Running","Self":`...)
+	chunk = append(chunk, machineJSON...)
+	chunk = append(chunk, `,"Peer":{`...)
+	for i := range 10000 {
+		if i > 0 {
+			chunk = append(chunk, ',')
+		}
+		chunk = appendPeerKey(chunk, i)
+		chunk = append(chunk, `":`...)
+		chunk = append(chunk, machineJSON...)
+		if len(chunk) >= 32<<10 {
+			writeChunk(w, chunk)?
+			chunk = chunk[:0]
+		}
+	}
+	chunk = append(chunk, "}}"...)
+	writeChunk(w, chunk)?
+	w.WriteString("0\r\n\r\n")?
+	w.Flush()?
+	return conn.CloseWrite()
+}
+
+func TestMaxEnvelopeRetainedMemoryBounded(t *testing.T) {
+	const allocatedCeiling = 128 << 20
+	const retainedCeiling = 64 << 20
+	var before, during, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	result, err := exchangeWith(t, t.Context(), readBefore(time.Now().Add(time.Hour)), sendMaxEnvelope)
+	runtime.ReadMemStats(&during)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.err != nil {
+		t.Fatalf("maximum valid envelope (10,000 peers x 64 addresses) rejected: %v", result.err)
+	}
+	peers := 0
+	for peer := range result.status.Peers() {
+		peers++
+		addrs := 0
+		for range peer.Addresses() {
+			addrs++
+		}
+		if addrs != 64 {
+			t.Fatalf("peer %d had %d addresses, want 64", peers, addrs)
+		}
+	}
+	if peers != 10000 {
+		t.Fatalf("got %d peers, want 10000", peers)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(result.status)
+	allocated := during.TotalAlloc - before.TotalAlloc
+	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	t.Logf("max envelope (10000 peers x 64 addrs): cumulative_alloc=%d retained=%d", allocated, retained)
+	if allocated > allocatedCeiling {
+		t.Fatalf("maximum valid envelope allocated %d bytes during decode (limit %d)", allocated, allocatedCeiling)
+	}
+	if retained > retainedCeiling {
+		t.Fatalf("maximum valid envelope retained %d bytes (limit %d)", retained, retainedCeiling)
+	}
+}
+
+func TestExcessOpeningQuoteDoesNotWaitOnSocket(t *testing.T) {
+	bodyPrefix := `{"BackendState":"Running","Self":{"HostName":"workbox","DNSName":"workbox.example.ts.net.","Online":false,"OS":"","TailscaleIPs":[` + strings.Repeat(`"::",`, 64) + `"`
+	head := fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, len(bodyPrefix)+64)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	result, err := exchange(t, ctx, func(conn *net.UnixConn) error {
+		writeResponse(conn, head+bodyPrefix)?
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failureKind(t, result.err) != tailnet.TooLarge {
+		t.Fatalf("stalled after excess address opening quote gave %v, want TooLarge", result.err)
+	}
+	if elapsed := result.returned.Sub(started); elapsed >= 300*time.Millisecond {
+		t.Fatalf("stalled for %v instead of rejecting at opening quote", elapsed)
+	}
+}

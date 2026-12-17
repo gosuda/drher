@@ -1,0 +1,230 @@
+package session_test
+
+import (
+	"errors"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+func rect(column, row, columns, rows int) session.Rect {
+	return session.Rect{Column: column, Row: row, Columns: columns, Rows: rows}
+}
+
+func placements(t *testing.T, tree session.Tree, view session.ID, area session.Rect) []session.Placement {
+	t.Helper()
+	got, err := tree.Layout(nil, view, area)
+	if err != nil {
+		t.Fatalf("Layout(%d, %+v): %v", view, area, err)
+	}
+	return got
+}
+
+func TestLayoutGivesTheRemainderToTheSecondChild(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	view := w.viewOf(a)
+	b := w.divide(a, session.LeftRight)
+	c := w.divide(b, session.TopBottom)
+	got := placements(t, w.Tree(), view, rect(2, 1, 81, 11))
+	want := []session.Placement{{a, rect(2, 1, 40, 11)}, {b, rect(42, 1, 41, 5)}, {c, rect(42, 6, 41, 6)}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("placements %+v, want %+v", got, want)
+	}
+	w.close(session.PaneKind, b)
+	got = placements(t, w.Tree(), view, rect(1, 1, 81, 11))
+	if want := []session.Placement{{a, rect(1, 1, 40, 11)}, {c, rect(41, 1, 41, 11)}}; !slices.Equal(got, want) {
+		t.Fatalf("placements with a parked pane %+v, want %+v", got, want)
+	}
+}
+
+func TestLayoutRefusesAPaneBelowOneCell(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	view := w.viewOf(a)
+	b := w.divide(a, session.LeftRight)
+	w.do(session.Proportion{Layout: w.serial(a), First: a, Second: b, Ratio: 1})
+	if got := placements(t, w.Tree(), view, rect(1, 1, 10000, 1)); got[0].Rect.Columns != 1 {
+		t.Fatalf("10000 columns at 1/10000 gave %+v, want one column for the first pane", got)
+	}
+	if _, err := w.Tree().Layout(nil, view, rect(1, 1, 9999, 1)); !errors.Is(err, session.ErrArea) {
+		t.Fatalf("9999 columns at 1/10000 = %v, want ErrArea", err)
+	}
+	if _, err := w.Tree().Layout(nil, view, rect(1, 1, 10000, 0)); !errors.Is(err, session.Invalid) {
+		t.Fatalf("zero rows = %v, want Invalid", err)
+	}
+	if _, err := w.Tree().Layout(nil, b, rect(1, 1, 10, 10)); !errors.Is(err, session.Denied) {
+		t.Fatalf("Layout of a pane ID = %v, want Denied", err)
+	}
+	w.close(session.ViewKind, view)
+	if got := placements(t, w.Tree(), view, rect(1, 1, 1, 1)); len(got) != 0 {
+		t.Fatalf("a parked view placed %+v", got)
+	}
+}
+
+func TestLayoutUsesTheAdmissionDomain(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	view := w.viewOf(a)
+	b := w.divide(a, session.LeftRight)
+	for _, ratio := range []uint16{1, 3333, 5000, 9999} {
+		w.do(session.Proportion{Layout: w.serial(a), First: a, Second: b, Ratio: ratio})
+		for _, width := range []int{10000, 20001, math.MaxInt32 - 9999, math.MaxInt32} {
+			first := int(exactShare(uint64(width), ratio))
+			start := math.MaxInt32 - (width - 1)
+			want := []session.Placement{{a, rect(start, 1, first, 1)}, {b, rect(start+first, 1, width-first, 1)}}
+			if got := placements(t, w.Tree(), view, rect(start, 1, width, 1)); !slices.Equal(got, want) {
+				t.Fatalf("ratio %d of %d columns: %+v, want %+v", ratio, width, got, want)
+			}
+		}
+	}
+	outside := []session.Rect{
+		rect(0, 1, 10000, 1), rect(1, 0, 10000, 1), rect(-1, 1, 10000, 1), rect(1, -1, 10000, 1),
+		rect(math.MaxInt32, 1, 10000, 1), rect(1, math.MaxInt32, 10000, 2),
+	}
+	if math.MaxInt > math.MaxInt32 {
+		over := int64(math.MaxInt32) + 1
+		outside = append(outside, rect(1, 1, int(over), 1), rect(1, 1, 10000, int(over)))
+	}
+	for _, area := range outside {
+		if _, err := w.Tree().Layout(nil, view, area); !errors.Is(err, session.Invalid) {
+			t.Fatalf("Layout(%+v) = %v, want Invalid", area, err)
+		}
+	}
+	w.close(session.ViewKind, view)
+	for _, area := range []session.Rect{rect(1, 1, 0, 1), rect(1, 1, 1, -1)} {
+		if _, err := w.Tree().Layout(nil, view, area); !errors.Is(err, session.Invalid) {
+			t.Fatalf("parked view accepted invalid area %+v: %v", area, err)
+		}
+	}
+}
+
+func TestUnrepresentableLayoutsAreRefused(t *testing.T) {
+	w := roomy(t)
+	_, x := w.open(0, hostPath("/w/a"))
+	for depth := int64(1); ; depth++ {
+		y := w.divide(x, session.LeftRight)
+		c := session.Proportion{Layout: w.serial(x), First: x, Second: y, Ratio: 1}
+		if !leftmostFits(depth) {
+			if got := w.refusal(c); got != session.Limit {
+				t.Fatalf("depth %d at 1/10000: Proportion = %v, want Limit", depth, got)
+			}
+			break
+		}
+		w.do(c)
+	}
+	placements(t, w.Tree(), w.viewOf(x), rect(1, 1, math.MaxInt32, math.MaxInt32))
+	h := roomy(t)
+	_, a := h.open(0, hostPath("/w/c"))
+	deepest := h.chain(a, 31, across)
+	view := h.viewOf(a)
+	if _, err := h.Tree().Layout(nil, view, rect(1, 1, 1<<30, 1)); !errors.Is(err, session.ErrArea) {
+		t.Fatalf("31 halvings in 2^30 columns = %v, want ErrArea", err)
+	}
+	placements(t, h.Tree(), view, rect(1, 1, 1<<30+1, 1))
+	divide := session.Divide{Layout: h.serial(a), Pane: deepest, Axis: session.LeftRight, Start: term}
+	if got := h.refusal(divide); got != session.Limit {
+		t.Fatalf("a 32nd halving needs 2^31+1 columns; Divide = %v, want Limit", got)
+	}
+	divide.Axis = session.TopBottom
+	if got := h.refusal(divide); got != 0 {
+		t.Fatalf("a split across the other axis = %v, want accepted", got)
+	}
+}
+
+func TestDivideGeometryLimitPrecedesInvalidStart(t *testing.T) {
+	w := roomy(t)
+	_, pane := w.open(0, hostPath("/w/a"))
+	deepest := w.chain(pane, 31, across)
+	for _, start := range []session.Start{term, {Size: session.Size{Columns: 80}}, {Program: "\xff", Size: term.Size}} {
+		cmd := session.Divide{Layout: w.serial(pane), Pane: deepest, Axis: session.LeftRight, Start: start}
+		if got := w.refusal(cmd); got != session.Limit {
+			t.Fatalf("start %+v does not change the geometry limit: got %v", start, got)
+		}
+	}
+}
+
+func (w *world) leaves(view session.ID) []session.ID {
+	var ids []session.ID
+	for _, n := range w.layout(view) {
+		if n.Leaf() {
+			ids = append(ids, n.Pane)
+		}
+	}
+	return ids
+}
+
+// attempt applies an edit that may exceed the budget: Limit is an answer,
+// anything else fails the test. It reports whether the edit took.
+func (w *world) attempt(c session.Command) bool {
+	w.t.Helper()
+	step, plan := w.Prepare(c, w.now)
+	w.indexed(c)
+	if step.Refusal != 0 && step.Refusal != session.Limit {
+		w.t.Fatalf("Prepare(%+v) = %v", c, step.Refusal)
+	}
+	if step.Refusal == 0 {
+		if got := w.Commit(plan, w.now); got.Refusal != 0 {
+			w.t.Fatalf("Commit(%+v) = %v", c, got.Refusal)
+		}
+		w.indexed(c)
+		return true
+	}
+	return false
+}
+
+func TestMinimumExtentIsExact(t *testing.T) {
+	ratios := []uint16{1, 2, 3, 7, 13, 333, 5000, 6667, 9990, 9999}
+	for seed := range uint64(24) {
+		rng := rand.New(rand.NewPCG(seed, 7))
+		w := roomy(t)
+		_, first := w.open(0, hostPath("/w/a"))
+		view := w.viewOf(first)
+		took, widest := 0, 1
+		for range 30 {
+			leaves := w.leaves(view)
+			i, j := rng.IntN(len(leaves)), rng.IntN(len(leaves))
+			var edited bool
+			if i == j {
+				edited = w.attempt(session.Divide{Layout: w.serial(first), Pane: leaves[i], Axis: session.Axis(rng.IntN(2)), Start: term})
+			} else {
+				ratio := ratios[rng.IntN(len(ratios))]
+				edited = w.attempt(session.Proportion{Layout: w.serial(first), First: leaves[min(i, j)], Second: leaves[max(i, j)], Ratio: ratio})
+			}
+			if edited {
+				took++
+			}
+			columns, rows := session.MinimumExtent(w.Tree(), view)
+			widest = max(widest, int(columns), int(rows))
+			exactMinimum(t, w.Tree(), view)
+		}
+		// The oracle is only exercised where edits took and the extents grew.
+		if took < 15 || widest < 100 {
+			t.Fatalf("seed %d: only %d of 30 edits took and the greatest minimum extent was %d", seed, took, widest)
+		}
+	}
+}
+
+func exactMinimum(t *testing.T, tree session.Tree, view session.ID) {
+	t.Helper()
+	v := tree.View(view)
+	if v == nil {
+		t.Fatalf("view %d vanished", view)
+		return
+	}
+	layout := v.Layout.AppendNodes(nil)
+	columns, rows := session.MinimumExtent(tree, view)
+	if columns > math.MaxInt32 || rows > math.MaxInt32 {
+		t.Fatalf("accepted layout %v needs %d columns and %d rows", layout, columns, rows)
+	}
+	if !renders(layout, columns, rows) || columns > 1 && renders(layout, columns-1, rows) {
+		t.Fatalf("layout %v: %d columns is not the least width that shows every pane", layout, columns)
+	}
+	if rows > 1 && renders(layout, columns, rows-1) {
+		t.Fatalf("layout %v: %d rows is not the least height that shows every pane", layout, rows)
+	}
+	placements(t, tree, view, rect(1, 1, int(columns), int(rows)))
+}

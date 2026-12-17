@@ -1,0 +1,207 @@
+package session_test
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestCloseParksAndRestoreReturnsTheSameObjects(t *testing.T) {
+	w := roomy(t)
+	p, x := w.open(0, hostPath("/w/a"))
+	view := w.viewOf(x)
+	y := w.divide(x, session.LeftRight)
+	layout := w.layout(view)
+	serial := w.serial(p)
+	closed := w.do(session.Close{Layout: serial, Kind: session.ViewKind, Target: view})
+	park := w.Tree().Park(closed.Result) ?? session.Park{}
+	got := [...]any{park.ID, park.Project, park.Kind, park.Target, park.Deadline, park.Charge}
+	want := [...]any{closed.Result, p, session.ViewKind, view, parkFor, session.Counts{Views: 1, Panes: 2, Parks: 1}}
+	if got != want || !slices.Equal(closed.Parked, []session.ID{x, y}) || w.serial(p) != serial+1 {
+		t.Fatalf("Close gave park %+v parked %v serial %d, want %+v, [%d %d], %d", got, closed.Parked, w.serial(p), want, x, y, serial+1)
+	}
+	w.Exit(x)
+	w.now = parkFor - time.Nanosecond
+	restored := w.do(session.Restore{Layout: w.serial(p), Park: closed.Result})
+	vx, vy := w.Tree().Pane(x), w.Tree().Pane(y)
+	if restored.Result != view || !slices.Equal(w.layout(view), layout) || !slices.Equal(restored.Retired, []session.ID{closed.Result}) {
+		t.Fatalf("Restore gave %d layout %v retired %v, want view %d layout %v", restored.Result, w.layout(view), restored.Retired, view, layout)
+	}
+	if (vx?.Status ?? session.Live) != session.Exited || (vy?.Park ?? 1) != 0 || w.Tree().Park(closed.Result) != nil {
+		t.Fatal("Restore lost the exit during the park or left objects parked")
+	}
+	project := w.close(session.ProjectKind, p)
+	if charge := (w.Tree().Park(project)?.Charge ?? session.Counts{}); charge != (session.Counts{Projects: 1, Views: 1, Panes: 2, Parks: 1}) {
+		t.Fatalf("project park charge %+v", charge)
+	}
+}
+
+func TestExpireOrdersByDeadlineThenCreation(t *testing.T) {
+	w := newWorld(t, session.Counts{Projects: 2, Views: 4, Panes: 8, Parks: 4}, session.Counts{Projects: 1, Views: 1, Panes: 2, Parks: 1})
+	p, a1 := w.open(0, hostPath("/w/a"))
+	v1 := w.viewOf(a1)
+	a2 := w.divide(a1, session.LeftRight)
+	v2, b1 := w.newView(p)
+	b2 := w.divide(b1, session.TopBottom)
+	q, c1 := w.open(1, hostPath("/w/b"))
+	qv := w.viewOf(c1)
+	k3 := w.close(session.ProjectKind, q)
+	w.now = time.Second
+	k1 := w.close(session.PaneKind, a2)
+	k2 := w.close(session.ViewKind, v2)
+	w.now = 2 * time.Second
+	_, d1 := w.open(0, hostPath("/w/c"))
+	k4 := w.close(session.PaneKind, d1)
+	serials := [2]uint64{w.Tree().Serial(0), w.Tree().Serial(1)}
+	early := w.Tree()
+	fx := w.Expire(parkFor - time.Nanosecond)
+	if fx.Disposed != nil || fx.Retired != nil || snapshot(early) != snapshot(w.Tree()) {
+		t.Fatalf("Expire before every deadline changed the tree: %+v", fx)
+	}
+	fx = w.Expire(time.Second + parkFor)
+	next := w.Tree()
+	if want := []session.ID{c1, a2, b1, b2}; !slices.Equal(fx.Disposed, want) {
+		t.Fatalf("disposed %v, want %v", fx.Disposed, want)
+	}
+	if want := []session.ID{k3, qv, q, k1, k2, v2}; !slices.Equal(fx.Retired, want) {
+		t.Fatalf("retired %v, want %v", fx.Retired, want)
+	}
+	if next.Serial(0) != serials[0]+2 || next.Serial(1) != serials[1]+1 || next.Park(k4) == nil {
+		t.Fatalf("serials %d %d after expiry from %v, or the later park %d expired early", next.Serial(0), next.Serial(1), serials, k4)
+	}
+	if got := (next.View(v1) ?? session.View{}).Layout.AppendNodes(nil); !slices.Equal(got, []session.Node{leaf(a1)}) {
+		t.Fatalf("view %d layout %v after its pane expired, want only %d", v1, got, a1)
+	}
+}
+
+func TestExitIsPermanentAndDisposesNothing(t *testing.T) {
+	w := roomy(t)
+	p, x := w.open(0, hostPath("/w/a"))
+	before := w.Tree()
+	w.Exit(x)
+	exited := w.Tree()
+	if (exited.Pane(x)?.Status ?? session.Live) != session.Exited || exited.Serial(0) != before.Serial(0) {
+		t.Fatal("Exit did not mark the pane Exited, or it changed the layout serial")
+	}
+	w.Exit(x)
+	w.Exit(p)
+	if snapshot(w.Tree()) != snapshot(exited) || (before.Pane(x)?.Status ?? session.Exited) != session.Live {
+		t.Fatal("Exit changed an old snapshot or a second Exit changed the tree")
+	}
+	w.close(session.ViewKind, w.viewOf(x))
+	w.Expire(parkFor)
+	if w.Tree().Pane(x) != nil || w.Tree().Project(p) != nil {
+		t.Fatal("expiry of the only view kept its exited pane or its project")
+	}
+}
+
+func TestExpiryPrecedesEveryCommand(t *testing.T) {
+	for _, name := range []string{"Prepare", "Commit", "Restore"} {
+		checkExpiry(t, name)
+	}
+}
+
+func checkExpiry(t *testing.T, name string) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	first := w.viewOf(a)
+	_, b := w.newView(p)
+	park := w.close(session.ViewKind, first)
+	serial := w.serial(b)
+	divide := session.Divide{Layout: serial, Pane: b, Start: term}
+	restore := session.Restore{Layout: serial, Park: park}
+	var step session.Step
+	want := session.Conflict
+	switch name {
+	case "Prepare":
+		step, _ = w.Prepare(divide, parkFor)
+	case "Commit":
+		_, plan := w.Prepare(divide, parkFor-time.Second)
+		step = w.Commit(plan, parkFor)
+	case "Restore":
+		early, plan := w.Prepare(restore, parkFor-time.Nanosecond)
+		if early.Refusal != 0 {
+			t.Fatalf("Restore before expiry: %v", early.Refusal)
+		}
+		step = w.Commit(plan, parkFor)
+		want = session.Denied
+	}
+	if step.Refusal != want || w.Tree().View(first) != nil || w.Tree().Serial(0) != serial+1 {
+		t.Fatalf("%s at deadline: got %v at serial %d, want %v after expiry", name, step.Refusal, w.Tree().Serial(0), want)
+	}
+	if !slices.Equal(step.Effects.Disposed, []session.ID{a}) || !slices.Equal(step.Effects.Retired, []session.ID{park, first}) {
+		t.Fatalf("%s at the deadline lost the expiry effects: %+v", name, step.Effects)
+	}
+}
+
+func TestEqualDeadlinesExpireInCreationOrderAcrossScopes(t *testing.T) {
+	for _, scopeOneFirst := range []bool{true, false} {
+		w := roomy(t)
+		q, b := w.open(1, hostPath("/w/b"))
+		p, a := w.open(0, hostPath("/w/a"))
+		qv, pv := w.viewOf(b), w.viewOf(a)
+		closings := [][3]session.ID{{q, qv, b}, {p, pv, a}}
+		if !scopeOneFirst {
+			closings[0], closings[1] = closings[1], closings[0]
+		}
+		var disposed, retired []session.ID
+		for _, c := range closings {
+			park := w.close(session.ProjectKind, c[0])
+			disposed = append(disposed, c[2])
+			retired = append(retired, park, c[1], c[0])
+		}
+		fx := w.Expire(parkFor)
+		if !slices.Equal(fx.Disposed, disposed) || !slices.Equal(fx.Retired, retired) {
+			t.Fatalf("expiry of equal deadlines gave %+v, want disposed %v retired %v", fx, disposed, retired)
+		}
+	}
+}
+
+func TestSerialBoundRefusesBeforeCreating(t *testing.T) {
+	share := session.Counts{Projects: 1, Views: 2, Panes: 4, Parks: 2}
+	w := newWorld(t, session.Counts{}, share)
+	session.WithCounters(w.Instance, 1, serialLimit-3, 1)
+	p, a := w.open(1, hostPath("/w/b"))
+	last := w.divide(a, session.LeftRight)
+	if uint64(last)&serialLimit != serialLimit || idScope(last) != 1 {
+		t.Fatalf("the last pane has ID %#x, want scope 1 and serial 2^58-1", uint64(last))
+	}
+	for _, c := range []session.Command{
+		session.NewView{Layout: w.serial(p), Project: p, Start: term},
+		session.Divide{Layout: w.serial(p), Pane: a, Start: term},
+		session.Close{Layout: w.serial(p), Kind: session.PaneKind, Target: a},
+	} {
+		if got := w.refusal(c); got != session.Limit {
+			t.Fatalf("%+v after the last serial = %v, want Limit", c, got)
+		}
+	}
+	v := newWorld(t, session.Counts{}, share)
+	session.WithCounters(v.Instance, 1, 1, serialLimit-5)
+	q, c := v.open(1, hostPath("/w/b"))
+	_, d := v.newView(q)
+	e := v.divide(d, session.LeftRight)
+	park := v.close(session.PaneKind, c)
+	for _, cmd := range []session.Command{
+		session.Swap{Layout: v.serial(d), Pane: d, Other: e},
+		session.Divide{Layout: v.serial(d), Pane: d, Start: term},
+		session.Close{Layout: v.serial(d), Kind: session.PaneKind, Target: e},
+	} {
+		if got := v.refusal(cmd); got != session.Limit {
+			t.Fatalf("%+v with serial %d and one reservation = %v, want Limit", cmd, v.serial(d), got)
+		}
+	}
+	_, plan := v.Prepare(session.Restore{Layout: v.serial(d), Park: park}, 0)
+	if restored := v.Commit(plan, 0); restored.Refusal != 0 || v.Tree().Serial(1) != serialLimit {
+		t.Fatalf("Restore failed to spend its reserved revision: %v", restored.Refusal)
+	}
+	w = newWorld(t, session.Counts{}, share)
+	session.WithCounters(w.Instance, 1, 1, serialLimit-3)
+	_, a = w.open(1, hostPath("/w/b"))
+	w.close(session.PaneKind, a)
+	w.Expire(parkFor)
+	if w.Tree().Serial(1) != serialLimit {
+		t.Fatal("expiry did not spend its reserved revision")
+	}
+}

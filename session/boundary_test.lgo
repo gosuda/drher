@@ -1,0 +1,65 @@
+package session_test
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestLayoutReturnsItsBufferOnFailure(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.LeftRight)
+	w.do(session.Proportion{Layout: w.serial(a), First: a, Second: b, Ratio: 9999})
+	w.divide(b, session.LeftRight)
+	view := w.viewOf(a)
+	buf := make([]session.Placement, 1, 8)
+	buf[0].Pane = a
+	var want error = session.Invalid
+	check := func(got []session.Placement, err error) {
+		if !errors.Is(err, want) || len(got) != 1 || cap(got) != 8 || &got[0] != &buf[0] || got[0].Pane != a {
+			t.Fatalf("Layout failed with %v and returned len/cap %d/%d instead of the input buffer", err, len(got), cap(got))
+		}
+	}
+	check(w.Tree().Layout(buf, view, rect(1, 1, 0, 1)))
+	want = session.ErrArea
+	check(w.Tree().Layout(buf, view, rect(1, 1, 10, 1)))
+	want = session.Denied
+	check(w.Tree().Layout(buf, a, rect(1, 1, 10, 1)))
+}
+
+func TestNilPartitionAssignsNoFolders(t *testing.T) {
+	for _, policy := range []session.Partition{nil, func(string) (int, bool) { return 0, false }} {
+		instance, err := session.New(testShares(), policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		epoch, err := instance.Epoch(hardGrid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		step, _ := epoch.Prepare(session.Open{Layout: 1, Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}, 0)
+		if step.Refusal != session.Denied {
+			t.Fatalf("no scope assigned to the folder: %v", step.Refusal)
+		}
+	}
+}
+
+func TestInvalidAxisDoesNotDefineAnExtent(t *testing.T) {
+	w := roomy(t)
+	_, pane := w.open(0, hostPath("/w/a"))
+	for _, axis := range []session.Axis{session.LeftRight, session.TopBottom} {
+		for range 2 {
+			other := w.divide(pane, axis)
+			w.do(session.Proportion{Layout: w.serial(pane), First: pane, Second: other, Ratio: 1})
+		}
+		for range 4 {
+			w.divide(pane, axis)
+		}
+		want := session.Invalid
+		if got := w.refusal(session.Divide{Layout: w.serial(pane), Pane: pane, Axis: 2, Start: term}); got != want {
+			t.Fatalf("after exhausting the %v axis: Divide with invalid axis = %v, want %v", axis, got, want)
+		}
+	}
+}

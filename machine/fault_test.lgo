@@ -1,0 +1,506 @@
+package machine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+const faultEnv = "DRHER_MACHINE_FAULT"
+const watchRetryMark = "watch-retried"
+
+func installFaults() {
+	if filepath.Base(os.Args[0]) == ownerProgName && os.Getenv(ownerModeEnv) == "adopted-helper" {
+		runtime.LockOSThread()
+	}
+	mode := os.Getenv(faultEnv)
+	if os.Args[0] == probeName && mode == "probe-exits" {
+		os.Exit(0)
+	}
+	if os.Args[0] != supervisorName {
+		return
+	}
+	if ready := os.Getenv(ownerReadyEnv); ready != "" {
+		if err := waitForObservation(ready); err != nil {
+			if errors.Is(err, io.EOF) {
+				dir := filepath.Join(filepath.Dir(ready), "supervisor")
+				err = errors.Join(err, writeMark(dir, 3))
+			}
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	}
+	installSupervisorFault(mode)
+}
+
+// installSupervisorFault replaces one step of the supervisor by its fault.
+func installSupervisorFault(mode string) {
+	switch mode {
+	case "deny-link", "interrupted-link", "deny-watch", "no-readiness":
+		pollDescriptors = faultyPoll
+	case "cancel-preparing":
+		openProbePipe = heldProbePipe
+	case "wrong-status":
+		waitChild = func(pid int) (int, int32, error) {
+			child, _, err := waitReady(pid)
+			return child, 0, err
+		}
+	case "deny-open":
+		openChild = func(int, int) (int, error) { return -1, unix.EPERM }
+	case "deny-signal":
+		endChild = func(d *drain, c child) { d.fail(refuseDescriptorSignal, unix.EPERM) }
+	case "deny-wait":
+		waitChild = func(int) (int, int32, error) { return -1, 0, unix.EPERM }
+		proveStop = checkProbeExhaustion
+	case "interrupted-wait":
+		wait4 = func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) { return -1, unix.EINTR }
+		proveStop = checkProbeExhaustion
+	case "probe-hidden", "cancel-probe":
+		scanChildren = omitProbe
+		proveStop = checkProbeExhaustion
+	case "cancel-preflight":
+		waitChild = holdPreflightWait
+		proveStop = checkProbeExhaustion
+	case "probe-exits", "probe-esrch":
+		openChild = func(int, int) (int, error) { return -1, unix.ESRCH }
+	case "unrecorded-send":
+		endChild = func(d *drain, c child) {
+			sendKill(d, c)
+			d.sent = false
+		}
+	default:
+		installAfterProbeFault(mode)
+	}
+}
+
+func installAfterProbeFault(mode string) {
+	switch mode {
+	case "post-wait":
+		proveStop = failProgramWait
+	case "late-eintr", "watch-denied":
+		proveStop = faultWatchAfterProof
+	case "delayed-program-reap":
+		proveStop = delayedProgramReapAfterProof
+	case "deny-program-signal":
+		proveStop = denyProgramSignalAfterProof
+	case "drain-misses=6":
+		proveStop = missKillsAfterProof
+	case "before-launch":
+		proveStop = pauseBeforeLaunch
+	}
+}
+
+// missKillsAfterProof lets the first six kills of the drain go unsent.
+func missKillsAfterProof(view *os.Root) outcome {
+	result := probeStop(view)
+	misses := 6
+	endChild = func(d *drain, c child) {
+		if misses > 0 {
+			misses--
+			return
+		}
+		sendKill(d, c)
+	}
+	return result
+}
+
+var probeHeld bool
+
+// omitProbe never kills the probe. With cancel-probe it first stops the probe
+// once, as a stopped job is stopped, records the supervisor and the probe,
+// and waits for the owner to end the link: the proof is then interrupted
+// while the probe cannot read its release.
+func omitProbe(d *drain, view *os.Root) {
+	if os.Getenv(faultEnv) != "cancel-probe" || probeHeld {
+		return
+	}
+	probeHeld = true
+	d.fail(0, holdStoppedProbe(d.program))
+}
+
+func holdStoppedProbe(probe int) error {
+	fd := unix.PidfdOpen(probe, 0)?
+	defer unix.Close(fd)?
+	unix.PidfdSendSignal(fd, unix.SIGSTOP, nil, 0)?
+	awaitProcessStopped(probe)?
+	dir := filepath.Join(os.Getenv(treeMarksEnv), "probe")
+	writeMark(dir, 1)?
+	writeMarkOf(dir, 2, probe)?
+	return awaitLinkEnd()
+}
+
+func awaitProcessStopped(pid int) error {
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		state, _, _, _, err := procStat(pid)
+		if err != nil || state == 'T' {
+			return err
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			return fmt.Errorf("process %d did not stop", pid)
+		}
+	}
+}
+
+func awaitLinkEnd() error {
+	events := []unix.PollFd{{Fd: 0, Events: unix.POLLIN}}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, err := unix.Poll(events, 10)
+		if err != nil && !errors.Is(err, unix.EINTR) {
+			return err
+		}
+		if events[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
+			return nil
+		}
+	}
+	return errors.New("the owner kept the link")
+}
+
+func holdPreflightWait(pid int) (int, int32, error) {
+	if pid != -1 {
+		return waitReady(pid)
+	}
+	if err := markPreflightAndAwaitLink(); err != nil {
+		waitChild = waitReady
+		return -1, 0, err
+	}
+	waitChild = waitReady
+	return waitReady(pid)
+}
+
+func markPreflightAndAwaitLink() error {
+	writeMark(filepath.Join(os.Getenv(treeMarksEnv), "preflight"), 1)?
+	return awaitLinkEnd()
+}
+
+func delayedProgramReapAfterProof(view *os.Root) outcome {
+	result := probeStop(view)
+	if result.err == nil {
+		endChild = denyOnlyProgramSignal
+		scanChildren = func(d *drain, root *os.Root) {
+			scanChildren = (*drain).scan
+			waitChild = func(pid int) (int, int32, error) {
+				waitChild = waitReady
+				return 0, 0, nil
+			}
+			d.candidate(strconv.Itoa(d.program))
+			d.scan(root)
+		}
+	}
+	return result
+}
+
+func denyOnlyProgramSignal(d *drain, c child) {
+	if c.pid == d.program {
+		d.fail(refuseDescriptorSignal, unix.EPERM)
+		return
+	}
+	sendKill(d, c)
+}
+
+func failProgramWait(view *os.Root) outcome {
+	result := probeStop(view)
+	waitChild = func(pid int) (int, int32, error) {
+		waitChild = waitReady
+		return -1, 0, unix.EPERM
+	}
+	return result
+}
+
+func checkProbeExhaustion(view *os.Root) outcome {
+	result := probeStop(view)
+	var status unix.WaitStatus
+	for {
+		_, err := unix.Wait4(-1, &status, unix.WNOHANG|unix.WALL, nil)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.ECHILD) {
+			return result
+		}
+		break
+	}
+	if err := waitChildren(); err != nil {
+		return outcome{status: notRun, refusal: refuseWait, err: err}
+	}
+	return outcome{status: notRun, refusal: refuseWait, err: unix.EBUSY}
+}
+
+func heldProbePipe(pipe []int, flags int) error {
+	unix.Pipe2(pipe, flags)?
+	errdefer unix.Close(pipe[0])?
+	errdefer unix.Close(pipe[1])?
+	writeMark(filepath.Join(os.Getenv(treeMarksEnv), "preparing"), 1)?
+	return awaitLinkEnd()
+}
+
+func faultyPoll(events []unix.PollFd, timeout int) (int, error) {
+	mode := os.Getenv(faultEnv)
+	if len(events) == 1 && events[0].Fd == 0 {
+		switch mode {
+		case "deny-link":
+			return 0, unix.EPERM
+		case "interrupted-link":
+			return 0, unix.EINTR
+		}
+	}
+	if len(events) == 2 {
+		switch mode {
+		case "deny-watch":
+			return 0, unix.EACCES
+		case "no-readiness":
+			pollDescriptors = unix.Poll
+			return 0, nil
+		}
+	}
+	return unix.Poll(events, timeout)
+}
+
+func faultWatchAfterProof(view *os.Root) outcome {
+	result := probeStop(view)
+	pollDescriptors = programWatchFault
+	return result
+}
+
+// denyProgramSignalAfterProof keeps the probe proof intact and refuses
+// every signal after it, so only the program watch can still signal.
+func denyProgramSignalAfterProof(view *os.Root) outcome {
+	result := probeStop(view)
+	if result.err == nil {
+		endChild = func(d *drain, c child) { d.fail(refuseDescriptorSignal, unix.EPERM) }
+	}
+	return result
+}
+
+// programWatchFault fails the first watch of the running program. With
+// watch-denied the poll is refused once the program recorded itself; with
+// late-eintr the poll is interrupted just as its internal tick expires.
+func programWatchFault(events []unix.PollFd, timeout int) (int, error) {
+	if len(events) != 2 {
+		return unix.Poll(events, timeout)
+	}
+	pollDescriptors = unix.Poll
+	if os.Getenv(faultEnv) == "watch-denied" {
+		if err := awaitMarks(os.Getenv(treeMarksEnv), 1, 2*time.Second); err != nil {
+			return 0, unix.ETIMEDOUT
+		}
+		return 0, unix.EACCES
+	}
+	deadline := time.Now().Add(time.Duration(timeout) * time.Millisecond)
+	var mask *unix.Sigset_t?
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		limit := unix.NsecToTimespec(int64(remaining))
+		n, err := unix.Ppoll(events, &limit, mask)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n != 0 {
+			return n, err
+		}
+	}
+	pollDescriptors = retryProgramWatch
+	return 0, unix.EINTR
+}
+
+func retryProgramWatch(events []unix.PollFd, timeout int) (int, error) {
+	if len(events) == 2 && timeout > 0 {
+		pollDescriptors = unix.Poll
+		os.WriteFile(filepath.Join(os.Getenv(treeMarksEnv), watchRetryMark), nil, 0o600)?
+	}
+	return unix.Poll(events, timeout)
+}
+
+func pauseBeforeLaunch(view *os.Root) outcome {
+	result := probeStop(view)
+	if result.err == nil {
+		result.fail(0, waitForOwnerDeath())
+		// A wrongly launched program must be able to publish its mark
+		// before a pending stop kills it.
+		endChild = func(d *drain, c child) {
+			d.fail(0, awaitMarks(os.Getenv(treeMarksEnv), 1, 2*time.Second))
+			sendKill(d, c)
+		}
+	}
+	return result
+}
+
+func waitForOwnerDeath() error {
+	dir := os.Getenv(treeMarksEnv)
+	os.WriteFile(filepath.Join(dir, "owner.ready"), []byte("ready\n"), 0o600)?
+	deadline := time.Now().Add(5 * time.Second)
+	fd := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)?
+	defer unix.Close(fd)?
+	_ = unix.InotifyAddWatch(fd, dir, unix.IN_CREATE|unix.IN_MOVED_TO)?
+	events := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	marker := filepath.Join(dir, "continue")
+	var changes [4096]byte
+	for time.Now().Before(deadline) {
+		_, err := os.Stat(marker)
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		ready := poll(events, deadline)?
+		if !ready {
+			break
+		}
+		_, err = unix.Read(fd, changes[:])
+		if err != nil && !errors.Is(err, unix.EINTR) && !errors.Is(err, unix.EAGAIN) {
+			return err
+		}
+	}
+	return errors.New("owner did not exit")
+}
+
+// The owner retains the only wait right and a descriptor from the fork.
+// Even if the observer never obtains a mark, closing its pipe aborts the
+// launch and reaps the supervisor before the owner returns.
+func (l *observedLaunch) startObservedSupervisor(cmd *exec.Cmd) error {
+	switch os.Getenv(ownerModeEnv) {
+	case "lost-group":
+		cmd.SysProcAttr.Setpgid = false
+	case "foreign-group":
+		group := strconv.Atoi(os.Getenv(treeGroupEnv))?
+		cmd.SysProcAttr.Pgid = group
+	}
+	reader, writer := os.Pipe()?
+	l.handle = -1
+	cmd.SysProcAttr.PidFD = &l.handle
+	cmd.ExtraFiles = []*os.File{reader}
+	startErr := startBudgeted(cmd)
+	readerErr := reader.Close()
+	if cmd.Process == nil {
+		writerErr := writer.Close()
+		return errors.Join(startErr, readerErr, writerErr)
+	}
+	err := errors.Join(startErr, readerErr)
+	if err == nil {
+		err = readPermit(os.Stdin, time.Now().Add(10*time.Second))
+	}
+	if err == nil {
+		_, err = writer.Write([]byte{1})
+	}
+	if err != nil && !delayedAbort(err) {
+		err = errors.Join(err, l.abortSupervisor())
+	}
+	writerErr := writer.Close()
+	return errors.Join(err, writerErr)
+}
+
+// runWithOwnerHelper keeps an unmarked child on a different owner thread
+// from the supervisor. Only the owner holds the write end of its pipe.
+func runWithOwnerHelper(mode string) error {
+	if mode != "adopted-helper" {
+		runtime.LockOSThread()
+	}
+	defer runtime.UnlockOSThread()
+	if mode == "adopted-helper" && unix.Gettid() != os.Getpid() {
+		return errors.New("adoption owner left the startup thread")
+	}
+	dir := filepath.Join(os.Getenv(treeMarksEnv), "helper")
+	os.Mkdir(dir, 0o700)?
+	helper := exec.Command("/bin/cat")
+	helper.Env = os.Environ()
+	input := helper.StdinPipe()?
+	startErr := startOwnerHelper(mode, helper)
+	if helper.Process == nil {
+		return errors.Join(startErr, input.Close())
+	}
+	defer waitFixture(helper)?
+	defer input.Close()?
+	if startErr != nil {
+		return startErr
+	}
+	writeMarkOf(dir, 1, helper.Process.Pid)?
+	go group (context.Background(), limit = 1) {
+		go { runOwnerTree(mode)? }
+	}
+	return nil
+}
+
+// Exiting a locked goroutine retires its thread. Linux transfers its
+// still-running child to a different thread without changing PPid.
+func startOwnerHelper(mode string, helper *exec.Cmd) error {
+	if mode != "adopted-helper" {
+		return startBudgeted(helper)
+	}
+	go group (context.Background(), limit = 1) {
+		go {
+			runtime.LockOSThread()
+			creator := filepath.Join(os.Getenv(treeMarksEnv), "helper", "creator")
+			os.WriteFile(creator, []byte(strconv.Itoa(unix.Gettid())), 0o600)?
+			startBudgeted(helper)?
+		}
+	}
+	return nil
+}
+
+// runWithoutWaitid denies waitid to every thread of this owner, as a sandbox
+// can while wait4 works. Cmd.Wait then fails without reaping the supervisor.
+// The run must report that first error, and the supervisor must still be
+// reaped once it ends.
+func runWithoutWaitid() error {
+	denyWaitid()?
+	env := filterEnv(os.Environ(), ownerModeEnv, ownerProgramEnv, ownerReadyEnv)
+	_, _, err := Resolver{Program: os.Getenv(ownerProgramEnv), Env: env}.run(context.Background(), nil)
+	if kind, ok := failureKind(err); !ok || kind != SSHCleanup || !errors.Is(err, unix.EPERM) {
+		return fmt.Errorf("want %s with the wait error, got: %w", SSHCleanup, err)
+	}
+	return awaitNoChildren(5 * time.Second)
+}
+
+func denyWaitid() error {
+	filter := [...]unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: unix.SYS_WAITID, Jf: 1},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
+	}
+	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?
+	thread, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&program)))
+	runtime.KeepAlive(&filter)
+	if errno != 0 {
+		return fmt.Errorf("seccomp unavailable: %w", errno)
+	}
+	if thread != 0 {
+		return fmt.Errorf("seccomp unavailable: thread %d kept another filter", thread)
+	}
+	return nil
+}
+
+// awaitNoChildren waits until no thread of this process has a child, reaped
+// or not. A child list that cannot be read is an error.
+func awaitNoChildren(bound time.Duration) error {
+	deadline := time.Now().Add(bound)
+	for {
+		children, err := childrenOf(os.Getpid())
+		if err != nil || len(children) == 0 {
+			return err
+		}
+		for _, child := range children {
+			child.requireGone(deadline)?
+		}
+	}
+}

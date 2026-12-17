@@ -1,0 +1,107 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+
+	"golang.org/x/sys/unix"
+)
+
+type policy struct {
+	arch    uint32
+	group   int
+	session int
+}
+
+func mustDeny(target int) error {
+	if err := unix.Kill(target, 0); !errors.Is(err, unix.EACCES) {
+		return errors.Join(fmt.Errorf("kill(%d, 0) did not return EACCES", target), err)
+	}
+	return nil
+}
+
+func (p policy) prove() error {
+	mustDeny(0)?
+	mustDeny(-1)?
+	unix.Kill(os.Getpid(), 0)?
+	if p.group != 0 {
+		mustDeny(-p.group)?
+		mustDeny(-p.session)?
+	}
+	go group (context.Background()) {
+		go {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			mustDeny(0)?
+		}
+	}
+	return nil
+}
+
+func checkedID(id int, err error) (int, error) {
+	if err != nil {
+		return 0, err
+	}
+	if id <= 0 {
+		return 0, fmt.Errorf("invalid group or session ID %d", id)
+	}
+	return id, nil
+}
+
+func printPTYRoute(flag int) error {
+	fd := unix.PidfdOpen(os.Getpid(), 0)?
+	defer unix.Close(fd)?
+	route := "pidfd"
+	switch err := unix.PidfdSendSignal(fd, 0, nil, flag); err {
+	case nil, unix.ESRCH:
+	case unix.EINVAL:
+		route = "numeric"
+	default:
+		return err
+	}
+	_, err := fmt.Fprintln(os.Stdout, route)
+	return err
+}
+
+func launch(args []string) error {
+	if len(args) == 1 && args[0] == "-pty-route" {
+		return printPTYRoute(unix.PIDFD_SIGNAL_PROCESS_GROUP)
+	}
+	var p policy
+	if len(args) > 0 && args[0] == "-group" {
+		args = args[1:]
+		p.group = checkedID(unix.Getpgid(0))?
+		p.session = checkedID(unix.Getsid(0))?
+	}
+	if len(args) == 0 {
+		return errors.New("usage: sigexec [-group] test-binary [arguments...]")
+	}
+	switch runtime.GOARCH {
+	case "amd64":
+		p.arch = unix.AUDIT_ARCH_X86_64
+	case "arm64":
+		p.arch = unix.AUDIT_ARCH_AARCH64
+	default:
+		return fmt.Errorf("unsupported Linux architecture %s", runtime.GOARCH)
+	}
+	if errors.Is(unix.Kill(0, 0), unix.EACCES) {
+		return errors.New("outer policy already denies kill(0, 0)")
+	}
+	runtime.LockOSThread()
+	unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?
+	p.install(unix.SECCOMP_FILTER_FLAG_TSYNC)?
+	p.prove()?
+	return unix.Exec(args[0], args, os.Environ())
+}
+
+func main() {
+	if err := launch(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "drher sigexec:", err)
+		os.Exit(2)
+	}
+}

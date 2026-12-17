@@ -1,0 +1,20 @@
+package session_test
+
+import (
+	"testing"
+	"unicode"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestWindowsDriveIsAnyASCIILetter: under the Windows rules a drive root is
+// one ASCII letter of either case, a colon and a separator. The oracle is the
+// Unicode letter class restricted to ASCII, not the parser's ranges.
+func TestWindowsDriveIsAnyASCIILetter(t *testing.T) {
+	for b := range unicode.MaxASCII + 1 {
+		path := string(rune(b)) + `:\w`
+		if got, want := session.Grammar(path, true), unicode.IsLetter(rune(b)); got != want {
+			t.Errorf("Grammar(%q) = %v, want %v", path, got, want)
+		}
+	}
+}

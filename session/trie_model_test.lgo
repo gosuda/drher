@@ -1,0 +1,146 @@
+package session
+
+import (
+	"math/rand/v2"
+	"slices"
+	"testing"
+)
+
+type probeKey ID
+
+func (k probeKey) key() ID { return ID(k) }
+
+// sortedSet is the oracle: the keys a trie holds, ascending.
+type sortedSet []ID
+
+func (s sortedSet) has(k ID) bool {
+	_, found := slices.BinarySearch(s, k)
+	return found
+}
+
+func (s sortedSet) with(k ID) sortedSet {
+	i, found := slices.BinarySearch(s, k)
+	if found {
+		return s
+	}
+	return slices.Insert(s, i, k)
+}
+
+func (s sortedSet) without(k ID) sortedSet {
+	i, found := slices.BinarySearch(s, k)
+	if !found {
+		return s
+	}
+	return slices.Delete(s, i, i+1)
+}
+
+func nodesOf(n *crit[probeKey]?, seen map[*crit[probeKey]]bool) {
+	if n == nil {
+		return
+	}
+	seen[n] = true
+	kids := n.kids
+	if kids == nil {
+		return
+	}
+	nodesOf(kids[0], seen)
+	nodesOf(kids[1], seen)
+}
+
+// unshared counts the nodes of after that before does not hold: the nodes an
+// edit of a persistent trie had to write.
+func unshared(before, after trie[probeKey]) int {
+	old := map[*crit[probeKey]]bool{}
+	nodesOf(before.root, old)
+	now := map[*crit[probeKey]]bool{}
+	nodesOf(after.root, now)
+	written := 0
+	for node := range now {
+		if _, kept := old[node]; !kept {
+			written++
+		}
+	}
+	return written
+}
+
+// writeCount is a meter that keeps the node writes it is told about.
+type writeCount int
+
+func (w *writeCount) record(op operation, n int) {
+	if op == indexWrite {
+		*w += writeCount(n)
+	}
+}
+
+// trieCase holds one trie, its oracle set and the pool of keys they draw from.
+type trieCase struct {
+	t    *testing.T
+	rng  *rand.Rand
+	pool []ID
+	tr   trie[probeKey]
+	set  sortedSet
+}
+
+// edit applies one random insert, removal or pop to the trie and the set.
+func (c *trieCase) edit(m meter) {
+	k := c.pool[c.rng.IntN(len(c.pool))]
+	switch c.rng.IntN(3) {
+	case 0:
+		c.tr, c.set = c.tr.with(probeKey(k), m), c.set.with(k)
+		return
+	case 1:
+		c.tr, c.set = c.tr.without(k, m), c.set.without(k)
+		return
+	}
+	next, least := c.tr.pop(m)
+	c.tr = next
+	if (least == nil) != (len(c.set) == 0) {
+		c.t.Fatalf("pop of %d keys returned an item: %v", len(c.set), least != nil)
+	}
+	if len(c.set) == 0 {
+		return
+	}
+	if got := ID(least ?? probeKey(^ID(0))); got != c.set[0] {
+		c.t.Fatalf("pop returned %d, want the least key %d", got, c.set[0])
+	}
+	c.set = c.set[1:]
+}
+
+// agrees checks lookups of every pool key, the count and the key order.
+func (c *trieCase) agrees() {
+	for _, k := range c.pool {
+		if (c.tr.get(k, nil) != nil) != c.set.has(k) {
+			c.t.Fatalf("get(%d) disagrees with the set %v", k, c.set)
+		}
+	}
+	var keys []ID
+	for _, item := range c.tr.appended(nil, nil) {
+		keys = append(keys, ID(item))
+	}
+	if c.tr.count() != len(c.set) || !slices.Equal(keys, []ID(c.set)) {
+		c.t.Fatalf("trie lists %v (count %d), want %v", keys, c.tr.count(), c.set)
+	}
+}
+
+// TestTrieEditsMatchASortedSet runs random inserts, removals and pops on a
+// trie and on a sorted set. After each edit the trie finds exactly the keys
+// of the set, lists them in ascending order, and its meter reports one write
+// for each node the edit did not share with its input.
+func TestTrieEditsMatchASortedSet(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 11))
+	for range 300 {
+		c := &trieCase{t: t, rng: rng, pool: make([]ID, 12)}
+		for i := range c.pool {
+			c.pool[i] = ID(rng.Uint64() >> rng.UintN(64))
+		}
+		for range 40 {
+			var writes writeCount
+			before := c.tr
+			c.edit(writes.record)
+			if want := unshared(before, c.tr); int(writes) != want {
+				t.Fatalf("edit reported %d node writes, want %d unshared nodes", writes, want)
+			}
+			c.agrees()
+		}
+	}
+}

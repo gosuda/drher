@@ -1,0 +1,524 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+const (
+	testInst1 = "0123456789abcdef0123456789abcdef"
+	testInst2 = "0123456789abcdef0123456789abcdee"
+	testPane1 = "pane-7." + testInst1
+	testPane2 = "pane-7." + testInst2
+	testProj  = "project-3." + testInst1
+	testPark  = "park-9." + testInst1
+)
+
+func mustParse(t *testing.T, argv ...string) Request {
+	t.Helper()
+	inv, ue := ParseArgv(argv)
+	if ue != nil {
+		t.Fatalf("ParseArgv(%q): unexpected error %v", argv, ue)
+	}
+	if !postcondition(inv) || !matchesVerb(argv, inv.Request) {
+		t.Fatalf("%q: invalid successful parse: %+v", argv, inv)
+	}
+	return inv.Request
+}
+
+func mustUsage(t *testing.T, argv ...string) string {
+	t.Helper()
+	_, ue := ParseArgv(argv)
+	if ue == nil {
+		t.Fatalf("ParseArgv(%q): want usage error, got request", argv)
+		return ""
+	}
+	return ue.Msg
+}
+
+func mustDest(t *testing.T, s string) Destination {
+	t.Helper()
+	d, err := ParseDestination(s)
+	if err != nil {
+		t.Fatalf("ParseDestination(%q): %v", s, err)
+	}
+	return d
+}
+
+func TestParseDefaultsToAttach(t *testing.T) {
+	req := mustParse(t)
+	a, ok := req.(ReqAttach)
+	if !ok || a.Target.Present() || a.Folder != "" {
+		t.Fatalf("empty argv: got %#v", req)
+	}
+}
+
+func TestParseUnknownVerb(t *testing.T) {
+	for _, argv := range [][]string{
+		{"stpo"}, {"lsit"}, {"work"}, {"frobnicate"}, {"sendd"},
+	} {
+		if _, ue := ParseArgv(argv); ue == nil {
+			t.Fatalf("ParseArgv(%q): want usage error for unknown verb", argv)
+		} else if !strings.Contains(ue.Msg, "unknown verb") {
+			t.Fatalf("ParseArgv(%q): want unknown-verb error, got %v", argv, ue)
+		}
+	}
+	for _, argv := range [][]string{
+		{"--", "stpo"}, {"--", "--json"},
+		{"./work"}, {"."}, {".."}, {"a/b"}, {"work/"},
+		{"attach", "work"},
+	} {
+		req := mustParse(t, argv...)
+		a, ok := req.(ReqAttach)
+		if !ok {
+			t.Fatalf("ParseArgv(%q): want attach, got %#v", argv, req)
+		}
+		_ = a
+	}
+	if req := mustParse(t, "--", "stpo"); req.(ReqAttach).Folder != "stpo" {
+		t.Fatalf("separator form lost the folder: %#v", req)
+	}
+	if _, ue := ParseArgv([]string{"-m", "h.example", "stpo"}); ue == nil {
+		t.Fatal("flag-led bare folder parses, want unknown verb")
+	} else if !strings.Contains(ue.Msg, "unknown verb") {
+		t.Fatalf("want unknown-verb error, got %v", ue)
+	}
+}
+
+func TestParseAttachOpen(t *testing.T) {
+	t.Run("path is attach folder", func(t *testing.T) {
+		req := mustParse(t, "./work")
+		a, ok := req.(ReqAttach)
+		if !ok || a.Folder != "./work" {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("explicit attach", func(t *testing.T) {
+		req := mustParse(t, "attach", "work")
+		a, ok := req.(ReqAttach)
+		if !ok || a.Folder != "work" {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("open defaults", func(t *testing.T) {
+		req := mustParse(t, "open")
+		o, ok := req.(ReqOpen)
+		if !ok || o.Folder != "" || o.Program != "" || o.Target.Present() {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("open folder and program", func(t *testing.T) {
+		req := mustParse(t, "open", "work", "--program", "shell")
+		o, ok := req.(ReqOpen)
+		if !ok || o.Folder != "work" || o.Program != "shell" {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("open program equals form", func(t *testing.T) {
+		req := mustParse(t, "open", "--program=shell")
+		o, ok := req.(ReqOpen)
+		if !ok || o.Program != "shell" {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("program bounds", func(t *testing.T) {
+		mustUsage(t, "open", "--program", strings.Repeat("p", 256))
+		mustUsage(t, "open", "--program", "has space")
+		mustUsage(t, "open", "--program", "bad\xffname")
+		mustUsage(t, "open", "--program", "a/b")
+		mustUsage(t, "open", "work", "--program", "a", "--program", "b")
+	})
+	t.Run("folder bounds", func(t *testing.T) {
+		mustUsage(t, "attach", strings.Repeat("f", 4097))
+		mustUsage(t, "attach", "bad\xffdir")
+		mustUsage(t, "open", "has\ttab")
+	})
+	t.Run("repeated machine flag", func(t *testing.T) {
+		msg := mustUsage(t, "list", "-m", "a.example", "-m", "b.example")
+		if !strings.Contains(msg, "given twice") {
+			t.Fatalf("got %q", msg)
+		}
+	})
+}
+
+func TestParseViewSplitList(t *testing.T) {
+	t.Run("view project", func(t *testing.T) {
+		req := mustParse(t, "view", testProj)
+		v, ok := req.(ReqView)
+		if !ok || v.Project.ID != 3 || v.Project.Kind != KindProject {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("view rejects pane handle", func(t *testing.T) {
+		msg := mustUsage(t, "view", testPane1)
+		if !strings.Contains(msg, "project handle") {
+			t.Fatalf("got %q", msg)
+		}
+	})
+	t.Run("split down", func(t *testing.T) {
+		req := mustParse(t, "split", testPane1, "--down")
+		s, ok := req.(ReqSplit)
+		if !ok || !s.Down || s.Pane.ID != 7 {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("split rejects project handle", func(t *testing.T) {
+		msg := mustUsage(t, "split", testProj)
+		if !strings.Contains(msg, "pane handle") {
+			t.Fatalf("got %q", msg)
+		}
+	})
+	t.Run("list rejects positional", func(t *testing.T) {
+		mustUsage(t, "list", "extra")
+	})
+}
+
+// TestUsageErrorJSONMode is the operand-rule table of review 3b's H2.
+// One rule decides the mode of a usage error: a token selects JSON
+// exactly when the parser's own token loop classifies it as the --json
+// flag. A --json past the terminator, or consumed as the value of a flag
+// that takes a separate value, is not a flag. Whether the verb accepts
+// the flag does not matter: its rejection stays the first usage error,
+// and a later --json still selects the format of that error.
+func TestUsageErrorJSONMode(t *testing.T) {
+	cases := []struct {
+		argv []string
+		json bool
+	}{
+		{[]string{"list", "--json", "-m", "--json"}, true},
+		{[]string{"list", "-m", "--json"}, false},
+		{[]string{"list", "--machine", "--json"}, false},
+		{[]string{"list", "--machine=--json"}, false},
+		{[]string{"list", "-m", "a.example", "-m", "--json"}, true},
+		{[]string{"list", "--", "--json"}, false},
+		{[]string{"list", "extra", "--", "--json"}, false},
+		{[]string{"list", "--json=x"}, false},
+		{[]string{"list", "--json", "--json=x"}, true},
+		{[]string{"list", "--bogus", "--json"}, true},
+		{[]string{"machines", "-m", "--json"}, true},
+		{[]string{"machines", "--", "--json"}, false},
+		{[]string{"machines", "--json", "x"}, true},
+		{[]string{"send", testPane1, "--key", "--json", "hi"}, false},
+		{[]string{"send", testPane1, "--key", "Entr", "--json"}, true},
+		{[]string{"open", "--program", "--json"}, true},
+		{[]string{"open", "--program", "--json", "shell"}, true},
+		{[]string{"open", "--program", "--", "--json"}, false},
+		{[]string{"open", "--program", "--", "shell", "--json"}, false},
+		{[]string{"open", "--json", "--program"}, true},
+		{[]string{"open", "--json"}, true},
+		{[]string{"open", "--json", "--bogus"}, true},
+		{[]string{"help", "--json"}, true},
+		{[]string{"help", "bogus", "--json"}, true},
+		{[]string{"stop", "--json"}, true},
+		{[]string{"attach", "--json"}, true},
+		{[]string{"--json", "list"}, true},
+		{[]string{"stpo", "--json"}, true},
+		{[]string{"stpo", "-m", "--json"}, false},
+		{[]string{"stpo", "--", "--json"}, false},
+		{[]string{"list", "--program", "--json"}, true},
+		{[]string{"list", "--key", "--json"}, true},
+		{[]string{"open", "--program=a", "--program", "--json"}, true},
+		{[]string{"list", "-m", ":0", "-m", "--json"}, true},
+	}
+	for _, tc := range cases {
+		inv, ue := ParseArgv(tc.argv)
+		if ue == nil {
+			t.Fatalf("%q: want usage error, got request %#v", tc.argv, inv.Request)
+		}
+		if (inv.Mode == OutputJSON) != tc.json {
+			t.Fatalf("%q: usage error JSON mode %v, want %v", tc.argv, inv.Mode == OutputJSON, tc.json)
+		}
+	}
+	const bad = `{"error":{"code":2,"name":"Usage","message":"list: unknown flag \"--bogus\"; usage: drher list [-m T] [--json]"}}` + "\n"
+	checkCLILiteral(t, []cliRow{
+		{[]string{"list", "--bogus", "--json"}, 2, "", bad},
+		{[]string{"list", "--json", "--bogus"}, 2, "", bad},
+	})
+}
+
+func TestInvocationMode(t *testing.T) {
+	cases := []struct {
+		argv []string
+		json bool
+	}{
+		{[]string{"list"}, false},
+		{[]string{"list", "--json"}, true},
+		{[]string{"machines"}, false},
+		{[]string{"machines", "--json"}, true},
+		{[]string{"send", testPane1, "hi"}, false},
+		{[]string{"send", testPane1, "hi", "--json"}, true},
+		{[]string{"send", "--json", testPane1, "hi"}, true},
+		{[]string{"send", testPane1, "--", "--json"}, false},
+	}
+	for _, tc := range cases {
+		inv, ue := ParseArgv(tc.argv)
+		if ue != nil {
+			t.Fatalf("%q: unexpected usage error %v", tc.argv, ue)
+		}
+		want := OutputPlain
+		if tc.json {
+			want = OutputJSON
+		}
+		if inv.Mode != want {
+			t.Fatalf("%q: mode %v, want %v", tc.argv, inv.Mode, want)
+		}
+	}
+}
+
+// TestHelpStatesUsageRule pins the two usage rules the synopsis lines
+// cannot show: a bare FOLDER must be a path, and send needs one event.
+// Each rule states what the parse tables above already enforce.
+func TestHelpStatesUsageRule(t *testing.T) {
+	for _, want := range []string{"-- FOLDER", "one event"} {
+		if !strings.Contains(HelpText(""), want) {
+			t.Fatalf("help lacks %q:\n%s", want, HelpText(""))
+		}
+	}
+	attach := HelpText("attach")
+	if !strings.Contains(attach, "-- FOLDER") || !strings.Contains(attach, "., ..") {
+		t.Fatalf("attach help lacks the path rule:\n%s", attach)
+	}
+	send := HelpText("send")
+	if !strings.Contains(send, "one event") {
+		t.Fatalf("send help lacks the one-event rule:\n%s", send)
+	}
+}
+
+func TestParseSendTextOrder(t *testing.T) {
+	req := mustParse(t, "send", testPane1, "hello", "world")
+	s, ok := req.(ReqSend)
+	if !ok || len(s.Events) != 2 {
+		t.Fatalf("got %#v", req)
+	}
+	first, ok := s.Events[0].(TextEvent)
+	if !ok || first.Text != "hello" {
+		t.Fatalf("got %#v", s.Events[0])
+	}
+	second, ok := s.Events[1].(TextEvent)
+	if !ok || second.Text != "world" {
+		t.Fatalf("got %#v", s.Events[1])
+	}
+}
+
+func TestParseSendMixedOrder(t *testing.T) {
+	req := mustParse(t, "send", testPane1, "a", "--key", "Enter", "b", "--key", "ctrl+c", "--paste")
+	s, ok := req.(ReqSend)
+	if !ok || len(s.Events) != 5 {
+		t.Fatalf("got %#v", req)
+	}
+	if tx, ok := s.Events[0].(TextEvent); !ok || tx.Text != "a" {
+		t.Fatalf("event 0: got %#v", s.Events[0])
+	}
+	k1, ok := s.Events[1].(KeyEvent)
+	if !ok || k1.Press.Mods != 0 || k1.Press.Key != vt.KeyEnter {
+		t.Fatalf("event 1: got %#v", s.Events[1])
+	}
+	if tx, ok := s.Events[2].(TextEvent); !ok || tx.Text != "b" {
+		t.Fatalf("event 2: got %#v", s.Events[2])
+	}
+	k3, ok := s.Events[3].(KeyEvent)
+	if !ok || k3.Press.Mods != KeyModCtrl || k3.Press.Key != vt.KeyUnidentified || k3.Press.Text != "c" {
+		t.Fatalf("event 3: got %#v", s.Events[3])
+	}
+	if _, ok := s.Events[4].(PasteEvent); !ok {
+		t.Fatalf("event 4: got %T", s.Events[4])
+	}
+}
+
+func TestParseSendNeedsEvent(t *testing.T) {
+	msg := mustUsage(t, "send", testPane1)
+	if !strings.Contains(msg, "nothing to send") {
+		t.Fatalf("got %q", msg)
+	}
+}
+
+func TestParseSendDoublePaste(t *testing.T) {
+	mustUsage(t, "send", testPane1, "--paste", "--paste")
+}
+
+func TestParseSendBadKey(t *testing.T) {
+	mustUsage(t, "send", testPane1, "--key", "")
+	mustUsage(t, "send", testPane1, "--key", "meta+x")
+	mustUsage(t, "send", testPane1, "--key", "Entr")
+	mustUsage(t, "send", testPane1, "--key", "--paste")
+	mustUsage(t, "send", testPane1, "--key", "NotAKey")
+	mustUsage(t, "send", testPane1, "--key", "\x1b")
+	mustUsage(t, "send", testPane1, "--key", "ctrl+")
+	mustUsage(t, "send", testPane1, "--key", "up")
+}
+
+func TestParseSendBadText(t *testing.T) {
+	for _, text := range []string{"has\ttab", "new\nline", "bad\xffbyte", "esc\x1bhere", "c1\u0085ctrl", "del\x7fchar"} {
+		msg := mustUsage(t, "send", testPane1, text)
+		if !strings.Contains(msg, "event 1:") {
+			t.Fatalf("%q: got %q, want event 1:", text, msg)
+		}
+		for _, leak := range []string{"has", "tab", "new", "line", "bad", "byte", "esc", "here", "c1", "ctrl", "del"} {
+			if strings.Contains(msg, leak) {
+				t.Fatalf("%q: error %q leaks payload %q", text, msg, leak)
+			}
+		}
+	}
+	msg := mustUsage(t, "send", testPane1, "--", "-secret\n")
+	if !strings.Contains(msg, "event 1:") || !strings.Contains(msg, "control character") {
+		t.Fatalf("dash-leading bad text: got %q, want event 1: control character", msg)
+	}
+	if strings.Contains(msg, "-secret") {
+		t.Fatalf("dash-leading bad text: error %q leaks payload %q", msg, "-secret")
+	}
+}
+
+func TestParseCloseRestoreMachines(t *testing.T) {
+	t.Run("close handle", func(t *testing.T) {
+		req := mustParse(t, "close", testPane1)
+		c, ok := req.(ReqClose)
+		if !ok || c.Handle.ID != 7 {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("close rejects park handle", func(t *testing.T) {
+		msg := mustUsage(t, "close", testPark)
+		if !strings.Contains(msg, "already parked") {
+			t.Fatalf("got %q", msg)
+		}
+	})
+	t.Run("restore park", func(t *testing.T) {
+		req := mustParse(t, "restore", testPark)
+		r, ok := req.(ReqRestore)
+		if !ok || r.Park.Kind != KindPark {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("restore rejects pane handle", func(t *testing.T) {
+		msg := mustUsage(t, "restore", testPane1)
+		if !strings.Contains(msg, "park handle") {
+			t.Fatalf("got %q", msg)
+		}
+	})
+	t.Run("stop", func(t *testing.T) {
+		req := mustParse(t, "stop")
+		if _, ok := req.(ReqStop); !ok {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("machines rejects machine flag", func(t *testing.T) {
+		mustUsage(t, "machines", "-m", "h")
+	})
+}
+
+func TestParseFlags(t *testing.T) {
+	t.Run("machine flag forms", func(t *testing.T) {
+		req := mustParse(t, "-m", "host.example", "./work")
+		a, ok := req.(ReqAttach)
+		if !ok || a.Target.String() != "host.example" || a.Folder != "./work" {
+			t.Fatalf("got %#v", req)
+		}
+		req = mustParse(t, "list", "--machine=user@host.example:22")
+		l, ok := req.(ReqList)
+		if !ok || l.Target.User != "user" || l.Target.Host != "host.example" || l.Target.Port != 22 || !l.Target.HasPort {
+			t.Fatalf("got %#v", req)
+		}
+	})
+	t.Run("bad machine target", func(t *testing.T) {
+		mustUsage(t, "list", "-m", "not a host")
+		mustUsage(t, "list", "-m", "")
+		mustUsage(t, "list", "-m", "alice@host.example:65536")
+		mustUsage(t, "list", "-m", "--json")
+	})
+	t.Run("unknown flag", func(t *testing.T) {
+		msg := mustUsage(t, "open", "--frobnicate")
+		if !strings.Contains(msg, "unknown flag") {
+			t.Fatalf("got %q", msg)
+		}
+	})
+	t.Run("wrong verb flag", func(t *testing.T) {
+		msg := mustUsage(t, "open", "--down")
+		if !strings.Contains(msg, "not supported") {
+			t.Fatalf("got %q", msg)
+		}
+	})
+	t.Run("json only on list and send", func(t *testing.T) {
+		mustUsage(t, "open", "--json")
+		mustUsage(t, "stop", "--json")
+	})
+	t.Run("double dash ends flags", func(t *testing.T) {
+		req := mustParse(t, "send", testPane1, "--", "--key")
+		s, ok := req.(ReqSend)
+		if !ok || len(s.Events) != 1 {
+			t.Fatalf("got %#v", req)
+		}
+		if tx, ok := s.Events[0].(TextEvent); !ok || tx.Text != "--key" {
+			t.Fatalf("got %#v", s.Events)
+		}
+	})
+	mustUsage(t, "connect", "--no-start")
+	t.Run("serve bare", func(t *testing.T) {
+		req := mustParse(t, "serve")
+		if _, ok := req.(ReqServe); !ok {
+			t.Fatalf("got %#v", req)
+		}
+	})
+}
+
+func verbOf(req Request) string {
+	switch req.(type) {
+	case ReqAttach:
+		return "attach"
+	case ReqOpen:
+		return "open"
+	case ReqView:
+		return "view"
+	case ReqSplit:
+		return "split"
+	case ReqList:
+		return "list"
+	case ReqSend:
+		return "send"
+	case ReqClose:
+		return "close"
+	case ReqRestore:
+		return "restore"
+	case ReqStop:
+		return "stop"
+	case ReqMachines:
+		return "machines"
+	case ReqServe:
+		return "serve"
+	case ReqConnect:
+		return "connect"
+	case ReqHelp:
+		return "help"
+	case nil:
+		return ""
+	}
+	return ""
+}
+
+func TestDestOfCoversMachineVerbs(t *testing.T) {
+	const target = "alice@host.example:22"
+	cases := []struct {
+		name string
+		argv []string
+	}{
+		{"attach", []string{"attach", "-m", target, "./work"}},
+		{"open", []string{"open", "-m", target}},
+		{"view", []string{"view", "-m", target, testProj + "@" + target}},
+		{"split", []string{"split", "-m", target, testPane1 + "@" + target}},
+		{"list", []string{"list", "-m", target}},
+		{"send", []string{"send", "-m", target, testPane1 + "@" + target, "hi"}},
+		{"close", []string{"close", "-m", target, testPane1 + "@" + target}},
+		{"restore", []string{"restore", "-m", target, testPark + "@" + target}},
+		{"stop", []string{"stop", "-m", target}},
+	}
+	for _, tc := range cases {
+		inv, ue := ParseArgv(tc.argv)
+		if ue != nil {
+			t.Fatalf("%s %q: %v", tc.name, tc.argv, ue)
+		}
+		if got := destOf(inv.Request).String(); got != target {
+			t.Fatalf("%s: destOf = %q, want %q", tc.name, got, target)
+		}
+	}
+}

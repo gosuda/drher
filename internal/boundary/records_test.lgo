@@ -1,0 +1,204 @@
+package boundary
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const pty = module + "/pty"
+const agent = module + "/agent"
+const helper = module + "/internal/probe"
+
+var directImportCases = []struct {
+	name string
+	dir  string
+	pkg  record
+	want error
+}{
+	{"acyclic", "screen", record{Imports: []string{pty}}, errForbidden},
+	{"clientParser", "client", record{Imports: []string{"os", module + "/vt"}}, errForbidden},
+	{"parserScreen", "vt", record{Imports: []string{module + "/screen"}}, nil},
+	{"unlisted", "screen/extra", record{}, errUnlisted},
+	{"nestedTools", "runtime/tools", record{}, errUnlisted},
+	{"nestedDocs", "vt/docs", record{}, errUnlisted},
+	{"nestedHidden", "screen/.extra", record{}, errUnlisted},
+	{"nestedOracle", "screen/oracle", record{}, errUnlisted},
+	{"nestedModel", "vt/model", record{}, errUnlisted},
+	{"goConstrained", "screen", record{IgnoredGoFiles: []string{"x_windows.go"}}, errGoSource},
+	{"goSource", "screen", record{GoFiles: []string{"x.go"}}, errGoSource},
+	{"goTest", "screen", record{TestGoFiles: []string{"x_test.go"}}, errGoSource},
+	{"goExternal", "screen", record{XTestGoFiles: []string{"x_test.go"}}, errGoSource},
+	{"cgo", "pty", record{CgoFiles: []string{"x.lgo"}}, errGoSource},
+	{"asm", "pty", record{SFiles: []string{"x.s"}}, errGoSource},
+	{"object", "pty", record{SysoFiles: []string{"x.syso"}}, errGoSource},
+	{"httpChildProduct", "wire", record{Imports: []string{"net/http/httptest"}}, errForbidden},
+	{"httpChildTest", "wire", record{XTestImports: []string{"net/http/httptest"}}, errForbidden},
+	{"httpOtherChild", "wire", record{Imports: []string{"net/http/pprof"}}, errForbidden},
+	{"httpProduct", "wire", record{Imports: []string{"net/http"}}, errForbidden},
+	{"httpTest", "wire", record{TestImports: []string{"net/http"}}, errForbidden},
+	{"testDependency", "screen", record{TestImports: []string{pty}}, nil},
+	{"command", "cmd/drher", record{Imports: []string{pty}}, nil},
+	{"internalSource", "internal/probe", record{Imports: []string{module + "/vt"}}, nil},
+	{"internalTarget", "cmd/drher", record{Imports: []string{helper}}, errForbidden},
+	{"waylandCodec", "internal/wayland/wire", record{Imports: []string{module + "/internal/wayland/proto"}}, nil},
+	{"waylandOther", "internal/wayland/wire", record{Imports: []string{helper}}, errForbidden},
+	{"waylandTables", "internal/wayland/proto", record{Imports: []string{pty}}, errForbidden},
+	{"waylandCaller", "cmd/drher", record{Imports: []string{module + "/internal/wayland/proto"}}, errForbidden},
+	{"wlgen", "tools/wlgen", record{Name: "main", Imports: []string{"encoding/xml"}}, nil},
+	{"wlgenLocal", "tools/wlgen", record{Name: "main", Imports: []string{pty}}, errForbidden},
+	{"testHelper", "pty", record{XTestImports: []string{helper}}, nil},
+	{"noUnsafeTest", "internal/sigexec", record{TestImports: []string{"unsafe"}}, errForbidden},
+	{"noExecProduct", "internal/boundary", record{Imports: []string{"os/exec"}}, errForbidden},
+	{"noExecExternal", "pty", record{XTestImports: []string{"os/exec"}}, errForbidden},
+	{"noRawExternal", "pty", record{XTestImports: []string{"golang.org/x/sys/unix"}}, errForbidden},
+	{"noRawTest", "screen", record{TestImports: []string{"syscall"}}, errForbidden},
+	{"noRawOrdinary", "internal/sigexec", record{Imports: []string{"syscall"}}, errForbidden},
+	{"agentInternal", "agent", record{TestImports: []string{agent}}, errForbidden},
+	{"agentExternal", "agent", record{XTestImports: []string{agent, "testing"}}, nil},
+	{"agentOther", "agent", record{XTestImports: []string{pty}}, errForbidden},
+	{"agentUnsafe", "agent", record{Imports: []string{"unsafe"}}, errForbidden},
+}
+
+func TestDirectImports(t *testing.T) {
+	g := graph{standard: map[string]bool{"unsafe": true, "testing": true}}
+	for _, tc := range directImportCases {
+		tc.pkg.ImportPath = module + "/" + tc.dir
+		if err := g.checkPackage(&tc.pkg); !errors.Is(err, tc.want) || err != nil && !strings.Contains(err.Error(), tc.dir) {
+			t.Errorf("%s: %s got %v, want %v", tc.name, tc.dir, err, tc.want)
+		}
+	}
+}
+
+func TestLoaderRecords(t *testing.T) {
+	const base = module + "/internal/probe"
+	for _, tc := range []struct {
+		name string
+		pkg  record
+		want error
+	}{
+		{"generated", record{Name: "main", GoFiles: []string{"_testmain.go"}}, nil},
+		{"cached", record{Name: "main", GoFiles: []string{"/cache/aa/hash-d"}}, nil},
+		{"otherDirectory", record{Name: "main", Dir: "other", GoFiles: []string{"_testmain.go"}}, errGoSource},
+		{"realDotTest", record{Name: "main", GoFiles: []string{"main.lgo"}, Imports: []string{"syscall"}}, errForbidden},
+		{"variant", record{ForTest: base, Imports: []string{"syscall"}}, errMissing},
+		{"incomplete", record{Incomplete: true}, errLoad},
+		{"depError", record{DepsErrors: []packageError{{Err: "missing dependency"}}}, errLoad},
+		{"testError", record{ForTest: base, Error: &packageError{Err: "bad test"}}, errLoad},
+	} {
+		g := graph{dirs: map[string]string{base: ""}}
+		tc.pkg.Module.Path = module
+		tc.pkg.ImportPath = base + ".test"
+		err := g.add(tc.pkg)
+		if err == nil {
+			err = g.check([]string{"internal/probe"})
+		}
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+	}
+	var empty graph
+	if err := empty.check([]string{"agent"}); !errors.Is(err, errMissing) {
+		t.Errorf("missing root: %v", err)
+	}
+}
+
+func writeFixture(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, content := range files {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestResolvedImports(t *testing.T) {
+	for _, tc := range []struct {
+		name, root, target string
+		files              map[string]string
+	}{
+		{"hidden", "cmd/probe", "syscall", map[string]string{
+			"go.mod": "module " + module + "\n\ngo 1.27.5\n",
+			"cmd/probe/main.lgo": "package main\nimport _ \"" + module + "/cmd/probe/.child\"\nfunc main() {}\n",
+			"cmd/probe/.child/raw.lgo": "package child\nimport _ \"syscall\"\n",
+		}},
+		{"externalVariant", "screen", "syscall", map[string]string{
+			"go.mod": "module " + module + "\n\ngo 1.27.5\n",
+			"screen/screen.lgo": "package screen\n",
+			"screen/screen_test.lgo": "package screen\n",
+			"screen/probe_test.lgo": "package screen_test\nimport _ \"" + module + "/internal/.probe\"\n",
+			"internal/.probe/probe.lgo": "package probe\nimport _ \"" + module + "/screen\"\nimport _ \"syscall\"\n",
+		}},
+		{"undotted", "agent", "nddep", map[string]string{
+			"go.mod": "module " + module + "\n\ngo 1.27.5\nrequire nddep v0.0.0\nreplace nddep => ./dep\n",
+			"dep/go.mod": "module nddep\n\ngo 1.27.5\n",
+			"dep/dep.lgo": "package nddep\n",
+			"agent/model.lgo": "package agent\nimport _ \"nddep\"\n",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeFixture(t, tc.files)
+			env := []string{"GOPROXY=off", "GOWORK=off", "GOFLAGS=-mod=mod", "GOCACHE=" + t.TempDir()}
+			g, err := load(t.Context(), dir, nil, env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := g.check([]string{tc.root}); !errors.Is(err, errForbidden) || !strings.Contains(err.Error(), tc.target) {
+				t.Fatalf("expected forbidden %s, got %v", tc.target, err)
+			}
+		})
+	}
+}
+
+func TestMatrixChecksEveryConfiguration(t *testing.T) {
+	files := map[string]string{
+		"go.mod":             "module " + module + "\n\ngo 1.27.5\n",
+		"screen/windows.lgo": "//go:build windows\n\npackage screen\nimport _ \"" + module + "/pty\"\n",
+		"internal/clipboard/backend_windows.lgo": "package clipboard\n",
+		"internal/legacy/backend_windows.go": "package legacy\n",
+		"nested/go.mod": "module nested\n\ngo 1.27.5\n",
+	}
+	for _, name := range []string{"_draft.lgo", ".scratch.go", "screen/_local/hidden.lgo", "screen/.child/hidden.lgo", "screen/testdata/sample.lgo", "nested/ignored.lgo", "oracle/ghostty/vendor.lgo"} {
+		files[name] = "//go:build windows\n\npackage ignored\n"
+	}
+	cases := []struct{ name, build string }{
+		{"amd64plain", "amd64 && !race && !parity"},
+		{"amd64race", "amd64 && race && !parity"},
+		{"amd64parity", "amd64 && parity && !race"},
+		{"arm64plain", "arm64 && !race && !parity"},
+		{"arm64race", "arm64 && race && !parity"},
+		{"arm64parity", "arm64 && parity && !race"},
+	}
+	for _, tc := range cases {
+		files["internal/"+tc.name+"/dep.lgo"] = "package dep\n"
+		files["screen/"+tc.name+".lgo"] = "//go:build " + tc.build + "\n\npackage screen\nimport _ \"" + module + "/internal/" + tc.name + "\"\n"
+	}
+	err := checkMatrix(t.Context(), writeFixture(t, files), []string{"screen"}, []string{"GOPROXY=off", "GOWORK=off", "GOFLAGS=-mod=mod", "GOCACHE=" + t.TempDir()})
+	if !errors.Is(err, errForbidden) {
+		t.Fatalf("expected forbidden import, got %v", err)
+	}
+	for _, tc := range cases {
+		if !strings.Contains(err.Error(), module + "/internal/" + tc.name) {
+			t.Errorf("missing violation for %s: %v", tc.build, err)
+		}
+		if strings.Contains(err.Error(), tc.name + ".lgo") {
+			t.Errorf("file built under %s reported as unbuilt: %v", tc.build, err)
+		}
+	}
+	for _, name := range []string{"screen/windows.lgo", "internal/clipboard/backend_windows.lgo", "internal/legacy/backend_windows.go"} {
+		if !errors.Is(err, errUnbuilt) || !strings.Contains(err.Error(), name) {
+			t.Errorf("expected %s built in no configuration, got %v", name, err)
+		}
+	}
+	if strings.Count(err.Error(), errUnbuilt.Error()) != 3 {
+		t.Errorf("expected only three unbuilt files, got %v", err)
+	}
+}

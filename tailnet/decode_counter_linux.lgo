@@ -1,0 +1,305 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"bytes"
+	"io"
+)
+
+const unboundedText = int(^uint(0) >> 1)
+
+// escapedByte is the widest spelling of one decoded byte: \u00XX.
+const escapedByte = len(`\u0000`)
+
+// readWindow caps every read of the JSON body at the longest legal spelling
+// of the shortest bounded string, so when a bounded string is armed no more
+// of it can sit in the decoder's buffer than it may legally take.
+const readWindow = 2 + escapedByte*min(stateLimit, addrLimit, osLimit, nameLimit, dnsLimit)
+
+const (
+	escContent = iota
+	escBack
+	escUni
+	escMaybeLow
+	escBackLow
+	escUniLow
+)
+
+type decodeCounter struct {
+	r       io.Reader
+	limit   int
+	spelled int
+	over    flaw
+	dot     bool
+	cur     int
+	raw     int
+	label   int
+	last    byte
+	in      bool
+	esc     int
+	acc     int
+	digits  int
+	armed   bool
+	failed  error
+}
+
+func (c *decodeCounter) begin(unread []byte, limit int, over flaw, dot bool) error {
+	c.limit = limit
+	c.spelled = 2 + escapedByte*limit
+	c.over = over
+	c.dot = dot
+	c.cur = 0
+	c.raw = 0
+	c.label = 0
+	c.last = 0
+	c.in = false
+	c.esc = escContent
+	c.acc = 0
+	c.digits = 0
+	c.armed = true
+	c.failed = nil
+	if idx := bytes.IndexByte(unread, '"'); idx >= 0 {
+		c.in = true
+		c.raw = 1
+		return c.scan(unread[idx+1:])
+	}
+	return nil
+}
+
+func (c *decodeCounter) disarm() {
+	c.armed = false
+	c.in = false
+	c.failed = nil
+}
+
+func (c *decodeCounter) Read(p []byte) (int, error) {
+	p = p[:min(len(p), readWindow)]
+	if !c.armed {
+		return c.r.Read(p)
+	}
+	if c.failed != nil {
+		return 0, c.failed
+	}
+	if c.in {
+		p = p[:min(len(p), c.spelled-c.raw)]
+	}
+	n, err := c.r.Read(p)
+	if scanErr := c.scan(p[:n]); scanErr != nil {
+		return 0, scanErr
+	}
+	return n, err
+}
+
+func (c *decodeCounter) scan(chunk []byte) error {
+	for len(chunk) > 0 && c.armed {
+		if c.in && c.esc == escContent {
+			next := c.plainRun(chunk)
+			chunk = chunk[next:]
+			if c.failed != nil {
+				return c.failed
+			}
+			if next > 0 {
+				continue
+			}
+		}
+		c.account(chunk[0])
+		if c.failed != nil {
+			return c.failed
+		}
+		chunk = chunk[1:]
+	}
+	return nil
+}
+
+func (c *decodeCounter) plainRun(chunk []byte) int {
+	sep := `"\\`
+	if c.dot {
+		sep = `"\\.`
+	}
+	next := bytes.IndexAny(chunk, sep)
+	if next < 0 {
+		next = len(chunk)
+	}
+	if next > 0 {
+		c.cur += next
+		c.raw += next
+		c.label += next
+		c.last = chunk[next-1]
+		c.checkLimits()
+	}
+	return next
+}
+
+func (c *decodeCounter) checkLimits() {
+	if c.failed != nil || !c.in || !c.armed {
+		return
+	}
+	if c.cur > c.limit || c.raw >= c.spelled || (c.dot && c.label > 63) || (c.cur == c.limit && c.dot && c.last != '.') {
+		c.failed = c.over
+	}
+}
+
+func (c *decodeCounter) account(b byte) {
+	if !c.in {
+		if b == '"' {
+			c.in = true
+			c.cur = 0
+			c.label = 0
+			c.raw = 1
+			c.esc = escContent
+		}
+		return
+	}
+	c.raw++
+	switch c.esc {
+	case escBack:
+		c.afterBackslash(b)
+	case escUni, escUniLow:
+		c.afterUnicode(b)
+	case escMaybeLow:
+		c.afterHighSurrogate(b)
+	case escBackLow:
+		c.afterBackslashLow(b)
+	default:
+		c.content(b)
+	}
+	c.checkLimits()
+}
+
+func (c *decodeCounter) content(b byte) {
+	switch b {
+	case '"':
+		c.in = false
+		c.armed = false
+	case '\\':
+		c.esc = escBack
+	default:
+		c.cur++
+		if c.dot && b == '.' {
+			c.label = 0
+		} else {
+			c.label++
+		}
+		c.last = b
+		c.checkLimits()
+	}
+}
+
+func (c *decodeCounter) afterBackslash(b byte) {
+	switch b {
+	case 'u':
+		c.esc = escUni
+		c.acc = 0
+		c.digits = 0
+	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		c.esc = escContent
+		c.cur++
+		c.label++
+		c.last = b
+		c.checkLimits()
+	default:
+		c.failed = badJSON
+	}
+}
+
+func (c *decodeCounter) afterUnicode(b byte) {
+	low := c.esc == escUniLow
+	v, ok := hexValue(b)
+	if !ok {
+		c.failed = badJSON
+		return
+	}
+	c.acc = c.acc*16 + v
+	c.digits++
+	if c.digits < 4 {
+		return
+	}
+	if !low {
+		if isHighSurrogate(c.acc) {
+			c.esc = escMaybeLow
+			return
+		}
+		if isLowSurrogate(c.acc) {
+			c.failed = badJSON
+			return
+		}
+		c.esc = escContent
+		w := utf8Length(c.acc)
+		c.cur += w
+		if c.dot && c.acc == '.' {
+			c.label = 0
+		} else {
+			c.label += w
+		}
+		c.last = utf8Last(c.acc)
+		c.checkLimits()
+		return
+	}
+	if !isLowSurrogate(c.acc) {
+		c.failed = badJSON
+		return
+	}
+	c.esc = escContent
+	c.cur += 4
+	c.label += 4
+	c.last = 0x80
+	c.checkLimits()
+}
+
+func (c *decodeCounter) afterHighSurrogate(b byte) {
+	if b == '\\' {
+		c.esc = escBackLow
+		return
+	}
+	c.failed = badJSON
+}
+
+func (c *decodeCounter) afterBackslashLow(b byte) {
+	if b == 'u' {
+		c.esc = escUniLow
+		c.acc = 0
+		c.digits = 0
+		return
+	}
+	c.failed = badJSON
+}
+
+func hexValue(b byte) (int, bool) {
+	switch {
+	case '0' <= b && b <= '9':
+		return int(b - '0'), true
+	case 'a' <= b && b <= 'f':
+		return int(b-'a') + 10, true
+	case 'A' <= b && b <= 'F':
+		return int(b-'A') + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func isHighSurrogate(r int) bool {
+	return 0xd800 <= r && r <= 0xdbff
+}
+
+func isLowSurrogate(r int) bool {
+	return 0xdc00 <= r && r <= 0xdfff
+}
+
+func utf8Length(r int) int {
+	switch {
+	case r < 0x80:
+		return 1
+	case r < 0x800:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func utf8Last(r int) byte {
+	if r < 0x80 {
+		return byte(r)
+	}
+	return 0x80
+}

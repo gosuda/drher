@@ -1,0 +1,365 @@
+//go:build linux
+
+package tailnet_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/tailnet"
+)
+
+func failureKind(t *testing.T, err error) tailnet.Kind {
+	t.Helper()
+	failure, ok := err.(*tailnet.Error)
+	if !ok {
+		t.Fatalf("want *tailnet.Error, got %T: %v", err, err)
+	}
+	return failure.Kind
+}
+
+func TestCancellationDiffersFromDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	canceled, err := exchange(t, ctx, func(conn *net.UnixConn) error { return stallBody(conn, cancel) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, stop := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer stop()
+	expired, err := exchange(t, short, func(conn *net.UnixConn) error { return stallBody(conn, func() {}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(canceled.err, context.Canceled) || !errors.Is(expired.err, context.DeadlineExceeded) {
+		t.Fatalf("causes lost: canceled=%v expired=%v", canceled.err, expired.err)
+	}
+	if failureKind(t, canceled.err) != tailnet.Canceled || failureKind(t, expired.err) != tailnet.TimedOut {
+		t.Fatalf("a caller that gave up got %q, a slow daemon got %q", failureKind(t, canceled.err), failureKind(t, expired.err))
+	}
+}
+
+func TestCancellationDuringDecodingWithoutPropagation(t *testing.T) {
+	ctx := newTrackedContext(time.Time{})
+	ctx.endAt = 10
+	result, err := exchange(t, ctx, func(conn *net.UnixConn) error {
+		writeResponse(conn, fixed(running))?
+		return conn.CloseWrite()
+	})
+	ctx.release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failureKind(t, result.err) != tailnet.Canceled || !errors.Is(result.err, context.Canceled) {
+		t.Fatalf("decoding outlived the caller's cancellation: %v", result.err)
+	}
+}
+
+func TestDaemonStatesNameTheirAction(t *testing.T) {
+	unmapped := strings.Replace(running, `"InNetworkMap":true`, `"InNetworkMap":false`, 1)
+	for _, sample := range []struct {
+		body string
+		kind tailnet.Kind
+	}{
+		{strings.Replace(running, "Running", "NoState", 1), tailnet.Loading},
+		{strings.Replace(unmapped, "Running", "Starting", 1), tailnet.Loading},
+		{unmapped, tailnet.Loading},
+		{strings.Replace(running, "Running", "Stopped", 1), tailnet.Stopped},
+		{strings.Replace(running, "Running", "NeedsLogin", 1), tailnet.SignedOut},
+		{strings.Replace(running, "Running", "NeedsMachineAuth", 1), tailnet.AwaitingApproval},
+		{strings.Replace(running, "Running", "InUseOtherUser", 1), tailnet.Malformed},
+	} {
+		_, err := ask(t, fixed(sample.body))
+		if kind := failureKind(t, err); kind != sample.kind {
+			t.Errorf("%.60s: got %q, want %q", sample.body, kind, err)
+		}
+	}
+	for _, state := range []string{"Starting", "Running"} {
+		status, err := ask(t, fixed(strings.Replace(running, "Running", state, 1)))
+		if err != nil {
+			t.Fatalf("%s with a network map: %v", state, err)
+		}
+		if status.Self().DNSName() != "workbox.example.ts.net." {
+			t.Fatalf("%s returned the wrong machine", state)
+		}
+	}
+}
+
+func TestCallerCancellationWinsWithoutPropagation(t *testing.T) {
+	for name, reply := range map[string]string{
+		"valid reply": fixed(running),
+		"malformed reply": fixed(`{"BackendState":`),
+		"malformed head": "HTTP/1.1 200 OK\r\nBad Field\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := newTrackedContext(time.Time{})
+			result, err := exchange(t, ctx, func(conn *net.UnixConn) error {
+				writeResponse(conn, reply[:len(reply)/2])?
+				ctx.endWithoutPropagation()
+				writeResponse(conn, reply[len(reply)/2:])?
+				return conn.CloseWrite()
+			})
+			ctx.release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failureKind(t, result.err) != tailnet.Canceled || !errors.Is(result.err, context.Canceled) {
+				t.Fatalf("the caller had already given up, got %v", result.err)
+			}
+		})
+	}
+}
+
+func TestBufferedReplyPastDeadlineTimesOut(t *testing.T) {
+	deadline := time.Now().Add(150 * time.Millisecond)
+	ctx := newTrackedContext(deadline)
+	ctx.waitPastAt = 10
+	var wroteAt atomic.Int64
+	result, err := exchange(t, ctx, func(conn *net.UnixConn) error {
+		writeResponse(conn, fixed(running))?
+		wroteAt.Store(time.Now().UnixNano())
+		return conn.CloseWrite()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !time.Unix(0, wroteAt.Load()).Before(deadline) {
+		t.Fatalf("server wrote after deadline, test was not buffered in time")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent ended unexpectedly: %v", ctx.Err())
+	}
+	if failureKind(t, result.err) != tailnet.TimedOut || !errors.Is(result.err, context.DeadlineExceeded) {
+		t.Fatalf("buffered reply past effective deadline got %v, want TimedOut", result.err)
+	}
+	if checks := ctx.checkCount(); checks > 15 {
+		t.Fatalf("decoding kept going past deadline (%d checks)", checks)
+	}
+}
+
+func TestStalledExchangeObservesCallerDoneWithoutPropagation(t *testing.T) {
+	for name, partial := range map[string]string{
+		"mid-header": "HTTP/1.1 200 OK\r\nX-A: b\r\n",
+		"mid-body":   okHead + "Content-Length: 100\r\n\r\n{",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := newTrackedContext(time.Time{})
+			var canceledAt atomic.Int64
+			result, err := exchange(t, ctx, func(conn *net.UnixConn) error {
+				writeResponse(conn, partial)?
+				canceledAt.Store(time.Now().UnixNano())
+				ctx.endWithoutPropagation()
+				return nil
+			})
+			ctx.release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failureKind(t, result.err) != tailnet.Canceled || !errors.Is(result.err, context.Canceled) {
+				t.Fatalf("stalled exchange with withheld propagation got %v, want Canceled", result.err)
+			}
+			if waited := result.returned.Sub(time.Unix(0, canceledAt.Load())); waited >= time.Second {
+				t.Fatalf("stalled exchange took %v after caller Done closed", waited)
+			}
+		})
+	}
+}
+
+type opaqueContext struct {
+	done     chan struct{}
+	deadline time.Time
+	canceled atomic.Bool
+}
+
+func (c *opaqueContext) Deadline() (time.Time, bool) { return c.deadline, !c.deadline.IsZero() }
+func (c *opaqueContext) Done() <-chan struct{}       { return c.done }
+func (c *opaqueContext) Value(any) any               { return nil }
+func (c *opaqueContext) Err() error {
+	if c.canceled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (c *opaqueContext) cancel() {
+	if c.canceled.CompareAndSwap(false, true) {
+		close(c.done)
+	}
+}
+
+func goroutines() map[string]string {
+	buf := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+	result := make(map[string]string)
+	for stack := range strings.SplitSeq(string(buf), "\n\n") {
+		if stack == "" {
+			continue
+		}
+		fields := strings.Fields(stack)
+		if len(fields) < 2 || fields[0] != "goroutine" {
+			continue
+		}
+		result[fields[1]] = stack
+	}
+	return result
+}
+
+func assertNoCallGoroutinesAlive(t *testing.T, before map[string]string) {
+	t.Helper()
+	for id, stack := range goroutines() {
+		if _, ok := before[id]; ok {
+			continue
+		}
+		for _, marker := range []string{
+			"context.(*cancelCtx).propagateCancel",
+			"context.(*afterFuncCtx)",
+			"github.com/gosuda/drher/tailnet.",
+		} {
+			if strings.Contains(stack, marker) {
+				t.Fatalf("goroutine survived Read return (%s):\n%s", marker, stack)
+			}
+		}
+	}
+}
+
+func TestReadJoinsEverythingBeforeReturn(t *testing.T) {
+	t.Run("missing socket with opaque parent", func(t *testing.T) {
+		missing := socketPath(t)
+		for range 100 {
+			ctx := &opaqueContext{done: make(chan struct{})}
+			before := goroutines()
+			_, err := tailnet.Read(ctx, missing)
+			assertNoCallGoroutinesAlive(t, before)
+			if failureKind(t, err) != tailnet.Absent {
+				t.Fatalf("got %v, want Absent", err)
+			}
+		}
+	})
+	t.Run("stalled cancel with opaque parent", func(t *testing.T) {
+		for range 20 {
+			ctx := &opaqueContext{done: make(chan struct{})}
+			result, err := exchange(t, ctx, func(conn *net.UnixConn) error {
+				return stallBody(conn, ctx.cancel)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failureKind(t, result.err) != tailnet.Canceled || !errors.Is(result.err, context.Canceled) {
+				t.Fatalf("got %v, want Canceled", result.err)
+			}
+		}
+	})
+}
+
+func TestShareesAreNotTargets(t *testing.T) {
+	start := strings.Index(running, `"Self":`) + len(`"Self":`)
+	self := running[start : strings.Index(running, `,"Peer"`)]
+	sharee := strings.Replace(strings.Replace(self, "workbox", "visitor", 2), `"InNetworkMap":true`, `"InNetworkMap":true,"ShareeNode":true`, 1)
+	ordinary := strings.Replace(self, "workbox", "builder", 2)
+	body := strings.Replace(running, `"Peer":null`, `"Peer":{"nodekey:01":`+sharee+`,"nodekey:02":`+ordinary+`}`, 1)
+	status, err := ask(t, fixed(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for peer := range status.Peers() {
+		names = append(names, peer.Name().Raw())
+	}
+	if !slices.Equal(names, []string{"builder"}) {
+		t.Fatalf("want only the tailnet's own machine, got %q", names)
+	}
+}
+
+func TestLocalSituationsHaveTheirOwnKinds(t *testing.T) {
+	file := regularFile(t)
+	_, absent := tailnet.Read(t.Context(), socketPath(t))
+	_, refused := tailnet.Read(t.Context(), file)
+	_, badPath := tailnet.Read(t.Context(), filepath.Join(file, "s"))
+	_, broken := ask(t, okHead+"Content-Length: 4096\r\n\r\n"+running)
+	pairs := [][2]error{{absent, refused}, {badPath, broken}}
+	if os.Geteuid() != 0 {
+		_, denied := ask(t, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+		pairs = append(pairs, [2]error{forbiddenRead(t, newTrackedContext(time.Time{})).err, denied})
+	}
+	for _, pair := range pairs {
+		if failureKind(t, pair[0]) == failureKind(t, pair[1]) {
+			t.Errorf("%v and %v need different actions but share kind %q", pair[0], pair[1], failureKind(t, pair[0]))
+		}
+	}
+}
+
+func sendLargeJSONStatus(conn *net.UnixConn, total int) error {
+	conn.SetDeadline(time.Now().Add(replyBudget))?
+	bodyLen := total - len(okHead) - len("Content-Length: \r\n\r\n")
+	head := ""
+	for {
+		head = fmt.Sprintf("%sContent-Length: %d\r\n\r\n", okHead, bodyLen)
+		if len(head)+bodyLen == total {
+			break
+		}
+		bodyLen = total - len(head)
+	}
+	prefix := strings.TrimSuffix(running, "}") + ",\"Extra\":["
+	elem := "\"" + strings.Repeat("x", 4093) + "\","
+	block := []byte(strings.Repeat(elem, 64))
+	fill := bodyLen - len(prefix) - 4
+	writeResponse(conn, head+prefix)?
+	for fill >= len(block) {
+		conn.Write(block)?
+		fill -= len(block)
+	}
+	fullElems := fill / len(elem)
+	if fullElems > 0 {
+		conn.Write(block[:fullElems*len(elem)])?
+	}
+	rem := fill % len(elem)
+	writeResponse(conn, "\""+strings.Repeat("x", rem)+"\"]}")?
+	return conn.CloseWrite()
+}
+
+func TestReplyCapThroughDecoder(t *testing.T) {
+	const limit = 128 << 20
+	for _, tc := range []struct {
+		name string
+		send func(conn *net.UnixConn, total int) error
+	}{
+		{"large json", sendLargeJSONStatus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, size := range []int{limit, limit+1} {
+				result, err := exchangeWith(t, t.Context(), readBefore(time.Now().Add(time.Hour)), func(conn *net.UnixConn) error { return tc.send(conn, size) })
+				if err != nil {
+					t.Fatal(err)
+				}
+				if size == limit {
+					if result.err != nil || result.status.Self().Name().Raw() != "workbox" {
+						t.Fatalf("at %d bytes: no complete snapshot, %v", size, result.err)
+					}
+				} else if failureKind(t, result.err) != tailnet.TooLarge {
+					t.Fatalf("at %d bytes: got %v instead of TooLarge", size, result.err)
+				}
+			}
+		})
+	}
+	_, err := ask(t, okHead+"Content-Length: 4096\r\n\r\n"+running)
+	if failureKind(t, err) != tailnet.IO {
+		t.Fatalf("truncation: got %v instead of IO", err)
+	}
+}

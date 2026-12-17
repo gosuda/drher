@@ -1,0 +1,588 @@
+package vt
+
+import (
+	"strconv"
+	"unicode/utf8"
+)
+
+// KeyEvent is the reference key event, KeyEvent in input/key.zig, field for field:
+//
+//	reference field       LoGOs field  values
+//	action                Action       KeyRelease 0, KeyPress 1, KeyRepeat 2, the reference values
+//	key                   Key          every reference Key member, KeyUnidentified 0, in reference order
+//	mods                  Mods         bits 0-9 of key_mods.zig Mods; bits 10-15 are its zero padding
+//	consumed_mods         Consumed     the same bits as Mods
+//	composing             Composing    false or true
+//	utf8                  Text         any bytes, invalid UTF-8 included
+//	unshifted_codepoint   Unshifted    0 through 0x1FFFFF (u21), surrogates included
+//	win32                 (none)       its default; only win32_input reads it, and that option is false
+//
+// Encode rejects only a value outside these columns, with ErrInputEvent.
+type KeyEvent struct {
+	Action    KeyAction
+	Key       Key
+	Mods      Mods
+	Consumed  Mods
+	Composing bool
+	Text      string
+	Unshifted rune
+}
+
+type KeyAction uint8
+
+const (
+	KeyRelease KeyAction = iota
+	KeyPress
+	KeyRepeat
+)
+
+type Mods uint16
+
+const (
+	Shift Mods = 1 << iota
+	Ctrl
+	Alt
+	Super
+	CapsLock
+	NumLock
+	RightShift
+	RightCtrl
+	RightAlt
+	RightSuper
+)
+
+const (
+	allMods      = RightSuper<<1 - 1
+	bindingMods  = Shift | Ctrl | Alt | Super
+	maxCodepoint = 1<<21 - 1
+)
+
+// Key is the reference physical key, Key in input/key.zig: every member in
+// reference order, so a value is the reference's own enum value. Each name is
+// the member's W3C code (Key.w3c) with the prefix Key, which KeyA through KeyZ
+// already carry.
+type Key uint8
+
+const (
+	KeyUnidentified Key = iota
+	KeyBackquote
+	KeyBackslash
+	KeyBracketLeft
+	KeyBracketRight
+	KeyComma
+	KeyDigit0
+	KeyDigit1
+	KeyDigit2
+	KeyDigit3
+	KeyDigit4
+	KeyDigit5
+	KeyDigit6
+	KeyDigit7
+	KeyDigit8
+	KeyDigit9
+	KeyEqual
+	KeyIntlBackslash
+	KeyIntlRo
+	KeyIntlYen
+	KeyA
+	KeyB
+	KeyC
+	KeyD
+	KeyE
+	KeyF
+	KeyG
+	KeyH
+	KeyI
+	KeyJ
+	KeyK
+	KeyL
+	KeyM
+	KeyN
+	KeyO
+	KeyP
+	KeyQ
+	KeyR
+	KeyS
+	KeyT
+	KeyU
+	KeyV
+	KeyW
+	KeyX
+	KeyY
+	KeyZ
+	KeyMinus
+	KeyPeriod
+	KeyQuote
+	KeySemicolon
+	KeySlash
+	KeyAltLeft
+	KeyAltRight
+	KeyBackspace
+	KeyCapsLock
+	KeyContextMenu
+	KeyControlLeft
+	KeyControlRight
+	KeyEnter
+	KeyMetaLeft
+	KeyMetaRight
+	KeyShiftLeft
+	KeyShiftRight
+	KeySpace
+	KeyTab
+	KeyConvert
+	KeyKanaMode
+	KeyNonConvert
+	KeyDelete
+	KeyEnd
+	KeyHelp
+	KeyHome
+	KeyInsert
+	KeyPageDown
+	KeyPageUp
+	KeyArrowDown
+	KeyArrowLeft
+	KeyArrowRight
+	KeyArrowUp
+	KeyNumLock
+	KeyNumpad0
+	KeyNumpad1
+	KeyNumpad2
+	KeyNumpad3
+	KeyNumpad4
+	KeyNumpad5
+	KeyNumpad6
+	KeyNumpad7
+	KeyNumpad8
+	KeyNumpad9
+	KeyNumpadAdd
+	KeyNumpadBackspace
+	KeyNumpadClear
+	KeyNumpadClearEntry
+	KeyNumpadComma
+	KeyNumpadDecimal
+	KeyNumpadDivide
+	KeyNumpadEnter
+	KeyNumpadEqual
+	KeyNumpadMemoryAdd
+	KeyNumpadMemoryClear
+	KeyNumpadMemoryRecall
+	KeyNumpadMemoryStore
+	KeyNumpadMemorySubtract
+	KeyNumpadMultiply
+	KeyNumpadParenLeft
+	KeyNumpadParenRight
+	KeyNumpadSubtract
+	KeyNumpadSeparator
+	KeyNumpadUp
+	KeyNumpadDown
+	KeyNumpadRight
+	KeyNumpadLeft
+	KeyNumpadBegin
+	KeyNumpadHome
+	KeyNumpadEnd
+	KeyNumpadInsert
+	KeyNumpadDelete
+	KeyNumpadPageUp
+	KeyNumpadPageDown
+	KeyEscape
+	KeyF1
+	KeyF2
+	KeyF3
+	KeyF4
+	KeyF5
+	KeyF6
+	KeyF7
+	KeyF8
+	KeyF9
+	KeyF10
+	KeyF11
+	KeyF12
+	KeyF13
+	KeyF14
+	KeyF15
+	KeyF16
+	KeyF17
+	KeyF18
+	KeyF19
+	KeyF20
+	KeyF21
+	KeyF22
+	KeyF23
+	KeyF24
+	KeyF25
+	KeyFn
+	KeyFnLock
+	KeyPrintScreen
+	KeyScrollLock
+	KeyPause
+	KeyBrowserBack
+	KeyBrowserFavorites
+	KeyBrowserForward
+	KeyBrowserHome
+	KeyBrowserRefresh
+	KeyBrowserSearch
+	KeyBrowserStop
+	KeyEject
+	KeyLaunchApp1
+	KeyLaunchApp2
+	KeyLaunchMail
+	KeyMediaPlayPause
+	KeyMediaSelect
+	KeyMediaStop
+	KeyMediaTrackNext
+	KeyMediaTrackPrevious
+	KeyPower
+	KeySleep
+	KeyAudioVolumeDown
+	KeyAudioVolumeMute
+	KeyAudioVolumeUp
+	KeyWakeUp
+	KeyCopy
+	KeyCut
+	KeyPaste
+)
+
+type legacyFamily uint8
+
+const (
+	noLegacy legacyFamily = iota
+	cursorLegacy
+	tildeLegacy
+	functionLegacy
+	keypadLegacy
+	backspaceLegacy
+	tabLegacy
+	enterLegacy
+	escapeLegacy
+)
+
+// keySpec holds what the reference tables say about one physical key: the
+// Kitty functional key (kitty.zig), the layout code point (Key.codepoint) and
+// the xterm PC-style form (function_keys.zig). A keypad key keeps its normal
+// byte in number and its application final in letter.
+type keySpec struct {
+	kitty     rune
+	codepoint rune
+	final     byte
+	modifier  bool
+	family    legacyFamily
+	number    byte
+	letter    byte
+	ss3       byte
+}
+
+const keySpecs = [KeyPaste + 1]keySpec{
+	KeyBackquote: {codepoint: '`'}, KeyBackslash: {codepoint: '\\'}, KeyBracketLeft: {codepoint: '['}, KeyBracketRight: {codepoint: ']'},
+	KeyComma: {codepoint: ','}, KeyEqual: {codepoint: '='}, KeyMinus: {codepoint: '-'}, KeyPeriod: {codepoint: '.'},
+	KeyQuote: {codepoint: '\''}, KeySemicolon: {codepoint: ';'}, KeySlash: {codepoint: '/'}, KeySpace: {codepoint: ' '},
+	KeyDigit0: {codepoint: '0'}, KeyDigit1: {codepoint: '1'}, KeyDigit2: {codepoint: '2'}, KeyDigit3: {codepoint: '3'}, KeyDigit4: {codepoint: '4'},
+	KeyDigit5: {codepoint: '5'}, KeyDigit6: {codepoint: '6'}, KeyDigit7: {codepoint: '7'}, KeyDigit8: {codepoint: '8'}, KeyDigit9: {codepoint: '9'},
+	KeyA: {codepoint: 'a'}, KeyB: {codepoint: 'b'}, KeyC: {codepoint: 'c'}, KeyD: {codepoint: 'd'}, KeyE: {codepoint: 'e'}, KeyF: {codepoint: 'f'},
+	KeyG: {codepoint: 'g'}, KeyH: {codepoint: 'h'}, KeyI: {codepoint: 'i'}, KeyJ: {codepoint: 'j'}, KeyK: {codepoint: 'k'}, KeyL: {codepoint: 'l'},
+	KeyM: {codepoint: 'm'}, KeyN: {codepoint: 'n'}, KeyO: {codepoint: 'o'}, KeyP: {codepoint: 'p'}, KeyQ: {codepoint: 'q'}, KeyR: {codepoint: 'r'},
+	KeyS: {codepoint: 's'}, KeyT: {codepoint: 't'}, KeyU: {codepoint: 'u'}, KeyV: {codepoint: 'v'}, KeyW: {codepoint: 'w'}, KeyX: {codepoint: 'x'},
+	KeyY: {codepoint: 'y'}, KeyZ: {codepoint: 'z'},
+	KeyShiftLeft: {kitty: 57441, final: 'u', modifier: true}, KeyShiftRight: {kitty: 57447, final: 'u', modifier: true},
+	KeyControlLeft: {kitty: 57442, final: 'u', modifier: true}, KeyControlRight: {kitty: 57448, final: 'u', modifier: true},
+	KeyAltLeft: {kitty: 57443, final: 'u', modifier: true}, KeyAltRight: {kitty: 57449, final: 'u', modifier: true},
+	KeyMetaLeft: {kitty: 57444, final: 'u', modifier: true}, KeyMetaRight: {kitty: 57450, final: 'u', modifier: true},
+	KeyCapsLock: {kitty: 57358, final: 'u', modifier: true}, KeyNumLock: {kitty: 57360, final: 'u', modifier: true},
+	KeyScrollLock: {kitty: 57359, final: 'u'}, KeyPrintScreen: {kitty: 57361, final: 'u'}, KeyPause: {kitty: 57362, final: 'u'},
+	KeyEscape: {kitty: 27, final: 'u', family: escapeLegacy}, KeyEnter: {kitty: 13, final: 'u', family: enterLegacy},
+	KeyTab: {kitty: 9, final: 'u', codepoint: '\t', family: tabLegacy}, KeyBackspace: {kitty: 127, final: 'u', family: backspaceLegacy},
+	KeyArrowUp: {kitty: 1, final: 'A', family: cursorLegacy, number: 1, letter: 'A', ss3: 'A'},
+	KeyArrowDown: {kitty: 1, final: 'B', family: cursorLegacy, number: 1, letter: 'B', ss3: 'B'},
+	KeyArrowRight: {kitty: 1, final: 'C', family: cursorLegacy, number: 1, letter: 'C', ss3: 'C'},
+	KeyArrowLeft: {kitty: 1, final: 'D', family: cursorLegacy, number: 1, letter: 'D', ss3: 'D'},
+	KeyHome: {kitty: 1, final: 'H', family: cursorLegacy, number: 1, letter: 'H', ss3: 'H'},
+	KeyEnd: {kitty: 1, final: 'F', family: cursorLegacy, number: 1, letter: 'F', ss3: 'F'},
+	KeyInsert: {kitty: 2, final: '~', family: tildeLegacy, number: 2, letter: '~'},
+	KeyDelete: {kitty: 3, final: '~', family: tildeLegacy, number: 3, letter: '~'},
+	KeyPageUp: {kitty: 5, final: '~', family: tildeLegacy, number: 5, letter: '~'},
+	KeyPageDown: {kitty: 6, final: '~', family: tildeLegacy, number: 6, letter: '~'},
+	KeyHelp: {family: tildeLegacy, number: 28, letter: '~'}, KeyContextMenu: {family: tildeLegacy, number: 29, letter: '~'},
+	KeyF1: {kitty: 1, final: 'P', family: functionLegacy, number: 1, letter: 'P', ss3: 'P'},
+	KeyF2: {kitty: 1, final: 'Q', family: functionLegacy, number: 1, letter: 'Q', ss3: 'Q'},
+	KeyF3: {kitty: 13, final: '~', family: functionLegacy, number: 13, letter: '~', ss3: 'R'},
+	KeyF4: {kitty: 1, final: 'S', family: functionLegacy, number: 1, letter: 'S', ss3: 'S'},
+	KeyF5: {kitty: 15, final: '~', family: tildeLegacy, number: 15, letter: '~'},
+	KeyF6: {kitty: 17, final: '~', family: tildeLegacy, number: 17, letter: '~'},
+	KeyF7: {kitty: 18, final: '~', family: tildeLegacy, number: 18, letter: '~'},
+	KeyF8: {kitty: 19, final: '~', family: tildeLegacy, number: 19, letter: '~'},
+	KeyF9: {kitty: 20, final: '~', family: tildeLegacy, number: 20, letter: '~'},
+	KeyF10: {kitty: 21, final: '~', family: tildeLegacy, number: 21, letter: '~'},
+	KeyF11: {kitty: 23, final: '~', family: tildeLegacy, number: 23, letter: '~'},
+	KeyF12: {kitty: 24, final: '~', family: tildeLegacy, number: 24, letter: '~'},
+	KeyF13: {kitty: 57376, final: 'u', family: tildeLegacy, number: 25, letter: '~'},
+	KeyF14: {kitty: 57377, final: 'u', family: tildeLegacy, number: 26, letter: '~'},
+	KeyF15: {kitty: 57378, final: 'u', family: tildeLegacy, number: 28, letter: '~'},
+	KeyF16: {kitty: 57379, final: 'u', family: tildeLegacy, number: 29, letter: '~'},
+	KeyF17: {kitty: 57380, final: 'u', family: tildeLegacy, number: 31, letter: '~'},
+	KeyF18: {kitty: 57381, final: 'u', family: tildeLegacy, number: 32, letter: '~'},
+	KeyF19: {kitty: 57382, final: 'u', family: tildeLegacy, number: 33, letter: '~'},
+	KeyF20: {kitty: 57383, final: 'u', family: tildeLegacy, number: 34, letter: '~'},
+	KeyF21: {kitty: 57384, final: 'u', family: tildeLegacy, number: 42, letter: '~'},
+	KeyF22: {kitty: 57385, final: 'u', family: tildeLegacy, number: 43, letter: '~'},
+	KeyF23: {kitty: 57386, final: 'u', family: tildeLegacy, number: 44, letter: '~'},
+	KeyF24: {kitty: 57387, final: 'u', family: tildeLegacy, number: 45, letter: '~'},
+	KeyF25: {kitty: 57388, final: 'u', family: tildeLegacy, number: 46, letter: '~'},
+	KeyNumpad0: {kitty: 57399, final: 'u', codepoint: '0', family: keypadLegacy, number: '0', letter: 'p'},
+	KeyNumpad1: {kitty: 57400, final: 'u', codepoint: '1', family: keypadLegacy, number: '1', letter: 'q'},
+	KeyNumpad2: {kitty: 57401, final: 'u', codepoint: '2', family: keypadLegacy, number: '2', letter: 'r'},
+	KeyNumpad3: {kitty: 57402, final: 'u', codepoint: '3', family: keypadLegacy, number: '3', letter: 's'},
+	KeyNumpad4: {kitty: 57403, final: 'u', codepoint: '4', family: keypadLegacy, number: '4', letter: 't'},
+	KeyNumpad5: {kitty: 57404, final: 'u', codepoint: '5', family: keypadLegacy, number: '5', letter: 'u'},
+	KeyNumpad6: {kitty: 57405, final: 'u', codepoint: '6', family: keypadLegacy, number: '6', letter: 'v'},
+	KeyNumpad7: {kitty: 57406, final: 'u', codepoint: '7', family: keypadLegacy, number: '7', letter: 'w'},
+	KeyNumpad8: {kitty: 57407, final: 'u', codepoint: '8', family: keypadLegacy, number: '8', letter: 'x'},
+	KeyNumpad9: {kitty: 57408, final: 'u', codepoint: '9', family: keypadLegacy, number: '9', letter: 'y'},
+	KeyNumpadDecimal: {kitty: 57409, final: 'u', codepoint: '.', family: keypadLegacy, number: '.', letter: 'n'},
+	KeyNumpadDivide: {kitty: 57410, final: 'u', codepoint: '/', family: keypadLegacy, number: '/', letter: 'o'},
+	KeyNumpadMultiply: {kitty: 57411, final: 'u', codepoint: '*', family: keypadLegacy, number: '*', letter: 'j'},
+	KeyNumpadSubtract: {kitty: 57412, final: 'u', codepoint: '-', family: keypadLegacy, number: '-', letter: 'm'},
+	KeyNumpadAdd: {kitty: 57413, final: 'u', codepoint: '+', family: keypadLegacy, number: '+', letter: 'k'},
+	KeyNumpadEnter: {kitty: 57414, final: 'u', family: keypadLegacy, number: '\r', letter: 'M'},
+	KeyNumpadEqual: {kitty: 57415, final: 'u', codepoint: '='}, KeyNumpadSeparator: {kitty: 57416, final: 'u'},
+	KeyNumpadLeft: {kitty: 57417, final: 'u', family: cursorLegacy, number: 1, letter: 'D', ss3: 'D'},
+	KeyNumpadRight: {kitty: 57418, final: 'u', family: cursorLegacy, number: 1, letter: 'C', ss3: 'C'},
+	KeyNumpadUp: {kitty: 57419, final: 'u', family: cursorLegacy, number: 1, letter: 'A', ss3: 'A'},
+	KeyNumpadDown: {kitty: 57420, final: 'u', family: cursorLegacy, number: 1, letter: 'B', ss3: 'B'},
+	KeyNumpadPageUp: {kitty: 57421, final: 'u', family: tildeLegacy, number: 5, letter: '~'},
+	KeyNumpadPageDown: {kitty: 57422, final: 'u', family: tildeLegacy, number: 6, letter: '~'},
+	KeyNumpadHome: {kitty: 57423, final: 'u', family: cursorLegacy, number: 1, letter: 'H', ss3: 'H'},
+	KeyNumpadEnd: {kitty: 57424, final: 'u', family: cursorLegacy, number: 1, letter: 'F', ss3: 'F'},
+	KeyNumpadInsert: {kitty: 57425, final: 'u', family: tildeLegacy, number: 2, letter: '~'},
+	KeyNumpadDelete: {kitty: 57426, final: 'u', family: tildeLegacy, number: 3, letter: '~'},
+	KeyNumpadBegin: {kitty: 57427, final: 'u', family: cursorLegacy, number: 1, letter: 'E', ss3: 'E'},
+}
+
+// encodeKey appends the bytes that input/key_encode.zig encode writes for e under m. An event the reference encodes to nothing appends nothing.
+func encodeKey(dst []byte, m InputModes, e KeyEvent) ([]byte, error) {
+	if m.KittyFlags > kittyFlagsAll || m.ModifyOtherKeys > 2 {
+		return dst, ErrInputModes
+	}
+	if e.Action > KeyRepeat || e.Key > KeyPaste || (e.Mods|e.Consumed)&^allMods != 0 || e.Unshifted < 0 || e.Unshifted > maxCodepoint {
+		return dst, ErrInputEvent
+	}
+	if m.KittyFlags != 0 {
+		return appendKitty(dst, m.KittyFlags, e), nil
+	}
+	return appendLegacy(dst, m, e), nil
+}
+
+func (e KeyEvent) effective() Mods {
+	if e.Text == "" {
+		return e.Mods
+	}
+	return e.Mods &^ e.Consumed
+}
+
+func xtermBits(m Mods) uint {
+	return uint(m&Shift) | uint(m&Alt)>>1 | uint(m&Ctrl)<<1 | uint(m&Super)
+}
+
+func controlCode(c rune) bool {
+	return c < 0x20 || c == 0x7f
+}
+
+func controlText(s string) bool {
+	return len(s) == 1 && controlCode(rune(s[0]))
+}
+
+func singleScalar(s string) (rune, bool) {
+	c, n := utf8.DecodeRuneInString(s)
+	return c, n == len(s) && (n > 1 || c != utf8.RuneError)
+}
+
+func appendLegacy(dst []byte, o InputModes, e KeyEvent) []byte {
+	if e.Action == KeyRelease || e.Composing {
+		return dst
+	}
+	spec := keySpecs[e.Key]
+	typed := e.Text != "" && !controlText(e.Text)
+	switch spec.family {
+	case noLegacy:
+	case backspaceLegacy:
+		if typed {
+			return dst
+		}
+		return appendBackspace(dst, o, e.Mods&bindingMods)
+	case enterLegacy, escapeLegacy:
+		if !typed {
+			return appendControlKey(dst, o, spec, e.Mods&bindingMods)
+		}
+	case tabLegacy:
+		return appendControlKey(dst, o, spec, e.Mods&bindingMods)
+	case keypadLegacy:
+		return appendKeypad(dst, o, spec, e.Mods&bindingMods)
+	case cursorLegacy, tildeLegacy, functionLegacy:
+		return appendPCKey(dst, o, spec, e.Mods&bindingMods)
+	}
+	return appendLegacyText(dst, o, e, spec.codepoint)
+}
+
+func appendPCKey(dst []byte, o InputModes, spec keySpec, mods Mods) []byte {
+	switch {
+	case mods != 0:
+		dst = strconv.AppendUint(append(dst, 27, '['), uint64(spec.number), 10)
+		dst = strconv.AppendUint(append(dst, ';'), uint64(xtermBits(mods))+1, 10)
+		return append(dst, spec.letter)
+	case spec.family == functionLegacy || spec.family == cursorLegacy && o.ApplicationCursorKeys:
+		return append(dst, 27, 'O', spec.ss3)
+	case spec.family == cursorLegacy:
+		return append(dst, 27, '[', spec.letter)
+	}
+	dst = strconv.AppendUint(append(dst, 27, '['), uint64(spec.number), 10)
+	return append(dst, spec.letter)
+}
+
+func appendKeypad(dst []byte, o InputModes, spec keySpec, mods Mods) []byte {
+	if !o.ApplicationKeypad || o.IgnoreKeypadWithNumLock {
+		return append(dst, spec.number)
+	}
+	dst = append(dst, 27, 'O')
+	if mods != 0 {
+		dst = strconv.AppendUint(dst, uint64(xtermBits(mods))+1, 10)
+	}
+	return append(dst, spec.letter)
+}
+
+func appendControlKey(dst []byte, o InputModes, spec keySpec, mods Mods) []byte {
+	legacy := o.ModifyOtherKeys != 2
+	switch {
+	case mods == 0:
+		return append(dst, byte(spec.kitty))
+	case legacy && mods == Alt:
+		return append(dst, 27, byte(spec.kitty))
+	case legacy && mods == Shift && spec.family == tabLegacy:
+		return append(dst, 27, '[', 'Z')
+	}
+	return appendModifiedKey(dst, spec.kitty, mods)
+}
+
+func appendBackspace(dst []byte, o InputModes, mods Mods) []byte {
+	switch {
+	case mods == 0 || mods == Ctrl:
+		if o.Backarrow != (mods == Ctrl) {
+			return append(dst, 8)
+		}
+		return append(dst, 127)
+	case o.ModifyOtherKeys == 2:
+		return appendModifiedKey(dst, 127, mods)
+	case mods&Alt != 0:
+		dst = append(dst, 27)
+	}
+	if mods&Ctrl != 0 {
+		return append(dst, 8)
+	}
+	return append(dst, 127)
+}
+
+func appendModifiedKey(dst []byte, c rune, mods Mods) []byte {
+	dst = append(dst, "\x1b[27;"...)
+	dst = strconv.AppendUint(dst, uint64(xtermBits(mods))+1, 10)
+	dst = strconv.AppendInt(append(dst, ';'), int64(c), 10)
+	return append(dst, '~')
+}
+
+func appendLegacyText(dst []byte, o InputModes, e KeyEvent, codepoint rune) []byte {
+	if c, ok := modifiedOtherKey(o, e); ok {
+		return appendModifiedKey(dst, c, e.Mods)
+	}
+	if c, ok := ctrlByte(e, codepoint); ok {
+		if e.effective()&Alt != 0 {
+			dst = append(dst, 27)
+		}
+		return append(dst, c)
+	}
+	if c, single := singleScalar(e.Text); single && e.Mods&Ctrl != 0 {
+		return appendFixterms(dst, e, c)
+	}
+	if prefixed, ok := appendAltPrefix(dst, o, e); ok || e.Text == "" {
+		return prefixed
+	}
+	return append(dst, e.Text...)
+}
+
+func modifiedOtherKey(o InputModes, e KeyEvent) (rune, bool) {
+	mods := e.Mods & bindingMods
+	if o.ModifyOtherKeys != 2 || mods == 0 {
+		return 0, false
+	}
+	c, single := singleScalar(e.Text)
+	return c, single && (c >= 0x40 && c <= 0x7f || mods&^Shift != 0 || c == ' ')
+}
+
+func ctrlByte(e KeyEvent, codepoint rune) (byte, bool) {
+	mods := e.Mods & (Shift | Ctrl | Super)
+	var c byte
+	switch {
+	case mods&Ctrl == 0:
+		return 0, false
+	case len(e.Text) == 1:
+		c = e.Text[0]
+	case codepoint != 0 && mods == Ctrl:
+		c = byte(codepoint)
+	default:
+		return 0, false
+	}
+	if mods&Shift != 0 && (c < 'A' || c > 'Z') && c != '@' {
+		mods &^= Shift
+	}
+	if c >= 'A' && c <= 'Z' && e.Unshifted > 0 && e.Unshifted < 256 {
+		c = byte(e.Unshifted)
+	}
+	if mods != Ctrl {
+		return 0, false
+	}
+	return c0Byte(c)
+}
+
+func c0Byte(c byte) (byte, bool) {
+	switch c {
+	case ' ', '2', '@':
+		return 0, true
+	case '/', '_':
+		return 31, true
+	case '0', '1', '9':
+		return c, true
+	case '8', '?':
+		return 127, true
+	case '^', '~':
+		return 30, true
+	case 'i', 'm':
+		return 0, false
+	}
+	if 'a' <= c && c <= 'z' || c == '\\' || c == ']' {
+		return c & 31, true
+	}
+	if '3' <= c && c <= '7' {
+		return c - '3' + 27, true
+	}
+	return 0, false
+}
+
+func appendFixterms(dst []byte, e KeyEvent, c rune) []byte {
+	mods := e.Mods & (Shift | Ctrl | Alt)
+	if c >= 'A' && c <= 'Z' && mods&Shift != 0 {
+		c += 'a' - 'A'
+	}
+	if e.Unshifted != c {
+		mods &^= Shift
+	}
+	dst = strconv.AppendInt(append(dst, 27, '['), int64(c), 10)
+	dst = strconv.AppendUint(append(dst, ';'), uint64(xtermBits(mods))+1, 10)
+	return append(dst, 'u')
+}
+
+func appendAltPrefix(dst []byte, o InputModes, e KeyEvent) ([]byte, bool) {
+	switch {
+	case e.effective()&Alt == 0 || !o.AltSendsEscape:
+		return dst, false
+	case e.Text != "":
+		return append(append(dst, 27), e.Text...), true
+	case e.Unshifted > 0 && utf8.ValidRune(e.Unshifted):
+		return utf8.AppendRune(append(dst, 27), e.Unshifted), true
+	}
+	return dst, false
+}

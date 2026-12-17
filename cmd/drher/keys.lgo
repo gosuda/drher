@@ -1,0 +1,301 @@
+package main
+
+import (
+	"strings"
+
+	"github.com/gosuda/drher/vt"
+)
+
+// KeyMods is the modifier set a --key chord holds. Only the four binding
+// modifiers the C.1 grammar promises; Ghostty's aliases (cmd, opt, control),
+// lock keys and side bits have no --key spelling and are usage errors.
+type KeyMods uint8
+
+const (
+	KeyModCtrl KeyMods = 1 << iota
+	KeyModAlt
+	KeyModShift
+	KeyModSuper
+)
+
+// KeyPress is one parsed --key value: modifiers plus either a physical key
+// from the reference vocabulary or, for a single printable scalar, a unicode
+// trigger carried as text. Invalid UTF-8, control bytes and unknown names
+// never reach this type: ParseKeyPress rejects them with a usage error.
+type KeyPress struct {
+	Mods KeyMods
+	Key  vt.Key
+	Text string
+}
+
+type keyName struct {
+	snake string
+	w3c   string
+	key   vt.Key
+}
+
+// keyNames is the Ghostty Key vocabulary in vt.Key order: the snake_case
+// member name (Ghostty Trigger.parse) and the W3C code (Key.fromW3C) for
+// every member except Unidentified. Transcribed from the reference enum
+// (oracle/ghostty/src/input/key.zig) against the LoGOs order; the test
+// pins count, order and coverage, so a vt member cannot miss this table.
+var keyNames = []keyName{
+	{"backquote", "Backquote", vt.KeyBackquote},
+	{"backslash", "Backslash", vt.KeyBackslash},
+	{"bracket_left", "BracketLeft", vt.KeyBracketLeft},
+	{"bracket_right", "BracketRight", vt.KeyBracketRight},
+	{"comma", "Comma", vt.KeyComma},
+	{"digit_0", "Digit0", vt.KeyDigit0},
+	{"digit_1", "Digit1", vt.KeyDigit1},
+	{"digit_2", "Digit2", vt.KeyDigit2},
+	{"digit_3", "Digit3", vt.KeyDigit3},
+	{"digit_4", "Digit4", vt.KeyDigit4},
+	{"digit_5", "Digit5", vt.KeyDigit5},
+	{"digit_6", "Digit6", vt.KeyDigit6},
+	{"digit_7", "Digit7", vt.KeyDigit7},
+	{"digit_8", "Digit8", vt.KeyDigit8},
+	{"digit_9", "Digit9", vt.KeyDigit9},
+	{"equal", "Equal", vt.KeyEqual},
+	{"intl_backslash", "IntlBackslash", vt.KeyIntlBackslash},
+	{"intl_ro", "IntlRo", vt.KeyIntlRo},
+	{"intl_yen", "IntlYen", vt.KeyIntlYen},
+	{"key_a", "KeyA", vt.KeyA},
+	{"key_b", "KeyB", vt.KeyB},
+	{"key_c", "KeyC", vt.KeyC},
+	{"key_d", "KeyD", vt.KeyD},
+	{"key_e", "KeyE", vt.KeyE},
+	{"key_f", "KeyF", vt.KeyF},
+	{"key_g", "KeyG", vt.KeyG},
+	{"key_h", "KeyH", vt.KeyH},
+	{"key_i", "KeyI", vt.KeyI},
+	{"key_j", "KeyJ", vt.KeyJ},
+	{"key_k", "KeyK", vt.KeyK},
+	{"key_l", "KeyL", vt.KeyL},
+	{"key_m", "KeyM", vt.KeyM},
+	{"key_n", "KeyN", vt.KeyN},
+	{"key_o", "KeyO", vt.KeyO},
+	{"key_p", "KeyP", vt.KeyP},
+	{"key_q", "KeyQ", vt.KeyQ},
+	{"key_r", "KeyR", vt.KeyR},
+	{"key_s", "KeyS", vt.KeyS},
+	{"key_t", "KeyT", vt.KeyT},
+	{"key_u", "KeyU", vt.KeyU},
+	{"key_v", "KeyV", vt.KeyV},
+	{"key_w", "KeyW", vt.KeyW},
+	{"key_x", "KeyX", vt.KeyX},
+	{"key_y", "KeyY", vt.KeyY},
+	{"key_z", "KeyZ", vt.KeyZ},
+	{"minus", "Minus", vt.KeyMinus},
+	{"period", "Period", vt.KeyPeriod},
+	{"quote", "Quote", vt.KeyQuote},
+	{"semicolon", "Semicolon", vt.KeySemicolon},
+	{"slash", "Slash", vt.KeySlash},
+	{"alt_left", "AltLeft", vt.KeyAltLeft},
+	{"alt_right", "AltRight", vt.KeyAltRight},
+	{"backspace", "Backspace", vt.KeyBackspace},
+	{"caps_lock", "CapsLock", vt.KeyCapsLock},
+	{"context_menu", "ContextMenu", vt.KeyContextMenu},
+	{"control_left", "ControlLeft", vt.KeyControlLeft},
+	{"control_right", "ControlRight", vt.KeyControlRight},
+	{"enter", "Enter", vt.KeyEnter},
+	{"meta_left", "MetaLeft", vt.KeyMetaLeft},
+	{"meta_right", "MetaRight", vt.KeyMetaRight},
+	{"shift_left", "ShiftLeft", vt.KeyShiftLeft},
+	{"shift_right", "ShiftRight", vt.KeyShiftRight},
+	{"space", "Space", vt.KeySpace},
+	{"tab", "Tab", vt.KeyTab},
+	{"convert", "Convert", vt.KeyConvert},
+	{"kana_mode", "KanaMode", vt.KeyKanaMode},
+	{"non_convert", "NonConvert", vt.KeyNonConvert},
+	{"delete", "Delete", vt.KeyDelete},
+	{"end", "End", vt.KeyEnd},
+	{"help", "Help", vt.KeyHelp},
+	{"home", "Home", vt.KeyHome},
+	{"insert", "Insert", vt.KeyInsert},
+	{"page_down", "PageDown", vt.KeyPageDown},
+	{"page_up", "PageUp", vt.KeyPageUp},
+	{"arrow_down", "ArrowDown", vt.KeyArrowDown},
+	{"arrow_left", "ArrowLeft", vt.KeyArrowLeft},
+	{"arrow_right", "ArrowRight", vt.KeyArrowRight},
+	{"arrow_up", "ArrowUp", vt.KeyArrowUp},
+	{"num_lock", "NumLock", vt.KeyNumLock},
+	{"numpad_0", "Numpad0", vt.KeyNumpad0},
+	{"numpad_1", "Numpad1", vt.KeyNumpad1},
+	{"numpad_2", "Numpad2", vt.KeyNumpad2},
+	{"numpad_3", "Numpad3", vt.KeyNumpad3},
+	{"numpad_4", "Numpad4", vt.KeyNumpad4},
+	{"numpad_5", "Numpad5", vt.KeyNumpad5},
+	{"numpad_6", "Numpad6", vt.KeyNumpad6},
+	{"numpad_7", "Numpad7", vt.KeyNumpad7},
+	{"numpad_8", "Numpad8", vt.KeyNumpad8},
+	{"numpad_9", "Numpad9", vt.KeyNumpad9},
+	{"numpad_add", "NumpadAdd", vt.KeyNumpadAdd},
+	{"numpad_backspace", "NumpadBackspace", vt.KeyNumpadBackspace},
+	{"numpad_clear", "NumpadClear", vt.KeyNumpadClear},
+	{"numpad_clear_entry", "NumpadClearEntry", vt.KeyNumpadClearEntry},
+	{"numpad_comma", "NumpadComma", vt.KeyNumpadComma},
+	{"numpad_decimal", "NumpadDecimal", vt.KeyNumpadDecimal},
+	{"numpad_divide", "NumpadDivide", vt.KeyNumpadDivide},
+	{"numpad_enter", "NumpadEnter", vt.KeyNumpadEnter},
+	{"numpad_equal", "NumpadEqual", vt.KeyNumpadEqual},
+	{"numpad_memory_add", "NumpadMemoryAdd", vt.KeyNumpadMemoryAdd},
+	{"numpad_memory_clear", "NumpadMemoryClear", vt.KeyNumpadMemoryClear},
+	{"numpad_memory_recall", "NumpadMemoryRecall", vt.KeyNumpadMemoryRecall},
+	{"numpad_memory_store", "NumpadMemoryStore", vt.KeyNumpadMemoryStore},
+	{"numpad_memory_subtract", "NumpadMemorySubtract", vt.KeyNumpadMemorySubtract},
+	{"numpad_multiply", "NumpadMultiply", vt.KeyNumpadMultiply},
+	{"numpad_paren_left", "NumpadParenLeft", vt.KeyNumpadParenLeft},
+	{"numpad_paren_right", "NumpadParenRight", vt.KeyNumpadParenRight},
+	{"numpad_subtract", "NumpadSubtract", vt.KeyNumpadSubtract},
+	{"numpad_separator", "NumpadSeparator", vt.KeyNumpadSeparator},
+	{"numpad_up", "NumpadUp", vt.KeyNumpadUp},
+	{"numpad_down", "NumpadDown", vt.KeyNumpadDown},
+	{"numpad_right", "NumpadRight", vt.KeyNumpadRight},
+	{"numpad_left", "NumpadLeft", vt.KeyNumpadLeft},
+	{"numpad_begin", "NumpadBegin", vt.KeyNumpadBegin},
+	{"numpad_home", "NumpadHome", vt.KeyNumpadHome},
+	{"numpad_end", "NumpadEnd", vt.KeyNumpadEnd},
+	{"numpad_insert", "NumpadInsert", vt.KeyNumpadInsert},
+	{"numpad_delete", "NumpadDelete", vt.KeyNumpadDelete},
+	{"numpad_page_up", "NumpadPageUp", vt.KeyNumpadPageUp},
+	{"numpad_page_down", "NumpadPageDown", vt.KeyNumpadPageDown},
+	{"escape", "Escape", vt.KeyEscape},
+	{"f1", "F1", vt.KeyF1},
+	{"f2", "F2", vt.KeyF2},
+	{"f3", "F3", vt.KeyF3},
+	{"f4", "F4", vt.KeyF4},
+	{"f5", "F5", vt.KeyF5},
+	{"f6", "F6", vt.KeyF6},
+	{"f7", "F7", vt.KeyF7},
+	{"f8", "F8", vt.KeyF8},
+	{"f9", "F9", vt.KeyF9},
+	{"f10", "F10", vt.KeyF10},
+	{"f11", "F11", vt.KeyF11},
+	{"f12", "F12", vt.KeyF12},
+	{"f13", "F13", vt.KeyF13},
+	{"f14", "F14", vt.KeyF14},
+	{"f15", "F15", vt.KeyF15},
+	{"f16", "F16", vt.KeyF16},
+	{"f17", "F17", vt.KeyF17},
+	{"f18", "F18", vt.KeyF18},
+	{"f19", "F19", vt.KeyF19},
+	{"f20", "F20", vt.KeyF20},
+	{"f21", "F21", vt.KeyF21},
+	{"f22", "F22", vt.KeyF22},
+	{"f23", "F23", vt.KeyF23},
+	{"f24", "F24", vt.KeyF24},
+	{"f25", "F25", vt.KeyF25},
+	{"fn", "Fn", vt.KeyFn},
+	{"fn_lock", "FnLock", vt.KeyFnLock},
+	{"print_screen", "PrintScreen", vt.KeyPrintScreen},
+	{"scroll_lock", "ScrollLock", vt.KeyScrollLock},
+	{"pause", "Pause", vt.KeyPause},
+	{"browser_back", "BrowserBack", vt.KeyBrowserBack},
+	{"browser_favorites", "BrowserFavorites", vt.KeyBrowserFavorites},
+	{"browser_forward", "BrowserForward", vt.KeyBrowserForward},
+	{"browser_home", "BrowserHome", vt.KeyBrowserHome},
+	{"browser_refresh", "BrowserRefresh", vt.KeyBrowserRefresh},
+	{"browser_search", "BrowserSearch", vt.KeyBrowserSearch},
+	{"browser_stop", "BrowserStop", vt.KeyBrowserStop},
+	{"eject", "Eject", vt.KeyEject},
+	{"launch_app_1", "LaunchApp1", vt.KeyLaunchApp1},
+	{"launch_app_2", "LaunchApp2", vt.KeyLaunchApp2},
+	{"launch_mail", "LaunchMail", vt.KeyLaunchMail},
+	{"media_play_pause", "MediaPlayPause", vt.KeyMediaPlayPause},
+	{"media_select", "MediaSelect", vt.KeyMediaSelect},
+	{"media_stop", "MediaStop", vt.KeyMediaStop},
+	{"media_track_next", "MediaTrackNext", vt.KeyMediaTrackNext},
+	{"media_track_previous", "MediaTrackPrevious", vt.KeyMediaTrackPrevious},
+	{"power", "Power", vt.KeyPower},
+	{"sleep", "Sleep", vt.KeySleep},
+	{"audio_volume_down", "AudioVolumeDown", vt.KeyAudioVolumeDown},
+	{"audio_volume_mute", "AudioVolumeMute", vt.KeyAudioVolumeMute},
+	{"audio_volume_up", "AudioVolumeUp", vt.KeyAudioVolumeUp},
+	{"wake_up", "WakeUp", vt.KeyWakeUp},
+	{"copy", "Copy", vt.KeyCopy},
+	{"cut", "Cut", vt.KeyCut},
+	{"paste", "Paste", vt.KeyPaste},
+}
+
+// lookupKeyName resolves a Ghostty key spelling: the snake member name in
+// any case (fromW3C lowercases first) or the exact W3C code.
+func lookupKeyName(s string) (vt.Key, bool) {
+	lower := asciiLower(s)
+	for _, kn := range keyNames {
+		if lower == kn.snake || s == kn.w3c {
+			return kn.key, true
+		}
+	}
+	return vt.KeyUnidentified, false
+}
+
+// asciiLower folds ASCII letters only, as Ghostty's key lookup does, so
+// look-alike scalars such as U+212A never match a named key.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+func isKeyMod(s string) (KeyMods, bool) {
+	switch s {
+	case "ctrl":
+		return KeyModCtrl, true
+	case "alt":
+		return KeyModAlt, true
+	case "shift":
+		return KeyModShift, true
+	case "super":
+		return KeyModSuper, true
+	}
+	return 0, false
+}
+
+func isPrintableScalar(r rune) bool {
+	return r >= 0x20 && !(r >= 0x7F && r <= 0x9F)
+}
+
+// ParseKeyPress parses one --key value: leading ctrl+/alt+/shift+/super+
+// chords (each at most once, modifiers first) and one key: a vocabulary
+// name, the literal plus key ("ctrl++"), or a single printable scalar.
+// Anything else is a usage error before any dial.
+func ParseKeyPress(s string) (KeyPress, error) {
+	var kp KeyPress
+	parts := strings.Split(s, "+")
+	i := 0
+	for i < len(parts) {
+		m, ok := isKeyMod(parts[i])
+		if !ok || kp.Mods&m != 0 {
+			break
+		}
+		kp.Mods |= m
+		i++
+	}
+	rest := strings.Join(parts[i:], "+")
+	if i > 0 && rest == "" {
+		return kp, usageErr("", "bad key " + quote(s) + ": missing key")
+	}
+	if rest == "" || rest == "+" {
+		if rest == "" {
+			return kp, usageErr("", "bad key " + quote(s))
+		}
+		kp.Text = "+"
+		return kp, nil
+	}
+	if strings.Contains(rest, "+") {
+		return kp, usageErr("", "bad key " + quote(s))
+	}
+	if key, ok := lookupKeyName(rest); ok {
+		kp.Key = key
+		return kp, nil
+	}
+	if r, size := decodeRune(rest); r >= 0 && size == len(rest) && isPrintableScalar(r) {
+		kp.Text = rest
+		return kp, nil
+	}
+	return kp, usageErr("", "bad key " + quote(s))
+}

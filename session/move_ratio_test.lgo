@@ -1,0 +1,29 @@
+package session_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+// TestMoveBesideAnUnevenSiblingInstallsAnEqualSplit follows
+// tree-and-layout.md: Move replaces the target leaf with one split at ratio
+// 5000, and only an identical Move uses no revision. With the two leaves at
+// ratio 9999 the result differs from the current layout, so the Move changes
+// the ratio and uses one revision.
+func TestMoveBesideAnUnevenSiblingInstallsAnEqualSplit(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	b := w.divide(a, session.LeftRight)
+	w.do(session.Proportion{Layout: w.serial(a), First: a, Second: b, Ratio: 9999})
+	view, serial := w.viewOf(a), w.serial(a)
+	w.do(session.Move{Layout: serial, Pane: b, Beside: a, Edge: session.Right})
+	want := []session.Node{{Axis: session.LeftRight, Ratio: 5000}, {Pane: a}, {Pane: b}}
+	if got := w.layout(view); !slices.Equal(got, want) {
+		t.Errorf("layout after Move = %+v, want %+v", got, want)
+	}
+	if got := w.serial(a); got != serial+1 {
+		t.Errorf("revision after Move = %d, want %d", got, serial+1)
+	}
+}

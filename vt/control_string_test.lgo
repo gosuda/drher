@@ -1,0 +1,91 @@
+package vt_test
+
+import (
+	"bytes"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+func TestControlStringFraming(t *testing.T) {
+	const private = "vt100.net DEC ANSI parser: in DCS entry, 3C-3F are collected as a private marker and parameters follow"
+	const decrqss = "xterm ctlseqs: DECRQSS is DCS $ q Pt ST without a private marker; doc.lgo: DECRQSS ($q) allows three bytes, other DCS 1 MiB"
+	const finish = "incomplete OSC discarded; incomplete DCS/APC aborted"
+	aborted := token{kind: "unhook", arg: byte(vt.Aborted)}
+	privateHook := func(marker byte) recording {
+		return recording{
+			{kind: "hook", private: marker, params: "1;2", data: "$", arg: 'p'},
+			{kind: "dcs", arg: 'a'}, {kind: "dcs", arg: 'b'}, unhook, escSlash,
+		}
+	}
+	for _, c := range []struct {
+		reference string
+		input     string
+		want      recording
+	}{
+		{private, "\x1bP<1;2$pab\x1b\\", privateHook('<')},
+		{private, "\x1bP=1;2$pab\x1b\\", privateHook('=')},
+		{private, "\x1bP>1;2$pab\x1b\\", privateHook('>')},
+		{private, "\x1bP?1;2$pab\x1b\\", privateHook('?')},
+		{decrqss, "\x1bP?$qabcd\x1b\\", recording{
+			{kind: "hook", private: '?', data: "$", arg: 'q'},
+			{kind: "dcs", arg: 'a'}, {kind: "dcs", arg: 'b'}, {kind: "dcs", arg: 'c'}, {kind: "dcs", arg: 'd'},
+			unhook, escSlash,
+		}},
+		{finish, "\x1b]2;title", nil},
+		{finish, "\x1bP+qab", recording{{kind: "hook", data: "+", arg: 'q'}, {kind: "dcs", arg: 'a'}, {kind: "dcs", arg: 'b'}, aborted}},
+		{finish, "\x1b_ab", recording{apc, {kind: "put", arg: 'a'}, {kind: "put", arg: 'b'}, cancelled}},
+	} {
+		if got := tokenize([]byte(c.input)); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %q gave %+v, want %+v", c.reference, c.input, got, c.want)
+		}
+	}
+}
+
+func TestAPCBudgetAfterItsIntroducer(t *testing.T) {
+	const reference = "doc.lgo: APC allows 65 MiB after G or 1 MiB after 25a1;. Prefix bytes are delivered too"
+	for _, c := range []struct {
+		intro  string
+		budget int
+	}{
+		{"G", 65 << 20},
+		{"25a1;", 1 << 20},
+		{"xG", 1<<20 - 2},
+		{"2G", 1<<20 - 2},
+		{"25a1?G", 1<<20 - 6},
+	} {
+		var scanner vt.Tokenizer
+		var got meter
+		scanner.Feed([]byte("\x1b_"+c.intro), &got)
+		if budget := vt.StreamBudget(&scanner); budget != c.budget {
+			t.Errorf("%s: after APC %q the stream admits %d more bytes, want %d", reference, c.intro, budget, c.budget)
+		}
+	}
+}
+
+func TestAPCGPayloadBeyondOneMiBEndsOnSTAndRecoversText(t *testing.T) {
+	const reference = "large graphics APC after G may pass the normal 1 MiB bound: payload just over 1 MiB ends on ST, not Overflow"
+	const payload = (1 << 20) + 1
+	var scanner vt.Tokenizer
+	var got meter
+	scanner.Feed([]byte("\x1b_G"), &got)
+	block := bytes.Repeat([]byte{'x'}, 64<<10)
+	for range payload / len(block) {
+		scanner.Feed(block, &got)
+	}
+	scanner.Feed(block[:payload%len(block)], &got)
+	if got.puts != 1+payload {
+		t.Errorf("%s: before ST puts = %d, want %d (G plus payload)", reference, got.puts, 1+payload)
+	}
+	if got.starts != 1 {
+		t.Errorf("%s: starts = %d, want 1", reference, got.starts)
+	}
+	var suffix recording
+	scanner.Feed([]byte("\x1b\\z"), &suffix)
+	scanner.Finish(&suffix)
+	wantSuffix := recording{stringEnd, escSlash, {kind: "text", data: "z"}}
+	if !slices.Equal(suffix, wantSuffix) {
+		t.Errorf("%s: suffix = %+v, want %+v", reference, suffix, wantSuffix)
+	}
+}

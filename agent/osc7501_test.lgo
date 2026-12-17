@@ -1,0 +1,714 @@
+package agent_test
+
+import (
+	"encoding/base64"
+	"errors"
+	"math/rand/v2"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/agent"
+)
+
+const (
+	refNameChars  = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+-"
+	refValueChars = refNameChars + ",/="
+	refBlank      = " \t\n\r\v\f"
+)
+
+func refTrim(s string) string {
+	return strings.Trim(s, refBlank)
+}
+
+func refOnly(set, s string) bool {
+	for i := range len(s) {
+		if strings.IndexByte(set, s[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func refIsName(s string) bool {
+	return s != "" && refOnly(refNameChars, s)
+}
+
+func refSafeUTF8(b []byte) bool {
+	if !utf8.Valid(b) {
+		return false
+	}
+	for _, r := range string(b) {
+		if r <= 0x1f || r == 0x7f || r >= 0x80 && r <= 0x9f {
+			return false
+		}
+	}
+	return true
+}
+
+func refDecodeB64(s string, maxBytes int) (string, bool) {
+	if s == "" {
+		return "", true
+	}
+	if strings.ContainsAny(s, "\r\n") {
+		return "", false
+	}
+	enc := base64.RawStdEncoding.Strict()
+	if strings.HasSuffix(s, "=") {
+		enc = base64.StdEncoding.Strict()
+	}
+	b, err := enc.DecodeString(s)
+	if err != nil || len(b) > maxBytes || !refSafeUTF8(b) {
+		return "", false
+	}
+	return string(b), true
+}
+
+func refValidID(v string) bool {
+	if len(v) == 0 || len(v) > 128 {
+		return false
+	}
+	parts := strings.Split(v, "/")
+	if len(parts) > 8 {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) > 32 || !refIsName(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func refParseProgress(v string) (uint8, bool) {
+	if v == "" {
+		return 0, false
+	}
+	n := 0
+	for i := range len(v) {
+		if v[i] < '0' || v[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(v[i]-'0')
+		if n > 100 {
+			return 0, false
+		}
+	}
+	return uint8(n), true
+}
+
+func refKnownKey(k string) bool {
+	switch k {
+	case "app", "state", "kind", "progress", "title", "msg":
+		return true
+	}
+	return false
+}
+
+func refCheckText(k, v string) error {
+	switch k {
+	case "app":
+		if len(v) > 32 || !refIsName(v) {
+			return agent.ErrReport
+		}
+	case "state":
+		if _, ok := refState(v); !ok {
+			return agent.ErrReport
+		}
+	case "kind":
+		if v != "permission" && v != "question" && v != "auth" {
+			return agent.ErrReport
+		}
+	}
+	return nil
+}
+
+func refCheckValue(k, v string) error {
+	if err := refCheckText(k, v); err != nil {
+		return err
+	}
+	switch k {
+	case "progress":
+		if _, ok := refParseProgress(v); !ok {
+			return agent.ErrReport
+		}
+	case "title":
+		if _, ok := refDecodeB64(v, 192); !ok {
+			return agent.ErrReport
+		}
+	case "msg":
+		if _, ok := refDecodeB64(v, 2048); !ok {
+			return agent.ErrReport
+		}
+	}
+	return nil
+}
+
+func refApplyPair(last map[string]string, pair string) (bool, error) {
+	eq := strings.IndexByte(pair, '=')
+	if eq < 0 {
+		return false, nil
+	}
+	k := refTrim(pair[:eq])
+	v := refTrim(pair[eq+1:])
+	if len(k) > 16 || strings.ContainsAny(k, refBlank) || !refOnly(refValueChars, v) {
+		return false, agent.ErrReport
+	}
+	if k == "id" {
+		if !refValidID(v) {
+			return false, agent.ErrReport
+		}
+		return true, nil
+	}
+	if !refKnownKey(k) {
+		return false, nil
+	}
+	if err := refCheckValue(k, v); err != nil {
+		return false, err
+	}
+	last[k] = v
+	return false, nil
+}
+
+func refParseOSC7501(body string) (agent.Report, error) {
+	if body == "?" {
+		return agent.Report{}, agent.ErrQuery
+	}
+	if len(body) > 4087 {
+		return agent.Report{}, agent.ErrReport
+	}
+	last := make(map[string]string)
+	hasID := false
+	for _, pair := range strings.Split(body, ":") {
+		sawID := refApplyPair(last, pair)?
+		if sawID {
+			hasID = true
+		}
+	}
+	return refFinalizeOSC7501(last, hasID)
+}
+
+func refFinalizeOSC7501(last map[string]string, hasID bool) (agent.Report, error) {
+	state, ok := refState(last["state"] ?? "")
+	if !ok {
+		return agent.Report{}, agent.ErrReport
+	}
+	if _, ok := refDecodeB64(last["title"] ?? "", 192); !ok {
+		return agent.Report{}, agent.ErrReport
+	}
+	msg, ok := refDecodeB64(last["msg"] ?? "", 2048)
+	if !ok {
+		return agent.Report{}, agent.ErrReport
+	}
+	r := agent.Report{State: state, Msg: msg, Root: !hasID}
+	if app := last["app"] ?? ""; refIsName(app) {
+		r.App = app
+	}
+	if state == agent.StateBlocked {
+		r.Kind = refKind(last["kind"] ?? "")
+	}
+	if state == agent.StateWorking || state == agent.StateBlocked {
+		r.Progress, r.HasProgress = refParseProgress(last["progress"] ?? "")
+	}
+	return r, nil
+}
+
+func refState(s string) (agent.State, bool) {
+	switch s {
+	case "idle":
+		return agent.StateIdle, true
+	case "working":
+		return agent.StateWorking, true
+	case "done":
+		return agent.StateDone, true
+	case "blocked":
+		return agent.StateBlocked, true
+	case "error":
+		return agent.StateError, true
+	case "clear":
+		return agent.StateClear, true
+	}
+	return agent.StateInvalid, false
+}
+
+func refKind(s string) agent.BlockedKind {
+	switch s {
+	case "permission":
+		return agent.KindPermission
+	case "question":
+		return agent.KindQuestion
+	case "auth":
+		return agent.KindAuth
+	}
+	return agent.KindNone
+}
+
+func unwrapOSC7501(t *testing.T, seq string) string {
+	t.Helper()
+	rest, ok := strings.CutPrefix(seq, "\x1b]7501;")
+	if !ok {
+		t.Fatalf("missing OSC 7501 prefix: %q", seq)
+	}
+	if body, ok := strings.CutSuffix(rest, "\x1b\\"); ok {
+		return body
+	}
+	if body, ok := strings.CutSuffix(rest, "\x07"); ok {
+		return body
+	}
+	t.Fatalf("missing OSC 7501 terminator: %q", seq)
+	return ""
+}
+
+func randOSCValue(rng *rand.Rand, k string) string {
+	states := []string{"idle", "working", "done", "blocked", "error", "clear", "sleeping", "IDLE", "b@d", ""}
+	kinds := []string{"permission", "question", "auth", "dance", "p@rm", ""}
+	progs := []string{"0", "42", "100", "007", "101", "-1", "+1", "1_0", "256", ""}
+	apps := []string{"omp", "pi", "a/b", "b@d", strings.Repeat("a", 32), strings.Repeat("a", 33), "@" + strings.Repeat("a", 32), ""}
+	ids := []string{"a", "tf/plan", "a/b/c/d/e/f/g/h", "a/b/c/d/e/f/g/h/i", "", "/", "a/", "/a", "a//b", "a@b", strings.Repeat("z", 33)}
+	b64s := []string{
+		"",
+		base64.StdEncoding.EncodeToString([]byte("Plan")),
+		base64.RawStdEncoding.EncodeToString([]byte("Plan")),
+		base64.StdEncoding.EncodeToString([]byte("安全")),
+		"a", "QQ=", "QQ==", "QB==", "QUF=", "QUF", "QUE=", "QUE", "QU=B", "====", "A===", "YQpi", "wps=", "/w==", "!!!",
+		strings.Repeat("QUFB", 64),
+		strings.Repeat("QUFB", 64) + "Q",
+		strings.Repeat("QUFB", 64) + "QB==",
+		strings.Repeat("QUFB", 64) + "QU,A",
+		strings.Repeat("QUFB", 65),
+	}
+	switch k {
+	case "state":
+		return states[rng.IntN(len(states))]
+	case "kind":
+		return kinds[rng.IntN(len(kinds))]
+	case "progress":
+		return progs[rng.IntN(len(progs))]
+	case "app":
+		return apps[rng.IntN(len(apps))]
+	case "id":
+		return ids[rng.IntN(len(ids))]
+	case "title", "msg":
+		return b64s[rng.IntN(len(b64s))]
+	}
+	return []string{"val", "", "ok==", "b@d", "two words"}[rng.IntN(5)]
+}
+
+func randOSCBody(rng *rand.Rand) string {
+	keys := []string{"state", "kind", "progress", "app", "id", "title", "msg", "future", strings.Repeat("k", 17), ""}
+	var b strings.Builder
+	count := rng.IntN(7)
+	for i := range count {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		if rng.IntN(10) == 0 {
+			b.WriteString("garbage")
+			continue
+		}
+		k := keys[rng.IntN(len(keys))]
+		pad := ""
+		if rng.IntN(5) == 0 {
+			pad = " \t"
+		}
+		b.WriteString(pad)
+		b.WriteString(k)
+		b.WriteString(pad)
+		b.WriteByte('=')
+		b.WriteString(pad)
+		b.WriteString(randOSCValue(rng, k))
+		b.WriteString(pad)
+	}
+	return b.String()
+}
+
+func TestOSC7501MatchesIndependentOracle(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7501, 2026))
+	for i := range 5000 {
+		body := randOSCBody(rng)
+		got, gErr := agent.ParseOSC7501(body)
+		want, wErr := refParseOSC7501(body)
+		if !errors.Is(gErr, wErr) {
+			t.Fatalf("case %d %q: err %v, oracle %v", i, body, gErr, wErr)
+		}
+		if gErr == nil && wErr == nil {
+			if got != want {
+				t.Fatalf("case %d %q:\n got (%+v, %v)\nwant (%+v, %v)", i, body, got, gErr, want, wErr)
+			}
+		}
+	}
+}
+
+type corpusStep struct {
+	seq   string
+	want  agent.Report
+	label agent.Label
+}
+
+func checkCorpusStep(t *testing.T, tr *agent.Tracker, now time.Duration, tc corpusStep) {
+	t.Helper()
+	body := unwrapOSC7501(t, tc.seq)
+	rep, err := agent.ParseOSC7501(body)
+	if err != nil {
+		t.Fatalf("%q failed: %v", body, err)
+		return
+	}
+	if rep != tc.want {
+		t.Fatalf("%q: got %+v, want %+v", body, rep, tc.want)
+	}
+	tr.ObserveTerminal(rep, 42, now)
+	v := tr.View(0)
+	if v.Label != tc.label || v.Authenticated || v.Prompt.Serial != 0 || v.Completion != 0 {
+		t.Fatalf("%q: view %+v, want label %d unauthenticated", body, v, tc.label)
+	}
+}
+
+func TestOSC7501RealOmpCorpus(t *testing.T) {
+	corpus := []corpusStep{
+		{"\x1b]7501;state=idle:app=omp\x1b\\", agent.Report{State: agent.StateIdle, App: "omp", Root: true}, agent.Quiet},
+		{"\x1b]7501;state=working:app=omp\x1b\\", agent.Report{State: agent.StateWorking, App: "omp", Root: true}, agent.Working},
+		{"\x1b]7501;state=blocked:kind=question:app=omp:msg=V2hpY2ggYnJhbmNoPyBtYWluIG9yIGRldj8=\x1b\\", agent.Report{State: agent.StateBlocked, Kind: agent.KindQuestion, App: "omp", Msg: "Which branch? main or dev?", Root: true}, agent.NeedsYou},
+		{"\x1b]7501;state=working:app=omp\x1b\\", agent.Report{State: agent.StateWorking, App: "omp", Root: true}, agent.Working},
+		{"\x1b]7501;state=blocked:kind=permission:app=omp:msg=QXBwcm92ZSB0aGUgY29tbWFuZD8=\x1b\\", agent.Report{State: agent.StateBlocked, Kind: agent.KindPermission, App: "omp", Msg: "Approve the command?", Root: true}, agent.NeedsYou},
+		{"\x1b]7501;state=blocked:kind=permission:app=omp:msg=UnVuIHRlcnJhZm9ybSBhcHBseT8gVGhpcyBjaGFuZ2VzIHByb2R1Y3Rpb24u\x1b\\", agent.Report{State: agent.StateBlocked, Kind: agent.KindPermission, App: "omp", Msg: "Run terraform apply? This changes production.", Root: true}, agent.NeedsYou},
+		{"\x1b]7501;state=blocked:kind=permission:app=omp:msg=QWxsb3cgdG9vbDogYmFzaCBDb21tYW5kOiBnaCBwciBtZXJnZQ==\x1b\\", agent.Report{State: agent.StateBlocked, Kind: agent.KindPermission, App: "omp", Msg: "Allow tool: bash Command: gh pr merge", Root: true}, agent.NeedsYou},
+		{"\x1b]7501;state=blocked:kind=permission:app=omp\x1b\\", agent.Report{State: agent.StateBlocked, Kind: agent.KindPermission, App: "omp", Root: true}, agent.NeedsYou},
+		{"\x1b]7501;state=done:app=omp\x1b\\", agent.Report{State: agent.StateDone, App: "omp", Root: true}, agent.Done},
+		{"\x1b]7501;state=error:app=omp:msg=Ym9vbQ==\x1b\\", agent.Report{State: agent.StateError, App: "omp", Msg: "boom", Root: true}, agent.Done},
+		{"\x1b]7501;state=error:app=omp\x1b\\", agent.Report{State: agent.StateError, App: "omp", Root: true}, agent.Done},
+		{"\x1b]7501;state=clear\x1b\\", agent.Report{State: agent.StateClear, Root: true}, agent.Unknown},
+	}
+	tr := agent.NewTracker(agent.LaunchApproved)
+	now := time.Duration(0)
+	for _, tc := range corpus {
+		now += agent.Dwell
+		checkCorpusStep(t, &tr, now, tc)
+	}
+	if _, err := agent.ParseOSC7501(unwrapOSC7501(t, "\x1b]7501;?\x07")); !errors.Is(err, agent.ErrQuery) {
+		t.Fatalf("query got %v, want ErrQuery", err)
+	}
+	if agent.QueryReply != "?:states=idle,working,done,blocked,error:kinds=permission,question,auth" {
+		t.Fatalf("unexpected QueryReply: %q", agent.QueryReply)
+	}
+}
+
+func checkPresentInvalidBodies(t *testing.T) {
+	t.Helper()
+	cases := []struct{ body string; want error }{
+		{"state=done:msg=!!!", agent.ErrReport},
+		{"state=working:msg=!!!:msg=QQ==", agent.ErrReport},
+		{"state=done:title=!!!", agent.ErrReport},
+		{"state=done:title=!!!:title=QUFB", agent.ErrReport},
+		{"state=done:msg=" + strings.Repeat("QUFB", 682) + "QUE:msg=QQ==", nil},
+		{"state=done:msg=" + strings.Repeat("QUFB", 682) + "QUE:msg=" + strings.Repeat("QUFB", 683), agent.ErrReport},
+		{"state=done:msg=QQ==", nil},
+		{"state=done:msg=QQ==:msg=!!!", agent.ErrReport},
+		{"state=done:msg=" + strings.Repeat("QUFB", 683) + ":msg=QQ==", agent.ErrReport},
+		{"state=done:title=/w==:title=QUFB", agent.ErrReport},
+		{"state=done:msg=/w==:msg=QQ==", agent.ErrReport},
+		{"state=done:msg=QQ==:msg=" + strings.Repeat("QUFB", 683), agent.ErrReport},
+		{"state=done:title=" + strings.Repeat("QUFB", 64) + "QUFB:msg=QQ==", agent.ErrReport},
+	}
+	for _, tc := range cases {
+		_, err := agent.ParseOSC7501(tc.body)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("present-invalid %q: err %v, want %v", tc.body, err, tc.want)
+		}
+	}
+}
+
+type strictCase struct {
+	body string
+	want agent.Report
+	err  error
+}
+
+func TestOSC7501RepeatedFieldStrictness(t *testing.T) {
+	longApp := strings.Repeat("a", 33)
+	cases := []strictCase{
+		{"state=sleeping:state=done", agent.Report{}, agent.ErrReport},
+		{"state=done:state=sleeping", agent.Report{}, agent.ErrReport},
+		{"state=done:state=!!!", agent.Report{}, agent.ErrReport},
+		{"state=!!!:state=done", agent.Report{}, agent.ErrReport},
+		{"state=working:state=done", agent.Report{State: agent.StateDone, Root: true}, nil},
+		{"state=blocked:kind=dance:kind=permission", agent.Report{}, agent.ErrReport},
+		{"state=blocked:kind=permission:kind=dance", agent.Report{}, agent.ErrReport},
+		{"state=idle:kind=dance", agent.Report{}, agent.ErrReport},
+		{"state=idle:kind=permission", agent.Report{State: agent.StateIdle, Root: true}, nil},
+		{"state=blocked:kind=question:kind=auth", agent.Report{State: agent.StateBlocked, Kind: agent.KindAuth, Root: true}, nil},
+		{"state=working:progress=101:progress=42", agent.Report{}, agent.ErrReport},
+		{"state=working:progress=42:progress=101", agent.Report{}, agent.ErrReport},
+		{"state=working:progress=!!!:progress=42", agent.Report{}, agent.ErrReport},
+		{"state=working:progress=42:progress=!!!", agent.Report{}, agent.ErrReport},
+		{"state=working:progress=:progress=42", agent.Report{}, agent.ErrReport},
+		{"state=working:progress=7:progress=42", agent.Report{State: agent.StateWorking, Progress: 42, HasProgress: true, Root: true}, nil},
+		{"state=idle:progress=42", agent.Report{State: agent.StateIdle, Root: true}, nil},
+		{"state=idle:progress=101", agent.Report{}, agent.ErrReport},
+		{"state=idle:app=" + longApp + ":app=omp", agent.Report{}, agent.ErrReport},
+		{"state=idle:app=omp:app=" + longApp, agent.Report{}, agent.ErrReport},
+		{"state=idle:app=a/b:app=omp", agent.Report{}, agent.ErrReport},
+		{"state=idle:app=omp:app=a/b", agent.Report{}, agent.ErrReport},
+		{"state=idle:app=:app=omp", agent.Report{}, agent.ErrReport},
+		{"state=idle:app=omp:app=pi", agent.Report{State: agent.StateIdle, App: "pi", Root: true}, nil},
+		{"state=clear:id=a//b:id=a", agent.Report{}, agent.ErrReport},
+		{"state=clear:id=a:id=a//b", agent.Report{}, agent.ErrReport},
+		{"state=clear:id=a:id=b", agent.Report{State: agent.StateClear}, nil},
+		{"state=done:title=QUFB:title=!!!", agent.Report{}, agent.ErrReport},
+		{"state=done:msg=QQ==:msg=!!!", agent.Report{}, agent.ErrReport},
+		{"state=done:msg=QQ==:msg=/w==", agent.Report{}, agent.ErrReport},
+		{"state=done:title=Q\nQ==:title=QUFB", agent.Report{}, agent.ErrReport},
+		{"state=done:msg=Q\nQ==:msg=QQ==", agent.Report{}, agent.ErrReport},
+	}
+	for _, tc := range cases {
+		got, err := agent.ParseOSC7501(tc.body)
+		if !errors.Is(err, tc.err) {
+			t.Errorf("%q: err %v, want %v", tc.body, err, tc.err)
+		} else if err == nil && got != tc.want {
+			t.Errorf("%q: got %+v, want %+v", tc.body, got, tc.want)
+		}
+	}
+}
+
+func TestOSC7501StrictGrammar(t *testing.T) {
+	idle := agent.Report{State: agent.StateIdle, Root: true}
+	working := agent.Report{State: agent.StateWorking, Progress: 7, HasProgress: true, Root: true}
+	for _, tc := range []strictCase{
+		{"state=idle: \t" + strings.Repeat("k", 16) + "\t =1", idle, nil},
+		{"state=idle:" + strings.Repeat("k", 17) + "=1", agent.Report{}, agent.ErrReport},
+		{"state=idle:bad key=ok", agent.Report{}, agent.ErrReport},
+		{"a\tb=ok:state=idle", agent.Report{}, agent.ErrReport},
+		{"state=idle:x=two words", agent.Report{}, agent.ErrReport},
+		{"state=idle:x=\x00", agent.Report{}, agent.ErrReport},
+		{"state=idle:x=\xff", agent.Report{}, agent.ErrReport},
+		{"x=bad!:x=good:state=idle", agent.Report{}, agent.ErrReport},
+		{"state=idle:x=", idle, nil},
+		{"state=idle:=", idle, nil},
+		{"=", agent.Report{}, agent.ErrReport},
+		{"state=idle: \tx-A\t = tag,v_1./+-= \r:no-equals", idle, nil},
+		{"\vstate\f=\nworking\r:\tprogress =\v7\f", working, nil},
+		{"state=working:progress=65636", agent.Report{}, agent.ErrReport},
+		{"state=working:progress=18446744073709551716", agent.Report{}, agent.ErrReport},
+	} {
+		for i, parse := range []func(string) (agent.Report, error){agent.ParseOSC7501, refParseOSC7501} {
+			got, err := parse(tc.body)
+			if !errors.Is(err, tc.err) {
+				t.Errorf("parser %d, %q: err %v, want %v", i, tc.body, err, tc.err)
+			} else if err == nil && got != tc.want {
+				t.Errorf("parser %d, %q: got %+v, want %+v", i, tc.body, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestOSC7501DecodedTextControlBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		r    rune
+		want error
+	}{
+		{0x1f, agent.ErrReport}, {0x20, nil}, {0x7e, nil}, {0x7f, agent.ErrReport},
+		{0x80, agent.ErrReport}, {0x9f, agent.ErrReport}, {0xa0, nil},
+	} {
+		encoded := base64.StdEncoding.EncodeToString([]byte("a" + string(tc.r) + "b"))
+		for _, key := range []string{"msg", "title"} {
+			body := "state=done:" + key + "=" + encoded
+			_, err := agent.ParseOSC7501(body)
+			_, refErr := refParseOSC7501(body)
+			if !errors.Is(err, tc.want) || !errors.Is(refErr, tc.want) {
+				t.Errorf("%s holding U+%04X: err %v, oracle %v, want %v", key, tc.r, err, refErr, tc.want)
+			}
+		}
+	}
+}
+
+func TestOSC7501LimitsAndBoundaryOracle(t *testing.T) {
+	maxTitleB64 := strings.Repeat("QUFB", 64)
+	maxMsgMain := strings.Repeat("QUFB", 682)
+	fill := agent.MaxSequence - len("\x1b]7501;state=idle:") - len("\x1b\\")
+	maxID := strings.Repeat(strings.Repeat("a", 31)+"/", 3) + strings.Repeat("a", 32)
+	emojiB64 := base64.StdEncoding.EncodeToString([]byte("a" + strings.Repeat("😀", 511)))
+
+	cases := []struct {
+		name string
+		body string
+		want error
+	}{
+		{"query", "?", agent.ErrQuery},
+		{"empty", "", agent.ErrReport},
+		{"maxBody", "state=idle:" + strings.Repeat("x", fill), nil},
+		{"overBody", "state=idle:" + strings.Repeat("x", fill+1), agent.ErrReport},
+		{"maxApp", "state=idle:app=" + strings.Repeat("a", 32), nil},
+		{"overAppOverridden", "state=idle:app=" + strings.Repeat("a", 33) + ":app=ok", agent.ErrReport},
+		{"overAppBadByte", "state=idle:app=@" + strings.Repeat("a", 32), agent.ErrReport},
+		{"maxTitle", "state=idle:title=" + maxTitleB64, nil},
+		{"overTitle", "state=idle:title=" + maxTitleB64 + "QUFB", agent.ErrReport},
+		{"maxMsgUnpadded", "state=idle:msg=" + maxMsgMain + "QUE", nil},
+		{"maxMsgPadded", "state=idle:msg=" + maxMsgMain + "QUE=", nil},
+		{"overMsgDecoded", "state=idle:msg=" + maxMsgMain + "QUFB", agent.ErrReport},
+		{"maxEmojiUTF8", "state=error:app=omp:msg=" + emojiB64, nil},
+		{"validMaxID", "state=clear:id=" + maxID, nil},
+		{"overMaxID", "state=clear:id=" + maxID + "a", agent.ErrReport},
+		{"badIDOverridden", "state=clear:id=a//b:id=a", agent.ErrReport},
+		{"emptyID", "state=clear:id=", agent.ErrReport},
+		{"badBase64", "state=done:msg=QQ=", agent.ErrReport},
+		{"nonCanonPad2", "state=done:msg=QB==", agent.ErrReport},
+		{"nonCanonPad1", "state=done:msg=QUF=", agent.ErrReport},
+		{"nonCanonUnpadded", "state=done:msg=QUF", agent.ErrReport},
+		{"embeddedEq", "state=done:msg=QU=B", agent.ErrReport},
+		{"allEq", "state=done:msg====", agent.ErrReport},
+		{"c0InMsg", "state=done:msg=YQpi", agent.ErrReport},
+		{"c1InMsg", "state=done:msg=wps=", agent.ErrReport},
+		{"delInMsg", "state=done:msg=fw==", agent.ErrReport},
+		{"badUTF8InMsg", "state=done:msg=/w==", agent.ErrReport},
+		{"badBytesInMsg", "state=done:msg=!!!", agent.ErrReport},
+		{"emptyTexts", "state=done:msg=:title=", nil},
+	}
+	for _, tc := range cases {
+		got, gErr := agent.ParseOSC7501(tc.body)
+		want, wErr := refParseOSC7501(tc.body)
+		if !errors.Is(gErr, tc.want) || !errors.Is(gErr, wErr) {
+			t.Errorf("%s: got err %v, want %v (oracle %v)", tc.name, gErr, tc.want, wErr)
+		}
+		if gErr == nil && wErr == nil {
+			if got != want {
+				t.Errorf("%s: got %+v, oracle %+v", tc.name, got, want)
+			}
+		}
+	}
+	checkPresentInvalidBodies(t)
+}
+
+func FuzzParseOSC7501(f *testing.F) {
+	for _, seed := range []string{
+		"?",
+		"state=working:app=omp",
+		"state=blocked:kind=permission:progress=42:app=omp:msg=UGxhbg==",
+		"state=clear:id=a/b",
+		"state=done:title=UGxhbg:msg=5a6J5YWo",
+		"state=idle:app=a/b:future=yes:garbage",
+		"",
+		"state=done:msg=YQpi",
+		"state=done:msg=wps=",
+		"state=done:msg=" + strings.Repeat("QUFB", 64) + "Q",
+		"state=done:msg=" + strings.Repeat("QUFB", 64) + "QB==",
+		"state=done:msg=Q\nQ==",
+		"state=done:title=Q\nQ==",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, body string) {
+		got, gErr := agent.ParseOSC7501(body)
+		want, wErr := refParseOSC7501(body)
+		if !errors.Is(gErr, wErr) {
+			t.Fatalf("%q: err %v, oracle %v", body, gErr, wErr)
+		}
+		if gErr == nil && wErr == nil {
+			if got != want {
+				t.Fatalf("%q: got %+v, oracle %+v", body, got, want)
+			}
+		}
+	})
+}
+
+func TestOSC7501ZeroAlloc(t *testing.T) {
+	p64 := strings.Repeat("QUFB", 64)
+	steadyBodies := []struct {
+		name string
+		body string
+		want error
+	}{
+		{"working", "state=working:app=omp", nil},
+		{"idle", "state=idle:app=omp", nil},
+		{"done", "state=done:app=omp", nil},
+		{"clear", "state=clear", nil},
+		{"query", "?", agent.ErrQuery},
+		{"withTitle", "state=working:app=omp:title=UGxhbg==", nil},
+		{"malformed", "state=clear:id=bad//id", agent.ErrReport},
+		{"lateExtension", "state=idle:msg=QQ==:x=" + p64 + "!", agent.ErrReport},
+		{"badBytesMsg", "state=done:msg=!!!", agent.ErrReport},
+		{"oversized", strings.Repeat("x", 4088), agent.ErrReport},
+		{"lateTruncB64", "state=done:msg=" + p64 + "Q", agent.ErrReport},
+		{"lateBadPadB64", "state=done:msg=" + p64 + "QQ=", agent.ErrReport},
+		{"lateNonCanon2", "state=done:msg=" + p64 + "QB==", agent.ErrReport},
+		{"lateNonCanon1", "state=done:msg=" + p64 + "QUF=", agent.ErrReport},
+		{"lateBadCharB64", "state=done:msg=" + p64 + "QU,A", agent.ErrReport},
+		{"lateOverDecoded", "state=done:msg=" + strings.Repeat("QUFB", 683), agent.ErrReport},
+		{"lateC0Msg", "state=done:msg=" + p64 + "YQpi", agent.ErrReport},
+		{"lateBadTitle", "state=done:title=" + strings.Repeat("QUFB", 63) + "Q", agent.ErrReport},
+	}
+	for _, tc := range steadyBodies {
+		allocs := testing.AllocsPerRun(500, func() {
+			if _, err := agent.ParseOSC7501(tc.body); err != tc.want {
+				t.Fatalf("ParseOSC7501(%s): err %v, want %v", tc.name, err, tc.want)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("ParseOSC7501(%s): %.2f allocs/run, want 0", tc.name, allocs)
+		}
+	}
+}
+
+func checkChannelCycle(t *testing.T, tr *agent.Tracker, clock *time.Duration) {
+	*clock += agent.Dwell
+	run, _, err := tr.ChannelStart("omp", *clock)
+	if err != nil {
+		t.Fatalf("ChannelStart: %v", err)
+		return
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run, Label: agent.NeedsYou, Question: "Run?"}, *clock); err != nil {
+		t.Fatalf("ChannelUpdate: %v", err)
+	}
+	*clock += agent.Dwell
+	if _, pub := tr.StartTree(*clock, true, 0); !pub {
+		t.Fatal("StartTree: unpublished")
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run, Label: agent.Working}, *clock); err != nil {
+		t.Fatalf("ChannelUpdate working: %v", err)
+	}
+	if _, err := tr.ChannelUpdate(agent.ChannelReport{Run: run, Label: agent.Done}, *clock); err != nil {
+		t.Fatalf("ChannelUpdate done: %v", err)
+	}
+	if !tr.Seen(0, run, 1) {
+		t.Fatal("Seen: false")
+	}
+	_ = tr.View(0)
+	_ = tr.Due()
+	tr.ChannelClear(run, *clock)
+}
+
+func TestTrackerSteadyPathZeroAlloc(t *testing.T) {
+	workRep, err := agent.ParseOSC7501("state=working:app=omp")
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	doneRep, err := agent.ParseOSC7501("state=done:app=omp")
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	trTerm := agent.NewTracker(agent.LaunchApproved)
+	var clock time.Duration
+	termAllocs := testing.AllocsPerRun(500, func() {
+		clock += agent.Dwell
+		trTerm.ObserveTerminal(workRep, 7, clock)
+		_ = trTerm.View(0)
+		_ = trTerm.Due()
+		_ = trTerm.WatchedGroup()
+		_, _ = trTerm.StartTree(clock, true, 0)
+		clock += agent.Dwell
+		trTerm.ObserveTerminal(doneRep, 7, clock)
+		trTerm.Tick(clock)
+	})
+	if termAllocs != 0 {
+		t.Errorf("terminal Tracker steady path: %.2f allocs/run, want 0", termAllocs)
+	}
+	trChan := agent.NewTracker(agent.LaunchChannel)
+	var chClock time.Duration
+	chanAllocs := testing.AllocsPerRun(500, func() {
+		checkChannelCycle(t, &trChan, &chClock)
+	})
+	if chanAllocs != 0 {
+		t.Errorf("channel Tracker steady path: %.2f allocs/run, want 0", chanAllocs)
+	}
+}

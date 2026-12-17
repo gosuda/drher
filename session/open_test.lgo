@@ -1,0 +1,124 @@
+package session_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestOpenZeroLayoutStillBindsThePrivateRevision(t *testing.T) {
+	w := roomy(t)
+	cmd := session.Open{Folder: hostPath("/w/b"), Resolved: hostPath("/w/b"), Start: term}
+	first, p := w.Prepare(cmd, 0)
+	second, q := w.Prepare(cmd, 0)
+	if first.Refusal != 0 || second.Refusal != 0 || p.Result == q.Result || p.Result.Scope() != 1 {
+		t.Fatalf("first Opens before a Tree: %v, %v; IDs %d and %d", first.Refusal, second.Refusal, p.Result, q.Result)
+	}
+	if w.Commit(p, 0).Refusal != 0 || w.Commit(q, 0).Refusal != session.Conflict {
+		t.Fatal("concurrent Opens must install exactly one child")
+	}
+	before := w.Tree().Serial(1)
+	again := w.do(cmd)
+	if again.Result != p.Result || len(again.Launches) != 0 || w.Tree().Serial(1) != before {
+		t.Fatal("zero-layout reuse changed a full scope")
+	}
+	cmd.Start.Size.Rows = 0
+	if got := w.refusal(cmd); got != session.Invalid {
+		t.Fatalf("zero-layout reuse bypassed Start validation: %v", got)
+	}
+}
+
+func TestForeignOpenLayoutIsInvalidBeforeLookup(t *testing.T) {
+	w := roomy(t)
+	cmd := session.Open{Layout: 1<<58 | 1, Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}
+	check := func(state string) {
+		t.Helper()
+		cost := session.CountWork(w.Instance)
+		if got := w.refusal(cmd); got != session.Invalid || cost.ProjectVisits != 0 {
+			t.Fatalf("wrong scope in %s: %v, %d Projects visited", state, got, cost.ProjectVisits)
+		}
+	}
+	check("empty")
+	p, _ := w.open(0, hostPath("/w/a"))
+	check("active")
+	w.close(session.ProjectKind, p)
+	check("parked")
+	w.now = parkFor
+	check("expired")
+	cmd.Folder, cmd.Resolved = hostPath("/unassigned"), hostPath("/unassigned")
+	if got := w.refusal(cmd); got != session.Denied {
+		t.Fatalf("wrong scope bypassed assignment: %v", got)
+	}
+}
+
+func TestOpenPathPrerequisites(t *testing.T) {
+	w := roomy(t)
+	w.open(1, hostPath("/w/b"))
+	for _, path := range []string{"", "relative", hostPath("/w/a/"), hostPath("/w//a"), hostPath("/w/./a"), hostPath("/w/../a"), hostPath("/w/a\x00b")} {
+		cmd := session.Open{Layout: 1, Folder: path, Resolved: hostPath("/w/b"), Start: term}
+		if got := w.refusal(cmd); got != session.Invalid {
+			t.Fatalf("invalid path %q reached assignment or capacity: %v", path, got)
+		}
+		cmd.Start.Size.Rows = 513
+		if got := w.refusal(cmd); got != session.Invalid {
+			t.Fatalf("oversized Start with invalid path %q: %v", path, got)
+		}
+	}
+	for _, resolved := range []string{"", hostPath("/w/b"), hostPath("/unassigned")} {
+		cmd := session.Open{Folder: hostPath("/w/a"), Resolved: resolved, Start: term}
+		if got := w.refusal(cmd); got != session.Denied {
+			t.Fatalf("resolution %q did not keep the supplied path's scope: %v", resolved, got)
+		}
+	}
+}
+
+func TestUndefinedRelationshipsHaveNoGeometry(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	_, b := w.open(0, hostPath("/w/c"))
+	deep := w.chain(a, 31, across)
+	for _, source := range []session.ID{b, deep} {
+		move := session.Move{Layout: w.serial(a), Pane: source, Beside: deep, Edge: session.Left}
+		if got := w.refusal(move); got != session.Invalid {
+			t.Fatalf("undefined Move considered a hypothetical split: %v", got)
+		}
+	}
+	for round := range 3 {
+		other := w.divide(b, session.LeftRight)
+		cmd := session.Proportion{Layout: w.serial(b), First: b, Second: other, Ratio: 1}
+		if round < 2 {
+			w.do(cmd)
+			continue
+		}
+		cmd.First, cmd.Second = other, b
+		if got := w.refusal(cmd); got != session.Invalid {
+			t.Fatalf("reversed Proportion considered a hypothetical split: %v", got)
+		}
+	}
+}
+
+func TestMoveExtentRequiresADefinedInsertion(t *testing.T) {
+	w := roomy(t)
+	project, a := w.open(0, hostPath("/w/a"))
+	_, source := w.newView(project)
+	parent := w.chain(a, 30, across)
+	anchor := w.divide(parent, session.LeftRight)
+	cmd := session.Move{Layout: w.serial(a), Pane: source, Beside: anchor, Edge: session.Left}
+	if got := w.refusal(cmd); got != session.Limit {
+		t.Fatalf("a fresh 32nd horizontal split needs 2^31+1 columns: %v", got)
+	}
+	cmd.Edge = 4
+	if got := w.refusal(cmd); got != session.Invalid {
+		t.Fatalf("invalid edge has no measurable extent at depth 31: %v", got)
+	}
+	cmd.Edge, cmd.Pane = session.Left, parent
+	w.do(cmd)
+	if w.serial(a) != cmd.Layout {
+		t.Fatal("removing the sibling before reinserting it at the same edge changed the layout")
+	}
+	cmd.Edge, cmd.Pane = session.Top, source
+	w.do(cmd)
+	if w.viewOf(source) != w.viewOf(anchor) {
+		t.Fatal("the 32nd split across the other axis did not move the Pane")
+	}
+}

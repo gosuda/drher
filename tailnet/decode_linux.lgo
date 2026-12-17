@@ -1,0 +1,441 @@
+//go:build linux
+
+package tailnet
+
+import (
+	"encoding/json/jsontext"
+	"errors"
+	"io"
+	"net/netip"
+	"strings"
+)
+
+const (
+	depthLimit   = 64
+	nameLimit    = 256
+	osLimit      = 64
+	dnsLimit     = 253
+	addrLimit    = 45
+	stateLimit   = len("NeedsMachineAuth")
+	peerLimit    = 10_000
+	addressLimit = 64
+)
+
+type backendState uint8
+
+const (
+	backendRunning backendState = iota
+	backendNoState
+	backendStopped
+	backendNeedsLogin
+	backendNeedsMachineAuth
+)
+
+const backendStates = map[string]backendState{
+	"Running":          backendRunning,
+	"Starting":         backendRunning,
+	"NoState":          backendNoState,
+	"Stopped":          backendStopped,
+	"NeedsLogin":       backendNeedsLogin,
+	"NeedsMachineAuth": backendNeedsMachineAuth,
+}
+
+func availability(state backendState, mapped bool) error {
+	switch state {
+	case backendNoState:
+		return newError(Loading, daemonLoading)
+	case backendStopped:
+		return newError(Stopped, daemonStopped)
+	case backendNeedsLogin:
+		return newError(SignedOut, loginRequired)
+	case backendNeedsMachineAuth:
+		return newError(AwaitingApproval, approvalRequired)
+	}
+	if !mapped {
+		return newError(Loading, networkMapPending)
+	}
+	return nil
+}
+
+type statusReader struct {
+	ended   func() error
+	json    *jsontext.Decoder
+	counter *decodeCounter
+}
+
+func decodeStatus(ended func() error, body io.Reader) (Status, error) {
+	counter := &decodeCounter{r: body, limit: unboundedText}
+	s := &statusReader{ended: ended, json: jsontext.NewDecoder(counter), counter: counter}
+	status, state, mapped, err := s.document()
+	if errors.Is(err, io.EOF) {
+		return Status{}, badJSON
+	}
+	if err != nil {
+		return Status{}, err
+	}
+	s.end()?
+	availability(state, mapped)?
+	s.ended()?
+	return status, nil
+}
+
+func (s *statusReader) token() (jsontext.Token, error) {
+	s.ended()?
+	return s.json.ReadToken()
+}
+
+func (s *statusReader) peek() (jsontext.Kind, error) {
+	s.ended()?
+	return s.json.PeekKind(), nil
+}
+
+// peekError surfaces the cached failure behind an invalid peek: a read
+// follows the peek so the decoder reports whatever it already knows.
+func (s *statusReader) peekError() error {
+	_, err := s.token()
+	if err != nil {
+		return err
+	}
+	return badJSON
+}
+
+// objectKey looks once at the next member of an open object. A closing brace
+// reports the object closed, a quote yields the member name, and any other
+// kind is refused from that same look: the decoder keeps a failed peek for
+// one read only, so a second peek could answer with a later failure.
+func (s *statusReader) objectKey() (string, bool, error) {
+	kind := s.peek()?
+	switch kind {
+	case '}':
+		return "", false, nil
+	case jsontext.KindInvalid:
+		return "", false, s.peekError()
+	case '"':
+		key := s.text()?
+		return key, true, nil
+	}
+	return "", false, badJSON
+}
+
+func (s *statusReader) end() error {
+	got := s.peek()?
+	if got == jsontext.KindInvalid {
+		err := s.peekError()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	return badJSON
+}
+
+func (s *statusReader) document() (Status, backendState, bool, error) {
+	s.expect('{')?
+	var status Status
+	var state backendState
+	var mapped bool
+	var presence uint8
+	const (
+		hasState uint8 = 1 << iota
+		hasSelf
+		hasPeers
+	)
+	for {
+		key, open, err := s.objectKey()
+		if err != nil {
+			return Status{}, 0, false, err
+		}
+		if !open {
+			break
+		}
+		switch key {
+		case "BackendState":
+			state = s.state()?
+			presence |= hasState
+		case "Self":
+			self := s.machine()?
+			status.self, mapped = self.machine, self.mapped
+			presence |= hasSelf
+		case "Peer":
+			status.peers = s.peers()?
+			presence |= hasPeers
+		default:
+			s.skip()?
+		}
+	}
+	s.expect('}')?
+	if presence != hasState|hasSelf|hasPeers {
+		return Status{}, 0, false, missingJSON
+	}
+	return status, state, mapped, nil
+}
+
+func (s *statusReader) peers() ([]Machine, error) {
+	kind := s.peek()?
+	if kind == 'n' {
+		return nil, s.expect('n')
+	}
+	if kind != '{' {
+		if kind == jsontext.KindInvalid {
+			return nil, s.peekError()
+		}
+		return nil, badJSON
+	}
+	s.expect('{')?
+	var peers []Machine
+	seen := 0
+	for {
+		kind := s.peek()?
+		if kind == '}' {
+			return peers, s.expect('}')
+		}
+		if kind == jsontext.KindInvalid {
+			return nil, s.peekError()
+		}
+		if kind != '"' {
+			return nil, badJSON
+		}
+		if seen == peerLimit {
+			return nil, tooManyPeers
+		}
+		s.expect('"')?
+		seen++
+		peer := s.machine()?
+		if !peer.sharee {
+			peers = append(peers, peer.machine)
+		}
+	}
+}
+
+type machineRecord struct {
+	machine Machine
+	mapped  bool
+	sharee  bool
+}
+
+const (
+	hasName uint8 = 1 << iota
+	hasDNS
+	hasOS
+	hasOnline
+	hasAddresses
+	hasMapped
+	machineMembers = hasName | hasDNS | hasOS | hasOnline | hasAddresses | hasMapped
+)
+
+func (s *statusReader) machine() (machineRecord, error) {
+	s.expect('{')?
+	var record machineRecord
+	var presence uint8
+	for {
+		key, open, err := s.objectKey()
+		if err != nil {
+			return machineRecord{}, err
+		}
+		if !open {
+			break
+		}
+		found := s.machineMember(key, &record)?
+		presence |= found
+	}
+	if presence != machineMembers {
+		return machineRecord{}, missingJSON
+	}
+	return record, s.expect('}')
+}
+
+func (s *statusReader) machineMember(key string, record *machineRecord) (uint8, error) {
+	var err error
+	switch key {
+	case "HostName":
+		record.machine.name, err = s.boundedDisplayText(nameLimit)
+		return hasName, err
+	case "DNSName":
+		record.machine.dnsName, err = s.dnsName()
+		return hasDNS, err
+	case "OS":
+		record.machine.os, err = s.boundedDisplayText(osLimit)
+		return hasOS, err
+	case "Online":
+		record.machine.online, err = s.boolean()
+		return hasOnline, err
+	case "TailscaleIPs":
+		record.machine.addresses, err = s.addresses()
+		return hasAddresses, err
+	case "InNetworkMap":
+		record.mapped, err = s.boolean()
+		return hasMapped, err
+	case "Expired":
+		record.machine.expired, err = s.boolean()
+		return 0, err
+	case "ShareeNode":
+		record.sharee, err = s.boolean()
+		return 0, err
+	}
+	return 0, s.skip()
+}
+
+func (s *statusReader) boolean() (bool, error) {
+	got := s.peek()?
+	if got == jsontext.KindInvalid {
+		return false, s.peekError()
+	}
+	if got != 't' && got != 'f' {
+		return false, badJSON
+	}
+	token := s.token()?
+	return token.Bool(), nil
+}
+
+func (s *statusReader) addresses() ([]netip.Addr, error) {
+	kind := s.peek()?
+	if kind == 'n' {
+		return nil, s.expect('n')
+	}
+	if kind != '[' {
+		if kind == jsontext.KindInvalid {
+			return nil, s.peekError()
+		}
+		return nil, badJSON
+	}
+	s.expect('[')?
+	var addresses []netip.Addr
+	for {
+		kind := s.peek()?
+		if kind == ']' {
+			return addresses, s.expect(']')
+		}
+		if kind == jsontext.KindInvalid {
+			return nil, s.peekError()
+		}
+		if kind != '"' {
+			return nil, badJSON
+		}
+		if len(addresses) == addressLimit {
+			return nil, tooManyAddresses
+		}
+		address := s.address()?
+		addresses = append(addresses, address)
+	}
+}
+
+func (s *statusReader) address() (netip.Addr, error) {
+	value := s.boundedText(addrLimit, badAddress, false)?
+	if strings.Contains(value, "%") {
+		return netip.Addr{}, badAddress
+	}
+	addr, err := netip.ParseAddr(value)
+	if err != nil {
+		return netip.Addr{}, badAddress
+	}
+	return addr, nil
+}
+
+func (s *statusReader) text() (string, error) {
+	got := s.peek()?
+	if got == jsontext.KindInvalid {
+		return "", s.peekError()
+	}
+	if got != '"' {
+		return "", badJSON
+	}
+	token := s.token()?
+	return token.String(), nil
+}
+
+// boundedText reads one JSON string known from its peeked kind, counting
+// decoded bytes as they arrive, and refuses without another read once more
+// than limit decoded bytes are known. A string of at most limit bytes is
+// returned whole; anything longer fails with over. The counter fires only
+// inside the armed string, and reporting stops at its closing quote.
+func (s *statusReader) boundedText(limit int, over flaw, dot bool) (string, error) {
+	kind := s.peek()?
+	if kind == jsontext.KindInvalid {
+		return "", s.peekError()
+	}
+	if kind != '"' {
+		return "", badJSON
+	}
+	defer s.counter.disarm()
+	s.counter.begin(s.json.UnreadBuffer(), limit, over, dot)?
+	token := s.token()?
+	value := token.String()
+	if len(value) > limit {
+		return "", over
+	}
+	return value, nil
+}
+
+// state reads BackendState and refuses a name drher does not know at that
+// token; a name longer than every known name is refused at its first excess
+// byte.
+func (s *statusReader) state() (backendState, error) {
+	name := s.boundedText(stateLimit, badState, false)?
+	state, known := backendStates[name]
+	if !known {
+		return 0, badState
+	}
+	return state, nil
+}
+
+func (s *statusReader) boundedDisplayText(limit int) (DisplayText, error) {
+	value := s.boundedText(limit, badName, false)?
+	return DisplayText{raw: value}, nil
+}
+
+func (s *statusReader) dnsName() (string, error) {
+	value := s.boundedText(dnsLimit+1, badDNS, true)?
+	if value == "" {
+		return "", nil
+	}
+	domain := strings.TrimSuffix(value, ".")
+	if len(domain) > dnsLimit {
+		return "", badDNS
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if !dnsLabel(label) {
+			return "", badDNS
+		}
+	}
+	return value, nil
+}
+
+func dnsLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+	return strings.IndexFunc(label, func(c rune) bool { return !strings.ContainsRune(alphabet, c) }) < 0
+}
+
+func (s *statusReader) expect(kind jsontext.Kind) error {
+	got := s.peek()?
+	if got == jsontext.KindInvalid {
+		return s.peekError()
+	}
+	if got != kind {
+		return badJSON
+	}
+	s.token()?
+	return nil
+}
+
+func (s *statusReader) skip() error {
+	depth := s.json.StackDepth()
+	for {
+		kind := s.peek()?
+		if kind == jsontext.KindInvalid {
+			return s.peekError()
+		}
+		if container, length := s.json.StackIndex(s.json.StackDepth()); container == '{' && length%2 == 0 && kind != '"' && kind != '}' {
+			return badJSON
+		}
+		if (kind == '{' || kind == '[') && s.json.StackDepth() >= depthLimit {
+			return deepJSON
+		}
+		s.token()?
+		if s.json.StackDepth() <= depth {
+			return nil
+		}
+	}
+}

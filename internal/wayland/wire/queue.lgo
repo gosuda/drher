@@ -1,0 +1,388 @@
+package wire
+
+import (
+	"errors"
+	"slices"
+)
+
+const (
+	DefaultInMaxBytes  = 256 * 1024
+	DefaultInMaxFds    = 64
+	DefaultOutMaxBytes = 256 * 1024
+	DefaultOutMaxFds   = MaxFdsPerMessage
+)
+
+// FdCloser releases one owned descriptor. Queue and object map constructors panic on a nil closer.
+type FdCloser func(int)
+
+func fireClose(closer FdCloser, fds []int) {
+	for _, fd := range fds {
+		closer(fd)
+	}
+}
+
+func requireCloser(closer FdCloser) FdCloser {
+	if closer == nil {
+		panic("wire: descriptor ownership requires a closer")
+	}
+	return closer
+}
+
+// NeedMoreError reports a buffer too short to carve a frame from.
+type NeedMoreError struct {
+	Want int
+	Have int
+}
+
+func (e *NeedMoreError) Error() string {
+	return $"wire need {e.Want} bytes, have {e.Have}"
+}
+
+// SizeError reports a bad frame size or unconsumed trailing bytes.
+type SizeError struct {
+	Size int
+}
+
+func (e *SizeError) Error() string {
+	return $"wire bad frame size {e.Size}"
+}
+
+type OverflowError struct {
+	Bytes      int
+	BytesLimit int
+	Fds        int
+	FdLimit    int
+}
+
+func (e *OverflowError) Error() string {
+	return $"wire queue overflow bytes {e.Bytes} over {e.BytesLimit}, fds {e.Fds} over {e.FdLimit}"
+}
+
+type TruncatedError struct {
+	Bytes int
+}
+
+func (e *TruncatedError) Error() string {
+	return $"wire truncated stream with {e.Bytes} buffered bytes"
+}
+
+type LeftoverFdsError struct {
+	Count int
+}
+
+func (e *LeftoverFdsError) Error() string {
+	return $"wire {e.Count} leftover descriptors at end of stream"
+}
+
+type ControlTruncatedError struct{}
+
+func (e *ControlTruncatedError) Error() string {
+	return "wire ancillary control data truncated (MSG_CTRUNC)"
+}
+
+type QueueStateError struct {
+	Op    string
+	State string
+}
+
+func (e *QueueStateError) Error() string {
+	return $"wire queue {e.Op} in {e.State} state"
+}
+
+type queueState uint8
+
+const (
+	queueOpen queueState = iota
+	queueEnded
+	queueFailed
+)
+
+func (s queueState) String() string {
+	switch s {
+	case queueEnded:
+		return "ended"
+	case queueFailed:
+		return "failed"
+	}
+	return "open"
+}
+
+func defaultErr() error {
+	return errors.New("wire queue failed")
+}
+
+func latchedOr(err error) error {
+	if err == nil {
+		return defaultErr()
+	}
+	return err
+}
+
+type InQueue struct {
+	buf      []byte
+	off      int
+	fds      []int
+	moves    int
+	maxBytes int
+	maxFds   int
+	closer   FdCloser
+	state    queueState
+	latched  error
+}
+
+func NewInQueue(maxBytes int, maxFds int, closer FdCloser) *InQueue {
+	if maxBytes <= 0 {
+		maxBytes = DefaultInMaxBytes
+	}
+	if maxFds <= 0 {
+		maxFds = DefaultInMaxFds
+	}
+	return &InQueue{maxBytes: maxBytes, maxFds: maxFds, closer: requireCloser(closer)}
+}
+
+func (q *InQueue) PendingBytes() int {
+	return len(q.buf) - q.off
+}
+
+func (q *InQueue) PendingFds() int {
+	return len(q.fds)
+}
+
+func (q *InQueue) compact() {
+	if q.off == 0 {
+		return
+	}
+	pending := q.PendingBytes()
+	copy(q.buf, q.buf[q.off:])
+	q.buf = q.buf[:pending]
+	q.moves += pending
+	q.off = 0
+}
+
+func (q *InQueue) maybeCompact() {
+	if q.off > 0 && q.off*2 >= len(q.buf) {
+		q.compact()
+	}
+}
+
+func (q *InQueue) failWith(err error, extra []int) error {
+	q.state = queueFailed
+	q.latched = latchedOr(err)
+	fireClose(q.closer, q.fds)
+	fireClose(q.closer, extra)
+	q.fds = nil
+	q.buf = nil
+	q.off = 0
+	return q.latched
+}
+
+func (q *InQueue) Fail(err error) error {
+	if q.state != queueOpen {
+		return q.terminal("fail")
+	}
+	return q.failWith(err, nil)
+}
+
+func (q *InQueue) Push(data []byte, fds []int, truncated bool) error {
+	if q.state == queueFailed {
+		fireClose(q.closer, fds)
+		return q.latched
+	}
+	if q.state == queueEnded {
+		fireClose(q.closer, fds)
+		return &QueueStateError{Op: "push", State: q.state.String()}
+	}
+	if truncated {
+		return q.failWith(&ControlTruncatedError{}, fds)
+	}
+	if err := q.checkCaps(data, fds); err != nil {
+		return q.failWith(err, fds)
+	}
+	q.maybeCompact()
+	q.buf = append(q.buf, data...)
+	q.fds = append(q.fds, fds...)
+	return nil
+}
+
+func (q *InQueue) checkCaps(data []byte, fds []int) error {
+	bytes := q.PendingBytes() + len(data)
+	fdCount := len(q.fds) + len(fds)
+	if bytes > q.maxBytes || fdCount > q.maxFds {
+		return &OverflowError{Bytes: bytes, BytesLimit: q.maxBytes, Fds: fdCount, FdLimit: q.maxFds}
+	}
+	return nil
+}
+
+// Next returns an owned copy of the next whole frame. The copy stays valid across later Push compaction.
+func (q *InQueue) Next() ([]byte, error) {
+	if q.state != queueOpen {
+		return nil, q.terminal("next")
+	}
+	frame, _, err := Split(q.buf[q.off:])
+	if err != nil {
+		if _, ok := errors.AsType[*SizeError](err); ok {
+			return nil, q.failWith(err, nil)
+		}
+		return nil, err
+	}
+	out := slices.Clone(frame)
+	q.off += len(frame)
+	if q.off == len(q.buf) {
+		q.buf = q.buf[:0]
+		q.off = 0
+	}
+	return out, nil
+}
+
+func (q *InQueue) TakeFds(n int) ([]int, error) {
+	if q.state != queueOpen {
+		return nil, q.terminal("take")
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if n < 0 || len(q.fds) < n {
+		return nil, &NeedMoreError{Want: n, Have: len(q.fds)}
+	}
+	out := slices.Clone(q.fds[:n])
+	q.fds = q.fds[n:]
+	return out, nil
+}
+
+// End records the peer's end of stream. Its result is final: the queue
+// closes every held descriptor, drops buffered bytes and emits no frame.
+func (q *InQueue) End() error {
+	if q.state != queueOpen {
+		return q.latched
+	}
+	q.state = queueEnded
+	q.latched = q.classifyEnd()
+	fireClose(q.closer, q.fds)
+	q.fds = nil
+	q.buf = nil
+	q.off = 0
+	return q.latched
+}
+
+func (q *InQueue) terminal(op string) error {
+	if q.latched == nil {
+		return &QueueStateError{Op: op, State: q.state.String()}
+	}
+	return q.latched
+}
+
+func (q *InQueue) classifyEnd() error {
+	if pending := q.PendingBytes(); pending > 0 {
+		return &TruncatedError{Bytes: pending}
+	}
+	if len(q.fds) > 0 {
+		return &LeftoverFdsError{Count: len(q.fds)}
+	}
+	return nil
+}
+
+// OutQueue owns descriptors from Push until it closes them on failure or
+// hands them to the sender on the first successful positive Sent.
+type OutQueue struct {
+	buf        []byte
+	off        int
+	fds        []int
+	offerBytes int
+	maxBytes   int
+	maxFds     int
+	closer     FdCloser
+	latched    error
+}
+
+func NewOutQueue(maxBytes int, maxFds int, closer FdCloser) *OutQueue {
+	if maxBytes <= 0 {
+		maxBytes = DefaultOutMaxBytes
+	}
+	if maxFds <= 0 || maxFds > DefaultOutMaxFds {
+		maxFds = DefaultOutMaxFds
+	}
+	return &OutQueue{maxBytes: maxBytes, maxFds: maxFds, closer: requireCloser(closer)}
+}
+
+func (q *OutQueue) PendingFds() int {
+	return len(q.fds)
+}
+
+func (q *OutQueue) Empty() bool {
+	return q.off >= len(q.buf)
+}
+
+func (q *OutQueue) compact() {
+	pending := len(q.buf) - q.off
+	copy(q.buf, q.buf[q.off:])
+	q.buf = q.buf[:pending]
+	q.off = 0
+}
+
+func (q *OutQueue) failWith(err error) error {
+	q.latched = latchedOr(err)
+	fireClose(q.closer, q.fds)
+	q.fds = nil
+	q.offerBytes = 0
+	q.buf = nil
+	q.off = 0
+	return q.latched
+}
+
+func (q *OutQueue) Fail(err error) error {
+	if q.latched != nil {
+		return q.latched
+	}
+	return q.failWith(err)
+}
+
+func (q *OutQueue) Push(frame []byte, fds []int) error {
+	if q.latched != nil {
+		fireClose(q.closer, fds)
+		return q.latched
+	}
+	bytes := len(q.buf) - q.off + len(frame)
+	fdCount := len(q.fds) + len(fds)
+	if bytes > q.maxBytes || fdCount > q.maxFds {
+		fireClose(q.closer, fds)
+		return q.failWith(&OverflowError{Bytes: bytes, BytesLimit: q.maxBytes, Fds: fdCount, FdLimit: q.maxFds})
+	}
+	if q.off > 0 && q.off*2 >= len(q.buf) {
+		q.compact()
+	}
+	q.buf = append(q.buf, frame...)
+	q.fds = append(q.fds, fds...)
+	q.offerBytes = 0
+	return nil
+}
+
+// Offer lends the unsent bytes and descriptors for one send. Push invalidates
+// the offer. Sent(0) leaves the offer and its ownership unchanged.
+func (q *OutQueue) Offer() ([]byte, []int) {
+	q.offerBytes = len(q.buf) - q.off
+	return q.buf[q.off:], slices.Clip(q.fds)
+}
+
+// Sent acknowledges bytes from the current offer. On success with n > 0,
+// the sender owns the entire offered descriptor slice and must close each
+// local descriptor, even after a short write. An invalid count fails the
+// queue and closes all descriptors it still owns.
+func (q *OutQueue) Sent(n int) error {
+	if q.latched != nil {
+		return q.latched
+	}
+	if n == 0 {
+		return nil
+	}
+	if n < 0 || n > q.offerBytes {
+		return q.failWith(&SizeError{Size: n})
+	}
+	q.off += n
+	q.fds = nil
+	q.offerBytes = 0
+	if q.off == len(q.buf) {
+		q.buf = q.buf[:0]
+		q.off = 0
+	}
+	return nil
+}

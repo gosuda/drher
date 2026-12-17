@@ -1,0 +1,594 @@
+package machine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+
+	"golang.org/x/sys/unix"
+)
+
+type Target struct {
+	Name string
+	User string
+	Host string
+	Port uint16
+	IdentityFiles []string
+	policy sshPolicy
+}
+
+func (t Target) Address() string {
+	return net.JoinHostPort(t.Host, strconv.Itoa(int(t.Port)))
+}
+
+type TargetError struct {
+	Directive string
+	cause error
+}
+
+func (e *TargetError) Error() string {
+	return "invalid or unsupported SSH " + e.Directive
+}
+
+func (e *TargetError) Unwrap() error { return e.cause }
+func (*TargetError) NeedsPerson() bool { return true }
+
+var invalidTarget = errors.New("invalid SSH destination")
+
+func Parse(s string) (Target, error) {
+	target := destination(s)?
+	if target.User == "" || target.Port == 0 {
+		return Target{}, &TargetError{"target: specify user@host:port without SSH configuration", invalidTarget}
+	}
+	target.Host = hostName(target.Name)?
+	return target, nil
+}
+
+func destination(s string) (Target, error) {
+	var t Target
+	login, address, found := strings.Cut(s, "@")
+	if !found {
+		address = s
+	} else if !validName(login) {
+		return t, &TargetError{"User", invalidTarget}
+	} else {
+		t.User = login
+	}
+	name, port, explicit := strings.Cut(address, ":")
+	if strings.HasPrefix(address, "[") {
+		var rest string
+		name, rest, found = strings.Cut(address[1:], "]")
+		port, explicit = strings.CutPrefix(rest, ":")
+		if !found || (!explicit && rest != "") || !ipv6(name) {
+			return t, &TargetError{"target", invalidTarget}
+		}
+	} else if !validName(name) {
+		return t, &TargetError{"target", invalidTarget}
+	}
+	if explicit {
+		t.Port = parsePort(port)?
+	}
+	t.Name = name
+	return t, nil
+}
+
+func validName(s string) bool {
+	if len(s) == 0 || len(s) > 253 || s[0] == '-' {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._-", c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func ipv6(s string) bool {
+	ip, err := netip.ParseAddr(s)
+	return err == nil && ip.Is6() && ip.Zone() == ""
+}
+
+func hostName(name string) (string, error) {
+	if addr, err := netip.ParseAddr(name); err == nil && addr.Zone() == "" {
+		return addr.String(), nil
+	}
+	if !validName(name) || legacyIPv4(name) {
+		return "", &TargetError{"HostName", invalidTarget}
+	}
+	return strings.ToLower(name), nil
+}
+
+func legacyIPv4(name string) bool {
+	for part := range strings.SplitSeq(name, ".") {
+		digits := part
+		base := 10
+		if strings.HasPrefix(strings.ToLower(part), "0x") {
+			digits, base = part[2:], 16
+		}
+		if _, err := strconv.ParseUint(digits, base, 32); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func parsePort(s string) (uint16, error) {
+	port, err := strconv.ParseUint(s, 10, 16)
+	if err != nil || port == 0 {
+		return 0, &TargetError{"Port", invalidTarget}
+	}
+	return uint16(port), nil
+}
+
+type Resolver struct {
+	Program string
+	ConfigFile string
+	Env []string
+}
+
+type ResolutionFailure string
+
+const (
+	SSHAbsent ResolutionFailure = "SSH is unavailable; specify user@host:port without configuration"
+	SSHExited ResolutionFailure = "SSH configuration failed"
+	SSHDeadline ResolutionFailure = "SSH configuration timed out or was cancelled"
+	SSHOutputLimit ResolutionFailure = "SSH configuration output is too large"
+	SSHCleanup ResolutionFailure = "SSH child cleanup failed"
+	SSHMalformed ResolutionFailure = "SSH configuration output is invalid"
+	SSHConfigFile ResolutionFailure = "SSH configuration file is not usable"
+	SSHAccount ResolutionFailure = "cannot determine the local SSH account"
+	SSHVersion ResolutionFailure = "SSH must be OpenSSH 8.9 or later"
+)
+
+type ResolutionError struct {
+	Kind ResolutionFailure
+	Detail string
+	cause error
+}
+
+func (e *ResolutionError) Error() string {
+	if e.Detail == "" {
+		return string(e.Kind)
+	}
+	return string(e.Kind) + ": " + e.Detail
+}
+
+func (e *ResolutionError) Unwrap() error { return e.cause }
+func (*ResolutionError) NeedsPerson() bool { return true }
+
+type KernelError struct {
+	Capability string
+	cause      error
+}
+
+func (e *KernelError) Error() string {
+	return "SSH resolution needs kernel support for " + e.Capability
+}
+
+func (e *KernelError) Unwrap() error { return e.cause }
+
+func (*KernelError) NeedsPerson() bool { return true }
+
+const (
+	configLimit = 1 << 20
+	outputLimit = 256 << 10
+	diagnosticLimit = 2048
+	resolutionTimeout = 5 * time.Second
+	cleanupTimeout = 2 * time.Second
+)
+
+func (r Resolver) Resolve(ctx context.Context, input, command string) (Target, error) {
+	target := destination(input)?
+	if command == "" || strings.IndexFunc(command, unicode.IsControl) >= 0 {
+		return Target{}, &TargetError{"remote command", invalidTarget}
+	}
+	if !filepath.IsAbs(r.Program) {
+		return Target{}, &ResolutionError{Kind: SSHAbsent, cause: exec.ErrNotFound}
+	}
+	ctx, cancel := context.WithTimeout(ctx, resolutionTimeout)
+	defer cancel()
+	release := r.release(ctx)?
+	args := []string{"-G", "-T"}
+	if r.ConfigFile != "" {
+		path, err := checkedConfig(r.ConfigFile)
+		if err != nil {
+			return Target{}, &ResolutionError{Kind: SSHConfigFile, cause: err}
+		}
+		defer os.RemoveAll(filepath.Dir(path))?
+		args = append(args, "-F", path)
+	}
+	if target.User != "" {
+		args = append(args, "-l", target.User)
+	}
+	if target.Port != 0 {
+		args = append(args, "-p", strconv.Itoa(int(target.Port)))
+	}
+	args = append(args, "--", target.Name, command)
+	output, _ := r.run(ctx, args)?
+	return resolvedTarget(target, sshDump{output: output, release: release, env: r.Env})
+}
+
+type opensshRelease struct {
+	major int
+	minor int
+}
+
+func (r opensshRelease) atLeast(major, minor int) bool {
+	return r.major > major || r.major == major && r.minor >= minor
+}
+
+func (r Resolver) release(ctx context.Context) (opensshRelease, error) {
+	_, banner := r.run(ctx, []string{"-V"})?
+	return parseRelease(banner)
+}
+
+func parseRelease(banner string) (opensshRelease, error) {
+	line, _, _ := strings.Cut(strings.TrimSpace(banner), "\n")
+	version, named := strings.CutPrefix(line, "OpenSSH_")
+	majorText, rest, dotted := strings.Cut(version, ".")
+	end := strings.IndexFunc(rest, func(r rune) bool { return r < '0' || r > '9' })
+	if end < 0 {
+		end = len(rest)
+	}
+	major, majorErr := strconv.Atoi(majorText)
+	minor, minorErr := strconv.Atoi(rest[:end])
+	release := opensshRelease{major, minor}
+	if !named || !dotted || majorErr != nil || minorErr != nil || !release.atLeast(8, 9) {
+		return release, &ResolutionError{Kind: SSHVersion, Detail: diagnostic(line)}
+	}
+	return release, nil
+}
+
+func checkedConfig(path string) (string, error) {
+	file := os.OpenFile(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)?
+	defer file.Close()?
+	var stat unix.Stat_t
+	unix.Fstat(int(file.Fd()), &stat)?
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o022 != 0 || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) {
+		return "", os.ErrPermission
+	}
+	if stat.Size > configLimit {
+		return "", unix.EFBIG
+	}
+	data := io.ReadAll(io.LimitReader(file, configLimit+1))?
+	if len(data) > configLimit {
+		return "", unix.EFBIG
+	}
+	return privateSnapshot(data)
+}
+
+func privateSnapshot(data []byte) (string, error) {
+	dir := os.MkdirTemp("", "drher-ssh-")?
+	errdefer os.RemoveAll(dir)?
+	copyPath := filepath.Join(dir, "config")
+	os.WriteFile(copyPath, data, 0o600)?
+	return copyPath, nil
+}
+
+func keygenProgram() (string, error) {
+	program := exec.LookPath("ssh-keygen")?
+	if !filepath.IsAbs(program) {
+		return "", exec.ErrNotFound
+	}
+	return program, nil
+}
+
+func lookupHostKeys(ctx context.Context, program, name string, data []byte) (string, error) {
+	path := privateSnapshot(data)?
+	defer os.RemoveAll(filepath.Dir(path))?
+	tool := Resolver{Program: program, Env: []string{}}
+	output, _, err := tool.run(ctx, []string{"-F", name, "-f", path})
+	if err != nil {
+		if exited, ok := errors.AsType[*exitStatusError](err); ok && exited.status.ExitStatus() == 1 && diagnosticEmpty(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	if output == "" {
+		return "", malformed
+	}
+	return output, nil
+}
+
+func diagnosticEmpty(err error) bool {
+	failure, ok := errors.AsType[*ResolutionError](err)
+	return ok && failure.Kind == SSHExited && failure.Detail == ""
+}
+
+type cappedOutput struct {
+	data bytes.Buffer
+	limit int
+	cancel context.CancelFunc
+	overflow bool
+}
+
+func (b *cappedOutput) Write(chunk []byte) (int, error) {
+	available := b.limit - b.data.Len()
+	if len(chunk) > available {
+		b.overflow = true
+		if b.cancel != nil {
+			b.cancel()
+		}
+	}
+	_ = b.data.Write(chunk[:min(len(chunk), available)])?
+	return len(chunk), nil
+}
+
+func (r Resolver) run(parent context.Context, args []string) (string, string, error) {
+	if err := parent.Err(); err != nil {
+		return "", "", &ResolutionError{Kind: SSHDeadline, cause: err}
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: err}
+	}
+	return r.settle(parent, args, fds)
+}
+
+// linkPipes are the ends that a supervisor gets: its stdin link and the two
+// output pipes of the program.
+type linkPipes struct {
+	peer   *os.File
+	stdout io.Writer
+	stderr io.Writer
+}
+
+var startSupervisor = (*exec.Cmd).Start
+
+// shutdownLink ends the owner side of a link; tests replace it to inject a result.
+var shutdownLink = unix.Shutdown
+
+// settle starts a supervisor on the link, waits for its end, and maps its
+// record. drher sends no signal: a stop is the end of its side of the link.
+func (r Resolver) settle(parent context.Context, args []string, fds [2]int) (string, string, error) {
+	link, peer := fds[0], os.NewFile(uintptr(fds[1]), linkName)
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stdout := cappedOutput{limit: outputLimit, cancel: cancel}
+	stderr := cappedOutput{limit: diagnosticLimit}
+	pipes := linkPipes{peer: peer, stdout: &stdout, stderr: &stderr}
+	cmd := supervisorCommand(r, args, pipes)
+	// Arm the shutdown before the supervisor starts, so a cancellation
+	// during the start still ends the owner link. Every return below
+	// joins the one callback before the deferred close runs, so no
+	// callback can race the closed descriptor.
+	var shutdownWG sync.WaitGroup
+	var shutdownErr error
+	shutdownWG.Add(1)
+	stopShutdown := context.AfterFunc(ctx, func() {
+		shutdownErr = shutdownLink(link, unix.SHUT_WR)
+		shutdownWG.Done()
+	})
+	joinShutdown := func() {
+		if stopShutdown() {
+			shutdownWG.Done()
+		}
+		shutdownWG.Wait()
+	}
+	defer unix.Close(link)?
+	startErr := startSupervisor(cmd)
+	peerErr := peer.Close()
+	if startErr != nil {
+		joinShutdown()
+		return "", "", startFailure(errors.Join(startErr, peerErr, shutdownErr))
+	}
+	end := awaitSupervisor(ctx, cmd, shutdownWG.Wait)
+	// The waiter has returned. Disarm if possible, balance Done only
+	// on a successful disarm, and join once before reading the result.
+	joinShutdown()
+	// A failed or incomplete wait or a failed peer close reports all
+	// causes at once and reads no record. Only a successfully waited
+	// child with a closed peer contributes its record, with the
+	// shutdown failure primary.
+	if end.stopped || end.failure != nil || peerErr != nil {
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, end.failure, peerErr)}
+	}
+	rec, recordErr := readRecord(link)
+	if recordErr != nil {
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, recordErr)}
+	}
+	if shutdownErr != nil {
+		if rec.errno == 0 {
+			return "", "", &ResolutionError{Kind: SSHCleanup, cause: shutdownErr}
+		}
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, failureCause(rec.errno))}
+	}
+	out := childOutput{stdout: stdout.data.String(), stderr: stderr.data.String(), overflow: stdout.overflow}
+	return settled(parent, rec, &out)
+}
+
+var supervisorEnvironment = func(env []string) []string {
+	if env == nil {
+		return []string{}
+	}
+	return env
+}
+
+// supervisorCommand is the start of a supervisor for one program. The
+// supervisor runs in a process group of its own, so terminal and job-control
+// signals to drher's group do not reach it.
+func supervisorCommand(r Resolver, args []string, pipes linkPipes) *exec.Cmd {
+	cmd := exec.Command(supervisorProgram)
+	cmd.Args = append([]string{supervisorName, r.Program}, args...)
+	cmd.Env = supervisorEnvironment(r.Env)
+	cmd.Stdin = pipes.peer
+	cmd.Stdout = pipes.stdout
+	cmd.Stderr = pipes.stderr
+	cmd.WaitDelay = 250 * time.Millisecond
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
+// awaited is the end of the wait for a supervisor.
+type awaited struct {
+	failure error
+	stopped bool
+}
+
+// awaitSupervisor waits for the end of the supervisor. When the context ends
+// first, awaitStopped joins the armed owner shutdown through shutdownWait
+// before the cleanup bound starts and waits at most cleanupTimeout after
+// it. The link stays open, so the record can still arrive.
+// The waiter is the only reaper and outlives this call: it reaps the supervisor
+// when it ends, also when Cmd.Wait fails without reaping it.
+func awaitSupervisor(ctx context.Context, cmd *exec.Cmd, shutdownWait func()) awaited {
+	done := make(chan struct{})
+	var waitErr error
+	pid := cmd.Process.Pid
+	time.AfterFunc(0, func() {
+		waitErr = cmd.Wait()
+		reaped := cmd.ProcessState != nil
+		close(done)
+		if !reaped {
+			reapSupervisor(pid)
+		}
+	})
+	select {
+	case <-done:
+		return awaited{failure: waitErr}
+	case <-ctx.Done():
+		return awaitStopped(ctx, done, &waitErr, shutdownWait)
+	}
+}
+
+// reapSupervisor waits for a supervisor that Cmd.Wait left unreaped, for
+// example when waitid is denied while wait4 works. No other waiter exists,
+// so its PID stays pinned until this wait succeeds or reports ECHILD.
+func reapSupervisor(pid int) {
+	delay := time.Millisecond
+	for {
+		var status unix.WaitStatus
+		_, err := unix.Wait4(pid, &status, unix.WALL, nil)
+		if err == nil || errors.Is(err, unix.ECHILD) {
+			return
+		}
+		if !errors.Is(err, unix.EINTR) {
+			time.Sleep(delay)
+			delay = min(2*delay, time.Second)
+		}
+	}
+}
+
+// awaitStopped waits bounded for the supervisor after the context ended.
+// It joins the already armed shutdown through the completion callback
+// first and never disarms it, so the cleanup bound starts only after the
+// shutdown completes. The bounded wait runs even when the shutdown
+// failed; settle then reports that failure once, as SSHCleanup, before
+// any record is read. It starts no second shutdown.
+func awaitStopped(ctx context.Context, done chan struct{}, waitErr *error, shutdownWait func()) awaited {
+	shutdownWait()
+	if !endedInTime(done) {
+		return awaited{failure: ctx.Err(), stopped: true}
+	}
+	return awaited{failure: *waitErr}
+}
+
+// endedInTime waits for the end of a stopped supervisor until the bound.
+func endedInTime(done chan struct{}) bool {
+	bound, stop := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer stop()
+	select {
+	case <-done:
+		return true
+	case <-bound.Done():
+		return false
+	}
+}
+
+// childOutput is what the program wrote before its supervisor ended.
+type childOutput struct {
+	stdout   string
+	stderr   string
+	overflow bool
+}
+
+// settled maps the record of an ended supervisor.
+func settled(parent context.Context, rec record, out *childOutput) (string, string, error) {
+	if rec.status == notRun {
+		return out.stdout, out.stderr, notStarted(parent, rec)
+	}
+	if rec.errno != 0 {
+		return out.stdout, out.stderr, &ResolutionError{Kind: SSHCleanup, cause: unix.Errno(rec.errno)}
+	}
+	if out.overflow {
+		return out.stdout, out.stderr, &ResolutionError{Kind: SSHOutputLimit, cause: unix.EFBIG}
+	}
+	if parent.Err() != nil {
+		return out.stdout, out.stderr, &ResolutionError{Kind: SSHDeadline, cause: parent.Err()}
+	}
+	return programResult(rec, out)
+}
+
+// notStarted maps the record of a supervisor that did not start the program.
+func notStarted(parent context.Context, rec record) error {
+	if rec.refusal != 0 {
+		return &KernelError{Capability: capability(rec.refusal), cause: failureCause(rec.errno)}
+	}
+	if rec.errno == 0 {
+		return &ResolutionError{Kind: SSHDeadline, cause: parent.Err()}
+	}
+	return startFailure(failureCause(rec.errno))
+}
+
+// programResult maps the wait status of a program that ran.
+func programResult(rec record, out *childOutput) (string, string, error) {
+	waitStatus := unix.WaitStatus(uint32(rec.status))
+	if waitStatus.Exited() && waitStatus.ExitStatus() == 0 {
+		return out.stdout, out.stderr, nil
+	}
+	exited := &exitStatusError{status: waitStatus, stdout: out.stdout, stderr: out.stderr}
+	return out.stdout, out.stderr, &ResolutionError{Kind: SSHExited, Detail: diagnostic(out.stderr), cause: exited}
+}
+
+// exitStatusError is the wait status and the output of a program that did not exit with 0.
+type exitStatusError struct {
+	status unix.WaitStatus
+	stdout string
+	stderr string
+}
+
+func (e *exitStatusError) Error() string {
+	if e.status.Signaled() {
+		return "signal: " + e.status.Signal().String()
+	}
+	return "exit status " + strconv.Itoa(e.status.ExitStatus())
+}
+
+// startFailure maps a failure to start the child.
+func startFailure(err error) error {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
+		return &ResolutionError{Kind: SSHAbsent, cause: err}
+	}
+	return &ResolutionError{Kind: SSHExited, cause: err}
+}
+
+// failureCause is the error a record's error number names.
+func failureCause(errno int32) error {
+	if errno == 0 {
+		return nil
+	}
+	return unix.Errno(errno)
+}
+
+func diagnostic(s string) string {
+	clean := strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) || r == unicode.ReplacementChar {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(clean)
+}

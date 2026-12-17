@@ -1,0 +1,250 @@
+package main
+
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+func escaped(s string) string {
+	return string(EscapeInto(nil, s))
+}
+
+func TestEscapeVectors(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"ok-title", "ok-title"},
+		{"a\tb", `a\x09b`},
+		{"a\nb", `a\x0ab`},
+		{"a\rb", `a\x0db`},
+		{"a\x7fb", `a\x7fb`},
+		{"a\x00b", `a\x00b`},
+		{"a\x1bb", `a\x1bb`},
+		{"caf\u00e9", "caf\u00e9"},
+		{"x\u0080y", `x\u{0080}y`},
+		{"x\u0085y", `x\u{0085}y`},
+		{"x\u009fy", `x\u{009f}y`},
+		{"x\u202ey", `x\u{202e}y`},
+		{"x\u202ay", `x\u{202a}y`},
+		{"x\u200fy", `x\u{200f}y`},
+		{"x\u061cy", "x\\u{061c}y"},
+		{"x\u200ey", "x\\u{200e}y"},
+		{"x\u202by", "x\\u{202b}y"},
+		{"x\u202cy", "x\\u{202c}y"},
+		{"x\u202dy", "x\\u{202d}y"},
+		{"x\u2066y", "x\\u{2066}y"},
+		{"x\u2069y", "x\\u{2069}y"},
+		{"x\ufffdy", "x\ufffdy"},
+		{"a\xc3", `a\xc3`},
+		{"a\x80b", `a\x80b`},
+		{"a\x85b", `a\x85b`},
+		{"a\x9fb", `a\x9fb`},
+		{"a\xc0\xafb", `a\xc0\xafb`},
+		{"a\xed\xa0\x80b", `a\xed\xa0\x80b`},
+		{"a\xe2\x82b", `a\xe2\x82b`},
+		{" hostile\ntitle ", ` hostile\x0atitle `},
+		{`\`, `\\`},
+		{`a\x1bb`, `a\\x1bb`},
+		{`\u{0085}`, `\\u{0085}`},
+	}
+	for _, tc := range cases {
+		if got := escaped(tc.in); got != tc.want {
+			t.Fatalf("escaped(%q): got %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func forbiddenByOracle(r rune) bool {
+	if r < 0x20 || r == 0x7F || r >= 0x80 && r <= 0x9F {
+		return true
+	}
+	switch r {
+	case 0x061C, 0x200E, 0x200F,
+		0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+		0x2066, 0x2067, 0x2068, 0x2069:
+		return true
+	}
+	return false
+}
+
+func outputCarriesRaw(out string) bool {
+	if !utf8.ValidString(out) {
+		return true
+	}
+	for _, r := range out {
+		if r != '\t' && r != '\n' && forbiddenByOracle(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestEscapeNeverEmitsRawControls(t *testing.T) {
+	for r := rune(0); r <= 0x10FFFF; r++ {
+		if r >= 0xD800 && r <= 0xDFFF {
+			continue
+		}
+		got := escaped(string(r))
+		if outputCarriesRaw(got) {
+			t.Fatalf("rune U+%04X: escaped form %q still carries a raw forbidden character", r, got)
+		}
+	}
+	for b := 0; b < 256; b++ {
+		got := escaped(string([]byte{byte(b)}))
+		if outputCarriesRaw(got) {
+			t.Fatalf("byte %02x: escaped form %q still carries a raw forbidden character", b, got)
+		}
+	}
+}
+
+func unescapeStep(s string) ([]byte, int, bool) {
+	if len(s) < 2 {
+		return nil, 0, false
+	}
+	switch s[1] {
+	case '\\':
+		return []byte{'\\'}, 2, true
+	case 'x':
+		if len(s) < 4 {
+			return nil, 0, false
+		}
+		v, err := strconv.ParseUint(s[2:4], 16, 8)
+		if err != nil {
+			return nil, 0, false
+		}
+		return []byte{byte(v)}, 4, true
+	case 'u':
+		if len(s) < 4 || s[2] != '{' {
+			return nil, 0, false
+		}
+		end := strings.IndexByte(s[3:], '}')
+		if end <= 0 {
+			return nil, 0, false
+		}
+		v, err := strconv.ParseUint(s[3:3+end], 16, 32)
+		if err != nil || !utf8.ValidRune(rune(v)) {
+			return nil, 0, false
+		}
+		return utf8.AppendRune(nil, rune(v)), 4 + end, true
+	}
+	return nil, 0, false
+}
+
+func unescapeOracle(s string) (string, bool) {
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			out = append(out, s[i])
+			i++
+			continue
+		}
+		chunk, step, ok := unescapeStep(s[i:])
+		if !ok {
+			return "", false
+		}
+		out = append(out, chunk...)
+		i += step
+	}
+	return string(out), true
+}
+
+func assertEscapeRoundTrip(t *testing.T, in string) {
+	t.Helper()
+	esc := escaped(in)
+	back, ok := unescapeOracle(esc)
+	if !ok || back != in {
+		t.Fatalf("escaped(%q) = %q -> unescape (%q, %v)", in, esc, back, ok)
+	}
+}
+
+func TestEscapeInjective(t *testing.T) {
+	pairs := [][2]string{
+		{"\x1b", `\x1b`},
+		{"\u0085", "\x85"},
+		{"\u0085", `\u{0085}`},
+		{"\u0080", "\x80"},
+		{"\u009f", "\x9f"},
+		{"\\", "\\\\"},
+		{"\u202e", `\u{202e}`},
+	}
+	for _, p := range pairs {
+		a, b := escaped(p[0]), escaped(p[1])
+		if a == b {
+			t.Fatalf("collision: escaped(%q) == escaped(%q) == %q", p[0], p[1], a)
+		}
+		assertEscapeRoundTrip(t, p[0])
+		assertEscapeRoundTrip(t, p[1])
+	}
+	for _, s := range []string{
+		"\xc2\xc2\x85", "\xe2\x80\x20", "\xed\xa0\x80",
+		"a\\x1b\x1b\\u{0085}\u0085\x85", "\\\\\x1b",
+	} {
+		assertEscapeRoundTrip(t, s)
+	}
+	for r := rune(0); r <= 0x10FFFF; r++ {
+		if r >= 0xD800 && r <= 0xDFFF {
+			continue
+		}
+		assertEscapeRoundTrip(t, string(r))
+	}
+	for b := 0; b < 256; b++ {
+		assertEscapeRoundTrip(t, string([]byte{byte(b)}))
+		assertEscapeRoundTrip(t, string([]byte{0xC2, byte(b)}))
+		assertEscapeRoundTrip(t, string([]byte{'\\', byte(b)}))
+	}
+}
+
+func TestQuoteEscapesDiagnostics(t *testing.T) {
+	if got := quote("x\x1bj\n\u202ey\xff"); got != `"x\x1bj\x0a\u{202e}y\xff"` {
+		t.Fatalf("quoted diagnostic: %q", got)
+	}
+}
+
+func TestJSONQuote(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"plain", `"plain"`},
+		{"a\nb", `"a\nb"`},
+		{"a\tb", `"a\tb"`},
+		{`q"x`, `"q\"x"`},
+		{`b\y`, `"b\\y"`},
+		{"a\x01b", `"a\u0001b"`},
+		{"bad\xffb", "\"bad\ufffdb\""},
+	}
+	for _, tc := range cases {
+		if got := jsonQuote(tc.in); got != tc.want {
+			t.Fatalf("jsonQuote(%q): got %q, want %q", tc.in, got, tc.want)
+		}
+		var back string
+		if err := json.Unmarshal([]byte(jsonQuote(tc.in)), &back); err != nil {
+			t.Fatalf("jsonQuote(%q) is not valid JSON: %v", tc.in, err)
+		}
+	}
+}
+
+func TestHandleRoundTrip(t *testing.T) {
+	h, err := ParseHandle(testPane1 + "@host.example:22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := ParseHandle(FormatHandle(h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back != h {
+		t.Fatalf("round trip: got %#v, want %#v", back, h)
+	}
+}
+
+func TestNoAllocOnSteadyPaths(t *testing.T) {
+	buf := make([]byte, 0, 512)
+	sample := "pane\\title with\ttab\u0085 and unicode caf\u00e9"
+	buf = EscapeInto(buf[:0], sample)
+	if allocs := testing.AllocsPerRun(200, func() { EscapeInto(buf[:0], sample) }); allocs != 0 {
+		t.Fatalf("EscapeInto: %v allocs, want 0", allocs)
+	}
+}

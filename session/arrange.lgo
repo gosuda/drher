@@ -1,0 +1,253 @@
+package session
+
+func (k attempt) divide(c Divide) (change, Refusal) {
+	s := k.tree.scope(c.Pane.Scope())
+	p, ok := s.livePane(c.Pane)
+	if !ok {
+		return change{}, Denied
+	}
+	view := s.view(p.view)
+	if !k.current(s, c.Layout) || view.reserved() {
+		return change{}, Conflict
+	}
+	slot := view.seats.free()
+	if k.exceeds(c.Start.Size) || !k.room(s, Counts{Panes: 1}) || view.Layout.depth(p.slot) >= maxDepth {
+		return change{}, Limit
+	}
+	if c.Axis <= TopBottom && (slot < 0 || view.Layout.splitShape(k.meter, p.slot, c.Axis).wide()) {
+		return change{}, Limit
+	}
+	if c.Axis > TopBottom || !c.Start.valid() {
+		return change{}, Invalid
+	}
+	pane := k.firstID(s.number)
+	if k.base == 0 {
+		launch := Launch{Pane: pane, Folder: s.project(p.Project).Folder, Start: c.Start}
+		return change{scope: s.number, result: pane, launches: []Launch{launch}}, 0
+	}
+	m := k.meter
+	view.seats.take(slot)
+	view.Layout = view.Layout.spliced(m, p.slot, m.forked(Node{Axis: c.Axis, Ratio: evenRatio}, m.leaf(c.Pane, p.slot), m.leaf(pane, slot)))
+	view.members = view.members.with(pane, m)
+	s.views = s.views.with(view, m)
+	owner := s.project(p.Project)
+	owner.panes = owner.panes.with(pane, m)
+	s.projects = s.projects.with(owner, m)
+	s.panes = s.panes.with(Pane{ID: pane, Project: p.Project, view: view.ID, slot: slot}, m)
+	return k.install(s, pane, Effects{}), 0
+}
+
+type leafSite struct {
+	scope   scopeTree
+	pane    Pane
+	view    View
+	project ID
+	ok      bool
+}
+
+func (k attempt) site(id ID) leafSite {
+	s := k.tree.scope(id.Scope())
+	pane, ok := s.livePane(id)
+	if !ok {
+		return leafSite{scope: s}
+	}
+	k.meter.count(leafLookup, 1)
+	return leafSite{scope: s, pane: pane, view: s.view(pane.view), project: pane.Project, ok: true}
+}
+
+func (a leafSite) sharesView(b leafSite) bool {
+	return a.project == b.project && a.view.ID == b.view.ID
+}
+
+// precedes reports whether a is a leaf of b's View that comes before b.
+func (a leafSite) precedes(b leafSite) bool {
+	if !a.sharesView(b) {
+		return false
+	}
+	fork := a.view.Layout.forkOf(a.pane.slot, b.pane.slot)
+	if fork == nil {
+		return false
+	}
+	return fork.first
+}
+
+func (k attempt) pair(a, b leafSite, layout uint64) Refusal {
+	if !a.ok || !b.ok {
+		return Denied
+	}
+	if !k.current(a.scope, layout) || a.view.reserved() || b.view.reserved() {
+		return Conflict
+	}
+	if !k.room(a.scope, Counts{}) {
+		return Limit
+	}
+	if a.project != b.project || a.sharesView(b) && a.pane.slot == b.pane.slot {
+		return Invalid
+	}
+	return 0
+}
+
+func (c Move) unchanged(a, b leafSite) bool {
+	if !a.sharesView(b) {
+		return false
+	}
+	fork := a.view.Layout.forkOf(a.pane.slot, b.pane.slot)
+	if fork == nil {
+		return false
+	}
+	if fork.first != (c.Edge == Left || c.Edge == Top) {
+		return false
+	}
+	if fork.kids.first.kids != nil || fork.kids.second.kids != nil {
+		return false
+	}
+	return fork.node.Axis == Axis(c.Edge/2) && fork.node.Ratio == evenRatio
+}
+
+// landing is a built move: the source View without the Pane, and the host
+// View with the Pane beside its target.
+type landing struct {
+	source Layout
+	target Layout
+}
+
+// besideDepthAfterRemoval is the depth of b's leaf in the host View after a
+// leaves its source View, before inserting the new split. It computes no
+// extent.
+func besideDepthAfterRemoval(a, b leafSite) int {
+	if a.sharesView(b) {
+		return a.view.Layout.depthAfterRemoval(a.pane.slot, b.pane.slot)
+	}
+	return b.view.Layout.depth(b.pane.slot)
+}
+
+// landingShape is the shape of the host View after moving a beside b along
+// axis. It reads shape summaries and allocates nothing; depth does not depend
+// on axis.
+func landingShape(m meter, a, b leafSite, axis Axis) shape {
+	if a.sharesView(b) {
+		return a.view.Layout.landingShape(m, a.pane.slot, b.pane.slot, axis)
+	}
+	return b.view.Layout.splitShape(m, b.pane.slot, axis)
+}
+
+// projected is the move's result: the source View without the Pane, and the
+// host View with the Pane beside its target at slot.
+func (c Move) projected(m meter, a, b leafSite, slot int) landing {
+	source := a.view.Layout.pruned(m, a.pane.slot)
+	target := b.view.Layout
+	if a.sharesView(b) {
+		target = source
+	}
+	return landing{source: source, target: target.spliced(m, b.pane.slot, m.placed(c.Edge, m.leaf(a.pane.ID, slot), m.leaf(b.pane.ID, b.pane.slot)))}
+}
+
+// slot is the Pane's slot in the View it moves into: kept within one View,
+// otherwise the host's lowest free slot.
+func (c Move) slot(a, b leafSite) int {
+	if a.sharesView(b) {
+		return a.pane.slot
+	}
+	return b.view.seats.free()
+}
+
+func (k attempt) move(c Move) (change, Refusal) {
+	a, b := k.site(c.Pane), k.site(c.Beside)
+	if r := k.pair(a, b, c.Layout); r != 0 {
+		return change{scope: a.scope.number}, r
+	}
+	slot := c.slot(a, b)
+	if slot < 0 || besideDepthAfterRemoval(a, b) >= maxDepth {
+		return change{scope: a.scope.number}, Limit
+	}
+	if c.Edge > Bottom {
+		return change{scope: a.scope.number}, Invalid
+	}
+	if c.unchanged(a, b) {
+		return change{scope: a.scope.number}, 0
+	}
+	if landingShape(k.meter, a, b, Axis(c.Edge/2)).wide() {
+		return change{scope: a.scope.number}, Limit
+	}
+	if k.base == 0 {
+		return change{scope: a.scope.number}, 0
+	}
+	where := c.projected(k.meter, a, b, slot)
+	s := a.scope
+	m := k.meter
+	host := s.view(b.view.ID)
+	host.Layout = where.target
+	host.seats.take(slot)
+	s.views = s.views.with(host, m)
+	s.reseat(c.Pane, host.ID, slot, m)
+	var fx Effects
+	if !a.sharesView(b) {
+		origin := s.view(a.view.ID)
+		origin.Layout = where.source
+		origin.seats.give(a.pane.slot)
+		s.views = s.views.with(origin, m)
+		if where.source.root == nil {
+			owner := s.project(origin.Project)
+			s.retire(origin, &owner, m)
+			s.projects = s.projects.with(owner, m)
+			fx.Retired = []ID{origin.ID}
+		}
+	}
+	return k.install(s, 0, fx), 0
+}
+
+func (k attempt) swap(c Swap) (change, Refusal) {
+	a, b := k.site(c.Pane), k.site(c.Other)
+	s := a.scope
+	if r := k.pair(a, b, c.Layout); r != 0 || k.base == 0 {
+		return change{scope: s.number}, r
+	}
+	m := k.meter
+	x, y := a.pane, b.pane
+	if a.sharesView(b) {
+		view := s.view(a.view.ID)
+		view.Layout = Layout{root: view.Layout.root?.swapped(m, x, y)}
+		s.views = s.views.with(view, m)
+		return k.install(s, 0, Effects{}), 0
+	}
+	// Slots are local to a View: each Pane takes the slot the other leaves,
+	// so both Views keep the slots they occupy.
+	first := s.view(a.view.ID)
+	first.Layout = first.Layout.spliced(m, x.slot, m.leaf(y.ID, x.slot))
+	s.views = s.views.with(first, m)
+	second := s.view(b.view.ID)
+	second.Layout = second.Layout.spliced(m, y.slot, m.leaf(x.ID, y.slot))
+	s.views = s.views.with(second, m)
+	x.slot, y.slot = y.slot, x.slot
+	s.reseat(c.Pane, b.view.ID, x.slot, m)
+	s.reseat(c.Other, a.view.ID, y.slot, m)
+	return k.install(s, 0, Effects{}), 0
+}
+
+func (k attempt) proportion(c Proportion) (change, Refusal) {
+	a, b := k.site(c.First), k.site(c.Second)
+	if r := k.pair(a, b, c.Layout); r != 0 {
+		return change{scope: a.scope.number}, r
+	}
+	if !a.precedes(b) || c.Ratio < 1 || c.Ratio > maxRatio {
+		return change{scope: a.scope.number}, Invalid
+	}
+	fork := a.view.Layout.forkOf(a.pane.slot, b.pane.slot)
+	if fork == nil {
+		return change{scope: a.scope.number}, 0
+	}
+	if fork.node.Ratio == c.Ratio {
+		return change{scope: a.scope.number}, 0
+	}
+	if a.view.Layout.retunedShape(k.meter, a.pane.slot, b.pane.slot, c.Ratio).wide() {
+		return change{scope: a.scope.number}, Limit
+	}
+	if k.base == 0 {
+		return change{scope: a.scope.number}, 0
+	}
+	s := a.scope
+	view := s.view(a.view.ID)
+	view.Layout = Layout{root: a.view.Layout.root?.retuned(k.meter, a.pane.slot, b.pane.slot, c.Ratio)}
+	s.views = s.views.with(view, k.meter)
+	return k.install(s, 0, Effects{}), 0
+}

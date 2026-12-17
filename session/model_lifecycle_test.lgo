@@ -1,0 +1,423 @@
+package session_test
+
+import (
+	"cmp"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+func (s *mscope) kindOf(id session.ID) (session.Kind, bool) {
+	if i := s.paneAt(id); i >= 0 {
+		return session.PaneKind, s.panes[i].park == 0
+	}
+	if i := s.viewAt(id); i >= 0 {
+		return session.ViewKind, s.views[i].park == 0
+	}
+	i := s.projectAt(id)
+	return session.ProjectKind, i >= 0 && s.projects[i].park == 0
+}
+
+func (m *model) overlap(s *mscope, kind session.Kind, target session.ID) bool {
+	switch kind {
+	case session.PaneKind:
+		return m.reserved(s, m.holder(s, target))
+	case session.ViewKind:
+		return m.reserved(s, s.viewAt(target))
+	}
+	return slices.ContainsFunc(s.parks, func(p mpark) bool { return p.project == target })
+}
+
+func (m *model) inside(s *mscope, kind session.Kind, target session.ID, p mpane) bool {
+	switch kind {
+	case session.PaneKind:
+		return p.id == target
+	case session.ViewKind:
+		return m.find(s.views[s.viewAt(target)].root, p.id) >= 0
+	}
+	return p.project == target
+}
+
+func (m *model) mark(s *mscope, k *mpark) []session.ID {
+	var parked []session.ID
+	for i, p := range s.panes {
+		if m.inside(s, k.kind, k.target, p) {
+			s.panes[i].park = k.id
+			parked = append(parked, p.id)
+			k.project = p.project
+		}
+	}
+	for i, v := range s.views {
+		if v.id == k.target || k.kind == session.ProjectKind && v.project == k.target {
+			s.views[i].park = k.id
+		}
+	}
+	if i := s.projectAt(k.target); i >= 0 {
+		s.projects[i].park = k.id
+	}
+	k.charge = session.Counts{Parks: 1}
+	k.charge.Panes = len(parked)
+	for _, v := range s.views {
+		k.charge.Views += boolCount(v.park == k.id)
+	}
+	k.charge.Projects = boolCount(k.kind == session.ProjectKind)
+	return parked
+}
+
+func boolCount(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (m *model) close(c session.Close, call mcall) outcome {
+	n := idScope(c.Target)
+	s := &m.scopes[n]
+	kind, live := s.kindOf(c.Target)
+	err := verdict(
+		rule{session.Denied, func() bool { return !live }},
+		rule{session.Conflict, func() bool { return s.stale(c.Layout, call) || m.overlap(s, kind, c.Target) }},
+		rule{session.Limit, func() bool {
+			return !s.fits(session.Counts{Parks: 1}) || s.exhausted(1, 1) || call.now > math.MaxInt64-parkFor
+		}},
+		rule{session.Invalid, func() bool { return c.Kind != kind }},
+	)
+	if err != nil {
+		return outcome{err: err}
+	}
+	k := mpark{id: s.issue(n), kind: kind, target: c.Target, deadline: call.now + parkFor, made: m.closes}
+	m.closes++
+	parked := m.mark(s, &k)
+	s.parks = append(s.parks, k)
+	return outcome{result: k.id, fx: session.Effects{Parked: parked, Retired: m.commit(n)}}
+}
+
+func (m *model) restore(c session.Restore, call mcall) outcome {
+	n := idScope(c.Park)
+	s := &m.scopes[n]
+	ki := s.parkAt(c.Park)
+	err := verdict(
+		rule{session.Denied, func() bool { return ki < 0 }},
+		rule{session.Conflict, func() bool { return s.stale(c.Layout, call) }},
+	)
+	if err != nil {
+		return outcome{err: err}
+	}
+	target := s.parks[ki].target
+	s.parks = slices.Delete(s.parks, ki, ki+1)
+	for i := range s.projects {
+		s.projects[i].park = clearIf(s.projects[i].park, c.Park)
+	}
+	for i := range s.views {
+		s.views[i].park = clearIf(s.views[i].park, c.Park)
+	}
+	for i := range s.panes {
+		s.panes[i].park = clearIf(s.panes[i].park, c.Park)
+	}
+	return outcome{result: target, fx: session.Effects{Retired: append([]session.ID{c.Park}, m.commit(n)...)}}
+}
+
+func clearIf(park, consumed session.ID) session.ID {
+	if park == consumed {
+		return 0
+	}
+	return park
+}
+
+func (m *model) exit(pane session.ID) {
+	s := &m.scopes[idScope(pane)]
+	if i := s.paneAt(pane); i >= 0 {
+		s.panes[i].status = session.Exited
+	}
+}
+
+func (m *model) expire(now time.Duration) session.Effects {
+	var due []mpark
+	for n := range m.scopes {
+		for _, k := range m.scopes[n].parks {
+			if k.deadline <= now {
+				due = append(due, k)
+			}
+		}
+	}
+	slices.SortFunc(due, func(a, b mpark) int { return cmp.Or(cmp.Compare(a.deadline, b.deadline), cmp.Compare(a.made, b.made)) })
+	var fx session.Effects
+	for _, k := range due {
+		m.expireOne(k, &fx)
+	}
+	return fx
+}
+
+func (m *model) expireOne(k mpark, fx *session.Effects) {
+	n := idScope(k.id)
+	s := &m.scopes[n]
+	fx.Retired = append(fx.Retired, k.id)
+	if k.kind == session.PaneKind {
+		m.remove(&s.views[m.holder(s, k.target)], k.target)
+	}
+	s.parks = slices.DeleteFunc(s.parks, func(p mpark) bool { return p.id == k.id })
+	for _, p := range s.panes {
+		if p.park == k.id {
+			fx.Disposed = append(fx.Disposed, p.id)
+		}
+	}
+	s.panes = slices.DeleteFunc(s.panes, func(p mpane) bool { return p.park == k.id })
+	for _, v := range s.views {
+		if v.park == k.id {
+			fx.Retired = append(fx.Retired, v.id)
+		}
+	}
+	s.views = slices.DeleteFunc(s.views, func(v mview) bool { return v.park == k.id })
+	for _, p := range s.projects {
+		if p.park == k.id {
+			fx.Retired = append(fx.Retired, p.id)
+		}
+	}
+	s.projects = slices.DeleteFunc(s.projects, func(p mproject) bool { return p.park == k.id })
+	fx.Retired = append(fx.Retired, m.commit(n)...)
+}
+
+func (m *model) livePane(id session.ID) (*mscope, int) {
+	s := &m.scopes[idScope(id)]
+	i := s.paneAt(id)
+	if i >= 0 && s.panes[i].park != 0 {
+		i = -1
+	}
+	return s, i
+}
+
+func (m *model) followPlace(p session.Place) session.Place {
+	s, i := m.livePane(p.Focus)
+	if i >= 0 {
+		out := session.Place{Project: s.panes[i].project, Focus: p.Focus}
+		if v := m.holder(s, p.Focus); v >= 0 {
+			out.View = s.views[v].id
+		}
+		return out
+	}
+	var out session.Place
+	ps := &m.scopes[idScope(p.Project)]
+	if j := ps.projectAt(p.Project); j >= 0 && ps.projects[j].park == 0 {
+		out.Project = p.Project
+	}
+	vs := &m.scopes[idScope(p.View)]
+	if j := vs.viewAt(p.View); j >= 0 && vs.views[j].park == 0 {
+		out.View = p.View
+	}
+	return out
+}
+
+func (m *model) follow(sel session.Selection) session.Selection {
+	out := session.Selection{Place: m.followPlace(sel.Place), Previous: m.followPlace(sel.Previous)}
+	if _, i := m.livePane(sel.Zoom); i >= 0 {
+		out.Zoom = sel.Zoom
+	}
+	return out
+}
+
+func (m *model) anyLive(at int) bool {
+	n := m.arena[at]
+	if n.first < 0 {
+		_, i := m.livePane(n.pane)
+		return i >= 0
+	}
+	return m.anyLive(n.first) || m.anyLive(n.second)
+}
+
+func cut(area session.Rect, n mnode) (session.Rect, session.Rect) {
+	a, b := area, area
+	if n.axis == session.LeftRight {
+		a.Columns = int(exactShare(uint64(area.Columns), n.ratio))
+		b.Column, b.Columns = area.Column+a.Columns, area.Columns-a.Columns
+		return a, b
+	}
+	a.Rows = int(exactShare(uint64(area.Rows), n.ratio))
+	b.Row, b.Rows = area.Row+a.Rows, area.Rows-a.Rows
+	return a, b
+}
+
+func (m *model) rects(dst []session.Placement, at int, area session.Rect) ([]session.Placement, bool) {
+	n := m.arena[at]
+	if n.first < 0 {
+		if _, i := m.livePane(n.pane); i < 0 {
+			return dst, true
+		}
+		return append(dst, session.Placement{Pane: n.pane, Rect: area}), area.Columns >= 1 && area.Rows >= 1
+	}
+	firstLive, secondLive := m.anyLive(n.first), m.anyLive(n.second)
+	if !secondLive {
+		return m.rects(dst, n.first, area)
+	}
+	if !firstLive {
+		return m.rects(dst, n.second, area)
+	}
+	a, b := cut(area, n)
+	dst, ok := m.rects(dst, n.first, a)
+	if !ok {
+		return dst, false
+	}
+	return m.rects(dst, n.second, b)
+}
+
+func (m *model) layout(view session.ID, area session.Rect) ([]session.Placement, error) {
+	if min(area.Column, area.Row, area.Columns, area.Rows) < 1 || max(area.Column, area.Row, area.Columns, area.Rows) > math.MaxInt32 {
+		return nil, session.Invalid
+	}
+	lastColumn := int64(area.Column) + int64(area.Columns) - 1
+	lastRow := int64(area.Row) + int64(area.Rows) - 1
+	if lastColumn > math.MaxInt32 || lastRow > math.MaxInt32 {
+		return nil, session.Invalid
+	}
+	s := &m.scopes[idScope(view)]
+	placed, ok := m.rects(nil, s.views[s.viewAt(view)].root, area)
+	if !ok {
+		return nil, session.ErrArea
+	}
+	return placed, nil
+}
+
+func (m *model) snapshot() string {
+	var b strings.Builder
+	for n := range m.scopes {
+		s := &m.scopes[n]
+		if s.serial == 1 && s.share == (session.Counts{}) && len(s.projects)+len(s.views)+len(s.panes)+len(s.parks) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "scope %d serial %d share %v\n", n, s.serial, s.share)
+		for _, p := range s.projects {
+			fmt.Fprintf(&b, " project %d %q %q park %d\n", p.id, p.name, p.folder, p.park)
+		}
+		for _, v := range s.views {
+			fmt.Fprintf(&b, " view %d project %d %q park %d layout %v\n", v.id, v.project, $"View {v.number}", v.park, m.flatten(nil, v.root))
+		}
+		for _, p := range s.panes {
+			fmt.Fprintf(&b, " pane %d project %d status %d park %d\n", p.id, p.project, p.status, p.park)
+		}
+		for _, k := range s.parks {
+			fmt.Fprintf(&b, " park %d project %d kind %d target %d deadline %d charge %v\n", k.id, k.project, k.kind, k.target, k.deadline, k.charge)
+		}
+	}
+	return b.String()
+}
+
+func snapshot(t session.Tree) string {
+	var b strings.Builder
+	for n := range session.Scopes {
+		if t.Serial(n) == 1 && t.Share(n) == (session.Counts{}) && len(t.AppendProjects(nil, n))+len(t.AppendViews(nil, n))+len(t.AppendPanes(nil, n))+len(t.AppendParks(nil, n)) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "scope %d serial %d share %v\n", n, t.Serial(n), t.Share(n))
+		for _, p := range t.AppendProjects(nil, n) {
+			fmt.Fprintf(&b, " project %d %q %q park %d\n", p.ID, p.Name, p.Folder, p.Park)
+		}
+		for _, v := range t.AppendViews(nil, n) {
+			fmt.Fprintf(&b, " view %d project %d %q park %d layout %v\n", v.ID, v.Project, v.Name, v.Park, v.Layout.AppendNodes(nil))
+		}
+		for _, p := range t.AppendPanes(nil, n) {
+			fmt.Fprintf(&b, " pane %d project %d status %d park %d\n", p.ID, p.Project, p.Status, p.Park)
+		}
+		for _, k := range t.AppendParks(nil, n) {
+			fmt.Fprintf(&b, " park %d project %d kind %d target %d deadline %d charge %v\n", k.ID, k.Project, k.Kind, k.Target, k.Deadline, k.Charge)
+		}
+	}
+	return b.String()
+}
+
+func (m *model) collect(keep func(s *mscope) []session.ID) []session.ID {
+	var ids []session.ID
+	for n := range m.scopes {
+		ids = append(ids, keep(&m.scopes[n])...)
+	}
+	return ids
+}
+
+func (m *model) panes() []session.ID {
+	return m.collect(func(s *mscope) []session.ID {
+		var ids []session.ID
+		for _, p := range s.panes {
+			if p.park == 0 {
+				ids = append(ids, p.id)
+			}
+		}
+		return ids
+	})
+}
+
+func (m *model) views() []session.ID {
+	return m.collect(func(s *mscope) []session.ID {
+		var ids []session.ID
+		for _, v := range s.views {
+			if v.park == 0 {
+				ids = append(ids, v.id)
+			}
+		}
+		return ids
+	})
+}
+
+func (m *model) projects() []session.ID {
+	return m.collect(func(s *mscope) []session.ID {
+		var ids []session.ID
+		for _, p := range s.projects {
+			if p.park == 0 {
+				ids = append(ids, p.id)
+			}
+		}
+		return ids
+	})
+}
+
+func (m *model) parks() []session.ID {
+	return m.collect(func(s *mscope) []session.ID {
+		var ids []session.ID
+		for _, k := range s.parks {
+			ids = append(ids, k.id)
+		}
+		return ids
+	})
+}
+
+func (m *model) deadlines() []time.Duration {
+	var due []time.Duration
+	for n := range m.scopes {
+		for _, k := range m.scopes[n].parks {
+			due = append(due, k.deadline)
+		}
+	}
+	return due
+}
+
+func (m *model) siblings(pane session.ID) []session.ID {
+	s := &m.scopes[idScope(pane)]
+	i := s.paneAt(pane)
+	if i < 0 {
+		return nil
+	}
+	var ids []session.ID
+	for _, p := range s.panes {
+		if p.project == s.panes[i].project && p.id != pane && p.park == 0 {
+			ids = append(ids, p.id)
+		}
+	}
+	return ids
+}
+
+func (m *model) ordered(a, b session.ID) (session.ID, session.ID) {
+	s := &m.scopes[idScope(a)]
+	v := m.holder(s, a)
+	if v < 0 {
+		return a, b
+	}
+	flat := m.flatten(nil, s.views[v].root)
+	ia := slices.IndexFunc(flat, func(n session.Node) bool { return n.Pane == a })
+	ib := slices.IndexFunc(flat, func(n session.Node) bool { return n.Pane == b })
+	if ib >= 0 && ib < ia {
+		return b, a
+	}
+	return a, b
+}

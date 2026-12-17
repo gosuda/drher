@@ -1,0 +1,1044 @@
+package machine
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/sys/unix"
+)
+
+func privateIdentity(t *testing.T, password []byte) (string, ed25519.PrivateKey) {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "identity")
+	tool, lookupErr := exec.LookPath("ssh-keygen")
+	secret := password
+	if lookupErr == nil {
+		secret = nil
+	}
+	block, err := privatePEM(key, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if lookupErr == nil && len(password) != 0 {
+		_, _, err := Resolver{Program: tool, Env: []string{}}.run(t.Context(), []string{"-p", "-a", "1", "-P", "", "-N", string(password), "-f", path})
+		if err != nil {
+			t.Fatalf("encrypt scratch key: %v", err)
+		}
+	}
+	return path, key
+}
+
+func privatePEM(key ed25519.PrivateKey, password []byte) (*pem.Block, error) {
+	if len(password) == 0 {
+		return ssh.MarshalPrivateKey(key, "")
+	}
+	return ssh.MarshalPrivateKeyWithPassphrase(key, "", password)
+}
+
+func checkIdentitySignature(ctx context.Context, keys *Keys, key ed25519.PrivateKey) error {
+	set := keys.Signers(ctx)?
+	defer set.Close()?
+	if len(set.signers) != 1 {
+		return errors.New("expected one offered identity")
+	}
+	data := []byte("independent authentication challenge")
+	sig := set.signers[0].Sign(nil, data)?
+	if !ed25519.Verify(key.Public().(ed25519.PublicKey), data, sig.Blob) {
+		return errors.New("signature did not belong to the requested identity")
+	}
+	return set.Close()
+}
+
+func closeIdentities(t *testing.T, set *IdentitySet) {
+	t.Helper()
+	if err := set.Close(); err != nil { t.Error(err) }
+}
+
+func TestIdentityRequiresPrivatePermissionsAndRegularFiles(t *testing.T) {
+	path, key := privateIdentity(t, nil)
+	keys := NewKeys(nil, []string{path, path + ".absent"})
+	if err := checkIdentitySignature(t.Context(), keys, key); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []os.FileMode{0o604, 0o640, 0o610, 0o601} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := keys.Signers(t.Context()); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("opened owner key with mode %o: %v", mode, err)
+		}
+	}
+	fifo := path + ".fifo"
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewKeys(nil, []string{fifo}).Signers(t.Context()); err == nil {
+		t.Fatal("accepted a FIFO as a private key")
+	}
+}
+
+func TestPrivateKeyRequiresTheCurrentOwner(t *testing.T) {
+	stat := unix.Stat_t{Mode: unix.S_IFREG | 0o600, Uid: uint32(os.Getuid())}
+	if err := ownerOnly("identity", stat); err != nil {
+		t.Fatal(err)
+	}
+	stat.Uid ^= 1
+	if err := ownerOnly("identity", stat); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected a permission refusal for a different owner: %v", err)
+	}
+}
+
+func TestIdentityErrorsDoNotEchoUntrustedKeyMaterial(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "key")
+	secret := "SECRET IN A MALFORMED KEY"
+	bad := pem.EncodeToMemory(&pem.Block{Type: secret, Bytes: []byte(secret)})
+	if err := os.WriteFile(path, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewKeys(nil, []string{path}).Signers(t.Context())
+	if err == nil {
+		t.Fatal("accepted invalid private key")
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if strings.Contains(cause.Error(), secret) {
+			t.Fatal("error disclosed untrusted key bytes")
+		}
+	}
+}
+
+func TestUnlockCachesOnlyTheConfirmedKeyAcrossDialers(t *testing.T) {
+	pass := []byte("uniquely generated test credential")
+	path, key := privateIdentity(t, pass)
+	keys := NewKeys(nil, []string{path})
+	accepted := sshPublic(t, key)
+	requireLocked(t, keys, path, accepted)
+	if err := keys.Unlock(path, []byte("wrong")); err == nil {
+		t.Fatal("wrong passphrase unlocked the key")
+	}
+	requireLocked(t, keys, path, accepted)
+	if err := keys.Unlock(path, pass); err != nil {
+		t.Fatal(err)
+	}
+	err := checkCachedSigners(t, path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, replacementKey := privateIdentity(t, pass)
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	requireLocked(t, keys, path, sshPublic(t, replacementKey))
+}
+
+func checkCachedSigners(t *testing.T, path string, key ed25519.PrivateKey) error {
+	go group (t.Context(), limit = 4) {
+		for range 8 {
+			go { checkIdentitySignature(t.Context(), NewKeys(nil, []string{path}), key)? }
+		}
+	}
+	return nil
+}
+
+func requireLocked(t *testing.T, keys *Keys, path string, accepted ssh.PublicKey) {
+	t.Helper()
+	err := tryIdentities(t.Context(), keys, accepted)
+	locked, ok := errors.AsType[*KeyLocked](err)
+	if !ok || locked.Path != path || !locked.NeedsPerson() {
+		t.Fatalf("expected the specified key to stay locked, got %v", err)
+	}
+}
+
+func sshPublic(t *testing.T, key ed25519.PrivateKey) ssh.PublicKey {
+	t.Helper()
+	public, err := ssh.NewPublicKey(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return public
+}
+
+func TestUnsupportedSecurityKeyIsNotSkipped(t *testing.T) {
+	path := fixture(t, "id_ed25519_sk", "not a private key", 0o600)
+	_, err := NewKeys(nil, []string{path}).Signers(t.Context())
+	if !errors.Is(err, errIdentity) || strings.Contains(err.Error(), "security-key") {
+		t.Fatalf("diagnosis inferred from filename: %v", err)
+	}
+	public, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := ssh.Marshal(struct {
+		Type string
+		Public []byte
+		Application string
+	}{ssh.KeyAlgoSKED25519, public, "ssh:"})
+	envelope := ssh.Marshal(struct {
+		Cipher, KDF string
+		Options []byte
+		Count uint32
+		Public, Private []byte
+	}{"aes256-ctr", "bcrypt", ssh.Marshal(struct {
+		Salt []byte
+		Rounds uint32
+	}{make([]byte, 16), 16}), 1, pub, make([]byte, 128)})
+	block := &pem.Block{Type: "OPENSSH PRIVATE KEY", Bytes: append([]byte("openssh-key-v1\x00"), envelope...)}
+	path = fixture(t, "work", string(pem.EncodeToMemory(block)), 0o600)
+	_, err = NewKeys(nil, []string{path}).Signers(t.Context())
+	failure, ok := errors.AsType[*IdentityError](err)
+	if !ok || failure.Path != path || !errors.Is(err, errSecurityKey) || !strings.Contains(failure.Error(), "security-key") {
+		t.Fatalf("unsupported identity disappeared: %v", err)
+	}
+}
+
+func TestResolvedPublicKeyPolicyRestrictsAgentAndFile(t *testing.T) {
+	path, key := privateIdentity(t, nil)
+	backend := agent.NewKeyring()
+	if err := backend.Add(agent.AddedKey{PrivateKey: key}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	socket := agentTestSocket(t)
+	for _, setting := range []string{"IdentityFile none\nIdentitiesOnly yes", "IdentityFile "+path+"\nIdentityAgent none\nPubkeyAcceptedAlgorithms rsa-sha2-512"} {
+		resolver := Resolver{Program:systemSSH(t), ConfigFile:fixture(t,"config",setting,0o600)}
+		target, err := resolver.Resolve(ctx, "lab", "drher connect")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if target.policy.identitiesOnly {
+			err = testAgent(ctx, agentFixture{socket,1}, serveKeyring(backend), func() error {
+				set := target.Keys(socket).Signers(ctx)?
+				defer set.Close()?
+				if len(set.signers) != 0 { return errors.New("unlisted agent key offered") }
+				return nil
+			})
+			if err != nil { t.Fatal(err) }
+			continue
+		}
+		_, err = target.Keys(socket).Signers(ctx)
+		if _, ok := errors.AsType[*TargetError](err); !ok {
+			t.Fatalf("excluded file was offered: %v", err)
+		}
+	}
+	assertDisabledAgent(t, socket, path, key)
+}
+
+func assertDisabledAgent(t *testing.T, socket, path string, key ed25519.PrivateKey) {
+	t.Helper()
+	ctx := t.Context()
+	allowed := Resolver{Program: systemSSH(t), ConfigFile: fixture(t, "config", "IdentityAgent none\nIdentityFile "+path+"\n", 0o600)}
+	target, err := allowed.Resolve(ctx, "lab", "drher connect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: socket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { if err := listener.Close(); err != nil { t.Error(err) } }()
+	limited, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if err := checkIdentitySignature(limited, target.Keys(socket), key); err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.SetDeadline(time.Now().Add(25*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.AcceptUnix()
+	if err == nil {
+		if err := conn.Close(); err != nil { t.Error(err) }
+		t.Fatal("IdentityAgent none contacted the agent")
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal(err)
+	}
+}
+
+func TestAgentIdentityVerifiedAgainstOriginalPublicKey(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := agent.NewKeyring()
+	if err := backend.Add(agent.AddedKey{PrivateKey: key}); err != nil {
+		t.Fatal(err)
+	}
+	socket := agentTestSocket(t)
+	if err := testAgent(t.Context(), agentFixture{socket, 1}, func(conn net.Conn) error {
+		err := agent.ServeAgent(backend, conn)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}, func() error { return checkIdentitySignature(t.Context(), NewKeys(socket, nil), key) }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfiguredAgentIdentitiesPrecedeUnconfiguredAgentAndFiles(t *testing.T) {
+	ctx := t.Context()
+	fileB, b := privateIdentity(t, nil)
+	fileC, c := privateIdentity(t, nil)
+	fileD, d := privateIdentity(t, nil)
+	fileE, e := privateIdentity(t, nil)
+	publicE, err := ssh.NewPublicKey(e.Public())
+	if err != nil { t.Fatal(err) }
+	if err := os.WriteFile(fileE+".pub", ssh.MarshalAuthorizedKey(publicE), 0o644); err != nil { t.Fatal(err) }
+	if err := os.Remove(fileE); err != nil { t.Fatal(err) }
+	public, err := ssh.NewPublicKey(c.Public())
+	if err != nil { t.Fatal(err) }
+	if err := os.WriteFile(fileC+".pub", ssh.MarshalAuthorizedKey(public), 0o644); err != nil { t.Fatal(err) }
+	if err := os.Remove(fileC); err != nil { t.Fatal(err) }
+	_, a, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := agent.NewKeyring()
+	for _, key := range []ed25519.PrivateKey{a, b, c} {
+		if err := backend.Add(agent.AddedKey{PrivateKey: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	socket := agentTestSocket(t)
+	err = testAgent(ctx, agentFixture{socket, 1}, serveKeyring(backend), func() error {
+		set := NewKeys(socket, []string{fileC, fileE, fileB, fileD}).Signers(ctx)?
+		defer set.Close()?
+		compareIdentityOrder(set, []ed25519.PrivateKey{b, c, a, d})?
+		backend.RemoveAll()?
+		for _, signer := range set.signers[:2] {
+			if _, err := signer.Sign(nil, []byte("after removal")); err == nil {
+				return errors.New("file signer bypassed matched agent")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func userCertificate(key ed25519.PrivateKey) (ssh.PublicKey, *ssh.Certificate, error) {
+	_, authority := ed25519.GenerateKey(nil)?
+	signer := ssh.NewSignerFromKey(authority)?
+	public := ssh.NewPublicKey(key.Public())?
+	cert := &ssh.Certificate{Key: public, CertType: ssh.UserCert, ValidPrincipals: []string{"alice"}, ValidBefore: ssh.CertTimeInfinity}
+	cert.SignCert(rand.Reader, signer)?
+	return public, cert, nil
+}
+
+func TestCertificateCompanionIsRefusedByName(t *testing.T) {
+	for _, suffix := range []string{"-cert.pub", "-cert"} {
+		path, key := privateIdentity(t, nil)
+		public, cert, err := userCertificate(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		companion := path + suffix
+		if err := os.WriteFile(companion, ssh.MarshalAuthorizedKey(public), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkIdentitySignature(t.Context(), NewKeys(nil, []string{path}), key); err != nil {
+			t.Fatalf("plain companion blocked a usable identity: %v", err)
+		}
+		if err := os.WriteFile(companion, ssh.MarshalAuthorizedKey(cert), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = NewKeys(nil, []string{path}).Signers(t.Context())
+		failure, ok := errors.AsType[*IdentityError](err)
+		if !ok || failure.Path != companion || !strings.Contains(err.Error(), "certificate") {
+			t.Fatalf("implicit certificate %s was not refused by name: %v", suffix, err)
+		}
+	}
+}
+
+func TestBatchModeSkipsLockedIdentitiesUntilNoneRemain(t *testing.T) {
+	lockedPath, _ := privateIdentity(t, []byte("not available in batch mode"))
+	openPath, openKey := privateIdentity(t, nil)
+	keys := NewKeys(nil, []string{lockedPath, openPath})
+	keys.policy.batch = true
+	if err := checkIdentitySignature(t.Context(), keys, openKey); err != nil {
+		t.Fatalf("locked identity hid an usable one: %v", err)
+	}
+	keys = NewKeys(nil, []string{lockedPath})
+	keys.policy.batch = true
+	_, err := keys.Signers(t.Context())
+	locked, isLocked := errors.AsType[*KeyLocked](err)
+	refusal, isRefusal := errors.AsType[*TargetError](err)
+	if !isLocked || !isRefusal || locked.Path != lockedPath || !strings.Contains(refusal.Directive, "batchmode") {
+		t.Fatalf("expected a batch refusal that names the locked identity: %v", err)
+	}
+}
+
+func compareIdentityOrder(set *IdentitySet, want []ed25519.PrivateKey) error {
+	if len(set.signers) != len(want) {
+		return errors.New("agent and file signer lists did not merge")
+	}
+	for i, signer := range set.signers {
+		key := want[i].Public().(ed25519.PublicKey)
+		public := ssh.NewPublicKey(key)?
+		if !bytes.Equal(signer.PublicKey().Marshal(), public.Marshal()) {
+			return fmt.Errorf("identity order differs at position %d", i)
+		}
+	}
+	return nil
+}
+
+func serveKeyring(backend agent.Agent) func(net.Conn) error {
+	return func(conn net.Conn) error {
+		err := agent.ServeAgent(backend, conn)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+}
+
+type confirmingAgent struct {
+	agent.Agent
+	conn net.Conn
+	queue chan struct{}
+	second chan struct{}
+	probe chan error
+}
+
+type deadlineRecorder struct {
+	io.ReadWriter
+	armed <-chan struct{}
+	failure chan error
+}
+
+func (r *deadlineRecorder) Read(p []byte) (int, error) {
+	n, err := r.ReadWriter.Read(p)
+	if err != nil {
+		select {
+		case <-r.armed:
+			select {
+			case r.failure <- err:
+			default:
+			}
+		default:
+		}
+	}
+	return n, err
+}
+
+func (a *confirmingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	start := time.Now()
+	switch string(data) {
+	case "first":
+		a.probeSilence(start.Add(time.Second))?
+		close(a.queue)
+	case "second":
+		close(a.second)
+	}
+	a.probeSilence(start.Add(10*time.Second))?
+	a.conn.SetReadDeadline(time.Time{})?
+	return a.Agent.Sign(key, data)
+}
+
+func expectAgentSilence(conn net.Conn, deadline time.Time) error {
+	conn.SetReadDeadline(deadline)?
+	var b [1]byte
+	_, err := conn.Read(b[:])
+	if errors.Is(err, os.ErrDeadlineExceeded) { return nil }
+	if err == nil { return errors.New("unexpected traffic on idle or busy agent connection") }
+	return err
+}
+
+func (a *confirmingAgent) probeSilence(deadline time.Time) error {
+	err := expectAgentSilence(a.conn, deadline)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+		select {
+		case a.probe <- err:
+		default:
+		}
+	}
+	return err
+}
+
+func TestAgentDeadlineIncludesQueueAndExcludesIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		if err := queuedAgentOperations(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func queuedAgentOperations(ctx context.Context) error {
+	_, key := ed25519.GenerateKey(nil)?
+	backend := agent.NewKeyring()
+	backend.Add(agent.AddedKey{PrivateKey:key})?
+	client, server := net.Pipe()
+	defer server.Close()?
+	defer client.Close()?
+	a := &confirmingAgent{Agent:backend, conn:server, queue:make(chan struct{}), second:make(chan struct{}), probe:make(chan error, 1)}
+	recorder := &deadlineRecorder{ReadWriter:client, failure:make(chan error, 1), armed:a.second}
+	session := &agentConnection{slot:make(chan struct{}, 1), ctx:ctx, conn:client,
+		client:agent.NewClient(recorder)}
+	go group (ctx) {
+		go { serveConfirmation(a)? }
+		go { concurrentSignatures(ctx, session, a.queue)? }
+	}
+	select {
+	case <-a.second:
+	default: return errors.New("queued signature never reached the agent")
+	}
+	select {
+	case err := <-recorder.failure:
+		if !errors.Is(err, os.ErrDeadlineExceeded) { return fmt.Errorf("expected a pipe read deadline on the second signature: %w", err) }
+	default: return errors.New("second signature did not fail with a pipe read deadline")
+	}
+	select {
+	case err := <-a.probe:
+		return fmt.Errorf("agent probe failed: %w", err)
+	default:
+		return nil
+	}
+}
+
+func serveConfirmation(a *confirmingAgent) error {
+	err := agent.ServeAgent(a, a.conn)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+		return nil
+	}
+	return err
+}
+
+func concurrentSignatures(ctx context.Context, session *agentConnection, queue <-chan struct{}) error {
+	defer session.conn.Close()?
+	signers := session.identities()?
+	if len(signers) != 1 { return errors.New("missing agent signer") }
+	expectAgentSilence(session.conn, time.Now().Add(2*agentTimeout))?
+	start := time.Now()
+	go group (ctx) {
+		go { signChallenge(signers[0])? }
+		go { queuedSignature(ctx, start, signers[0], queue)? }
+	}
+	return nil
+}
+
+func signChallenge(signer ssh.Signer) error {
+	_, err := signer.Sign(nil, []byte("first"))
+	return err
+}
+
+func queuedSignature(ctx context.Context, start time.Time, signer ssh.Signer, queue <-chan struct{}) error {
+	wait, cancel := context.WithTimeout(ctx, agentTimeout)
+	defer cancel()
+	select {
+	case <-queue:
+	case <-wait.Done(): return wait.Err()
+	}
+	_, err := signer.Sign(nil, []byte("second"))
+	if err == nil || time.Since(start) != 16*time.Second {
+		return fmt.Errorf("second signature finished at %v instead of its original deadline", time.Since(start))
+	}
+	return nil
+}
+
+func TestPKCS8EncryptedIdentityRequiresPersonAndNamesUnlockRefusal(t *testing.T) {
+	path, key := privateIdentity(t, nil)
+	tool, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Skip("OpenSSL is not installed")
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pass = "scratch-passphrase"
+	command := exec.Command(tool, "pkcs8", "-topk8", "-inform", "DER", "-passout", "pass:"+pass)
+	command.Stdin = bytes.NewReader(der)
+	if err := reserveLaunch(supervisorEnvironment(nil)); err != nil { t.Fatal(err) }
+	data, err := command.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys := NewKeys(nil, []string{path})
+	requireLocked(t, keys, path, sshPublic(t, key))
+	err = keys.Unlock(path, []byte(pass))
+	if failure, refused := errors.AsType[*IdentityError](err); !refused || failure.Path != path || !errors.Is(err, errPKCS8) || !strings.Contains(err.Error(), "PKCS#8") {
+		t.Fatalf("encrypted PKCS#8 refusal did not name its format: %v", err)
+	}
+}
+
+func TestBrokenAgentCannotInjectAnIdentity(t *testing.T) {
+	socket := agentTestSocket(t)
+	var response [25]byte
+	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
+	response[4], response[8], response[12], response[16] = 12, 1, 8, 4
+	copy(response[17:], "fake")
+	if err := testAgent(t.Context(), agentFixture{socket, 1}, func(conn net.Conn) error {
+		var request [5]byte
+		_ = io.ReadFull(conn, request[:])?
+		_, err := conn.Write(response[:])
+		return err
+	}, func() error {
+		_, err := NewKeys(socket, nil).Signers(t.Context())
+		if _, badAgent := errors.AsType[*AgentError](err); !badAgent {
+			return errors.New("accepted a malformed agent public-key response")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type agentFixture struct {
+	socket string
+	count int
+}
+
+func agentTestSocket(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "kas")
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil { t.Error(err) }
+	})
+	return filepath.Join(dir, "agent")
+}
+
+func testAgent(ctx context.Context, fixture agentFixture, serve func(net.Conn) error, use func() error) error {
+	addr := &net.UnixAddr{Name: fixture.socket, Net: "unix"}
+	listener := net.ListenUnix("unix", addr)?
+	defer listener.Close()?
+	listener.SetDeadline(time.Now().Add(3 * time.Second))?
+	go group (ctx) {
+		go {
+			for range fixture.count {
+				serveAgentClient(listener, serve)?
+			}
+		}
+		go { use()? }
+	}
+	return nil
+}
+
+func serveAgentClient(listener *net.UnixListener, serve func(net.Conn) error) error {
+	conn := listener.AcceptUnix()?
+	defer conn.Close()?
+	conn.SetDeadline(time.Now().Add(3 * time.Second))?
+	return serve(conn)
+}
+
+func TestNamedPublicIdentitySelectsItsAgentSigner(t *testing.T) {
+	_, key := privateIdentity(t, nil)
+	pub, err := ssh.NewPublicKey(key.Public())
+	if err != nil { t.Fatal(err) }
+	backend := agent.NewKeyring()
+	if err := backend.Add(agent.AddedKey{PrivateKey:key}); err != nil { t.Fatal(err) }
+	path := fixture(t, "work", string(ssh.MarshalAuthorizedKey(pub)), 0o644)
+	if err := os.WriteFile(path+".pub", ssh.MarshalAuthorizedKey(hostKey(t)), 0o644); err != nil { t.Fatal(err) }
+	for _, mode := range []os.FileMode{0o644, 0o600} {
+		if err := os.Chmod(path,mode); err != nil { t.Fatal(err) }
+		socket := agentTestSocket(t)
+		keys := NewKeys(socket, []string{path})
+		keys.policy.identitiesOnly = true
+		err := testAgent(t.Context(), agentFixture{socket,1}, serveKeyring(backend), func() error {
+			return checkIdentitySignature(t.Context(), keys, key)
+		})
+		if err != nil { t.Errorf("public identity at %o: %v",mode,err) }
+	}
+}
+
+func TestLegacyLockCannotHideEarlierAgentOrFile(t *testing.T) {
+	tool, err := exec.LookPath("openssl")
+	if err != nil { t.Fatal(err) }
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil { t.Fatal(err) }
+	locked := encryptedRSA(t, tool, rsaKey, "PEM")
+	first, agentKey := privateIdentity(t, nil)
+	second, fileKey := privateIdentity(t, nil)
+	last, lastKey := privateIdentity(t, nil)
+	backend := agent.NewKeyring()
+	if err := backend.Add(agent.AddedKey{PrivateKey: agentKey}); err != nil { t.Fatal(err) }
+	socket := agentTestSocket(t)
+	accepted := []ssh.PublicKey{sshPublic(t, agentKey), sshPublic(t, fileKey), sshPublic(t, lastKey)}
+	err = testAgent(t.Context(), agentFixture{socket, 6}, serveKeyring(backend), func() error {
+		for _, batch := range []bool{false, true} {
+			keys := NewKeys(socket, []string{first, second, locked, last})
+			keys.policy = sshPolicy{identitiesOnly: true, batch: batch}
+			checkLockOrder(t.Context(), keys, accepted, locked)?
+		}
+		return nil
+	})
+	if err != nil { t.Fatal(err) }
+}
+
+func checkLockOrder(ctx context.Context, keys *Keys, accepted []ssh.PublicKey, locked string) error {
+	for _, key := range accepted[:2] {
+		tryIdentities(ctx, keys, key)?
+	}
+	err := tryIdentities(ctx, keys, accepted[2])
+	if keys.policy.batch {
+		return err
+	}
+	if refused, ok := errors.AsType[*KeyLocked](err); ok && refused.Path == locked {
+		return nil
+	}
+	return fmt.Errorf("later identity tried before the legacy lock: %w", err)
+}
+
+func tryIdentities(ctx context.Context, keys *Keys, accepted ssh.PublicKey) error {
+	return handshake(ctx, keys, &ssh.ServerConfig{PublicKeyCallback: acceptKey(accepted)})
+}
+
+func acceptKey(accepted ssh.PublicKey) func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+	return func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+		if !bytes.Equal(key.Marshal(), accepted.Marshal()) {
+			return &ssh.Permissions{}, os.ErrPermission
+		}
+		return &ssh.Permissions{}, nil
+	}
+}
+
+func handshake(ctx context.Context, keys *Keys, server *ssh.ServerConfig) error {
+	set := keys.Signers(ctx)?
+	defer set.Close()?
+	_, host := ed25519.GenerateKey(nil)?
+	serverKey := ssh.NewSignerFromKey(host)?
+	server.AddHostKey(serverKey)
+	listener := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})?
+	defer listener.Close()?
+	deadline := time.Now().Add(10 * time.Second)
+	listener.SetDeadline(deadline)?
+	client := &ssh.ClientConfig{User: "alice", HostKeyCallback: ssh.FixedHostKey(serverKey.PublicKey()), AuthCallback: set.Next}
+	go group (ctx) {
+		go { serveSSHOnce(listener, server, deadline)? }
+		go {
+			dialer := net.Dialer{Deadline: deadline}
+			conn := dialer.DialContext(ctx, "tcp4", listener.Addr().String())?
+			conn.SetDeadline(deadline)?
+			session, _, _ := ssh.NewClientConn(conn, "lab:22", client)?
+			session.Close()?
+		}
+	}
+	return nil
+}
+
+func TestFilteredIdentitiesKeepThePendingLock(t *testing.T) {
+	tool, err := exec.LookPath("openssl")
+	if err != nil { t.Fatal(err) }
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil { t.Fatal(err) }
+	pub, err := ssh.NewPublicKey(&rsaKey.PublicKey)
+	if err != nil { t.Fatal(err) }
+	filtered, _ := privateIdentity(t, nil)
+	locked := encryptedRSA(t, tool, rsaKey, "PEM")
+	keys := NewKeys(nil, []string{filtered, locked})
+	keys.policy = sshPolicy{userAlgorithms: []string{ssh.KeyAlgoRSASHA512}, minimumRSA: 1024}
+	requireLocked(t, keys, locked, pub)
+}
+
+func TestPartialSuccessResumesAfterTheAcceptedIdentity(t *testing.T) {
+	firstPath, firstKey := privateIdentity(t, nil)
+	secondPath, secondKey := privateIdentity(t, nil)
+	server := newSSHDFixture(t, "AuthenticationMethods publickey,publickey\n", sshPublic(t, firstKey), sshPublic(t, secondKey))
+	log, err := server.authenticate(t.Context(), NewKeys(nil, []string{firstPath, secondPath}))
+	if err != nil { t.Fatal(err) }
+	if strings.Contains(log, "previously-used") {
+		t.Fatalf("second public-key stage did not resume after the first identity:\n%s", log)
+	}
+}
+
+func TestPendingLockEndsTheStageAfterPartialSuccess(t *testing.T) {
+	tool, err := exec.LookPath("openssl")
+	if err != nil { t.Fatal(err) }
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil { t.Fatal(err) }
+	first, firstKey := privateIdentity(t, nil)
+	locked := encryptedRSA(t, tool, rsaKey, "PEM")
+	server := newSSHDFixture(t, "AuthenticationMethods publickey,publickey\nMaxAuthTries 1\n", sshPublic(t, firstKey))
+	_, err = server.authenticate(t.Context(), NewKeys(nil, []string{first, locked}))
+	failure, ok := errors.AsType[*KeyLocked](err)
+	if !ok || failure.Path != locked {
+		t.Fatalf("pending lock was not reported after the partial success: %v", err)
+	}
+}
+
+func TestUnidentifiedFileKeepsItsTurnBeforeAnAgentMatch(t *testing.T) {
+	firstPath, _ := privateIdentity(t, nil)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil { t.Fatal(err) }
+	rsaPath := fixture(t, "id_rsa", string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})), 0o600)
+	backend := agent.NewKeyring()
+	if err := backend.Add(agent.AddedKey{PrivateKey: rsaKey}); err != nil { t.Fatal(err) }
+	socket := agentTestSocket(t)
+	keys := NewKeys(socket, []string{firstPath, rsaPath})
+	keys.policy.identitiesOnly = true
+	rsaPublic, err := ssh.NewPublicKey(&rsaKey.PublicKey)
+	if err != nil { t.Fatal(err) }
+	accept := acceptKey(rsaPublic)
+	var offers []string
+	server := &ssh.ServerConfig{MaxAuthTries: 1, PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) { offers = append(offers, key.Type()); return accept(meta, key) }}
+	err = testAgent(t.Context(), agentFixture{socket, 1}, serveKeyring(backend), func() error { return handshake(t.Context(), keys, server) })
+	if err != nil {
+		t.Fatalf("handshake failed: %v", err)
+	}
+	if len(offers) == 0 || offers[0] != ssh.KeyAlgoED25519 {
+		t.Fatalf("first offer %v: the file's Ed25519 identity must precede the agent copy of the PEM", offers)
+	}
+}
+
+func rsaIdentity(t *testing.T) (string, *rsa.PrivateKey) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}
+	return fixture(t, "id_rsa", string(pem.EncodeToMemory(block)), 0o600), key
+}
+
+func TestRepeatedAlgorithmMismatchesCostNoServerAttempt(t *testing.T) {
+	firstPath, _ := rsaIdentity(t)
+	secondPath, _ := rsaIdentity(t)
+	ed, edKey := privateIdentity(t, nil)
+	keys := NewKeys(nil, []string{firstPath, secondPath, ed})
+	keys.policy = sshPolicy{userAlgorithms: []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoED25519}, minimumRSA: 1024}
+	server := &ssh.ServerConfig{PublicKeyAuthAlgorithms: []string{ssh.KeyAlgoED25519}, MaxAuthTries: 1, PublicKeyCallback: acceptKey(sshPublic(t, edKey))}
+	if err := handshake(t.Context(), keys, server); err != nil {
+		t.Fatalf("an RSA identity the server cannot negotiate used the attempt budget: %v", err)
+	}
+}
+
+func TestCertificateFileNoneSuppressesCompanionLookup(t *testing.T) {
+	path, key := privateIdentity(t, nil)
+	_, cert, err := userCertificate(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"-cert.pub", ssh.MarshalAuthorizedKey(cert), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config := fixture(t, "config", "IdentityFile "+path+"\nCertificateFile none\nIdentitiesOnly yes\nIdentityAgent none\n", 0o600)
+	target, err := Resolver{Program: systemSSH(t), ConfigFile: config}.Resolve(t.Context(), "lab", "drher connect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := target.Keys("").Signers(t.Context())
+	if err != nil {
+		t.Fatalf("explicit CertificateFile none kept the implicit certificate lookup: %v", err)
+	}
+	defer closeIdentities(t, set)
+	if len(set.signers) != 1 || !bytes.Equal(set.signers[0].PublicKey().Marshal(), sshPublic(t, key).Marshal()) {
+		t.Fatal("plain identity not selected")
+	}
+}
+
+func TestEmptyCompanionOfMissingIdentityIsNoMatch(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "old")
+	if err := os.WriteFile(missing+".pub", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	current, key := privateIdentity(t, nil)
+	set, err := NewKeys(nil, []string{missing, current}).Signers(t.Context())
+	if err != nil {
+		t.Fatalf("an unparseable companion of a missing identity hid the next identity: %v", err)
+	}
+	defer closeIdentities(t, set)
+	if len(set.signers) != 1 || !bytes.Equal(set.signers[0].PublicKey().Marshal(), sshPublic(t, key).Marshal()) {
+		t.Fatal("next identity not selected")
+	}
+}
+
+type sshdFixture struct {
+	daemon string
+	config string
+	login  string
+	host   ssh.PublicKey
+}
+
+func (f sshdFixture) authenticate(ctx context.Context, keys *Keys) (string, error) {
+	set := keys.Signers(ctx)?
+	defer set.Close()?
+	pair := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)?
+	child, local := os.NewFile(uintptr(pair[0]), "sshd"), os.NewFile(uintptr(pair[1]), "client")
+	conn, err := net.FileConn(local)
+	if err := errors.Join(err, local.Close()); err != nil {
+		return "", errors.Join(err, child.Close())
+	}
+	stop := context.AfterFunc(ctx, func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Printf("sshd fixture close: %v", err)
+		}
+	})
+	defer stop()
+	var log bytes.Buffer
+	cmd := exec.Command(f.daemon, "-i", "-e", "-f", f.config)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Env = child, child, &log, []string{}
+	startErr := reserveLaunch(supervisorEnvironment(nil))
+	if startErr == nil { startErr = cmd.Start() }
+	closeErr := child.Close()
+	if startErr != nil {
+		return "", errors.Join(startErr, closeErr, conn.Close())
+	}
+	client := &ssh.ClientConfig{User: f.login, HostKeyCallback: ssh.FixedHostKey(f.host), AuthCallback: set.Next}
+	session, _, _, authErr := ssh.NewClientConn(conn, "lab:22", client)
+	if authErr == nil {
+		authErr = session.Close()
+	}
+	waitErr := cmd.Wait()
+	if _, exited := errors.AsType[*exec.ExitError](waitErr); exited {
+		waitErr = nil
+	}
+	if err := errors.Join(authErr, waitErr, closeErr); err != nil {
+		return "", fmt.Errorf("%w\n%s", err, log.String())
+	}
+	return log.String(), nil
+}
+
+func newSSHDFixture(t *testing.T, policy string, authorized ...ssh.PublicKey) sshdFixture {
+	daemon, err := exec.LookPath("sshd")
+	if err != nil { t.Fatal(err) }
+	_, hostPrivate, err := ed25519.GenerateKey(nil)
+	if err != nil { t.Fatal(err) }
+	block, err := ssh.MarshalPrivateKey(hostPrivate, "")
+	if err != nil { t.Fatal(err) }
+	host, err := ssh.NewSignerFromKey(hostPrivate)
+	if err != nil { t.Fatal(err) }
+	var authorizedKeys []byte
+	for _, key := range authorized {
+		authorizedKeys = append(authorizedKeys, ssh.MarshalAuthorizedKey(key)...)
+	}
+	dir := filepath.Dir(fixture(t, "authorized", string(authorizedKeys), 0o600))
+	if err := os.WriteFile(filepath.Join(dir, "host"), pem.EncodeToMemory(block), 0o600); err != nil { t.Fatal(err) }
+	config := "HostKey " + dir + "/host\nAuthorizedKeysFile " + dir + "/authorized\n" + policy + "StrictModes no\nUsePAM no\nLogLevel VERBOSE\n"
+	passwd, err := os.Open("/etc/passwd")
+	if err != nil { t.Fatal(err) }
+	login, _, err := accountByUID(passwd, strconv.Itoa(os.Getuid()))
+	if err != nil { t.Fatal(err) }
+	if err := passwd.Close(); err != nil { t.Fatal(err) }
+	return sshdFixture{daemon, fixture(t, "sshd_config", config, 0o600), login, host.PublicKey()}
+}
+
+func TestCompanionPublicKeyPrecedesTheEmbeddedKey(t *testing.T) {
+	_, agentKey := privateIdentity(t, nil)
+	path, _ := privateIdentity(t, []byte("replacement identity passphrase"))
+	accepted := sshPublic(t, agentKey)
+	if err := os.WriteFile(path+".pub", ssh.MarshalAuthorizedKey(accepted), 0o644); err != nil { t.Fatal(err) }
+	backend := agent.NewKeyring()
+	if err := backend.Add(agent.AddedKey{PrivateKey: agentKey}); err != nil { t.Fatal(err) }
+	socket := agentTestSocket(t)
+	keys := NewKeys(socket, []string{path})
+	keys.policy.identitiesOnly = true
+	err := testAgent(t.Context(), agentFixture{socket, 1}, serveKeyring(backend), func() error {
+		return tryIdentities(t.Context(), keys, accepted)
+	})
+	if err != nil { t.Fatalf("companion did not select the configured agent identity: %v", err) }
+}
+
+func TestPrivateKeyMustMatchItsSelectedPublicKey(t *testing.T) {
+	path, _ := privateIdentity(t, nil)
+	if err := os.WriteFile(path+".pub", ssh.MarshalAuthorizedKey(hostKey(t)), 0o644); err != nil { t.Fatal(err) }
+	_, err := NewKeys(nil, []string{path}).Signers(t.Context())
+	if failure, ok := errors.AsType[*IdentityError](err); !ok || failure.Path != path || !errors.Is(err, errIdentityMismatch) {
+		t.Fatalf("mismatched private key was not refused by its path: %v", err)
+	}
+}
+
+func serveSSHOnce(listener *net.TCPListener, server *ssh.ServerConfig, deadline time.Time) error {
+	conn := listener.AcceptTCP()?
+	conn.SetDeadline(deadline)?
+	session, _, _, err := ssh.NewServerConn(conn, server)
+	if _, denied := errors.AsType[*ssh.ServerAuthError](err); denied || errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := session.Wait(); !errors.Is(err, io.EOF) {
+		return errors.Join(err, session.Close())
+	}
+	if err := session.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
+func TestEncryptedAgentKeysUsePublicCompanions(t *testing.T) {
+	tool, err := exec.LookPath("openssl")
+	if err != nil { t.Fatal(err) }
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil { t.Fatal(err) }
+	pub, err := ssh.NewPublicKey(&private.PublicKey)
+	if err != nil { t.Fatal(err) }
+	for _, format := range []string{"PEM", "PKCS8"} {
+		t.Run(format, func(t *testing.T) {
+			path := encryptedRSA(t,tool,private,format)
+			requireLocked(t, NewKeys(nil,[]string{path}), path, pub)
+			if err := os.WriteFile(path+".pub",ssh.MarshalAuthorizedKey(pub),0o644); err != nil { t.Fatal(err) }
+			requireLocked(t, NewKeys(nil,[]string{path}), path, pub)
+			if err := assertAgentRSA(t,path,private,pub); err != nil { t.Fatal(err) }
+		})
+	}
+}
+
+func encryptedRSA(t *testing.T, tool string, key *rsa.PrivateKey, format string) string {
+	t.Helper()
+	args := []string{"pkcs8","-topk8"}
+	if format == "PEM" { args = []string{"rsa","-traditional","-aes256"} }
+	args = append(args,"-inform","DER","-passout","pass:scratch-only")
+	cmd := exec.Command(tool,args...)
+	cmd.Stdin = bytes.NewReader(x509.MarshalPKCS1PrivateKey(key))
+	if err := reserveLaunch(supervisorEnvironment(nil)); err != nil { t.Fatal(err) }
+	out, err := cmd.Output()
+	if err != nil { t.Fatal(err) }
+	return fixture(t,"id_rsa",string(out),0o600)
+}
+
+func assertAgentRSA(t *testing.T, path string, private *rsa.PrivateKey, pub ssh.PublicKey) error {
+	backend := agent.NewKeyring()
+	backend.Add(agent.AddedKey{PrivateKey:private})?
+	socket := agentTestSocket(t)
+	ctx := t.Context()
+	return testAgent(ctx, agentFixture{socket,2}, serveKeyring(backend),func() error {
+		for _, batch := range []bool{false,true} {
+			keys := NewKeys(socket, []string{path})
+			keys.policy = sshPolicy{identitiesOnly:true,batch:batch}
+			confirmRSA(ctx, keys, pub)?
+		}
+		return nil
+	})
+}
+
+func confirmRSA(ctx context.Context, keys *Keys, pub ssh.PublicKey) error {
+	set := keys.Signers(ctx)?
+	defer set.Close()?
+	if len(set.signers) != 1 { return errors.New("missing configured agent RSA identity") }
+	signer := set.signers[0].(ssh.AlgorithmSigner)
+	challenge := []byte("configured agent identity")
+	signature := signer.SignWithAlgorithm(rand.Reader, challenge, ssh.KeyAlgoRSASHA512)?
+	return pub.Verify(challenge,signature)
+}

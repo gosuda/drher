@@ -1,0 +1,228 @@
+package main
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+type rejected struct {
+	argv     []string
+	reason   string
+	synopsis string
+}
+
+func jsonUsage(reason, synopsis string) string {
+	return `{"error":{"code":2,"name":"Usage","message":` + strconv.Quote(reason+"; usage: drher "+synopsis) + "}}\n"
+}
+
+func checkRejection(t *testing.T, r rejected) {
+	t.Helper()
+	checkCLILiteral(t, []cliRow{
+		{r.argv, 2, "", "drher: " + r.reason + "\nusage: drher " + r.synopsis + "\n"},
+		{append(slices.Clone(r.argv), "--json"), 2, "", jsonUsage(r.reason, r.synopsis)},
+	})
+}
+
+func TestPaneBeforeEvents(t *testing.T) {
+	for _, argv := range [][]string{
+		{"send", "--key", "Enter", testPane1},
+		{"send", "--key=Enter", testPane1, "hi"},
+		{"send", "--paste", testPane1},
+	} {
+		checkRejection(t, rejected{argv, "send: PANE must precede --key and --paste", sendUsage})
+	}
+	for _, tc := range []struct {
+		events []string
+		want   SendEvent
+	}{
+		{[]string{"--key", "Enter"}, KeyEvent{KeyPress{Key: vt.KeyEnter}}},
+		{[]string{"--paste"}, PasteEvent{}},
+	} {
+		argv := append([]string{"send", testPane1}, tc.events...)
+		checkCLILiteral(t, []cliRow{
+			{argv, 5, "", localUnavailable},
+			{append(slices.Clone(argv), "--json"), 5, "", localUnavailableJSON},
+		})
+		if s := mustParse(t, argv...).(ReqSend); !slices.Equal(s.Events, []SendEvent{tc.want}) {
+			t.Fatalf("%q: got %#v, want one %#v", argv, s.Events, tc.want)
+		}
+	}
+}
+
+// TestFirstErrorIsLeftmost pins the order rule of ParseArgv: when two
+// arguments are wrong, the diagnostic names the leftmost one. A pair
+// error (handle and -m, folder and -h) is at the later of its two
+// arguments; a handle with @TARGET and no -m is wrong by itself; a -m
+// value that does not parse is the wrong argument, not the handle.
+func TestFirstErrorIsLeftmost(t *testing.T) {
+	const (
+		badHandle = `send: bad handle "bad": want KIND-N.INSTANCE[@TARGET]`
+		badKey    = `send: bad key "Entr"`
+		closeLine = "close [-m T] HANDLE"
+		helpLine  = "help [VERB]"
+		bound     = testPane1 + "@a.example"
+		boundErr  = `send: handle is for another machine: "` + bound + `"`
+	)
+	for _, r := range []rejected{
+		{[]string{"send", "bad", "--key", "Entr"}, badHandle, sendUsage},
+		{[]string{"send", "--key", "Entr", "bad"}, badKey, sendUsage},
+		{[]string{"send", "bad", "--bogus"}, badHandle, sendUsage},
+		{[]string{"send", "--bogus", "bad"}, `send: unknown flag "--bogus"`, sendUsage},
+		{[]string{"send", "bad", "-m", "h:0"}, badHandle, sendUsage},
+		{[]string{"send", "-m", "h:0", "bad"}, `send: bad machine target "h:0"`, sendUsage},
+		{[]string{"send", testProj, "--key", "Entr"}, `send: want a pane handle, got "` + testProj + `"`, sendUsage},
+		{[]string{"close", "bad", "-m", "h:0"}, `close: bad handle "bad": want KIND-N.INSTANCE[@TARGET]`, closeLine},
+		{[]string{"close", "-m", "h:0", "bad"}, `close: bad machine target "h:0"`, closeLine},
+		{[]string{"open", "\t", "--bogus"}, `open: bad folder "\x09"`, openUsage},
+		{[]string{"open", "--bogus", "\t"}, `open: unknown flag "--bogus"`, openUsage},
+		{[]string{"help", "bogus", "--bogus"}, `help: unknown verb "bogus"`, helpLine},
+		{[]string{"help", "--bogus", "bogus"}, `help: unknown flag "--bogus"`, helpLine},
+		{[]string{"./work", "-h", "--bogus"}, `attach: use attach --help for help with folder "./work"`, attachUsage},
+		{[]string{"./work", "--bogus", "-h"}, `attach: unknown flag "--bogus"`, attachUsage},
+		{[]string{"send", bound, "-m", "b.example", "--key", "Entr"}, boundErr, sendUsage},
+		{[]string{"send", bound, "--key", "Entr", "-m", "b.example"}, badKey, sendUsage},
+		{[]string{"send", bound, "--key", "Entr"}, boundErr, sendUsage},
+		{[]string{"send", bound, "-m", "h:0", "hi"}, `send: bad machine target "h:0"`, sendUsage},
+	} {
+		checkRejection(t, r)
+	}
+}
+
+func TestDiagnosticKeepsNeighbours(t *testing.T) {
+	for _, r := range []rejected{
+		{[]string{"send", testPane1, "--key", "\x1b[2J\u202e"}, `send: bad key "\x1b[2J\u{202e}"`, sendUsage},
+	} {
+		checkRejection(t, r)
+	}
+}
+
+func TestInvalidFlags(t *testing.T) {
+	for _, r := range []rejected{
+		{[]string{"list", "-m", "h", "-m", "x"}, "list: flag -m given twice", listUsage},
+		{[]string{"list", "--machine=h", "--machine", "x"}, "list: flag --machine given twice", listUsage},
+		{[]string{"list", "-m", "h", "--machine=x"}, "list: flag --machine given twice", listUsage},
+		{[]string{"open", "--program=a", "--program", "b"}, "open: flag --program given twice", openUsage},
+		{[]string{"send", testPane1, "--paste", "--paste"}, "send: flag --paste given twice", sendUsage},
+		{[]string{"connect", "--no-start"}, `connect: unknown flag "--no-start"`, "connect"},
+		{[]string{"connect", "--no-start", "--no-start"}, `connect: unknown flag "--no-start"`, "connect"},
+		{[]string{"send", testPane1, "-n", "--key", "Enter"}, `send: unknown flag "-n"`, sendUsage},
+		{[]string{"send", testPane1, "-"}, `send: unknown flag "-"`, sendUsage},
+		{[]string{"list", "--json=x"}, "list: flag --json takes no value", listUsage},
+		{[]string{"list", "-m", "--json"}, `list: bad machine target "--json"`, listUsage},
+		{[]string{"send", testPane1, "--key", "--json"}, `send: bad key "--json"`, sendUsage},
+		{[]string{"open", "--program", "-name"}, "open: --program needs a value; a name that starts with - needs --program=NAME", openUsage},
+		{[]string{"open", "--program", "-"}, "open: --program needs a value; a name that starts with - needs --program=NAME", openUsage},
+		{[]string{"list", "-m="}, `list: bad machine target ""`, listUsage},
+		{[]string{"list", "--machine", ""}, `list: bad machine target ""`, listUsage},
+		{[]string{"send", testPane1, "--key="}, `send: bad key ""`, sendUsage},
+		{[]string{"send", testPane1, "--key", ""}, `send: bad key ""`, sendUsage},
+		{[]string{"open", "--program="}, `open: bad program name ""`, openUsage},
+		{[]string{"open", "--program", ""}, `open: bad program name ""`, openUsage},
+		{[]string{"send", testPane1, ""}, "send: event 1: text is empty", sendUsage},
+		{[]string{"send", testPane1}, "send: nothing to send: give TEXT, --key, or --paste", sendUsage},
+	} {
+		checkRejection(t, r)
+	}
+}
+
+func TestRepeatedFlagsAndTerminator(t *testing.T) {
+	const listExtra = "list: too many arguments: \"-h\""
+	checkCLILiteral(t, []cliRow{
+		{[]string{"./work", "-h"}, 2, "", "drher: attach: use attach --help for help with folder \"./work\"\nusage: drher " + attachUsage + "\n"},
+		{[]string{"./work", "-h", "--json"}, 2, "", jsonUsage(`attach: use attach --help for help with folder "./work"`, attachUsage)},
+		{[]string{"list", "--", "-h"}, 2, "", "drher: " + listExtra + "\nusage: drher " + listUsage + "\n"},
+		{[]string{"list", "--json", "--", "-h"}, 2, "", jsonUsage(listExtra, listUsage)},
+		{[]string{"attach", "--", "-h"}, 5, "", localUnavailable},
+		{[]string{"send", testPane1, "--", "-h"}, 5, "", localUnavailable},
+		{[]string{"send", testPane1, "--json", "--", "-h"}, 5, "", localUnavailableJSON},
+		{[]string{"list", "--json", "--json"}, 5, "", localUnavailableJSON},
+		{[]string{"list", "--machine=h.example:65535"}, 5, "", machineUnavailable},
+		{[]string{"split", testPane1, "--down", "--down"}, 5, "", localUnavailable},
+		{[]string{"send", testPane1, "--", "-"}, 5, "", localUnavailable},
+		{[]string{"open", "--program=-"}, 5, "", localUnavailable},
+	})
+	if a := mustParse(t, "attach", "--", "-h").(ReqAttach); a.Folder != "-h" {
+		t.Fatalf("lost literal folder: %#v", a)
+	}
+	if s := mustParse(t, "split", testPane1, "--down", "--down").(ReqSplit); !s.Down {
+		t.Fatal("duplicate --down reversed the axis")
+	}
+	want := []SendEvent{
+		KeyEvent{KeyPress{Key: vt.KeyEnter}}, KeyEvent{KeyPress{Key: vt.KeyTab}},
+		TextEvent{"-h"}, TextEvent{"-n"}, TextEvent{"--key"}, TextEvent{"Enter"}, TextEvent{"--json"},
+	}
+	for _, prefix := range [][]string{{"send"}, {"send", "--json", "--json"}} {
+		argv := append(prefix, testPane1, "--key", "Enter", "--key=Tab", "--", "-h", "-n", "--key", "Enter", "--json")
+		inv, ue := ParseArgv(argv)
+		if ue != nil || (inv.Mode == OutputJSON) != (len(prefix) > 1) {
+			t.Fatalf("%q: mode %d, error %v", argv, inv.Mode, ue)
+		}
+		if s := inv.Request.(ReqSend); !slices.Equal(s.Events, want) {
+			t.Fatalf("%q: got %#v, want %#v", argv, s.Events, want)
+		}
+	}
+}
+
+func TestTargetAndHandleBounds(t *testing.T) {
+	for _, host := range []string{"h:0", "h:65536"} {
+		checkRejection(t, rejected{[]string{"list", "-m", host}, `list: bad machine target "` + host + `"`, listUsage})
+	}
+	for _, bad := range []struct{ handle, reason string }{
+		{"pane-0." + testInst1, "id out of range"},
+		{"pane-288230376151711744." + testInst1, "zero serial"},
+		{"pane-18446744073709551616." + testInst1, "id out of range"},
+		{"pane-1." + testInst1[:31], "bad instance hex"},
+		{"pane-1.00000000000000000000000000000000", "zero instance"},
+		{"pane-1.z" + testInst1[1:], "bad instance hex"},
+		{"", "want KIND-N.INSTANCE[@TARGET]"},
+	} {
+		msg := `send: bad handle "` + bad.handle + `": ` + bad.reason
+		checkRejection(t, rejected{[]string{"send", bad.handle, "x"}, msg, sendUsage})
+	}
+	const maxPane = "pane-18446744073709551615." + testInst1
+	checkCLILiteral(t, []cliRow{
+		{[]string{"send", maxPane, "x"}, 5, "", localUnavailable},
+		{[]string{"send", maxPane, "x", "--json"}, 5, "", localUnavailableJSON},
+		{[]string{"list", "-m", "h:65535", "--json"}, 5, "", machineUnavailableJSON},
+	})
+	if s := mustParse(t, "send", maxPane, "x").(ReqSend); s.Pane.ID != ^uint64(0) {
+		t.Fatalf("largest ID changed: %d", s.Pane.ID)
+	}
+}
+
+func TestTextOperands(t *testing.T) {
+	for _, tc := range []struct{ raw, escaped, reason string }{
+		{"\t", `\x09`, "text contains a control character"},
+		{"\u0085", `\u{0085}`, "text contains a control character"},
+		{"\x7f", `\x7f`, "text contains a control character"},
+		{"\xff", `\xff`, "text is not valid UTF-8"},
+		{"", "", "text is empty"},
+	} {
+		checkBadFolder(t, tc.raw, tc.escaped)
+		checkRejection(t, rejected{[]string{"open", "--program", tc.raw}, `open: bad program name "` + tc.escaped + `"`, openUsage})
+		checkRejection(t, rejected{[]string{"send", testPane1, tc.raw}, "send: event 1: " + tc.reason, sendUsage})
+	}
+	folder := strings.Repeat("é", 2048)
+	program := strings.Repeat("é", 127) + "p"
+	text := strings.Repeat("é", 1<<19)
+	checkCLILiteral(t, []cliRow{
+		{[]string{"attach", folder}, 5, "", localUnavailable},
+		{[]string{"open", folder, "--program", program}, 5, "", localUnavailable},
+		{[]string{"send", testPane1, text}, 5, "", localUnavailable},
+		{[]string{"send", testPane1, text, "--json"}, 5, "", localUnavailableJSON},
+	})
+	checkBadFolder(t, folder+"x", folder+"x")
+	checkRejection(t, rejected{[]string{"open", "--program", program + "x"}, `open: bad program name "` + program + `x"`, openUsage})
+	checkRejection(t, rejected{[]string{"send", testPane1, text + "x"}, "send: event 1: text exceeds length limit", sendUsage})
+}
+
+func checkBadFolder(t *testing.T, raw, escaped string) {
+	t.Helper()
+	for _, e := range []struct{ verb, synopsis string }{{"attach", attachUsage}, {"open", openUsage}} {
+		checkRejection(t, rejected{[]string{e.verb, raw}, e.verb + `: bad folder "` + escaped + `"`, e.synopsis})
+	}
+}

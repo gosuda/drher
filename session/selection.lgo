@@ -1,0 +1,26 @@
+package session
+
+type Place struct {
+	Project ID
+	View    ID
+	Focus   ID
+}
+
+type Selection struct {
+	Place
+	Zoom     ID
+	Previous Place
+}
+
+func (s Selection) Follow(t Tree) Selection {
+	return Selection{Place: s.Place.follow(t), Zoom: t.scope(s.Zoom.Scope()).alive(s.Zoom), Previous: s.Previous.follow(t)}
+}
+
+func (p Place) follow(t Tree) Place {
+	s := t.scope(p.Focus.Scope())
+	pane, ok := s.livePane(p.Focus)
+	if !ok {
+		return Place{Project: t.scope(p.Project.Scope()).liveProject(p.Project), View: t.scope(p.View.Scope()).liveView(p.View)}
+	}
+	return Place{Project: pane.Project, View: s.view(pane.view).ID, Focus: p.Focus}
+}

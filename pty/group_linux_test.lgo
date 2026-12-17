@@ -1,0 +1,182 @@
+//go:build linux
+
+package pty
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+const undefinedGroupFlag = 1 << 31
+
+func groupFailures(err error) int {
+	if err == nil {
+		return 0
+	}
+	if op, ok := err.(*OpError); ok && op.Op == "kill group" {
+		return 1
+	}
+	if many, ok := err.(interface{ Unwrap() []error }); ok {
+		n := 0
+		for _, cause := range many.Unwrap() {
+			n += groupFailures(cause)
+		}
+		return n
+	}
+	return groupFailures(errors.Unwrap(err))
+}
+
+func checkCloseFailure(t *testing.T, sess *Session, err error) {
+	t.Helper()
+	if !errors.Is(err, unix.EINVAL) || groupFailures(err) != 1 {
+		t.Fatalf("Close = %v, want one group EINVAL", err)
+	}
+	if again := sess.Close(); again != err {
+		t.Fatalf("Close did not cache its error: %v, %v", err, again)
+	}
+}
+
+func TestCloseReportsGroupFailureForLiveLeader(t *testing.T) {
+	sess := startSleeper(t, unix.PIDFD_SIGNAL_PROCESS_GROUP, unix.EINVAL)
+	sess.route, sess.groupFlag = pidfdRoute, undefinedGroupFlag
+	checkCloseFailure(t, sess, closeWithin(t.Context(), sess))
+	if err := checkReaped(sess.Pid()); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sess.Wait()
+	if !errors.Is(err, unix.EINVAL) || groupFailures(err) != 1 {
+		t.Fatalf("Wait = %v, want group EINVAL", err)
+	}
+	if err := killedStatus(sess.Wait()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func groupFailureExit(code int, err error) error {
+	if code != 19 || !errors.Is(err, unix.EINVAL) || groupFailures(err) != 1 {
+		return errors.Join(fmt.Errorf("Wait returned %d, want 19 with group EINVAL", code), err)
+	}
+	return nil
+}
+
+func TestCloseReportsGroupFailureAfterLeaderExits(t *testing.T) {
+	sess, pid, born, gate := startGroup(t, Start, unix.EINVAL)
+	checkExitedLeader(t, sess, pid, born)
+	sess.route, sess.groupFlag = pidfdRoute, undefinedGroupFlag
+	checkCloseFailure(t, sess, sess.Close())
+	if err := groupFailureExit(sess.Wait()); err != nil {
+		t.Fatal(err)
+	}
+	if !running(t, pid, born) {
+		t.Fatalf("grandchild %d did not survive failed group delivery", pid)
+	}
+	checkGroupResponsive(t, gate, sess.Pid())
+}
+
+func TestNumericRouteProbe(t *testing.T) {
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := unix.PidfdSendSignal(fd, 0, nil, unix.PIDFD_SIGNAL_PROCESS_GROUP)
+	if err := unix.Close(fd); err != nil {
+		t.Fatal(err)
+	}
+	want := pidfdRoute
+	switch probe {
+	case unix.EINVAL:
+		want = numericRoute
+	case nil, unix.ESRCH:
+	default:
+		t.Fatal(probe)
+	}
+	for _, tc := range []struct {
+		flag int
+		want groupRoute
+	}{
+		{unix.PIDFD_SIGNAL_PROCESS_GROUP, want},
+		{undefinedGroupFlag, numericRoute},
+	} {
+		sess, err := start("/bin/true", nil, nil, tc.flag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if sess.route != tc.want {
+			t.Fatalf("flag %#x selected route %d, want %d", tc.flag, sess.route, tc.want)
+		}
+	}
+}
+
+func startNumeric(name string, args, env []string) (*Session, error) {
+	return start(name, args, env, undefinedGroupFlag)
+}
+
+func TestNumericRouteKillsGroupAfterLeaderExits(t *testing.T) {
+	checkGroupShutdown(t, startNumeric)
+}
+
+func TestNumericRouteKillsHangupResistantLeader(t *testing.T) {
+	sess := startSleeper(t, undefinedGroupFlag, nil)
+	if err := closeWithin(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkReaped(sess.Pid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := killedStatus(sess.Wait()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNumericRouteNoSendAfterExternalReap(t *testing.T) {
+	checkExternalReap(t, startNumeric)
+}
+
+func TestSessionCopiesKeepOneDescriptorOwner(t *testing.T) {
+	sess, err := startChild(t, "/bin/true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := *sess
+	fd := sess.pidfd
+	code, err := sess.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 0 {
+		t.Fatalf("Wait = %d, want 0", code)
+	}
+	probe, err := unix.FcntlInt(sess.master.Fd(), unix.F_DUPFD_CLOEXEC, fd)
+	if err != nil {
+		t.Fatalf("duplicate master onto freed pidfd %d: %v", fd, err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Close(probe); err != nil {
+			t.Error(err)
+		}
+	})
+	if probe != fd {
+		t.Fatalf("probe = %d, want reused pidfd %d", probe, fd)
+	}
+	if code, err := other.Wait(); err != nil {
+		t.Errorf("copied Wait: %v", err)
+	} else if code != 0 {
+		t.Errorf("copied Wait = %d, want 0", code)
+	}
+	if _, err := unix.FcntlInt(uintptr(probe), unix.F_GETFD, 0); err != nil {
+		t.Errorf("copied Wait closed reused probe %d: %v", probe, err)
+	}
+	if err := other.Close(); err != nil {
+		t.Errorf("copied Close = %v; want nil", err)
+	}
+	if _, err := unix.FcntlInt(uintptr(probe), unix.F_GETFD, 0); err != nil {
+		t.Errorf("copied Close closed reused probe %d: %v", probe, err)
+	}
+}

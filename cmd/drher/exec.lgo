@@ -1,0 +1,9 @@
+package main
+
+func execute(inv Invocation, o output) ExitCode {
+	message := "not available in this build"
+	if destOf(inv.Request).Present() {
+		message = "machine targets are not available in this build"
+	}
+	return o.fail(diagnostic{ExitUnreached, "Unreached", message})
+}

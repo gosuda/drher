@@ -1,0 +1,893 @@
+package machine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+	"unicode"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
+)
+
+func TestExplicitTargetDoesNotUseSSHOrGuessMissingFields(t *testing.T) {
+	sshPath := fixture(t, "ssh", "#!/bin/sh\n: > \"$0.ran\"\n", 0o700)
+	marker := sshPath+".ran"
+	t.Setenv("PATH", filepath.Dir(sshPath))
+	for raw, want := range map[string]string{
+		"alice@lab:1": "lab:1",
+		"alice@127.0.0.1:22": "127.0.0.1:22",
+		"alice@[2001:0db8:0:0:0:0:0:1]:65535": "[2001:db8::1]:65535",
+	} {
+		target, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if target.User != "alice" || target.Address() != want {
+			t.Fatalf("destination changed: %+v", target)
+		}
+	}
+	for _, raw := range []string{"host", "alice@host", "host:22", "alice@2130706433:22", "alice@010.0.0.1:22", "alice@0x7f.0.0.1:22", "alice@::1:22", "alice@host:0", "alice@host:65536", "alice@host:+22", "a@b,c:2", "a@*:22", "a@[::1%zone]:22"} {
+		_, err := Parse(raw)
+		if _, ok := errors.AsType[*TargetError](err); !ok {
+			t.Fatalf("want target refusal for %q: %v", raw, err)
+		}
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("Parse invoked SSH")
+	}
+}
+
+func fixture(t *testing.T, name string, contents string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(contents), mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func systemSSH(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("OpenSSH not installed")
+	}
+	return path
+}
+
+func openSSHOutput(t *testing.T, cfg string, dest string) string {
+	t.Helper()
+	args := []string{"-G", "-T"}
+	if cfg != "" {
+		args = append(args, "-F", cfg)
+	}
+	output, _, err := Resolver{Program: systemSSH(t), Env: []string{}}.run(t.Context(), append(args, "--", dest, "drher connect"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(output)
+}
+
+func installedRelease(t *testing.T) opensshRelease {
+	t.Helper()
+	_, banner, err := Resolver{Program: systemSSH(t), Env: []string{}}.run(t.Context(), []string{"-V"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var release opensshRelease
+	if n, err := fmt.Sscanf(banner, "OpenSSH_%d.%d", &release.major, &release.minor); err != nil || n != 2 {
+		t.Fatalf("not an OpenSSH banner: %q", banner)
+	}
+	return release
+}
+
+func installedDump(t *testing.T, cfg, dest string) sshDump {
+	t.Helper()
+	return sshDump{output: openSSHOutput(t, cfg, dest), release: installedRelease(t)}
+}
+
+func dumpValues(output, key string) []string {
+	var values []string
+	for line := range strings.SplitSeq(output, "\n") {
+		if value, found := strings.CutPrefix(line, key+" "); found {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+func TestAllDefaultOpenSSHKeywordsResolve(t *testing.T) {
+	included := filepath.Join(t.TempDir(), "ssh_config.d")
+	if err := os.Mkdir(included, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	distribution := "Host *\n    SendEnv LANG LC_*\n    HashKnownHosts yes\n    GSSAPIAuthentication yes\n"
+	if err := os.WriteFile(filepath.Join(included, "50-distribution.conf"), []byte(distribution), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"", "Include " + included + "/*.conf\n"} {
+		dump := installedDump(t, fixture(t, "config", text, 0o600), "localhost")
+		got, err := resolvedTarget(Target{Name: "localhost"}, dump)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.IdentityFiles) != len(dumpValues(dump.output, "identityfile")) {
+			t.Fatalf("default identities %q do not follow OpenSSH", got.IdentityFiles)
+		}
+		if text != "" && !slices.Equal(dumpValues(dump.output, "hashknownhosts"), []string{"yes"}) {
+			t.Fatal("the included fixture was not read")
+		}
+	}
+}
+
+type releaseFixture struct {
+	name string
+	release opensshRelease
+}
+
+var releaseFixtures = []releaseFixture{
+	{"8.9p1", opensshRelease{8, 9}},
+	{"9.1p1", opensshRelease{9, 1}},
+	{"9.6p1", opensshRelease{9, 6}},
+	{"10.2p1", opensshRelease{10, 2}},
+}
+
+func releaseDump(t *testing.T, fixture releaseFixture) sshDump {
+	t.Helper()
+	text, err := os.ReadFile(filepath.Join("testdata", "openssh-"+fixture.name+".txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sshDump{output: string(text), release: fixture.release}
+}
+
+func TestEveryReleaseDumpResolvesWithItsDefaults(t *testing.T) {
+	for _, fixture := range releaseFixtures {
+		dump := releaseDump(t, fixture)
+		target, err := resolvedTarget(Target{Name: "lab"}, dump)
+		if err != nil {
+			t.Fatalf("%s: %v", fixture.name, err)
+		}
+		knownHosts := append(strings.Split(dumpValues(dump.output, "userknownhostsfile")[0], " "),
+			strings.Split(dumpValues(dump.output, "globalknownhostsfile")[0], " ")...)
+		if target.Host != "lab" || target.Port != 22 || target.policy.minimumRSA != 1024 ||
+			len(target.IdentityFiles) != len(dumpValues(dump.output, "identityfile")) ||
+			!slices.Equal(target.policy.trustPaths, knownHosts) {
+			t.Fatalf("%s: resolved %+v", fixture.name, target)
+		}
+		dump.env = []string{"SSH_SK_PROVIDER=/opt/provider.so"}
+		_, err = resolvedTarget(Target{Name: "lab"}, dump)
+		failure, refused := errors.AsType[*TargetError](err)
+		providerFromEnvironment := slices.Contains(dumpValues(dump.output, "securitykeyprovider"), "$SSH_SK_PROVIDER")
+		if providerFromEnvironment != (refused && failure.Directive == "securitykeyprovider") {
+			t.Fatalf("%s: provider from the child environment handled wrongly: %v", fixture.name, err)
+		}
+	}
+}
+
+func TestTruncatedOrMislabeledDumpIsMalformed(t *testing.T) {
+	for _, fixture := range releaseFixtures {
+		dump := releaseDump(t, fixture)
+		lines := strings.SplitAfter(dump.output, "\n")
+		truncated := dump
+		truncated.output = strings.Join(lines[:len(lines)/2], "")
+		hasHost := fixture.name == "9.6p1" || fixture.name == "10.2p1"
+		removed := map[string]bool{"host": hasHost, "requiredrsasize": fixture.name != "8.9p1", "syslogfacility": true}
+		late := dump
+		late.output, _, _ = strings.Cut(dump.output, "logverbose ")
+		cases := []sshDump{truncated, late}
+		for key, required := range removed {
+			trimmed := dump
+			trimmed.output = strings.Join(slices.DeleteFunc(slices.Clone(lines), func(line string) bool {
+				return strings.HasPrefix(line, key+" ")
+			}), "")
+			_, err := resolvedTarget(Target{Name: "lab"}, trimmed)
+			failure, malformed := errors.AsType[*ResolutionError](err)
+			if required && (!malformed || failure.Kind != SSHMalformed) || !required && err != nil {
+				t.Fatalf("%s without %s: %v", fixture.name, key, err)
+			}
+		}
+		mislabeled := dump
+		mislabeled.release = opensshRelease{10, 2}
+		if !hasHost {
+			cases = append(cases, mislabeled)
+		}
+		for _, bad := range cases {
+			_, err := resolvedTarget(Target{Name: "lab"}, bad)
+			if failure, ok := errors.AsType[*ResolutionError](err); !ok || failure.Kind != SSHMalformed {
+				t.Fatalf("%s: malformed dump accepted: %v", fixture.name, err)
+			}
+		}
+	}
+}
+
+func replaceDumpLine(output, key, line string) string {
+	var out strings.Builder
+	replaced := false
+	for row := range strings.SplitSeq(strings.TrimSuffix(output, "\n"), "\n") {
+		if strings.HasPrefix(row, key+" ") && !replaced {
+			row, replaced = line, true
+		}
+		out.WriteString(row + "\n")
+	}
+	if !replaced {
+		out.WriteString(line + "\n")
+	}
+	return out.String()
+}
+
+type dumpOutcome int
+
+const (
+	dumpAccepted dumpOutcome = iota
+	dumpRefusedByName
+	dumpMalformed
+)
+
+func TestDumpValueFormsFollowOpenSSHPrinter(t *testing.T) {
+	base := releaseDump(t, releaseFixtures[len(releaseFixtures)-1])
+	for _, tc := range []struct {
+		key, line string
+		want dumpOutcome
+	}{
+		{"versionaddendum", "versionaddendum ", dumpAccepted},
+		{"versionaddendum", "versionaddendum", dumpMalformed},
+		{"user", "user ", dumpMalformed},
+		{"ignoreunknown", "ignoreunknown UseKeychain,FutureTrustPolicy", dumpAccepted},
+		{"futuretrustpolicy", "futuretrustpolicy yes", dumpRefusedByName},
+		{"updatehostkeys", "updatehostkeys ask", dumpRefusedByName},
+		{"updatehostkeys", "updatehostkeys false", dumpAccepted},
+		{"pubkeyauthentication", "pubkeyauthentication host-bound", dumpRefusedByName},
+		{"pubkeyauthentication", "pubkeyauthentication unbound", dumpAccepted},
+		{"userknownhostsfile", "userknownhostsfile /home/alice/hosts-100% /tmp/a%%b", dumpAccepted},
+	} {
+		dump := base
+		dump.output = replaceDumpLine(base.output, tc.key, tc.line)
+		if tc.key == "futuretrustpolicy" {
+			dump.output = replaceDumpLine(dump.output, "ignoreunknown", "ignoreunknown FutureTrustPolicy")
+		}
+		target, err := resolvedTarget(Target{Name: "lab"}, dump)
+		if got := dumpResult(err, tc.key); got != tc.want {
+			t.Fatalf("%q: outcome %d, want %d: %v", tc.line, got, tc.want, err)
+		}
+		if err != nil || tc.key != "userknownhostsfile" {
+			continue
+		}
+		if !slices.Equal(target.policy.trustPaths[:2], []string{"/home/alice/hosts-100%", "/tmp/a%%b"}) {
+			t.Fatalf("expanded paths changed again: %q", target.policy.trustPaths)
+		}
+	}
+}
+
+func dumpResult(err error, key string) dumpOutcome {
+	if err == nil {
+		return dumpAccepted
+	}
+	if failure, ok := errors.AsType[*TargetError](err); ok && strings.HasPrefix(failure.Directive, key) {
+		return dumpRefusedByName
+	}
+	if failure, ok := errors.AsType[*ResolutionError](err); ok && failure.Kind == SSHMalformed {
+		return dumpMalformed
+	}
+	return -1
+}
+
+type generatedConfig struct {
+	alias string
+	text string
+}
+
+func generateConfig(rng *rand.Rand, index int, root string) generatedConfig {
+	alias := fmt.Sprintf("lab%d", index)
+	var lines []string
+	if rng.IntN(2) == 0 {
+		lines = append(lines, fmt.Sprintf("user = global%d", index))
+	}
+	if rng.IntN(2) == 0 {
+		lines = append(lines, fmt.Sprintf("Port=%d", 1+rng.IntN(65535)))
+	}
+	patterns := []string{"lab*", "\"lab?\"", "lab* !lab9", "\rlab*", "*"}
+	lines = append(lines, "Host "+patterns[rng.IntN(len(patterns))])
+	hosts := []string{"HostName node{n}.test", "\"HostName\" %h.example", "hostname=2001:0db8::{x}", "HostName 2001:DB8::{X}", "HOSTNAME = 10.0.{n}.1"}
+	host := strings.NewReplacer("{n}", strconv.Itoa(index+1), "{x}", strconv.FormatInt(int64(index+1), 16), "{X}", strings.ToUpper(strconv.FormatInt(int64(index+1), 16)))
+	lines = append(lines, host.Replace(hosts[rng.IntN(len(hosts))]))
+	if rng.IntN(2) == 0 {
+		lines = append(lines, fmt.Sprintf("User remote%d", index), "User shadowed")
+	}
+	identities := []string{"IdentityFile %d/id-%u-%n", "IdentityFile2 ~/k/%h-%p-%r-%%",
+		"IdentityFile=\"" + root + "/q-%i-%L-%l-%k\"", "identityfile " + root + "/nb\u00a0", "IdentityFile none", "IdentityFile %d/jump-%j"}
+	for range rng.IntN(4) {
+		lines = append(lines, identities[rng.IntN(len(identities))])
+	}
+	lines = append(lines, "Host *", "HostName fallback.test", "User fallback", "Port 2222")
+	return generatedConfig{alias, strings.Join(lines, "\n") + "\n"}
+}
+
+func TestGeneratedConfigsMatchOpenSSHFieldByField(t *testing.T) {
+	program := systemSSH(t)
+	rng := rand.New(rand.NewPCG(47, 903))
+	root := t.TempDir()
+	for i := range 12 {
+		config := generateConfig(rng, i, root)
+		explicit := fmt.Sprintf("explicit%d@%s:%d", i, config.alias, 40000+i)
+		for _, request := range [][2]string{{config.alias, config.alias}, {explicit, "ssh://" + explicit}} {
+			compareWithOpenSSH(t, program, config, request)
+		}
+	}
+	printed := generatedConfig{"lab99", "Host lab99\nHostName 2001:DB8::1\nIdentityFile /keys/id-%h\n"}
+	compareWithOpenSSH(t, program, printed, [2]string{printed.alias, printed.alias})
+}
+
+func compareWithOpenSSH(t *testing.T, program string, config generatedConfig, request [2]string) {
+	t.Helper()
+	path := fixture(t, "config", config.text, 0o600)
+	target, err := Resolver{Program: program, ConfigFile: path}.Resolve(t.Context(), request[0], "drher connect")
+	output := openSSHOutput(t, path, request[1])
+	want, expanded := expandedByOpenSSH(t, config, request[1], output)
+	if !expanded {
+		if failure, ok := errors.AsType[*TargetError](err); !ok || failure.Directive != "identityfile token %j" {
+			t.Fatalf("%q: OpenSSH has no %%j token, resolver: %v", config.text, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("%q as %s: %v", config.text, request[0], err)
+	}
+	fields := []string{target.Host, target.User, strconv.Itoa(int(target.Port))}
+	oracle := []string{canonicalHost(dumpValues(output, "hostname")[0]), dumpValues(output, "user")[0], dumpValues(output, "port")[0]}
+	if !slices.Equal(fields, oracle) {
+		t.Fatalf("%q as %s: resolved %q, ssh -G %q", config.text, request[0], fields, oracle)
+	}
+	if !slices.Equal(target.IdentityFiles, want) {
+		t.Fatalf("%q as %s: identities %q, OpenSSH expansion %q", config.text, request[0], target.IdentityFiles, want)
+	}
+}
+
+func canonicalHost(printed string) string {
+	if address, err := netip.ParseAddr(printed); err == nil {
+		return address.String()
+	}
+	return printed
+}
+
+func expandedByOpenSSH(t *testing.T, config generatedConfig, dest, output string) ([]string, bool) {
+	t.Helper()
+	raw := slices.DeleteFunc(dumpValues(output, "identityfile"), func(path string) bool { return path == "none" })
+	if len(raw) == 0 {
+		return nil, true
+	}
+	quoted := make([]string, len(raw))
+	for i, path := range raw {
+		quoted[i] = "\"" + path + "\""
+	}
+	oracle := fixture(t, "oracle", "UserKnownHostsFile " + strings.Join(quoted, " ") + "\n" + config.text, 0o600)
+	expanded, _, err := Resolver{Program: systemSSH(t), Env: []string{}}.run(t.Context(), []string{"-G", "-T", "-F", oracle, "--", dest, "drher connect"})
+	if err != nil {
+		if exited, ok := errors.AsType[*exitStatusError](err); ok && strings.Contains(exited.stderr, "unknown key %j") {
+			return nil, false
+		}
+		t.Fatal(err)
+	}
+	return strings.Split(dumpValues(expanded, "userknownhostsfile")[0], " "), true
+}
+
+func TestResolvedPolicyRejectsUnknownAndUnsupportedOptions(t *testing.T) {
+	program := systemSSH(t)
+	for _, setting := range []string{"ProxyJump jump", "ProxyCommand false", "HostKeyAlias elsewhere", "CertificateFile /tmp/client-cert", "CheckHostIP yes", "VerifyHostKeyDNS yes", "IdentityAgent /tmp/other-agent", "RevokedHostKeys /tmp/revoked", "KnownHostsCommand false", "PubkeyAuthentication no", "PreferredAuthentications password", "IdentityFile /tmp/good\nIdentityFile /tmp/%q", "IdentityFile /tmp/%C", "PKCS11Provider /tmp/provider", "SecurityKeyProvider /tmp/provider", "BindAddress 127.0.0.1", "PubkeyAuthentication host-bound"} {
+		key := strings.ToLower(strings.Fields(setting)[0])
+		dump := releaseDump(t, releaseFixtures[len(releaseFixtures)-1])
+		for line := range strings.SplitSeq(setting, "\n") {
+			keyword, value, _ := strings.Cut(line, " ")
+			dump.output = replaceDumpLine(dump.output, strings.ToLower(keyword), strings.ToLower(keyword)+" "+value)
+		}
+		_, err := resolvedTarget(Target{Name: "lab"}, dump)
+		requireRefusedByName(t, setting, key, err)
+		path := fixture(t, "config", setting, 0o600)
+		if len(dumpValues(openSSHOutput(t, path, "ssh://alice@lab:22"), key)) == 0 {
+			continue
+		}
+		_, err = Resolver{Program: program, ConfigFile: path}.Resolve(t.Context(), "alice@lab:22", "drher connect")
+		requireRefusedByName(t, setting, key, err)
+	}
+}
+
+func requireRefusedByName(t *testing.T, setting, key string, err error) {
+	t.Helper()
+	failure, ok := errors.AsType[*TargetError](err)
+	if !ok || !strings.Contains(strings.ToLower(failure.Directive), key) {
+		t.Fatalf("%s not refused by name: %v", setting, err)
+	}
+}
+
+func TestMalformedOutputCannotSelectAnotherEndpoint(t *testing.T) {
+	dump := installedDump(t, fixture(t, "config", "User alice\nPort 23\n", 0o600), "box")
+	before := map[string]string{"hostname": "hostname box", "user": "user alice", "port": "port 23"}
+	for _, row := range []string{"hostname 2130706433", "hostname 010.0.0.1", "hostname 0x7f.0.0.1", "hostname alias\nhostname box", "user mallory", "port 1", "user alice\x00"} {
+		key, _, _ := strings.Cut(row, " ")
+		bad := dump
+		bad.output = strings.Replace(dump.output, (before[key] ?? "")+"\n", row+"\n", 1)
+		if _, err := resolvedTarget(Target{Name: "box", User: "alice", Port: 23}, bad); err == nil {
+			t.Fatalf("malformed output %q was accepted", row)
+		}
+	}
+}
+
+func TestResolvedAlgorithmOrderAndNoFallback(t *testing.T) {
+	settings := "IdentityFile none\nUserKnownHostsFile none\nGlobalKnownHostsFile none\nCiphers aes256-ctr,aes128-ctr\nMACs hmac-sha2-512\nKexAlgorithms ecdh-sha2-nistp256\nHostKeyAlgorithms ssh-ed25519\nPubkeyAcceptedKeyTypes rsa-sha2-512\n"
+	floor := 1024
+	if installedRelease(t).atLeast(9, 1) {
+		settings += "RequiredRSASize 3072\n"
+		floor = 3072
+	}
+	resolver := Resolver{Program: systemSSH(t), ConfigFile: fixture(t, "config", settings, 0o600)}
+	target, err := resolver.Resolve(t.Context(), "bob@lab:2222", "drher connect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust, err := target.OpenTrust(filepath.Join(t.TempDir(), "state", "trust"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := target.ClientConfig(trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, pair := range map[string][2][]string{
+		"host": {config.HostKeyAlgorithms, {ssh.KeyAlgoED25519}},
+		"kex": {config.KeyExchanges, {"ecdh-sha2-nistp256"}},
+		"mac": {config.MACs, {"hmac-sha2-512"}},
+		"cipher": {config.Ciphers, {"aes256-ctr", "aes128-ctr"}},
+		"sign": {target.policy.userAlgorithms, {ssh.KeyAlgoRSASHA512}},
+	} {
+		if !slices.Equal(pair[0], pair[1]) {
+			t.Fatalf("%s permitted %q instead of %q", key, pair[0], pair[1])
+		}
+	}
+	if target.policy.minimumRSA != floor || len(target.IdentityFiles) != 0 {
+		t.Fatal("lost RSA floor or treated IdentityFile none as a missing list")
+	}
+	for _, key := range []string{"ciphers", "macs", "hostkeyalgorithms", "kexalgorithms", "pubkeyacceptedalgorithms"} {
+		options := sshOptions{values: map[string]string{key: "unknown"}}
+		if _, err := options.common(key, []string{"supported"}); err == nil {
+			t.Fatal("empty algorithm intersection restored defaults")
+		}
+	}
+}
+
+func TestKeyExchangeCannotWidenViaLibraryAlias(t *testing.T) {
+	cfg := fixture(t, "config", "KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256\n", 0o600)
+	target, err := Resolver{Program:systemSSH(t),ConfigFile:cfg}.Resolve(t.Context(), "lab", "drher connect")
+	if err != nil { t.Fatal(err) }
+	transport := target.policy.transport
+	transport.SetDefaults()
+	if !slices.Equal(transport.KeyExchanges, []string{"ecdh-sha2-nistp256"}) {
+		t.Fatalf("SSH library broadened the configured key-exchange list: %q", transport.KeyExchanges)
+	}
+}
+
+const versionReply = "[ \"$1\" = -V ] && { printf 'OpenSSH_10.2p1, OpenSSL 3.5.5\\n' >&2; exit 0; }\n"
+
+func TestSSHChildHasBoundedOutputAndErrors(t *testing.T) {
+	for _, tc := range []struct{ body string; kind ResolutionFailure }{
+		{"exit 3", SSHExited},
+		{versionReply + "printf 'no-value\\n'", SSHMalformed},
+		{versionReply + "while :; do printf '%1024s' x; done", SSHOutputLimit},
+		{"while :; do :; done", SSHDeadline},
+		{versionReply + "while :; do :; done", SSHDeadline},
+		{versionReply + "printf 'bad\\033[31m\\n' >&2; printf '%6000s' x >&2; exit 5", SSHExited},
+	} {
+		child := fixture(t, "ssh", "#!/bin/sh\n"+tc.body+"\n", 0o700)
+		resolver := Resolver{Program: child}
+		err := resolveFailure(t.Context(), resolver, tc.kind)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.body, err)
+		}
+	}
+	if err := resolveFailure(t.Context(), Resolver{Program: filepath.Join(t.TempDir(), "absent")}, SSHAbsent); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResolveWithAnEndedContextStartsNothing(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	program := fixture(t, "ssh", "#!/bin/sh\nprintf ran > \"$MARKER\"\nexit 0\n", 0o700)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := Resolver{Program: program, Env: []string{"MARKER=" + marker}}.Resolve(ctx, "box", "drher connect")
+	failure, ok := errors.AsType[*ResolutionError](err)
+	if !ok || failure.Kind != SSHDeadline {
+		t.Fatalf("want %s, got %v", SSHDeadline, err)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("the resolver started a child from an ended context")
+	}
+}
+
+func resolveFailure(ctx context.Context, resolver Resolver, want ResolutionFailure) error {
+	if want == SSHDeadline {
+		short, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+		defer cancel()
+		ctx = short
+	}
+	_, err := resolver.Resolve(ctx, "box", "drher connect")
+	failure, ok := errors.AsType[*ResolutionError](err)
+	if !ok || failure.Kind != want {
+		return fmt.Errorf("want %s, got %w", want, err)
+	}
+	if len(failure.Detail) > 2048 || strings.IndexFunc(failure.Detail, unicode.IsControl) >= 0 {
+		return errors.New("unsafe SSH diagnostics")
+	}
+	return nil
+}
+
+func TestOpenSSHReleaseIsCheckedBeforeConfiguration(t *testing.T) {
+	body := "#!/bin/sh\nif [ \"$1\" = -V ]; then printf '%s\\n' \"$BANNER\" >&2; exit 0; fi\nprintf 'resolved\\n' > \"$MARKER\"\nexit 4\n"
+	program := fixture(t, "ssh", body, 0o700)
+	for _, tc := range []struct {
+		banner string
+		kind ResolutionFailure
+	}{
+		{"OpenSSH_8.8p1, OpenSSL 3.0.2 15 Mar 2022", SSHVersion},
+		{"dropbear_2022.83", SSHVersion},
+		{"OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2 15 Mar 2022", SSHExited},
+		{"OpenSSH_10.2p1", SSHExited},
+	} {
+		marker := filepath.Join(t.TempDir(), "ran")
+		resolver := Resolver{Program: program, Env: []string{"BANNER=" + tc.banner, "MARKER=" + marker}}
+		if err := resolveFailure(t.Context(), resolver, tc.kind); err != nil {
+			t.Fatalf("%s: %v", tc.banner, err)
+		}
+		_, err := os.Stat(marker)
+		if (err == nil) != (tc.kind != SSHVersion) {
+			t.Fatalf("%s: configuration ran despite the release check: %v", tc.banner, err)
+		}
+	}
+}
+
+func TestSSHChildHasFixedArgumentsAndNoAmbientEnvironment(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	t.Setenv("UNPASSED", "no")
+	body := "#!/bin/sh\n: > \"$MARKER\"\n" + versionReply + `printf '%s\n' "$@" > "$MARKER"
+if [ -n "$UNPASSED" ] || read line; then printf 'unexpected' >&2; exit 7; fi
+printf 'expected' >&2
+exit 4
+`
+	resolver := Resolver{Program: fixture(t, "ssh", body, 0o700), Env: []string{"MARKER="+marker}}
+	for _, input := range []string{"-Fbad", "bad host", "bad\nhost", "-v@host:2"} {
+		if _, err := resolver.Resolve(t.Context(), input, "drher connect"); err == nil {
+			t.Fatalf("accepted %q", input)
+		}
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("ran SSH for invalid target")
+	}
+	_, err := resolver.Resolve(t.Context(), "alice@[::1]:2022", "drher connect")
+	if err == nil || !strings.Contains(err.Error(), "expected") || strings.Contains(err.Error(), "unexpected") {
+		t.Fatalf("unexpected child environment or stdin: %v", err)
+	}
+	if argv := string(fileBytes(t, marker)); argv != "-G\n-T\n-l\nalice\n-p\n2022\n--\n::1\ndrher connect\n" {
+		t.Fatalf("unexpected arguments: %q", argv)
+	}
+}
+
+func TestSSHConfigFileIsPermissionCheckedBeforeUse(t *testing.T) {
+	path := fixture(t, "config", "User somebody", 0o600)
+	if err := os.Chmod(path, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	resolver := Resolver{Program: systemSSH(t), ConfigFile: path}
+	_, err := resolver.Resolve(t.Context(), "box", "drher connect")
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("unsafe file was not refused: %v", err)
+	}
+	for _, bad := range []string{t.TempDir(), filepath.Join(t.TempDir(), "absent"), fixture(t, "oversize", strings.Repeat("#", (1<<20)+1), 0o600)} {
+		resolver.ConfigFile = bad
+		if err := resolveFailure(t.Context(), resolver, SSHConfigFile); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLocalIdentityTokensNeverUseAmbientLogin(t *testing.T) {
+	t.Setenv("USER", "invented")
+	t.Setenv("HOME", "/invented")
+	for _, db := range []string{"", "other:x:8:8::/else:/bin/sh\n"} {
+		if _, _, err := accountByUID(strings.NewReader(db), "7"); err == nil {
+			t.Fatal("accepted an account not present in the database")
+		}
+	}
+	name, home, err := accountByUID(strings.NewReader("local:x:7:7::/real:/bin/sh\n"), "7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "local" || home != "/real" {
+		t.Fatal("ambient environment displaced database account")
+	}
+}
+
+func FuzzTarget(f *testing.F) {
+	for _, seed := range []string{"user@lab:22", "user@[2001:db8::1]:80", "lab", "lab:0", "user@host\nother", "a@bad,trust:2222"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		name := fmt.Sprintf("valid-%d.test", len(input))
+		valid, err := Parse("configured@" + net.JoinHostPort(name, "2022"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if valid.Host != name || valid.Port != 2022 || valid.User != "configured" {
+			t.Fatal("valid explicit target was not preserved")
+		}
+		target, err := Parse(input)
+		if err != nil {
+			return
+		}
+		if target.User == "" || target.Port == 0 || strings.ContainsAny(target.Host, "@,|*?![]\n\r\t ") {
+			t.Fatalf("unsafe host binding %+v", target)
+		}
+		other, err := Parse(target.User+"@"+target.Address())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other.Host != target.Host || other.User != target.User || other.Port != target.Port {
+			t.Fatal("canonicalization changed the endpoint")
+		}
+	})
+}
+
+func TestResolvedConfigMatchesTheExecSession(t *testing.T) {
+	cfg := "Host lab\nMatch sessiontype exec\n HostName exec.example\nMatch command \"drher connect\"\n User deploy\nHost *\n HostName shell.example\n User other\n"
+	path := fixture(t,"config",cfg,0o600)
+	ssh := systemSSH(t)
+	out, _, sshErr := Resolver{Program: ssh, Env: []string{}}.run(t.Context(), []string{"-G", "-T", "-F", path, "--", "lab", "drher connect"})
+	target, err := Resolver{Program:ssh, ConfigFile:path}.Resolve(t.Context(), "lab", "drher connect")
+	if !installedRelease(t).atLeast(10, 0) {
+		failure, ok := errors.AsType[*ResolutionError](err)
+		if sshErr == nil || !ok || failure.Kind != SSHExited {
+			t.Fatalf("OpenSSH before 10.0 refuses Match sessiontype; resolver: %v", err)
+		}
+		return
+	}
+	if err != nil || sshErr != nil { t.Fatal(errors.Join(sshErr, err)) }
+	if target.Host != dumpValues(string(out),"hostname")[0] || target.User != dumpValues(string(out),"user")[0] {
+		t.Fatalf("resolved shell instead of remote command: %s@%s", target.User,target.Host)
+	}
+}
+
+func TestIdentityTokensFollowDumpRelease(t *testing.T) {
+	for _, tc := range []struct {
+		version opensshRelease
+		sample int
+		jump bool
+	}{
+		{opensshRelease{8,9},0,false}, {opensshRelease{9,1},1,false}, {opensshRelease{9,5},2,false},
+		{opensshRelease{9,6},2,true}, {opensshRelease{10,2},3,true},
+	} {
+		dump := releaseDump(t,releaseFixtures[tc.sample])
+		dump.release = tc.version
+		dump.output = replaceDumpLine(dump.output,"identityfile","identityfile /id/%%jwork")
+		tgt, err := resolvedTarget(Target{Name:"lab"},dump)
+		if err != nil || tgt.IdentityFiles[0] != "/id/%jwork" { t.Fatalf("%v: literal %%j changed: %v",tc.version,err) }
+		dump.output = replaceDumpLine(dump.output,"identityfile","identityfile /id/%jwork")
+		tgt, err = resolvedTarget(Target{Name:"lab"},dump)
+		if tc.jump {
+			if err != nil || tgt.IdentityFiles[0] != "/id/work" { t.Errorf("%v: no-jump expansion: %v",tc.version,err) }
+			continue
+		}
+		refused, ok := errors.AsType[*TargetError](err)
+		if !ok || refused.Directive != "identityfile token %j" { t.Errorf("%v: unknown %%j not refused: %v",tc.version,err) }
+	}
+}
+
+func TestLiveIdentityLimitUsesOpenSSHParseResult(t *testing.T) {
+	program := systemSSH(t)
+	var text strings.Builder
+	for i := range 101 {
+		fmt.Fprintf(&text,"IdentityFile /keys/%d\n",i)
+		if i < 99 { continue }
+		cfg := fixture(t,"config",text.String(),0o600)
+		raw, _, parseErr := Resolver{Program: program, Env: []string{}}.run(t.Context(), []string{"-G", "-T", "-F", cfg, "--", "lab", "drher connect"})
+		target, err := Resolver{Program:program,ConfigFile:cfg}.Resolve(t.Context(),"lab","drher connect")
+		if i == 99 {
+			if err != nil || parseErr != nil {
+				t.Fatalf("last legal identity lost: ssh=%v resolver=%v",parseErr,err)
+			}
+			if !slices.Equal(target.IdentityFiles, dumpValues(raw, "identityfile")) {
+				t.Fatalf("identities differ from OpenSSH: %q",target.IdentityFiles)
+			}
+			continue
+		}
+		failure, ok := errors.AsType[*ResolutionError](err)
+		rejected := false
+		if exited, exitedOK := errors.AsType[*exitStatusError](parseErr); exitedOK && strings.Contains(exited.stderr, "Too many identity files") {
+			rejected = true
+		}
+		if !rejected || !ok || failure.Kind != SSHExited {
+			t.Fatalf("expected OpenSSH to reject the 101st directive: ssh=%v resolver=%v",parseErr,err)
+		}
+	}
+}
+
+func TestOnlyFirstHundredNonNoneIdentitiesAreExpanded(t *testing.T) {
+	dump := releaseDump(t, releaseFixtures[3])
+	lines := strings.SplitAfter(dump.output, "\n")
+	dump.output = strings.Join(slices.DeleteFunc(lines, func(line string) bool { return strings.HasPrefix(line, "identityfile ") }), "")
+	var identities strings.Builder
+	for index := range 101 {
+		identities.WriteString("identityfile NoNe\nidentityfile /key/"+strconv.Itoa(index)+"\n")
+	}
+	dump.output += identities.String()
+	target, err := resolvedTarget(Target{Name:"lab"},dump)
+	if err != nil { t.Fatal(err) }
+	if len(target.IdentityFiles) != 100 || target.IdentityFiles[99] != "/key/99" {
+		t.Fatalf("wrong number of effective identities: %d",len(target.IdentityFiles))
+	}
+}
+
+// observePeerEOF polls peer (package `poll` retries interruptions) until
+// readable or timeout expires and reports whether a read then returns
+// EOF.
+func observePeerEOF(peer *os.File, timeout time.Duration) (bool, error) {
+	events := []unix.PollFd{{Fd: int32(peer.Fd()), Events: unix.POLLIN}}
+	ready, err := poll(events, time.Now().Add(timeout))
+	if err != nil {
+		return false, err
+	}
+	if !ready || events[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
+		return false, nil
+	}
+	var buf [1]byte
+	_, err = peer.Read(buf[:])
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// heldStartRun holds the supervisor start inside the startSupervisor seam.
+// When cancelDuring is set it cancels the parent context from inside the
+// held start and observes the peer end with the cleanup bound: the relay
+// must end the owner link so the peer observes EOF before the start
+// returns and settle releases the peer. Otherwise it observes the peer
+// with a zero bound and expects no EOF. The held start then fails with
+// the held sentinel either way, so settle reaches it through the
+// start-error path and waits for no process.
+func heldStartRun(t *testing.T, cancelDuring bool) error {
+	t.Helper()
+	original := startSupervisor
+	t.Cleanup(func() { startSupervisor = original })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	held := errors.New("supervisor start held")
+	var readErr error
+	peerEOF := false
+	startSupervisor = func(cmd *exec.Cmd) error {
+		peer, ok := cmd.Stdin.(*os.File)
+		if !ok {
+			readErr = fmt.Errorf("supervisor stdin is %T, want the owner peer file", cmd.Stdin)
+			return held
+		}
+		timeout := time.Duration(0)
+		if cancelDuring {
+			cancel()
+			timeout = cleanupTimeout
+		}
+		observed, err := observePeerEOF(peer, timeout)
+		if err != nil {
+			readErr = err
+			return held
+		}
+		peerEOF = observed
+		return held
+	}
+	// The held start never runs this program.
+	_, _, err := Resolver{Program: "/nonexistent/ssh"}.run(ctx, []string{"-V"})
+	if readErr != nil {
+		return fmt.Errorf("holding start: %w", readErr)
+	}
+	if cancelDuring && !peerEOF {
+		return fmt.Errorf("peer observed no EOF during held start after cancellation")
+	}
+	if !cancelDuring && peerEOF {
+		return fmt.Errorf("peer observed EOF during held start without cancellation")
+	}
+	if !errors.Is(err, held) {
+		return fmt.Errorf("settle error does not wrap the held start: %w", err)
+	}
+	return nil
+}
+
+func TestCancellationReachesOwnerLinkDuringStart(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancelDuring bool
+	}{
+		{"cancelled during start", true},
+		{"not cancelled", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := heldStartRun(t, tc.cancelDuring); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestCancelledAwaitStartsCleanupBoundAfterShutdownJoin proves the bound
+// starts after the shutdown join: in virtual time the supervisor ends
+// just past cleanupTimeout, inside the full cleanupTimeout that follows
+// a controlled shutdown join, so only a bound started after the join sees it
+// in time.
+func TestCancelledAwaitStartsCleanupBoundAfterShutdownJoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		done := make(chan struct{})
+		time.AfterFunc(cleanupTimeout+cleanupTimeout/4, func() { close(done) })
+		waitErr := errors.New("supervisor wait finished")
+		end := awaitStopped(ctx, done, &waitErr, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout/2)
+			defer cancel()
+			<-ctx.Done()
+		})
+		if !errors.Is(end.failure, waitErr) {
+			t.Fatalf("cleanup bound started before the shutdown join: %v", end.failure)
+		}
+	})
+}
+
+// shutdownFailureRun cancels a real supervised program whose owner
+// shutdown ends the link for real and then fails with a sentinel. The
+// cancelled run must report that failure as SSHCleanup, ahead of the
+// deadline the cancellation also produced. With the post-wait fault
+// the supervisor record also carries EPERM and both causes must survive.
+func shutdownFailureRun(t *testing.T) error {
+	t.Helper()
+	original := shutdownLink
+	defer func() { shutdownLink = original }()
+	sentinel := errors.New("link shutdown failed")
+	shutdownLink = func(link, how int) error {
+		return errors.Join(unix.Shutdown(link, how), sentinel)
+	}
+	tree := symlinkTestBinary(t, treeProgName)
+	dir := t.TempDir()
+	env := treeEnv(t, dir, treeNode{ID: 1, Kind: nodePlain})
+	err := cancelAtMarks(tree, env, dir, 1)
+	assertNoMarkAlive(t, dir, 0)
+	failure, ok := errors.AsType[*ResolutionError](err)
+	if !ok || failure.Kind != SSHCleanup || !errors.Is(err, sentinel) || errors.Is(err, context.Canceled) {
+		return fmt.Errorf("shutdown failure did not lead as %s: %w", SSHCleanup, err)
+	}
+	faultDir := t.TempDir()
+	faultRunEnv := append(treeEnv(t, faultDir, treeNode{ID: 1, Kind: nodePlain}), faultEnv+"=post-wait")
+	faultErr := cancelAtMarks(tree, faultRunEnv, faultDir, 1)
+	assertNoMarkAlive(t, faultDir, 0)
+	faultFailure, ok := errors.AsType[*ResolutionError](faultErr)
+	if !ok || faultFailure.Kind != SSHCleanup || !errors.Is(faultErr, sentinel) || !errors.Is(faultErr, unix.EPERM) || errors.Is(faultErr, context.Canceled) {
+		return fmt.Errorf("post-wait shutdown failure did not lead as %s: %w", SSHCleanup, faultErr)
+	}
+	return nil
+}
+
+func TestShutdownFailureDuringCancellationReportsSSHCleanup(t *testing.T) {
+	if err := shutdownFailureRun(t); err != nil {
+		t.Fatal(err)
+	}
+}

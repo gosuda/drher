@@ -1,0 +1,345 @@
+package session
+
+import (
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	maxColumns = 1024
+	maxRows    = 512
+	maxName    = 255
+	maxProgram = 255
+	maxFolder  = 4096
+)
+
+type Size struct {
+	Columns int
+	Rows    int
+}
+
+type Start struct {
+	Program string
+	Size    Size
+}
+
+type Open struct {
+	Layout   uint64
+	Folder   string
+	Resolved string
+	Start    Start
+}
+
+type NewView struct {
+	Layout  uint64
+	Project ID
+	Start   Start
+}
+
+type Divide struct {
+	Layout uint64
+	Pane   ID
+	Axis   Axis
+	Start  Start
+}
+
+type Move struct {
+	Layout uint64
+	Pane   ID
+	Beside ID
+	Edge   Edge
+}
+
+type Swap struct {
+	Layout uint64
+	Pane   ID
+	Other  ID
+}
+
+type Proportion struct {
+	Layout uint64
+	First  ID
+	Second ID
+	Ratio  uint16
+}
+
+type Close struct {
+	Layout uint64
+	Kind   Kind
+	Target ID
+}
+
+type Restore struct {
+	Layout uint64
+	Park   ID
+}
+
+type Command interface {
+	Open | NewView | Divide | Move | Swap | Proportion | Close | Restore
+}
+
+type Launch struct {
+	Pane   ID
+	Folder string
+	Start  Start
+}
+
+type Effects struct {
+	Denied   []Claim
+	Parked   []ID
+	Disposed []ID
+	Retired  []ID
+}
+
+func join[T any](first, second []T) []T {
+	if len(first) == 0 {
+		return second
+	}
+	if len(second) == 0 {
+		return first
+	}
+	return append(first, second...)
+}
+
+func (e Effects) then(f Effects) Effects {
+	return Effects{
+		Denied:   join(e.Denied, f.Denied),
+		Parked:   join(e.Parked, f.Parked),
+		Disposed: join(e.Disposed, f.Disposed),
+		Retired:  join(e.Retired, f.Retired),
+	}
+}
+
+func (k attempt) run(c Command) (change, Refusal) {
+	var next change
+	r := Invalid
+	switch x := c.(type) {
+	case Open:
+		next, r = k.open(x)
+	case NewView:
+		next, r = k.newView(x)
+	case Divide:
+		next, r = k.divide(x)
+	case Move:
+		next, r = k.move(x)
+	case Swap:
+		next, r = k.swap(x)
+	case Proportion:
+		next, r = k.proportion(x)
+	case Close:
+		next, r = k.close(x)
+	case Restore:
+		next, r = k.restore(x)
+	case nil:
+	}
+	return next, r
+}
+
+// exceeds says whether a Start is above the epoch's negotiated grid.
+func (k attempt) exceeds(s Size) bool {
+	return s.Columns > k.grid.Columns || s.Rows > k.grid.Rows
+}
+
+func (st Start) valid() bool {
+	return st.Size.Columns > 0 && st.Size.Rows > 0 && len(st.Program) <= maxProgram && utf8.ValidString(st.Program)
+}
+
+type pathRules uint8
+
+const (
+	posixPaths pathRules = iota
+	windowsPaths
+)
+
+var hostPaths = pathRulesFor(filepath.Separator)
+
+func pathRulesFor(separator rune) pathRules {
+	if separator == '\\' {
+		return windowsPaths
+	}
+	return posixPaths
+}
+
+func (r pathRules) separates(b byte) bool {
+	return b == '/' || r == windowsPaths && b == '\\'
+}
+
+func (r pathRules) root(path string) (string, int, bool) {
+	if r == posixPaths {
+		rest, rooted := strings.CutPrefix(path, "/")
+		return rest, 0, rooted
+	}
+	switch {
+	case len(path) >= 2 && r.separates(path[0]) && r.separates(path[1]):
+		return path[2:], 2, true
+	case len(path) >= 3 && driveLetter(path[0]) && path[1] == ':' && r.separates(path[2]):
+		return path[3:], 0, true
+	}
+	return "", 0, false
+}
+
+func driveLetter(b byte) bool {
+	return 'A' <= b && b <= 'Z' || 'a' <= b && b <= 'z'
+}
+
+func (r pathRules) cut(path string) (string, string, bool) {
+	for i := range len(path) {
+		if r.separates(path[i]) {
+			return path[:i], path[i+1:], true
+		}
+	}
+	return path, "", false
+}
+
+func named(part string) bool {
+	return part != "" && part != "." && part != ".."
+}
+
+func absolute(path string, rules pathRules) bool {
+	rest, minimum, rooted := rules.root(path)
+	if !rooted {
+		return false
+	}
+	if rest == "" {
+		return minimum == 0
+	}
+	for count := 1; ; count++ {
+		part, after, more := rules.cut(rest)
+		if !named(part) {
+			return false
+		}
+		if !more {
+			return count >= minimum
+		}
+		rest = after
+	}
+}
+
+func validFolder(path string) bool {
+	return validUnder(path, hostPaths)
+}
+
+func validUnder(path string, rules pathRules) bool {
+	return len(path) <= maxFolder && utf8.ValidString(path) && !strings.ContainsRune(path, 0) &&
+		absolute(path, rules)
+}
+
+func projectName(folder string) string {
+	trimmed := strings.TrimRight(folder, `/\`)
+	if trimmed == "" {
+		return "/"
+	}
+	name := trimmed[strings.LastIndexAny(trimmed, `/\`)+1:]
+	if len(name) <= maxName {
+		return name
+	}
+	cut := maxName
+	for !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut]
+}
+
+func (k attempt) open(c Open) (change, Refusal) {
+	if !validFolder(c.Folder) {
+		return change{}, Invalid
+	}
+	n, access := k.assignedFolder(c)
+	if access != 0 {
+		return change{}, access
+	}
+	s := k.tree.scope(n)
+	existing := s.projects.first(func(p Project) bool {
+		k.meter.count(projectVisit, 1)
+		return p.Folder == c.Resolved
+	})
+	serial := c.Layout & maxSerial
+	if c.Layout == 0 {
+		serial = s.serial
+	}
+	if existing != nil && existing.Park != 0 {
+		return change{}, Denied
+	}
+	if !k.current(s, serial) {
+		return change{}, Conflict
+	}
+	if k.exceeds(c.Start.Size) || k.preparedFull() || existing == nil && !k.room(s, Counts{Projects: 1, Views: 1, Panes: 1}) {
+		return change{}, Limit
+	}
+	if !c.Start.valid() {
+		return change{}, Invalid
+	}
+	if existing != nil {
+		return change{scope: n, result: existing.ID}, 0
+	}
+	project := k.firstID(n)
+	if k.base == 0 {
+		launch := Launch{Pane: project + 2, Folder: c.Resolved, Start: c.Start}
+		return change{scope: n, result: project, launches: []Launch{launch}}, 0
+	}
+	s.addView(Project{ID: project, Name: projectName(c.Folder), Folder: c.Resolved}, project+1, k.meter)
+	return k.install(s, project, Effects{}), 0
+}
+
+func (k attempt) assignedFolder(c Open) (int, Refusal) {
+	if k.partition == nil {
+		return 0, Denied
+	}
+	n, assigned := k.partition(c.Folder)
+	if !assigned || uint(n) >= Scopes || !validFolder(c.Resolved) {
+		return 0, Denied
+	}
+	if c.Resolved != c.Folder {
+		resolved, ok := k.partition(c.Resolved)
+		if !ok || n != resolved {
+			return 0, Denied
+		}
+	}
+	if c.Layout != 0 && (ID(c.Layout).Scope() != n || c.Layout&maxSerial == 0) {
+		return 0, Invalid
+	}
+	return n, 0
+}
+
+func (s *scopeTree) addView(owner Project, view ID, m meter) {
+	pane := view + 1
+	number := s.numbers.lowestFree()
+	s.numbers.flip(number)
+	var members trie[ID]
+	created := View{ID: view, Project: owner.ID, Name: $"View {number}", Layout: Layout{root: m.leaf(pane, 0)}, number: number}
+	created.seats.take(0)
+	created.members = members.with(pane, m)
+	s.views = s.views.with(created, m)
+	owner.views = owner.views.with(view, m)
+	s.panes = s.panes.with(Pane{ID: pane, Project: owner.ID, view: view}, m)
+	owner.panes = owner.panes.with(pane, m)
+	s.projects = s.projects.with(owner, m)
+}
+
+func (k attempt) newView(c NewView) (change, Refusal) {
+	s := k.tree.scope(c.Project.Scope())
+	owner := s.projects.get(c.Project, k.meter)
+	if owner == nil {
+		return change{}, Denied
+	}
+	if owner.Park != 0 {
+		return change{}, Denied
+	}
+	if !k.current(s, c.Layout) {
+		return change{}, Conflict
+	}
+	if k.exceeds(c.Start.Size) || !k.room(s, Counts{Views: 1, Panes: 1}) {
+		return change{}, Limit
+	}
+	if !c.Start.valid() {
+		return change{}, Invalid
+	}
+	view := k.firstID(s.number)
+	if k.base == 0 {
+		launch := Launch{Pane: view + 1, Folder: owner.Folder, Start: c.Start}
+		return change{scope: s.number, result: view, launches: []Launch{launch}}, 0
+	}
+	s.addView(owner, view, k.meter)
+	return k.install(s, view, Effects{}), 0
+}

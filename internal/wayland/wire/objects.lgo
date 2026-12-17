@@ -1,0 +1,431 @@
+package wire
+
+import (
+	"slices"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+const (
+	DisplayID    uint32 = 1
+	ClientIDMin  uint32 = 2
+	ClientIDMax  uint32 = 0xfeffffff
+	ServerIDMin  uint32 = 0xff000000
+	ServerIDMax  uint32 = 0xffffffff
+)
+
+type Object struct {
+	Interface string
+	Version   uint32
+}
+
+type UnknownObjectError struct {
+	ID uint32
+}
+
+func (e *UnknownObjectError) Error() string {
+	return $"wire unknown object {e.ID}"
+}
+
+type NewIDError struct {
+	ID     uint32
+	Reason string
+}
+
+func (e *NewIDError) Error() string {
+	return $"wire invalid new_id {e.ID}: {e.Reason}"
+}
+
+type InterfaceMismatchError struct {
+	ID   uint32
+	Want string
+	Got  string
+}
+
+func (e *InterfaceMismatchError) Error() string {
+	return $"wire object {e.ID} is {e.Got}, want {e.Want}"
+}
+
+type VersionError struct {
+	ID        uint32
+	Interface string
+	Message   string
+	Have      uint32
+	Need      uint32
+}
+
+func (e *VersionError) Error() string {
+	return $"wire {e.Interface}.{e.Message} on {e.ID} needs version {e.Need}, bound at {e.Have}"
+}
+
+type DeprecatedError struct {
+	ID        uint32
+	Interface string
+	Message   string
+	Have      uint32
+	Since     uint32
+}
+
+func (e *DeprecatedError) Error() string {
+	return $"wire {e.Interface}.{e.Message} on {e.ID} is deprecated since {e.Since}, bound at {e.Have}"
+}
+
+type ProtocolError struct {
+	ID     uint32
+	Opcode uint16
+	Reason string
+}
+
+func (e *ProtocolError) Error() string {
+	return $"wire protocol error on object {e.ID} opcode {e.Opcode}: {e.Reason}"
+}
+
+type proxyState uint8
+
+const (
+	active proxyState = iota
+	idDeleted
+	clientZombie
+	discardOnly
+	retiredServer
+)
+
+type proxy struct {
+	object Object
+	state  proxyState
+}
+
+func (p proxy) dropsEvents() bool {
+	return p.state != active && p.state != idDeleted
+}
+
+type ObjectMap struct {
+	objects    map[uint32]proxy
+	nextClient uint64
+	nextServer uint64
+	freeClient []uint32
+	closer     FdCloser
+}
+
+// NewObjectMap requires a non-nil closer for dropped and rejected events.
+func NewObjectMap(closer FdCloser) *ObjectMap {
+	return &ObjectMap{
+		objects:    map[uint32]proxy{DisplayID: {object: Object{Interface: "wl_display", Version: 1}}},
+		nextClient: uint64(ClientIDMin),
+		nextServer: uint64(ServerIDMin),
+		closer:     requireCloser(closer),
+	}
+}
+
+func (m *ObjectMap) Lookup(id uint32) (Object, bool) {
+	p, ok := m.objects[id]
+	if !ok || p.dropsEvents() {
+		return Object{}, false
+	}
+	return p.object, true
+}
+
+func (m *ObjectMap) Zombie(id uint32) bool {
+	p, ok := m.objects[id]
+	return ok && p.state == clientZombie
+}
+
+func (m *ObjectMap) NextClientID() uint32 {
+	if len(m.freeClient) > 0 {
+		return m.freeClient[0]
+	}
+	if m.nextClient > uint64(ClientIDMax) {
+		return 0
+	}
+	return uint32(m.nextClient)
+}
+
+func (m *ObjectMap) freeClientID(id uint32) {
+	delete(m.objects, id)
+	pos, _ := slices.BinarySearch(m.freeClient, id)
+	m.freeClient = slices.Insert(m.freeClient, pos, id)
+}
+
+func (m *ObjectMap) retire(id uint32) {
+	p, ok := m.objects[id]
+	if !ok || id == DisplayID {
+		return
+	}
+	switch {
+	case id >= ServerIDMin:
+		p.state = retiredServer
+	case p.state == idDeleted:
+		m.freeClientID(id)
+		return
+	default:
+		p.state = clientZombie
+	}
+	m.objects[id] = p
+}
+
+// Cancel releases a live proxy locally without a wire request. Cancel
+// pending frame callbacks when tearing down a surface that may never commit.
+func (m *ObjectMap) Cancel(id uint32) error {
+	if id == DisplayID {
+		return &ProtocolError{ID: id, Reason: "cannot cancel the display"}
+	}
+	if _, live := m.Lookup(id); !live {
+		return &UnknownObjectError{ID: id}
+	}
+	m.retire(id)
+	return nil
+}
+
+func (m *ObjectMap) acknowledge(id uint32, opcode uint16) error {
+	if id < ClientIDMin || id > ClientIDMax {
+		return &ProtocolError{ID: id, Opcode: opcode, Reason: "delete_id outside client range"}
+	}
+	p, ok := m.objects[id]
+	if !ok {
+		return &ProtocolError{ID: id, Opcode: opcode, Reason: "delete_id on unallocated object"}
+	}
+	if p.state == clientZombie {
+		m.freeClientID(id)
+		return nil
+	}
+	p.state = idDeleted
+	m.objects[id] = p
+	return nil
+}
+
+type creation struct {
+	id  uint32
+	obj Object
+}
+
+type objectPlan struct {
+	creations  []creation
+	nextClient uint64
+	nextServer uint64
+	freeClient []uint32
+}
+
+func (m *ObjectMap) newPlan() objectPlan {
+	return objectPlan{nextClient: m.nextClient, nextServer: m.nextServer, freeClient: m.freeClient}
+}
+
+func (m *ObjectMap) applyPlan(plan objectPlan, state proxyState) {
+	for _, c := range plan.creations {
+		m.objects[c.id] = proxy{object: c.obj, state: state}
+	}
+	m.nextClient = plan.nextClient
+	m.nextServer = plan.nextServer
+	m.freeClient = plan.freeClient
+}
+
+func (p *objectPlan) create(parent Object, a proto.Arg, v Value) error {
+	id := v.Uint()
+	for _, c := range p.creations {
+		if c.id == id {
+			return &NewIDError{ID: id, Reason: "duplicate"}
+		}
+	}
+	child := childObject(parent, a, v)?
+	p.creations = append(p.creations, creation{id: id, obj: child})
+	return nil
+}
+
+func childObject(parent Object, a proto.Arg, v Value) (Object, error) {
+	if a.Generic() {
+		iface := proto.FindBytes(v.Bytes)?
+		if v.Ver == 0 || v.Ver > iface.Version {
+			return Object{}, &NewIDError{ID: v.Uint(), Reason: "bad version"}
+		}
+		return Object{Interface: iface.Name, Version: v.Ver}, nil
+	}
+	iface := proto.Find(a.Iface)?
+	return Object{Interface: iface.Name, Version: min(parent.Version, iface.Version)}, nil
+}
+
+func (m *ObjectMap) reserveClient(plan *objectPlan, id uint32) error {
+	if id < ClientIDMin || id > ClientIDMax {
+		return &NewIDError{ID: id, Reason: "out of client range"}
+	}
+	if _, ok := m.objects[id]; ok {
+		return &NewIDError{ID: id, Reason: "in use"}
+	}
+	switch {
+	case uint64(id) == plan.nextClient:
+		plan.nextClient++
+	case len(plan.freeClient) > 0 && id == plan.freeClient[0]:
+		plan.freeClient = plan.freeClient[1:]
+	default:
+		return &NewIDError{ID: id, Reason: "not smallest free or high-water"}
+	}
+	return nil
+}
+
+func (m *ObjectMap) reserveServer(plan *objectPlan, id uint32) error {
+	if id < ServerIDMin {
+		return &NewIDError{ID: id, Reason: "out of server range"}
+	}
+	if uint64(id) > plan.nextServer {
+		return &NewIDError{ID: id, Reason: "above high-water"}
+	}
+	if p, ok := m.objects[id]; ok && p.state != retiredServer {
+		return &NewIDError{ID: id, Reason: "in use"}
+	}
+	if uint64(id) == plan.nextServer {
+		plan.nextServer++
+	}
+	return nil
+}
+
+func checkMessageVersion(obj uint32, entry Object, msg proto.Message) error {
+	if msg.Since > entry.Version {
+		return &VersionError{ID: obj, Interface: entry.Interface, Message: msg.Name, Have: entry.Version, Need: msg.Since}
+	}
+	if msg.DeprecatedSince != 0 && entry.Version >= msg.DeprecatedSince {
+		return &DeprecatedError{ID: obj, Interface: entry.Interface, Message: msg.Name, Have: entry.Version, Since: msg.DeprecatedSince}
+	}
+	return nil
+}
+
+func (m *ObjectMap) checkRequestObjectArg(a proto.Arg, id uint32) error {
+	if id == 0 {
+		return nil
+	}
+	entry, ok := m.Lookup(id)
+	if !ok {
+		return &UnknownObjectError{ID: id}
+	}
+	if a.Iface != "" && entry.Interface != a.Iface {
+		return &InterfaceMismatchError{ID: id, Want: a.Iface, Got: entry.Interface}
+	}
+	return nil
+}
+
+func (m *ObjectMap) admitRequest(obj uint32, opcode uint16) (Object, proto.Message, error) {
+	p, exists := m.objects[obj]
+	discardedOffer := exists && p.state == discardOnly && p.object.Interface == "wl_data_offer"
+	if !exists || (p.dropsEvents() && !discardedOffer) {
+		return Object{}, proto.Message{}, &UnknownObjectError{ID: obj}
+	}
+	entry := p.object
+	iface := proto.Find(entry.Interface)?
+	msg, err := iface.Request(opcode)
+	if err != nil {
+		if discardedOffer {
+			return Object{}, proto.Message{}, &UnknownObjectError{ID: obj}
+		}
+		return Object{}, proto.Message{}, err
+	}
+	if discardedOffer && !msg.Destructor {
+		return Object{}, proto.Message{}, &UnknownObjectError{ID: obj}
+	}
+	checkMessageVersion(obj, entry, msg)?
+	return entry, msg, nil
+}
+
+func (m *ObjectMap) Request(obj uint32, opcode uint16, args []Value) ([]byte, []int, error) {
+	entry, msg := m.admitRequest(obj, opcode)?
+	frame, fds := Encode(msg, obj, args)?
+	plan := m.newPlan()
+	for i, a := range msg.Args {
+		switch a.Type {
+		case proto.TObject:
+			m.checkRequestObjectArg(a, args[i].Uint())?
+		case proto.TNewID:
+			m.reserveClient(&plan, args[i].Uint())?
+			plan.create(entry, a, args[i])?
+		}
+	}
+	m.applyPlan(plan, active)
+	if msg.Destructor {
+		m.retire(obj)
+	}
+	if idx := proto.DestroyedArg(entry.Interface, msg.Name); idx >= 0 {
+		m.retire(args[idx].Uint())
+	}
+	return frame, fds, nil
+}
+
+func (m *ObjectMap) checkEventObjectArg(sender proxy, a proto.Arg, v *Value) error {
+	id := v.Uint()
+	if id == 0 {
+		return nil
+	}
+	p, ok := m.objects[id]
+	if !ok {
+		return &ProtocolError{ID: id, Reason: "event names unknown object"}
+	}
+	if p.state == clientZombie {
+		v.Num = 0
+		return nil
+	}
+	if p.dropsEvents() && !sender.dropsEvents() {
+		return &ProtocolError{ID: id, Reason: "event names unavailable server object"}
+	}
+	if a.Iface != "" && p.object.Interface != a.Iface {
+		return &InterfaceMismatchError{ID: id, Want: a.Iface, Got: p.object.Interface}
+	}
+	return nil
+}
+
+type event struct {
+	id     uint32
+	sender proxy
+	msg    proto.Message
+}
+
+func (m *ObjectMap) resolveEvent(frame []byte) (event, error) {
+	id, opcode := DecodeHeader(frame)?
+	sender, known := m.objects[id]
+	if !known {
+		return event{}, &ProtocolError{ID: id, Opcode: opcode, Reason: "event on unknown object"}
+	}
+	iface := proto.Find(sender.object.Interface)?
+	msg, err := iface.Event(opcode)
+	if err != nil {
+		return event{}, &ProtocolError{ID: id, Opcode: opcode, Reason: "event on unknown opcode"}
+	}
+	return event{id: id, sender: sender, msg: msg}, nil
+}
+
+// EventFds gives the FIFO prefix to take for the next event, including dropped events.
+func (m *ObjectMap) EventFds(frame []byte) (int, error) {
+	e := m.resolveEvent(frame)?
+	return e.msg.FdCount(), nil
+}
+
+// Received transfers descriptors to out only for a delivered event. Both
+// rejected and discarded events close the entire incoming descriptor list.
+func (m *ObjectMap) Received(frame []byte, fds []int, out []Value) (bool, error) {
+	errdefer fireClose(m.closer, fds)
+	e := m.resolveEvent(frame)?
+	checkMessageVersion(e.id, e.sender.object, e.msg)?
+	vals := DecodeInto(e.msg, frame, fds, out)?
+	if e.id == DisplayID && e.msg.Name == "delete_id" {
+		return false, m.acknowledge(vals[0].Uint(), e.msg.Opcode)
+	}
+	plan := m.newPlan()
+	for i, a := range e.msg.Args {
+		switch a.Type {
+		case proto.TObject:
+			m.checkEventObjectArg(e.sender, a, &vals[i])?
+		case proto.TNewID:
+			m.reserveServer(&plan, vals[i].Uint())?
+			plan.create(e.sender.object, a, vals[i])?
+		}
+	}
+	drop := e.sender.dropsEvents()
+	if drop {
+		m.applyPlan(plan, discardOnly)
+		fireClose(m.closer, fds)
+	} else {
+		m.applyPlan(plan, active)
+	}
+	if e.msg.Destructor {
+		if e.id >= ServerIDMin {
+			delete(m.objects, e.id)
+		} else {
+			m.retire(e.id)
+		}
+	}
+	return drop, nil
+}

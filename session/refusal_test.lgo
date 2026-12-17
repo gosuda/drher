@@ -1,0 +1,266 @@
+package session_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+const (
+	codeInvalid  = 3
+	codeLimit    = 4
+	codeDenied   = 5
+	codeConflict = 6
+)
+
+type refusalCase struct {
+	name  string
+	code  uint16
+	build func(w *world) session.Command
+}
+
+func deniedCases() []refusalCase {
+	return []refusalCase{
+		{"missingPane", codeDenied, func(w *world) session.Command {
+			return session.Divide{Layout: 1, Pane: 999, Start: term}
+		}},
+		{"parkedPane", codeDenied, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			b := w.divide(a, session.LeftRight)
+			w.close(session.PaneKind, b)
+			return session.Divide{Layout: w.serial(b), Pane: b, Start: term}
+		}},
+		{"parkedProjectOnOpen", codeDenied, func(w *world) session.Command {
+			p, _ := w.open(0, hostPath("/w/a"))
+			w.close(session.ProjectKind, p)
+			return session.Open{Layout: w.serial(p), Folder: hostPath("/w/a"), Resolved: hostPath("/w/a"), Start: term}
+		}},
+		{"restoreAtDeadline", codeDenied, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			park := w.close(session.PaneKind, w.divide(a, session.LeftRight))
+			w.now += 8 * time.Second
+			return session.Restore{Layout: w.serial(park), Park: park}
+		}},
+		{"restoreConsumed", codeDenied, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			park := w.close(session.PaneKind, w.divide(a, session.LeftRight))
+			w.do(session.Restore{Layout: w.serial(park), Park: park})
+			return session.Restore{Layout: w.serial(park), Park: park}
+		}},
+		{"deniedBeforeConflict", codeDenied, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			b := w.divide(a, session.LeftRight)
+			w.close(session.PaneKind, b)
+			return session.Move{Layout: w.serial(a) - 1, Pane: a, Beside: b}
+		}},
+	}
+}
+
+func conflictCases() []refusalCase {
+	return []refusalCase{
+		{"staleLayout", codeConflict, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			return session.Divide{Layout: w.serial(a) - 1, Pane: a, Start: term}
+		}},
+		{"reservedView", codeConflict, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			w.close(session.PaneKind, w.divide(a, session.LeftRight))
+			return session.Divide{Layout: w.serial(a), Pane: a, Start: term}
+		}},
+		{"overlappingReservation", codeConflict, func(w *world) session.Command {
+			p, a := w.open(0, hostPath("/w/a"))
+			w.close(session.PaneKind, w.divide(a, session.LeftRight))
+			return session.Close{Layout: w.serial(p), Kind: session.ProjectKind, Target: p}
+		}},
+		{"conflictBeforeLimit", codeConflict, func(w *world) session.Command {
+			_, a := w.open(1, hostPath("/w/b"))
+			return session.Divide{Layout: w.serial(a) + 1, Pane: a, Start: term}
+		}},
+	}
+}
+
+func limitCases() []refusalCase {
+	return []refusalCase{
+		{"paneShare", codeLimit, func(w *world) session.Command {
+			_, a := w.open(1, hostPath("/w/b"))
+			return session.Divide{Layout: w.serial(a), Pane: a, Axis: 7, Start: term}
+		}},
+		{"splitDepth", codeLimit, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			deepest := w.chain(a, 32, alternating)
+			return session.Divide{Layout: w.serial(a), Pane: deepest, Start: term}
+		}},
+		{"moveDepth", codeLimit, func(w *world) session.Command {
+			p, a := w.open(0, hostPath("/w/a"))
+			deepest := w.chain(a, 32, alternating)
+			_, other := w.newView(p)
+			return session.Move{Layout: w.serial(a), Pane: other, Beside: deepest, Edge: 9}
+		}},
+		{"parkShare", codeLimit, func(w *world) session.Command {
+			p, a := w.open(0, hostPath("/w/a"))
+			_, b := w.newView(p)
+			_, c := w.newView(p)
+			w.close(session.PaneKind, a)
+			w.close(session.PaneKind, b)
+			return session.Close{Layout: w.serial(c), Kind: session.PaneKind, Target: c}
+		}},
+		{"startSize", codeLimit, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			return session.Divide{Layout: w.serial(a), Pane: a, Start: session.Start{Size: session.Size{Columns: 1025, Rows: 0}}}
+		}},
+		{"extent", codeLimit, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			deepest := w.chain(a, 31, across)
+			return session.Divide{Layout: w.serial(a), Pane: deepest, Axis: session.LeftRight, Start: term}
+		}},
+		{"projectShare", codeLimit, func(w *world) session.Command {
+			w.open(1, hostPath("/w/b"))
+			return session.Open{Layout: 1<<58 | w.Tree().Serial(1), Folder: hostPath("/w/b2"), Resolved: hostPath("/w/b2"), Start: term}
+		}},
+	}
+}
+
+func invalidLayoutCases() []refusalCase {
+	return []refusalCase{
+		{"axis", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			return session.Divide{Layout: w.serial(a), Pane: a, Axis: 2, Start: term}
+		}},
+		{"edge", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			b := w.divide(a, session.LeftRight)
+			return session.Move{Layout: w.serial(a), Pane: a, Beside: b, Edge: 4}
+		}},
+		{"samePane", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			return session.Swap{Layout: w.serial(a), Pane: a, Other: a}
+		}},
+		{"otherProject", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			_, b := w.open(0, hostPath("/w/c"))
+			return session.Move{Layout: w.serial(a), Pane: a, Beside: b}
+		}},
+		{"otherScope", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			_, b := w.open(1, hostPath("/w/b"))
+			return session.Swap{Layout: w.serial(a), Pane: a, Other: b}
+		}},
+		{"ratioZero", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			b := w.divide(a, session.LeftRight)
+			return session.Proportion{Layout: w.serial(a), First: a, Second: b, Ratio: 0}
+		}},
+		{"ratioWhole", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			b := w.divide(a, session.LeftRight)
+			return session.Proportion{Layout: w.serial(a), First: a, Second: b, Ratio: 10000}
+		}},
+		{"unorderedLeaves", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			b := w.divide(a, session.LeftRight)
+			return session.Proportion{Layout: w.serial(a), First: b, Second: a, Ratio: 3000}
+		}},
+		{"leavesInTwoViews", codeInvalid, func(w *world) session.Command {
+			p, a := w.open(0, hostPath("/w/a"))
+			_, b := w.newView(p)
+			return session.Proportion{Layout: w.serial(a), First: a, Second: b, Ratio: 3000}
+		}},
+	}
+}
+
+func invalidArgumentCases() []refusalCase {
+	return []refusalCase{
+		{"kindMismatch", codeInvalid, func(w *world) session.Command {
+			_, a := w.open(0, hostPath("/w/a"))
+			return session.Close{Layout: w.serial(a), Kind: session.ViewKind, Target: a}
+		}},
+		{"zeroSize", codeInvalid, func(w *world) session.Command {
+			p, _ := w.open(0, hostPath("/w/a"))
+			return session.NewView{Layout: w.serial(p), Project: p, Start: session.Start{Size: session.Size{Columns: 0, Rows: 24}}}
+		}},
+		{"program", codeInvalid, func(w *world) session.Command {
+			p, _ := w.open(0, hostPath("/w/a"))
+			return session.NewView{Layout: w.serial(p), Project: p, Start: session.Start{Program: "\xff", Size: term.Size}}
+		}},
+		{"emptyFolder", codeInvalid, func(w *world) session.Command {
+			return session.Open{Layout: 1, Start: term}
+		}},
+		{"nilCommand", codeInvalid, func(w *world) session.Command { return nil }},
+	}
+}
+
+func TestRefusalCodesAndOrder(t *testing.T) {
+	var cases []refusalCase
+	for _, group := range [][]refusalCase{deniedCases(), conflictCases(), limitCases(), invalidLayoutCases(), invalidArgumentCases()} {
+		cases = append(cases, group...)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := roomy(t)
+			c := tc.build(w)
+			if got := w.refusal(c); uint16(got) != tc.code {
+				t.Fatalf("Prepare(%+v) = %v, want protocol code %d", c, got, tc.code)
+			}
+		})
+	}
+}
+
+func TestUnassignedFolderIsDeniedRegardlessOfOwner(t *testing.T) {
+	w := roomy(t)
+	check := func(phase string) {
+		t.Helper()
+		for _, resolved := range []string{hostPath("/unassigned"), hostPath("/out-of-range")} {
+			for _, serial := range []uint64{1, w.Tree().Serial(0), w.Tree().Serial(1)+1} {
+				cmd := session.Open{Layout: serial, Folder: hostPath("/w/a"), Resolved: resolved, Start: term}
+				if got := w.refusal(cmd); got != session.Denied {
+					t.Fatalf("%s: Open(%q) layout %d = %v, want Denied", phase, resolved, serial, got)
+				}
+			}
+		}
+	}
+	check("absent")
+	p, _ := w.open(0, hostPath("/w/a"))
+	check("active")
+	w.close(session.ProjectKind, p)
+	check("parked")
+	w.now = parkFor
+	check("due")
+	w.Expire(w.now)
+	check("expired")
+	reopen := w.do(session.Open{Layout: w.Tree().Serial(0), Folder: hostPath("/alias"), Resolved: hostPath("/w/a"), Start: term})
+	if reopen.Result == p || reopen.Result.Scope() != 0 || len(reopen.Launches) != 1 || reopen.Launches[0].Folder != hostPath("/w/a") {
+		t.Fatalf("reopen used the display spelling or reused retired project %d: %+v", p, reopen)
+	}
+}
+
+func TestCommitRefusesStalePlan(t *testing.T) {
+	w := roomy(t)
+	p, a := w.open(0, hostPath("/w/a"))
+	cmd := session.Divide{Layout: w.serial(a), Pane: a, Start: term}
+	_, stale := w.Prepare(cmd, w.now)
+	_, lost := w.Prepare(cmd, w.now)
+	w.newView(p)
+	if got := w.Commit(stale, w.now).Refusal; got != session.Conflict {
+		t.Fatalf("stale commit = %v, want Conflict", got)
+	}
+	w.close(session.PaneKind, a)
+	if got := w.Commit(lost, w.now).Refusal; got != session.Denied {
+		t.Fatalf("lost target = %v, want Denied before Conflict", got)
+	}
+	if n := session.Outstanding(w.Instance); n != 0 {
+		t.Fatalf("refused commits retained %d claims", n)
+	}
+}
+
+func TestPlanSurvivesExitAndOtherScopes(t *testing.T) {
+	w := roomy(t)
+	_, a := w.open(0, hostPath("/w/a"))
+	_, plan := w.Prepare(session.Divide{Layout: w.serial(a), Pane: a, Start: term}, w.now)
+	w.Exit(a)
+	w.open(1, hostPath("/w/b"))
+	committed := w.Commit(plan, w.now)
+	if committed.Refusal != 0 || w.Tree().Pane(plan.Result) == nil || (w.Tree().Pane(a)?.Status ?? session.Live) != session.Exited {
+		t.Fatalf("Commit after Exit and a scope-1 edit did not preserve both identities: %v", committed.Refusal)
+	}
+}
