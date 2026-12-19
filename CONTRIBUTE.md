@@ -30,7 +30,7 @@ Do not save an expected output and compare against it. Do not assert on source t
 
 ## LoGOs defects
 
-A defect in the LoGOs compiler, runtime, or tools is reported on `gosuda/LoGOs` as an issue with a solution pull request. Reduce it to a small case first. Do not hide it behind a workaround in drher.
+Publish a fixed defect in the LoGOs compiler, runtime, or tools on `gosuda/LoGOs` as one pull request and no separate issue. Publish an enhancement or an unfixed defect there as one issue and no pull request. Reduce a defect to a small case first. Do not hide it behind a workaround in drher.
 
 ## Commits and pull requests
 
