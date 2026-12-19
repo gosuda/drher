@@ -29,7 +29,7 @@ drher is a runtime and terminal for coding agents. All product code is LoGOs (`.
 
 - When work finds a defect in the LoGOs compiler, runtime, or tools, do not work around it silently. [Richard Feynman]
 - Reduce it to a small case. Record the exact command, the LoGOs commit, the expected result, and the actual result. [Edward Tufte]
-- Publish it on `gosuda/LoGOs` as one issue and one solution pull request whose body contains `Fixes #<n>`. [Christopher Alexander]
+- Publish a fixed defect on `gosuda/LoGOs` as one pull request and no separate issue. Publish an enhancement or an unfixed defect there as one issue and no pull request. [Christopher Alexander]
 
 ## Publication
 
