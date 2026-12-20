@@ -1,0 +1,191 @@
+package protospec_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/internal/protospec"
+)
+
+func TestDeclarationIsClosed(t *testing.T) {
+	if err := protospec.Validate(); err != nil {
+		t.Fatalf("declaration validation failed: %v", err)
+	}
+	if len(protospec.Records) != 31 {
+		t.Fatalf("got %d records, want 31", len(protospec.Records))
+	}
+	if len(protospec.FailureCodes) != 13 {
+		t.Fatalf("got %d failure codes, want 13", len(protospec.FailureCodes))
+	}
+	for _, op := range []uint16{0, 6, 7, 8, 9, 16, 37} {
+		if r, ok := protospec.RecordByOp(op); ok {
+			t.Fatalf("operation %d is declared as %s", op, r.Name)
+		}
+	}
+}
+
+// TestValidateRejectsBrokenDeclaration breaks the declaration in memory twice
+// and requires the load-time check to reject each fault.
+func TestValidateRejectsBrokenDeclaration(t *testing.T) {
+	headerKind := protospec.Header[0].Kind
+	protospec.Header[0].Kind = protospec.U16
+	err := protospec.Validate()
+	protospec.Header[0].Kind = headerKind
+	if err == nil {
+		t.Fatal("Validate accepted a 22-byte header")
+	}
+	second := protospec.Records[1].Op
+	protospec.Records[1].Op = protospec.Records[0].Op
+	err = protospec.Validate()
+	protospec.Records[1].Op = second
+	if err == nil {
+		t.Fatal("Validate accepted a repeated operation number")
+	}
+}
+
+func TestValidateRejectsUnboundedList(t *testing.T) {
+	tree, ok := protospec.RecordByOp(5)
+	if !ok {
+		t.Fatal("missing Tree")
+	}
+	maximum := tree.Fields[0].Max
+	tree.Fields[0].Max = 0
+	t.Cleanup(func() { tree.Fields[0].Max = maximum })
+	if err := protospec.Validate(); err == nil {
+		t.Fatal("Validate accepted Tree.scopes without a bound")
+	}
+}
+
+// TestValidateRejectsMisplacedOrEndlessTypes requires the kind of each reference
+// before the cycle shortcut, and a list, an array or a choice in every cycle.
+func TestValidateRejectsMisplacedOrEndlessTypes(t *testing.T) {
+	node := typeIndex(t, "Node")
+	alts := protospec.Types[node].Alts
+	protospec.Types[node].Alts = append(append([]protospec.Alt(nil), alts...), protospec.Alt{Tag: 2, Type: "Node", Cite: alts[0].Cite})
+	err := protospec.Validate()
+	protospec.Types[node].Alts = alts
+	if err == nil {
+		t.Fatal("Validate accepted the choice Node as an alternative of Node")
+	}
+	size := typeIndex(t, "Size")
+	fields := protospec.Types[size].Fields
+	protospec.Types[size].Fields = append(append([]protospec.Field(nil), fields...), protospec.Field{Name: "start", Kind: protospec.Struct, Ref: "Start"})
+	err = protospec.Validate()
+	protospec.Types[size].Fields = fields
+	if err == nil {
+		t.Fatal("Validate accepted Size and Start that contain each other")
+	}
+	if err := protospec.Validate(); err != nil {
+		t.Fatalf("the restored declaration fails: %v", err)
+	}
+}
+
+func TestValidateRejectsAmbiguousBoundsAndRequiredCycles(t *testing.T) {
+	t.Run("conflicting title capacity", func(t *testing.T) {
+		picture, ok := protospec.RecordByOp(30)
+		if !ok {
+			t.Fatal("missing Picture")
+		}
+		titleIndex := -1
+		for i := range picture.Fields {
+			if picture.Fields[i].Name == "title" {
+				titleIndex = i
+				break
+			}
+		}
+		if titleIndex < 0 {
+			t.Fatal("missing Picture.title")
+		}
+		maximum := picture.Fields[titleIndex].Max
+		limit := picture.Fields[titleIndex].Limit
+		defer func() {
+			picture.Fields[titleIndex].Max = maximum
+			picture.Fields[titleIndex].Limit = limit
+		}()
+		picture.Fields[titleIndex].Max = 1
+		err := protospec.Validate()
+		if err == nil {
+			t.Fatal("Validate accepted Picture.title with conflicting Max and Limit")
+		}
+		if !strings.Contains(err.Error(), "title") {
+			t.Fatalf("Validate error %q does not mention title", err.Error())
+		}
+	})
+
+	t.Run("cycle hidden behind list", func(t *testing.T) {
+		scope := typeIndex(t, "Scope")
+		project := typeIndex(t, "Project")
+		scopeFields := protospec.Types[scope].Fields
+		projectFields := protospec.Types[project].Fields
+		defer func() { protospec.Types[scope].Fields = scopeFields }()
+		defer func() { protospec.Types[project].Fields = projectFields }()
+		protospec.Types[project].Fields = append(protospec.Types[project].Fields, protospec.Field{Name: "scope", Kind: protospec.Struct, Ref: "Scope"})
+		protospec.Types[scope].Fields = append(protospec.Types[scope].Fields, protospec.Field{Name: "project", Kind: protospec.Struct, Ref: "Project"})
+		err := protospec.Validate()
+		if err == nil {
+			t.Fatal("Validate accepted a required Scope/Project cycle hidden behind a list")
+		}
+		if !strings.Contains(err.Error(), "contains itself") {
+			t.Fatalf("Validate error %q does not report a type that contains itself", err.Error())
+		}
+	})
+}
+
+// TestValidateRefusesChoicesWithoutEnd requires a finite value of every choice and
+// a depth bound on a choice that an alternative holds again.
+func TestValidateRefusesChoicesWithoutEnd(t *testing.T) {
+	node := typeIndex(t, "Node")
+	alts, depth := protospec.Types[node].Alts, protospec.Types[node].MaxSplits
+	protospec.Types[node].Alts = alts[1:]
+	err := protospec.Validate()
+	protospec.Types[node].Alts = alts
+	if err == nil || !strings.Contains(err.Error(), "has no finite value") {
+		t.Errorf("Validate accepted Node with Split as its only alternative: %v", err)
+	}
+	protospec.Types[node].MaxSplits = 0
+	err = protospec.Validate()
+	protospec.Types[node].MaxSplits = depth
+	if err == nil || !strings.Contains(err.Error(), "Node holds itself without a depth bound") {
+		t.Errorf("Validate accepted Node with no bound on its Split depth: %v", err)
+	}
+}
+
+// TestValidateRefusesUncitedRules requires a citation of every rule beyond a
+// layout, and a Handle only for a layout. Each case enters a rule that the approved
+// protocol does not state.
+func TestValidateRefusesUncitedRules(t *testing.T) {
+	lease, _ := protospec.RecordByOp(35)
+	duration := &lease.Fields[2]
+	duration.Max = 30000
+	err := protospec.Validate()
+	duration.Max = 0
+	if err == nil || !strings.Contains(err.Error(), "Lease.durationMs: a rule needs a citation") {
+		t.Errorf("Validate accepted an uncited wire bound on Lease.durationMs: %v", err)
+	}
+	watch, _ := protospec.RecordByOp(20)
+	watch.Fields[0].Kind = protospec.Handle
+	err = protospec.Validate()
+	watch.Fields[0].Kind = protospec.ID
+	if err == nil || !strings.Contains(err.Error(), "Watch.pane: only a layout field is a Handle") {
+		t.Errorf("Validate accepted a Handle for Watch.pane: %v", err)
+	}
+	divide, _ := protospec.RecordByOp(12)
+	cites := divide.Fields[2].Cites
+	divide.Fields[2].Cites = nil
+	err = protospec.Validate()
+	divide.Fields[2].Cites = cites
+	if err == nil || !strings.Contains(err.Error(), "Divide.axis: a rule needs a citation") {
+		t.Errorf("Validate accepted Divide.axis without a citation: %v", err)
+	}
+}
+
+func typeIndex(t *testing.T, name string) int {
+	t.Helper()
+	for i, td := range protospec.Types {
+		if td.Name == name {
+			return i
+		}
+	}
+	t.Fatalf("no type %s", name)
+	return 0
+}

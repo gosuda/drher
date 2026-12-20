@@ -1,0 +1,199 @@
+package protospec_test
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/internal/protospec"
+)
+
+// continuation is the line break of a layout that continues after a comma.
+var continuation = regexp.MustCompile(`,\n[ \t]+`)
+
+// approvedFiles caches the approved protocol: testdata/baseline holds the copy of
+// docs/protocol.md and docs/protocol/ that the owner approved, unchanged.
+var approvedFiles = map[string]string{}
+
+// approved gives one file of the approved protocol, named as a chapter links it,
+// with each continued layout on one line.
+func approved(t *testing.T, file string) string {
+	t.Helper()
+	if text, ok := approvedFiles[file]; ok {
+		return text
+	}
+	data, err := os.ReadFile(filepath.Join("testdata", "baseline", "protocol", file))
+	if err != nil {
+		t.Fatalf("approved protocol: %v", err)
+	}
+	text := continuation.ReplaceAllString(string(data), ",")
+	approvedFiles[file] = text
+	return text
+}
+
+type cited struct {
+	owner string
+	cite  protospec.Cite
+}
+
+var steps = []protospec.Step{protospec.EmptyTextStep, protospec.LimitStep, protospec.ArgumentStep}
+
+// citations lists every citation of the declaration with the rule that cites it.
+func citations() []cited {
+	var out []cited
+	add := func(owner string, cites ...protospec.Cite) {
+		for _, c := range cites {
+			out = append(out, cited{owner: owner, cite: c})
+		}
+	}
+	for _, c := range protospec.Constants {
+		add(c.Name, c.Cite)
+	}
+	for _, s := range steps {
+		add("step "+strconv.FormatUint(s.Order, 10), s.Cite)
+	}
+	for k, c := range protospec.KindCites {
+		add("kind "+strconv.Itoa(k), c)
+	}
+	for tail, c := range protospec.TailCites {
+		add("tail "+strconv.Itoa(tail), c)
+	}
+	for m, mode := range protospec.PeerModes {
+		add("mode "+strconv.Itoa(m), mode.Cites...)
+	}
+	fields := func(owner string, list []protospec.Field) {
+		for _, f := range list {
+			add(owner+"."+f.Name, f.Cites...)
+		}
+	}
+	for _, r := range protospec.Records {
+		add(r.Name, r.Sent)
+		if r.ClientClose.Quote != "" {
+			add(r.Name, r.ClientClose)
+		}
+		fields(r.Name, r.Fields)
+	}
+	for _, td := range protospec.Types {
+		if td.MaxSplits != 0 {
+			add(td.Name, td.SplitCite)
+		}
+		for _, a := range td.Alts {
+			add(td.Name+"."+a.Type, a.Cite)
+		}
+		fields(td.Name, td.Fields)
+	}
+	return out
+}
+
+// TestCitationsQuoteTheApprovedProtocol requires every quote of the declaration to
+// occur in the approved copy of its file, and the quote of each constant and step
+// to state its number and its failure code. A bound that the approved protocol
+// does not state cannot cite a sentence, and Validate refuses it without one.
+func TestCitationsQuoteTheApprovedProtocol(t *testing.T) {
+	for _, c := range citations() {
+		if !strings.Contains(approved(t, c.cite.File), c.cite.Quote) {
+			t.Errorf("%s cites %s %q, which the approved protocol does not state", c.owner, c.cite.File, c.cite.Quote)
+		}
+	}
+	for _, c := range protospec.Constants {
+		if number := strconv.FormatUint(c.Value, 10); c.Value != 0 && !strings.Contains(c.Cite.Quote, number) {
+			t.Errorf("%s = %s: its quote %q states another number", c.Name, number, c.Cite.Quote)
+		}
+	}
+	for _, s := range steps {
+		if order := strconv.FormatUint(s.Order, 10) + "."; !strings.Contains(s.Cite.Quote, order) || !strings.Contains(s.Cite.Quote, "`"+s.Code+"`") {
+			t.Errorf("step %s with code %s: its quote %q states another step or code", order, s.Code, s.Cite.Quote)
+		}
+	}
+}
+
+// TestLayoutsAreTheApprovedLayouts renders each field list in the approved
+// notation and requires the approved chapter to state it after the quoted name:
+// the names, order and types of the fields, and the bound of every text and list.
+// A layout field is an approved `ID`, or `u64` where zero is permitted.
+func TestLayoutsAreTheApprovedLayouts(t *testing.T) {
+	for _, r := range protospec.Records {
+		requireLayout(t, r.Name, r.Layout, fieldList(t, r.Fields))
+	}
+	for _, td := range protospec.Types {
+		list := fieldList(t, td.Fields)
+		if len(td.Alts) != 0 {
+			list = choiceList(td.Alts)
+		}
+		requireLayout(t, td.Name, td.Layout, list)
+	}
+	framing := approved(t, "framing.md")
+	offset := 0
+	for _, f := range protospec.Header {
+		row := "| " + strconv.Itoa(offset) + " | " + strconv.Itoa(f.Kind.Width()) + " | `" + f.Kind.Notation() + "` |"
+		if !strings.Contains(framing, row) {
+			t.Errorf("header.%s: the approved header table has no row %q", f.Name, row)
+		}
+		offset += f.Kind.Width()
+	}
+}
+
+func requireLayout(t *testing.T, name string, c protospec.Cite, list string) {
+	t.Helper()
+	if !strings.Contains(approved(t, c.File), c.Quote+list) {
+		t.Errorf("%s: %s does not state %s%s", name, c.File, c.Quote, list)
+	}
+}
+
+func fieldList(t *testing.T, fields []protospec.Field) string {
+	t.Helper()
+	parts := make([]string, len(fields))
+	for i, f := range fields {
+		parts[i] = f.Name + ":" + approvedType(t, f)
+	}
+	return "(" + strings.Join(parts, ",") + ")"
+}
+
+func approvedType(t *testing.T, f protospec.Field) string {
+	t.Helper()
+	switch f.Kind {
+	case protospec.Handle:
+		return "ID"
+	case protospec.OptionalHandle:
+		return "u64"
+	case protospec.Text:
+		return "Text[" + capacity(t, f) + "]"
+	case protospec.List:
+		return "List[" + f.Ref + "," + capacity(t, f) + "]"
+	case protospec.Array:
+		return f.Ref + "[" + f.Count + "]"
+	case protospec.Struct, protospec.Choice:
+		return f.Ref
+	}
+	return f.Kind.Notation()
+}
+
+// capacity names the bound of a text or a list: its number, or its limit.
+func capacity(t *testing.T, f protospec.Field) string {
+	t.Helper()
+	if f.Limit == protospec.NoLimit {
+		return strconv.FormatUint(f.Max, 10)
+	}
+	limits, err := protospec.FieldsOf("Limits")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range limits {
+		if l.Limit == f.Limit {
+			return l.Name
+		}
+	}
+	t.Fatalf("%s names no limit of Limits", f.Name)
+	return ""
+}
+
+func choiceList(alts []protospec.Alt) string {
+	names := make([]string, len(alts))
+	for i, a := range alts {
+		names[i] = a.Type
+	}
+	return "(tag:" + protospec.ChoiceTag.Notation() + ",body:" + strings.Join(names, "|") + ")"
+}
