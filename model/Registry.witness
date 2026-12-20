@@ -1,0 +1,24 @@
+SPECIFICATION Spec
+CONSTANTS
+    People = 2
+    Slots = 2
+    Tokens = 3
+    Epochs = 2
+    CommandSlots = 2
+    LastCommand = 5
+INVARIANT ReachProofLimitsFull
+INVARIANT ReachDeadlineReleasesLink
+INVARIANT ReachResumeReserveAvailable
+INVARIANT ReachRefusalOnlyAtCapacity
+INVARIANT ReachEveryKeyCanNegotiate
+PROPERTY ReachIndependentAdmission
+PROPERTY ReachNoSeatBeforeWelcome
+PROPERTY ReachCommandCannotTakeResumeSlot
+PROPERTY ReachResetOnRestart
+PROPERTY ReachCommandRefusesOnlyAtLimit
+PROPERTY ReachTransientNeverResumes
+PROPERTY ReachNoTransientRecordAfterClose
+PROPERTY ReachGrantLossReleasesPerson
+INVARIANT ReachCommandEventuallyCloses
+PROPERTY ReachStableResume
+PROPERTY ReachOnlyMatchingEpochReplaced

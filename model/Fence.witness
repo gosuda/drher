@@ -1,0 +1,8 @@
+SPECIFICATION Spec
+PROPERTY ReachNoPreLossAdmission
+PROPERTY ReachLossRetiresEpoch
+PROPERTY ReachTargetLossLocal
+PROPERTY ReachHistoryFailureLatched
+PROPERTY ReachHistorySnapshotStale
+PROPERTY ReachHistorySnapshotCurrent
+PROPERTY ReachStartedHistoryImmutable

@@ -1,0 +1,9 @@
+SPECIFICATION Spec
+CONSTANTS
+    MaxWindow = 2
+    LastReq = 4
+INVARIANT ReachHonestBlockedWriterNoLimit
+INVARIANT ReachMaxPlusOneUnfinished
+INVARIANT ReachFaultyHitsLimit
+INVARIANT ReachHonestDrainsAndSendsNext
+PROPERTY ReachSlotReleasedAtStart
