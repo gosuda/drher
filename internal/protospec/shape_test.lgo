@@ -1,0 +1,360 @@
+package protospec_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/internal/protospec"
+)
+
+func TestDeclarationIsClosed(t *testing.T) {
+	if err := protospec.Validate(); err != nil {
+		t.Fatalf("declaration validation failed: %v", err)
+	}
+	if len(protospec.Records) != 31 {
+		t.Fatalf("got %d records, want 31", len(protospec.Records))
+	}
+	if len(protospec.FailureCodes) != 13 {
+		t.Fatalf("got %d failure codes, want 13", len(protospec.FailureCodes))
+	}
+	for _, op := range []uint16{0, 6, 7, 8, 9, 16, 37} {
+		if r, ok := protospec.RecordByOp(op); ok {
+			t.Fatalf("operation %d is declared as %s", op, r.Name)
+		}
+	}
+}
+
+// TestValidateRejectsBrokenDeclaration breaks the declaration in memory twice
+// and requires the load-time check to reject each fault.
+func TestValidateRejectsBrokenDeclaration(t *testing.T) {
+	headerKind := protospec.Header[0].Kind
+	protospec.Header[0].Kind = protospec.U16
+	err := protospec.Validate()
+	protospec.Header[0].Kind = headerKind
+	if err == nil {
+		t.Fatal("Validate accepted a 22-byte header")
+	}
+	second := protospec.Records[1].Op
+	protospec.Records[1].Op = protospec.Records[0].Op
+	err = protospec.Validate()
+	protospec.Records[1].Op = second
+	if err == nil {
+		t.Fatal("Validate accepted a repeated operation number")
+	}
+}
+
+func TestValidateRejectsUnboundedList(t *testing.T) {
+	tree, ok := protospec.RecordByOp(5)
+	if !ok {
+		t.Fatal("missing Tree")
+	}
+	maximum := tree.Fields[0].Max
+	tree.Fields[0].Max = 0
+	t.Cleanup(func() { tree.Fields[0].Max = maximum })
+	if err := protospec.Validate(); err == nil {
+		t.Fatal("Validate accepted Tree.scopes without a bound")
+	}
+}
+
+// TestValidateRejectsMisplacedOrEndlessTypes requires the kind of each reference
+// before the cycle shortcut, and a list, an array or a choice in every cycle.
+func TestValidateRejectsMisplacedOrEndlessTypes(t *testing.T) {
+	node := typeIndex(t, "Node")
+	alts := protospec.Types[node].Alts
+	protospec.Types[node].Alts = append(append([]protospec.Alt(nil), alts...), protospec.Alt{Tag: 2, Type: "Node", Cite: alts[0].Cite})
+	err := protospec.Validate()
+	protospec.Types[node].Alts = alts
+	if err == nil {
+		t.Fatal("Validate accepted the choice Node as an alternative of Node")
+	}
+	size := typeIndex(t, "Size")
+	fields := protospec.Types[size].Fields
+	protospec.Types[size].Fields = append(append([]protospec.Field(nil), fields...), protospec.Field{Name: "start", Kind: protospec.Struct, Ref: "Start"})
+	err = protospec.Validate()
+	protospec.Types[size].Fields = fields
+	if err == nil {
+		t.Fatal("Validate accepted Size and Start that contain each other")
+	}
+	if err := protospec.Validate(); err != nil {
+		t.Fatalf("the restored declaration fails: %v", err)
+	}
+}
+
+func TestValidateRejectsAmbiguousBoundsAndRequiredCycles(t *testing.T) {
+	t.Run("conflicting title capacity", func(t *testing.T) {
+		picture, ok := protospec.RecordByOp(30)
+		if !ok {
+			t.Fatal("missing Picture")
+		}
+		titleIndex := -1
+		for i := range picture.Fields {
+			if picture.Fields[i].Name == "title" {
+				titleIndex = i
+				break
+			}
+		}
+		if titleIndex < 0 {
+			t.Fatal("missing Picture.title")
+		}
+		maximum := picture.Fields[titleIndex].Max
+		limit := picture.Fields[titleIndex].Limit
+		defer func() {
+			picture.Fields[titleIndex].Max = maximum
+			picture.Fields[titleIndex].Limit = limit
+		}()
+		picture.Fields[titleIndex].Max = 1
+		err := protospec.Validate()
+		if err == nil {
+			t.Fatal("Validate accepted Picture.title with conflicting Max and Limit")
+		}
+		if !strings.Contains(err.Error(), "title") {
+			t.Fatalf("Validate error %q does not mention title", err.Error())
+		}
+	})
+
+	t.Run("cycle hidden behind list", func(t *testing.T) {
+		scope := typeIndex(t, "Scope")
+		project := typeIndex(t, "Project")
+		scopeFields := protospec.Types[scope].Fields
+		projectFields := protospec.Types[project].Fields
+		defer func() { protospec.Types[scope].Fields = scopeFields }()
+		defer func() { protospec.Types[project].Fields = projectFields }()
+		protospec.Types[project].Fields = append(protospec.Types[project].Fields, protospec.Field{Name: "scope", Kind: protospec.Struct, Ref: "Scope"})
+		protospec.Types[scope].Fields = append(protospec.Types[scope].Fields, protospec.Field{Name: "project", Kind: protospec.Struct, Ref: "Project"})
+		err := protospec.Validate()
+		if err == nil {
+			t.Fatal("Validate accepted a required Scope/Project cycle hidden behind a list")
+		}
+		if !strings.Contains(err.Error(), "contains itself") {
+			t.Fatalf("Validate error %q does not report a type that contains itself", err.Error())
+		}
+	})
+}
+
+// TestValidateRefusesChoicesWithoutEnd requires a finite value of every choice and
+// a depth bound on a choice that an alternative holds again.
+func TestValidateRefusesChoicesWithoutEnd(t *testing.T) {
+	node := typeIndex(t, "Node")
+	alts, depth := protospec.Types[node].Alts, protospec.Types[node].MaxSplits
+	protospec.Types[node].Alts = alts[1:]
+	err := protospec.Validate()
+	protospec.Types[node].Alts = alts
+	if err == nil || !strings.Contains(err.Error(), "has no finite value") {
+		t.Errorf("Validate accepted Node with Split as its only alternative: %v", err)
+	}
+	protospec.Types[node].MaxSplits = 0
+	err = protospec.Validate()
+	protospec.Types[node].MaxSplits = depth
+	if err == nil || !strings.Contains(err.Error(), "Node holds itself without a depth bound") {
+		t.Errorf("Validate accepted Node with no bound on its Split depth: %v", err)
+	}
+}
+
+// TestValidateRefusesUncitedRules requires a citation of every rule beyond a
+// layout, and a Handle only for a layout. Each case enters a rule that the approved
+// protocol does not state.
+func TestValidateRefusesUncitedRules(t *testing.T) {
+	lease, _ := protospec.RecordByOp(35)
+	duration := &lease.Fields[2]
+	duration.Max = 30000
+	err := protospec.Validate()
+	duration.Max = 0
+	if err == nil || !strings.Contains(err.Error(), "Lease.durationMs: a rule needs a citation") {
+		t.Errorf("Validate accepted an uncited wire bound on Lease.durationMs: %v", err)
+	}
+	watch, _ := protospec.RecordByOp(20)
+	watch.Fields[0].Kind = protospec.Handle
+	err = protospec.Validate()
+	watch.Fields[0].Kind = protospec.ID
+	if err == nil || !strings.Contains(err.Error(), "Watch.pane: only a layout field is a Handle") {
+		t.Errorf("Validate accepted a Handle for Watch.pane: %v", err)
+	}
+	divide, _ := protospec.RecordByOp(12)
+	cites := divide.Fields[2].Cites
+	divide.Fields[2].Cites = nil
+	err = protospec.Validate()
+	divide.Fields[2].Cites = cites
+	if err == nil || !strings.Contains(err.Error(), "Divide.axis: a rule needs a citation") {
+		t.Errorf("Validate accepted Divide.axis without a citation: %v", err)
+	}
+}
+
+func typeIndex(t *testing.T, name string) int {
+	t.Helper()
+	for i, td := range protospec.Types {
+		if td.Name == name {
+			return i
+		}
+	}
+	t.Fatalf("no type %s", name)
+	return 0
+}
+
+func TestMalformedOutcome(t *testing.T) {
+	byName := func(name string) protospec.Record {
+		t.Helper()
+		for _, r := range protospec.Records {
+			if r.Name == name {
+				return r
+			}
+		}
+		t.Fatalf("no record %s", name)
+		return protospec.Record{}
+	}
+	negToClient := protospec.Route{Phase: protospec.Negotiation, Dir: protospec.ToClient, Req: protospec.ZeroRequest}
+	sessToHost := protospec.Route{Phase: protospec.Session, Dir: protospec.ToHost, Req: protospec.ZeroRequest}
+	sessToHostNumbered := protospec.Route{Phase: protospec.Session, Dir: protospec.ToHost, Req: protospec.Numbered}
+	sessToClient := protospec.Route{Phase: protospec.Session, Dir: protospec.ToClient, Req: protospec.ZeroRequest}
+	sessToClientNumbered := protospec.Route{Phase: protospec.Session, Dir: protospec.ToClient, Req: protospec.Numbered}
+	tests := []struct {
+		record protospec.Record
+		route  protospec.Route
+		header protospec.HeaderState
+		want   protospec.MalformedAction
+	}{
+		{byName("Welcome"), negToClient, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Welcome"), negToClient, protospec.WrongVersion, protospec.SilentClose},
+		{byName("Welcome"), negToClient, protospec.StaleEpoch, protospec.SilentClose},
+		{byName("Failure"), negToClient, protospec.CurrentHeader, protospec.SilentClose},
+		// Session Failure skips in a stale epoch first; in the current epoch it closes silently even with a wrong version or an unmatched request number, because the header decides.
+		{byName("Failure"), sessToHost, protospec.StaleEpoch, protospec.SkipFrame},
+		{byName("Failure"), sessToHost, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Failure"), sessToHost, protospec.WrongVersion, protospec.SilentClose},
+		{byName("Failure"), sessToHostNumbered, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Failure"), sessToHostNumbered, protospec.WrongVersion, protospec.SilentClose},
+		{byName("Failure"), sessToClient, protospec.StaleEpoch, protospec.SkipFrame},
+		{byName("Failure"), sessToClient, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Failure"), sessToClientNumbered, protospec.CurrentHeader, protospec.SilentClose},
+		// A rule closes silently only in the current header state.
+		{byName("Picture"), sessToClient, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Picture"), sessToClient, protospec.StaleEpoch, protospec.SkipFrame},
+		{byName("Picture"), sessToClient, protospec.WrongVersion, protospec.ReplyInvalid},
+		{byName("Tree"), sessToClient, protospec.CurrentHeader, protospec.ReplyInvalid},
+		{byName("Tree"), sessToClient, protospec.StaleEpoch, protospec.SkipFrame},
+		{byName("Tree"), sessToClient, protospec.WrongVersion, protospec.ReplyInvalid},
+	}
+	for _, tc := range tests {
+		if got := tc.record.MalformedOutcome(tc.route, tc.header); got != tc.want {
+			t.Errorf("%s %v header %v: malformed outcome = %v, want %v", tc.record.Name, tc.route, tc.header, got, tc.want)
+		}
+	}
+	failure := byName("Failure")
+	found := false
+	for _, route := range failure.Routes {
+		if route == sessToClientNumbered {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("Failure has no session numbered route to the client")
+	}
+}
+
+// TestMalformedRulesNameRealRoutes breaks one malformed rule at a time, requires Validate to refuse it, and restores the declaration each case broke.
+func TestMalformedRulesNameRealRoutes(t *testing.T) {
+	recordIndex := func(name string) int {
+		t.Helper()
+		for i := range protospec.Records {
+			if protospec.Records[i].Name == name {
+				return i
+			}
+		}
+		t.Fatalf("no record %s", name)
+		return 0
+	}
+	t.Run("rule names no route", func(t *testing.T) {
+		i := recordIndex("Picture")
+		original := protospec.Records[i].Malformed
+		t.Cleanup(func() { protospec.Records[i].Malformed = original })
+		rules := append([]protospec.MalformedRule(nil), original...)
+		bogus := protospec.Route{Phase: protospec.Negotiation, Dir: protospec.ToHost, Req: protospec.ZeroRequest}
+		rules[0].Route = bogus
+		protospec.Records[i].Malformed = rules
+		if err := protospec.Validate(); err == nil || !strings.Contains(err.Error(), "names no route") {
+			t.Fatalf("Validate accepted a malformed rule that names no route: %v", err)
+		}
+	})
+	t.Run("silent-close rule removed", func(t *testing.T) {
+		i := recordIndex("Failure")
+		original := protospec.Records[i].Malformed
+		t.Cleanup(func() { protospec.Records[i].Malformed = original })
+		host := protospec.Route{Phase: protospec.Session, Dir: protospec.ToHost, Req: protospec.ZeroRequest}
+		kept := make([]protospec.MalformedRule, 0, len(original))
+		for _, rule := range original {
+			if rule.Route != host {
+				kept = append(kept, rule)
+			}
+		}
+		if len(kept) == len(original) {
+			t.Fatal("Failure has no malformed rule for the session route to the host")
+		}
+		protospec.Records[i].Malformed = kept
+		if err := protospec.Validate(); err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Fatalf("Validate accepted Failure without a silent-close rule for the session route to the host: %v", err)
+		}
+	})
+	if err := protospec.Validate(); err != nil {
+		t.Fatalf("the restored declaration fails: %v", err)
+	}
+}
+
+func TestReplyBoundsArePromptChecks(t *testing.T) {
+	reply, ok := protospec.RecordByOp(28)
+	if !ok {
+		t.Fatal("missing Reply")
+	}
+	field := func(name string) protospec.Field {
+		t.Helper()
+		for _, f := range reply.Fields {
+			if f.Name == name {
+				return f
+			}
+		}
+		t.Fatalf("missing Reply.%s", name)
+		return protospec.Field{}
+	}
+	hasCite := func(f protospec.Field, want protospec.Cite) bool {
+		for _, c := range f.Cites {
+			if c == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, name := range []string{"kind", "action"} {
+		f := field(name)
+		if f.Check != protospec.PromptCheck || f.Max != 2 {
+			t.Errorf("Reply.%s Check/Max = %v/%v, want PromptCheck/2", name, f.Check, f.Max)
+		}
+		if !hasCite(f, protospec.PromptStep.Cite) {
+			t.Errorf("Reply.%s does not cite PromptStep %v", name, protospec.PromptStep.Cite)
+		}
+		if hasCite(f, protospec.ArgumentStep.Cite) {
+			t.Errorf("Reply.%s cites ArgumentStep %v, want only the prompt step", name, protospec.ArgumentStep.Cite)
+		}
+	}
+	text := field("text")
+	if text.EmptyWhen != (protospec.Condition{Field: "kind", Value: 2}) {
+		t.Errorf("Reply.text EmptyWhen = %v, want kind 2", text.EmptyWhen)
+	}
+	if !hasCite(text, protospec.EmptyTextStep.Cite) {
+		t.Errorf("Reply.text does not cite EmptyTextStep %v", protospec.EmptyTextStep.Cite)
+	}
+}
+
+func TestReplyAdmissionStepSix(t *testing.T) {
+	if protospec.EmptyTextStep.Order != 6 || protospec.EmptyTextStep.Code != "Invalid" {
+		t.Errorf("EmptyTextStep = order %v code %v, want order 6 code Invalid", protospec.EmptyTextStep.Order, protospec.EmptyTextStep.Code)
+	}
+	if protospec.PromptStep.Order != 6 || protospec.PromptStep.Code != "StaleReply" {
+		t.Errorf("PromptStep = order %v code %v, want order 6 code StaleReply", protospec.PromptStep.Order, protospec.PromptStep.Code)
+	}
+	if !strings.Contains(protospec.EmptyTextStep.Cite.Quote, "kind 2 `Reply` with nonempty decision text") {
+		t.Errorf("EmptyTextStep quote %q does not name the decision text", protospec.EmptyTextStep.Cite.Quote)
+	}
+	quote := protospec.PromptStep.Cite.Quote
+	invalid, stale := strings.Index(quote, "`Invalid`"), strings.Index(quote, "`StaleReply`")
+	if !strings.Contains(quote, "before the other prompt checks") || invalid < 0 || stale < 0 || invalid > stale {
+		t.Errorf("PromptStep quote %q does not put the decision-text Invalid before the prompt checks", quote)
+	}
+}

@@ -1,0 +1,579 @@
+// Package protospec declares the byte layout of every record of protocol
+// version 1. It is the one closed declaration of the protocol. tools/protogen
+// renders docs/protocol/records.md from it and recomputes the record vectors
+// of docs/protocol/vectors.md with it.
+//
+// Every layout and every rule beyond a layout cites the approved sentence that
+// states it. Validate refuses a rule without a citation; the tests find each
+// layout and each quote in the approved copy of the protocol under
+// testdata/baseline.
+package protospec
+
+// Frame limits that no single field holds.
+const (
+	HeaderSize       = 24   // bytes before the record
+	NegotiationLimit = 8192 // longest Hello, Welcome, or negotiation Failure, header included
+	OptionalBudget   = 4096 // optional bytes in one frame, tags and lengths included
+	SerialBits       = 58   // the low bits of a layout Handle that hold its serial
+	Version                   = 1
+	SelectableFeatures uint64 = 0
+	FirstEpoch                = 1 // the epoch of a command stream and of a first persistent connection
+	HelloOp            uint16 = 1
+	WelcomeOp          uint16 = 2
+	PictureOp          uint16 = 30
+)
+
+// FailureOp is the operation of Failure. FailureCodes fixes the message of each code.
+const FailureOp uint16 = 3
+
+// Cite names the approved sentence that states a rule: a file of docs/protocol,
+// or ../protocol.md, and a fragment of one line of that file.
+type Cite struct {
+	File  string
+	Quote string
+}
+
+// Constant is one number of the declaration that no field holds.
+type Constant struct {
+	Name  string
+	Value uint64
+	Cite  Cite
+}
+
+// Constants cites each number above that bounds, selects or numbers bytes.
+var Constants = []Constant{
+	{"HeaderSize", HeaderSize, Cite{"framing.md", "A frame contains a 24-byte header and one record."}},
+	{"NegotiationLimit", NegotiationLimit, Cite{"negotiation.md", "Their length limit is 8192 bytes."}},
+	{"OptionalBudget", OptionalBudget, Cite{"framing.md", "The total size of optional fields MUST NOT exceed 4096 bytes per frame."}},
+	{"SerialBits", SerialBits, Cite{"tree-and-layout.md", "The low 58 bits give a positive serial."}},
+	{"Version", Version, Cite{"negotiation.md", "Version 1 is the first wire layout."}},
+	{"SelectableFeatures", SelectableFeatures, Cite{"negotiation.md", "Version 1 defines no selectable bits."}},
+	{"FirstEpoch", FirstEpoch, Cite{"registry-and-admission.md", "Persistent epochs start at 1"}},
+	{"PictureOp", uint64(PictureOp), Cite{"pictures-and-credit.md", "30 Picture("}},
+}
+
+// Step is one step of the numbered failure order of ../protocol.md that refuses
+// a command argument, with the failure code that the step returns.
+type Step struct {
+	Order uint64
+	Code  string
+	Cite  Cite
+}
+
+// The steps of the numbered failure order that the arguments of a command can fail.
+var (
+	EmptyTextStep = Step{6, "Invalid", Cite{"../protocol.md", "6. For a kind 2 `Reply` with nonempty decision text, return numbered `Invalid`"}}
+	PromptStep    = Step{6, "StaleReply", Cite{"../protocol.md", "6. For a kind 2 `Reply` with nonempty decision text, return numbered `Invalid` before the other prompt checks. Otherwise return `StaleReply` for a failed prompt check, including a repeat answer, or for `Input` to a Pane with a structured prompt."}}
+	LimitStep     = Step{9, "Limit", Cite{"../protocol.md", "9. `Limit`: the command or result exceeds a resource limit."}}
+	ArgumentStep  = Step{10, "Invalid", Cite{"../protocol.md", "10. `Invalid`: the arguments fail another command condition."}}
+)
+
+// Kind names one wire type. Encoding gives its bytes.
+type Kind uint8
+
+const (
+	U8 Kind = iota
+	U16
+	U32
+	U64
+	F32
+	Bool
+	Token
+	ID
+	Handle // a layout reference; another object reference is an ID
+	OptionalHandle
+	Text
+	List
+	Array
+	Struct
+	Choice
+)
+
+// KindCites gives the approved sentence of the encoding and the rule of each kind.
+var KindCites = [...]Cite{
+	U8:             {"framing.md", "Unsigned integer of the stated bit width, least significant byte first"},
+	U16:            {"framing.md", "Unsigned integer of the stated bit width, least significant byte first"},
+	U32:            {"framing.md", "Unsigned integer of the stated bit width, least significant byte first"},
+	U64:            {"framing.md", "Unsigned integer of the stated bit width, least significant byte first"},
+	F32:            {"framing.md", "signed binary32 zeros"},
+	Bool:           {"framing.md", "One byte, 0 for false or 1 for true"},
+	Token:          {"framing.md", "Exactly 16 opaque bytes"},
+	ID:             {"framing.md", "A zero `ID` is malformed unless the field explicitly permits zero. An unbound nonzero ID uses the command failure order."},
+	Handle:         {"tree-and-layout.md", "A nonzero layout with low serial zero is malformed."},
+	OptionalHandle: {"tree-and-layout.md", "Only the layout field of `Open` permits this sentinel."},
+	Text:           {"framing.md", "A `u32` byte count and that many UTF-8 bytes, at most `n` bytes"},
+	List:           {"framing.md", "A `u16` element count and that many consecutive values of type `T`, at most `n` values"},
+	Array:          {"framing.md", "Exactly `k` consecutive values of type `T`, without another count"},
+	Struct:         {"framing.md", "Fields `a` and `b` in that order, without names, tags, or padding"},
+	Choice:         {"framing.md", "The stated tag followed by exactly the fields of that choice"},
+}
+
+// Limit names one of the seven negotiated limits, the fields of `Limits`.
+type Limit uint8
+
+const (
+	NoLimit   Limit = iota // the field Max holds the bound
+	Frame                  // Limits.frame
+	Columns                // Limits.columns
+	Rows                   // Limits.rows
+	Cluster                // Limits.cluster
+	Title                  // Limits.title
+	Input                  // Limits.input
+	Lines                  // Limits.lines
+)
+
+// Direction says which end sends a record.
+type Direction uint8
+
+const (
+	ToHost   Direction = iota // the Client sends
+	ToClient                  // the Host sends
+)
+
+// Phase says when a record is legal.
+type Phase uint8
+
+const (
+	Negotiation Phase = iota // before a Welcome
+	Session                   // from the start of a Welcome
+)
+
+// Request says which request numbers a record carries.
+type Request uint8
+
+const (
+	ZeroRequest Request = iota // request 0
+	Numbered                   // a command carries its number; a result carries the number of its command
+)
+
+// Route is one permitted combination of phase, sender and request number.
+type Route struct {
+	Phase Phase
+	Dir   Direction
+	Req   Request
+}
+
+// BoundAt names the stage that checks the range of a field.
+type BoundAt uint8
+
+const (
+	WireBound       BoundAt = iota // record validation
+	CommandArgument                // the admission of a command; record validation in a record that is not a command
+	NegotiatedLimit                // the offer and selection checks of negotiation
+	NegotiatedMode                 // the mode test, step 5 of the negotiation Host decision
+	PromptCheck // the prompt check, step 6 after the decision-text check; a failed check returns StaleReply
+)
+
+// Tail says what follows the fields of a record.
+type Tail uint8
+
+const (
+	Options         Tail = iota // optional fields, each skipped by its length
+	NoTail                      // nothing
+	OfferedSections             // at most one section per offered version; TagFields gives the offered interval
+	SelectedSection             // at most one section, for the selected version; TagFields gives that version
+)
+
+// TailCites gives the approved sentence of each tail.
+var TailCites = [...]Cite{
+	Options:         {"framing.md", "Only the outer record can have optional fields of the form"},
+	NoTail:          {"negotiation.md", "`Failure` has no extension."},
+	OfferedSections: {"negotiation.md", "`Hello` can carry one section per offered version."},
+	SelectedSection: {"negotiation.md", "`Welcome` can carry one for the selected version only."},
+}
+
+// PeerMode binds the token of the offer to the identity range of the answer.
+// Every epoch of a mode lies from FirstEpoch through MaxEpoch.
+type PeerMode struct {
+	ZeroToken                  bool
+	MinPeer, MaxPeer, MaxEpoch uint64
+	Cites                      []Cite
+}
+
+var PeerModes = [...]PeerMode{
+	{
+		MinPeer: 1, MaxPeer: 16, MaxEpoch: ^uint64(0),
+		Cites: []Cite{
+			{"negotiation.md", "Mode 0 is persistent and uses a nonzero random token."},
+			{"registry-and-admission.md", "Persistent Peer numbers are 1 through 16 per person. Persistent epochs start at 1 and increase on resume."},
+		},
+	},
+	{
+		ZeroToken: true, MinPeer: 17, MaxPeer: ^uint64(0), MaxEpoch: 1,
+		Cites: []Cite{
+			{"negotiation.md", "Mode 1 is a command stream and uses the zero token."},
+			{"negotiation.md", "For a mode-1 command stream, require Peer at least 17 and epoch 1."},
+			{"registry-and-admission.md", "The Host MUST number command streams from 17 through `2^64 - 1`"},
+		},
+	},
+}
+
+// Condition requires an earlier field of the same record to have one value.
+type Condition struct {
+	Field string
+	Value uint64
+}
+
+// Field is one wire field, in the order of its record.
+//
+// At the stage named by Check, an integer lies from Min through its bound. A Text or List field
+// counts at most its bound. The bound is Max, or the range of the negotiated
+// Limit. An F32 field with a nonzero Max is finite and lies from -Max through Max.
+// An integer with UnicodeScalar is zero or a Unicode scalar value. A List, Array,
+// Struct, or Choice takes the shape of the type that Ref names: a named type, or a
+// scalar such as "u8". An Array has as many elements as the field Count of its
+// record states. UTF8 marks an array of bytes as UTF-8 text. A Text with an
+// EmptyWhen condition is empty, at the admission of a command, while the
+// earlier field that the condition names holds its value. Cites names the
+// approved sentences of every rule that the layout notation does not show.
+type Field struct {
+	Name          string
+	Kind          Kind
+	Check         BoundAt
+	Min           uint64
+	Max           uint64
+	Limit         Limit
+	UnicodeScalar bool
+	UTF8          bool
+	EmptyWhen     Condition
+	Ref           string
+	Count         string
+	Note          string
+	Cites         []Cite
+}
+
+// Record declares one frame record. Layout cites its approved layout: the quote
+// is the text that precedes its field list. Sent cites the sentence that gives its
+// routes. Malformed lists the Routes of the record on which the receiver closes
+// silently on a malformed record instead of failing it with Invalid; the
+// receiver is the end opposite its sender. In negotiation an invalid Welcome
+// or Failure answer closes silently. In the session a stale epoch skips the
+// frame first, a wrong version fails with Invalid except for Failure, and a
+// current-epoch Failure closes silently whatever its request number, because
+// the header operation field is 3. A valid numbered Failure that matches an
+// outstanding command on the Client is not malformed: it resolves that command
+// without closing.
+type Record struct {
+	Op          uint16
+	Name        string
+	Routes      []Route
+	Tail        Tail
+	Owner       string // the chapter that states the rules of the record
+	Layout      Cite
+	Sent        Cite
+	Malformed   []MalformedRule
+	Fields      []Field
+}
+
+// Alt is one value of a choice: its tag and the named type of its fields.
+type Alt struct {
+	Tag  uint8
+	Type string
+	Cite Cite
+}
+
+// TypeDef declares one named field type: a record, or a choice of records.
+// A choice that an alternative contains again bounds the number of its nested
+// alternatives on one path with MaxSplits, which SplitCite cites.
+type TypeDef struct {
+	Name      string
+	Fields    []Field // a record
+	Alts      []Alt   // a choice
+	MaxSplits uint16
+	SplitCite Cite
+	Layout    Cite
+}
+
+// FailureCode is one Failure code with the exact message it requires.
+type FailureCode struct {
+	Code    uint16
+	Name    string
+	Message string
+}
+
+// Approved sentences that several fields cite.
+var (
+	argumentOrder       = Cite{"../protocol.md", "10. `Invalid`: the arguments fail another command condition."}
+	sizeOrder           = Cite{"../protocol.md", "At step 9, a positive requested size above the selected maximum requires `Limit`."}
+	layoutOrder         = Cite{"../protocol.md", "At step 10, zero requested size or an invalid axis, edge, kind, or ratio requires `Invalid`."}
+	axisValues          = Cite{"tree-and-layout.md", "Axis 0 places the first child on the left and axis 1 places it above the second child."}
+	ratioValues         = Cite{"tree-and-layout.md", "The ratio gives the share of the first child in ten-thousandths, from 1 through 9999."}
+	kindValues          = Cite{"tree-and-layout.md", "For `Close` and `Park`, kind 0 means Pane, 1 means View, and 2 means Project."}
+	sizeValues          = Cite{"commands.md", "`Size(columns:u16,rows:u16)` requires positive dimensions within the selected limits."}
+	promptKinds         = Cite{"agent.md", "Kind 2 permits approval with action 1 and bit 1 or denial with action 2 and bit 2."}
+	promptOrder         = PromptStep.Cite
+	offerRanges         = Cite{"negotiation.md", "For each field of `Limits`, both offers MUST be within the"}
+	gridLimits          = Cite{"limits.md", "`columns`, 1..1024 per row, and `rows`, 1..512 per grid"}
+	clusterLimits       = Cite{"limits.md", "`cluster`, 1..64 bytes per cluster, and `title`, 0..4096 UTF-8 bytes per title"}
+	keyMods             = Cite{"input.md", "Bits 10 through 15 are reserved"}
+	reservedBits        = Cite{"limits.md", "Invalid UTF-8, record lengths, choice tags, booleans, and reserved bits are malformed."}
+	clusterBytes        = Cite{"pictures-and-credit.md", "A cluster MUST contain valid UTF-8 within the cluster limit."}
+	pointerPlace        = Cite{"input.md", "Finite values from -65535 through 65535"}
+	hostSends           = Cite{"framing.md", "The Host sends results, `Tree`, `Picture` and `LeaseEnded`."}
+	clientSends         = Cite{"framing.md", "In the session the Client sends commands, `Ack` and `Reject`."}
+	commandOps          = Cite{"commands.md", "Only operations 10 through 15 and 17 through 29 are commands."}
+)
+
+// Types lists every named field type once.
+var Types = []TypeDef{
+	{
+		Name: "Limits", Layout: Cite{"negotiation.md", "Limits"},
+		Fields: []Field{
+			{Name: "frame", Kind: U32, Check: NegotiatedLimit, Min: 2097152, Max: 50331648, Limit: Frame, Cites: []Cite{{"limits.md", "`frame`, 2097152..50331648 bytes including 24-byte header"}, offerRanges}},
+			{Name: "columns", Kind: U16, Check: NegotiatedLimit, Min: 1, Max: 1024, Limit: Columns, Cites: []Cite{gridLimits, offerRanges}},
+			{Name: "rows", Kind: U16, Check: NegotiatedLimit, Min: 1, Max: 512, Limit: Rows, Cites: []Cite{gridLimits, offerRanges}},
+			{Name: "cluster", Kind: U8, Check: NegotiatedLimit, Min: 1, Max: 64, Limit: Cluster, Cites: []Cite{clusterLimits, offerRanges}},
+			{Name: "title", Kind: U16, Check: NegotiatedLimit, Min: 0, Max: 4096, Limit: Title, Cites: []Cite{clusterLimits, offerRanges}},
+			{Name: "input", Kind: U32, Check: NegotiatedLimit, Min: 1, Max: 1048576, Limit: Input, Cites: []Cite{{"limits.md", "`input`, 1..1048576 UTF-8 bytes per paste, commit or answer"}, offerRanges}},
+			{Name: "lines", Kind: U16, Check: NegotiatedLimit, Min: 1, Max: 256, Limit: Lines, Cites: []Cite{{"limits.md", "`lines`, 1..256 history lines per Range"}, offerRanges}},
+		},
+	},
+	{
+		Name: "Size", Layout: Cite{"commands.md", "Size"},
+		Fields: []Field{
+			{Name: "columns", Kind: U16, Check: CommandArgument, Min: 1, Limit: Columns, Cites: []Cite{sizeValues, sizeOrder, layoutOrder}},
+			{Name: "rows", Kind: U16, Check: CommandArgument, Min: 1, Limit: Rows, Cites: []Cite{sizeValues, sizeOrder, layoutOrder}},
+		},
+	},
+	{
+		Name: "SourceSize", Layout: Cite{"pictures-and-credit.md", "SourceSize"},
+		Fields: []Field{
+			{Name: "columns", Kind: U16, Limit: Columns, Cites: []Cite{{"pictures-and-credit.md", "For a positive `base`, `from` MUST satisfy the positive `Size` bounds and specify the base grid."}}},
+			{Name: "rows", Kind: U16, Limit: Rows, Cites: []Cite{{"pictures-and-credit.md", "For a positive `base`, `from` MUST satisfy the positive `Size` bounds and specify the base grid."}}},
+		},
+	},
+	{
+		Name: "Start", Layout: Cite{"commands.md", "Start"},
+		Fields: []Field{
+			{Name: "program", Kind: Text, Max: 255},
+			{Name: "size", Kind: Struct, Ref: "Size"},
+		},
+	},
+	{
+		Name: "Counts", Layout: Cite{"tree-and-layout.md", "Counts"},
+		Fields: []Field{
+			{Name: "projects", Kind: U16},
+			{Name: "views", Kind: U16},
+			{Name: "panes", Kind: U16},
+			{Name: "parks", Kind: U16},
+		},
+	},
+	{
+		Name: "Prompt", Layout: Cite{"agent.md", "Prompt"},
+		Fields: []Field{
+			{Name: "serial", Kind: U64},
+			{Name: "kind", Kind: U8, Max: 2, Cites: []Cite{promptKinds}},
+			{Name: "actions", Kind: U8},
+			{Name: "question", Kind: Text, Max: 1024},
+		},
+	},
+	{
+		Name: "AgentStatus", Layout: Cite{"agent.md", "AgentStatus"},
+		Fields: []Field{
+			{Name: "run", Kind: U64},
+			{Name: "name", Kind: Text, Max: 255},
+			{Name: "label", Kind: U8, Max: 5, Cites: []Cite{{"agent.md", "| Exited | 5 | The child stopped. |"}}},
+			{Name: "completion", Kind: U64},
+			{Name: "prompt", Kind: Struct, Ref: "Prompt"},
+			{Name: "authenticated", Kind: Bool},
+		},
+	},
+	{
+		Name: "Pane", Layout: Cite{"tree-and-layout.md", "Pane"},
+		Fields: []Field{
+			{Name: "id", Kind: ID},
+			{Name: "status", Kind: U8, Max: 1, Cites: []Cite{{"tree-and-layout.md", "Pane status 0 means Live and status 1 means Exited."}}},
+			{Name: "watch", Kind: U64},
+			{Name: "fits", Kind: Bool},
+			{Name: "droppedReplies", Kind: U64},
+			{Name: "agent", Kind: Struct, Ref: "AgentStatus"},
+		},
+	},
+	{
+		Name: "Leaf", Layout: Cite{"tree-and-layout.md", "Leaf"},
+		Fields: []Field{{Name: "pane", Kind: ID}},
+	},
+	{
+		Name: "Split", Layout: Cite{"tree-and-layout.md", "Split"},
+		Fields: []Field{
+			{Name: "axis", Kind: U8, Max: 1, Cites: []Cite{axisValues}},
+			{Name: "ratio", Kind: U16, Min: 1, Max: 9999, Cites: []Cite{ratioValues}},
+			{Name: "first", Kind: Choice, Ref: "Node"},
+			{Name: "second", Kind: Choice, Ref: "Node"},
+		},
+	},
+	{
+		Name: "Node", Layout: Cite{"tree-and-layout.md", "Node"},
+		Alts: []Alt{
+			{Tag: 0, Type: "Leaf", Cite: Cite{"tree-and-layout.md", "Node tag 0 selects `Leaf` and tag 1 selects `Split`."}},
+			{Tag: 1, Type: "Split", Cite: Cite{"tree-and-layout.md", "Node tag 0 selects `Leaf` and tag 1 selects `Split`."}},
+		},
+		MaxSplits: 32, SplitCite: Cite{"tree-and-layout.md", "A View contains a binary tree with at most 32 splits on any path."},
+	},
+	{
+		Name: "View", Layout: Cite{"tree-and-layout.md", "View"},
+		Fields: []Field{
+			{Name: "id", Kind: ID},
+			{Name: "name", Kind: Text, Max: 255},
+			{Name: "root", Kind: Choice, Ref: "Node"},
+		},
+	},
+	{
+		Name: "Project", Layout: Cite{"tree-and-layout.md", "Project"},
+		Fields: []Field{
+			{Name: "id", Kind: ID},
+			{Name: "name", Kind: Text, Max: 255},
+			{Name: "views", Kind: List, Ref: "View", Max: 128},
+			{Name: "panes", Kind: List, Ref: "Pane", Max: 512},
+		},
+	},
+	{
+		Name: "Park", Layout: Cite{"tree-and-layout.md", "Park"},
+		Fields: []Field{
+			{Name: "id", Kind: ID},
+			{Name: "project", Kind: ID},
+			{Name: "kind", Kind: U8, Max: 2, Cites: []Cite{kindValues}},
+			{Name: "target", Kind: ID},
+			{Name: "remainingMs", Kind: U16, Min: 1, Max: 8000, Cites: []Cite{{"tree-and-layout.md", "`remainingMs` gives the time left at transmission, rounded up, from 1 through 8000."}}},
+			{Name: "charge", Kind: Struct, Ref: "Counts"},
+		},
+	},
+	{
+		Name: "Scope", Layout: Cite{"tree-and-layout.md", "Scope"},
+		Fields: []Field{
+			{Name: "layout", Kind: Handle},
+			{Name: "limits", Kind: Struct, Ref: "Counts"},
+			{Name: "projects", Kind: List, Ref: "Project", Max: 64},
+			{Name: "parks", Kind: List, Ref: "Park", Max: 512},
+		},
+	},
+	{
+		Name: "Key", Layout: Cite{"input.md", "0 Key"},
+		Fields: []Field{
+			{Name: "action", Kind: U8, Check: CommandArgument, Max: 2, Cites: []Cite{{"input.md", "0 release, 1 press, 2 repeat"}, argumentOrder}},
+			{Name: "key", Kind: Text, Max: 32},
+			{Name: "mods", Kind: U16, Max: 1023, Cites: []Cite{keyMods, reservedBits}},
+			{Name: "consumed", Kind: U16, Max: 1023, Cites: []Cite{{"input.md", "The same bits as `mods`"}, keyMods, reservedBits}},
+			{Name: "composing", Kind: Bool},
+			{Name: "text", Kind: Text, Max: 64},
+			{Name: "unshifted", Kind: U32, Check: CommandArgument, UnicodeScalar: true, Cites: []Cite{{"input.md", "Zero or a Unicode scalar"}, argumentOrder}},
+		},
+	},
+	{
+		Name: "Pointer", Layout: Cite{"input.md", "1 Pointer"},
+		Fields: []Field{
+			{Name: "action", Kind: U8, Check: CommandArgument, Max: 2, Cites: []Cite{{"input.md", "0 press, 1 release, 2 motion"}, argumentOrder}},
+			{Name: "button", Kind: U8, Check: CommandArgument, Max: 12, Cites: []Cite{{"input.md", "0 for no button. Values 1 through 12 select"}, argumentOrder}},
+			{Name: "mods", Kind: U16, Max: 1023, Cites: []Cite{{"input.md", "The `Key` `mods` bits"}, keyMods, reservedBits}},
+			{Name: "x", Kind: F32, Check: CommandArgument, Max: 65535, Cites: []Cite{pointerPlace, argumentOrder}},
+			{Name: "y", Kind: F32, Check: CommandArgument, Max: 65535, Cites: []Cite{pointerPlace, argumentOrder}},
+		},
+	},
+	{
+		Name: "Paste", Layout: Cite{"input.md", "2 Paste"},
+		Fields: []Field{{Name: "text", Kind: Text, Limit: Input}},
+	},
+	{
+		Name: "Commit", Layout: Cite{"input.md", "3 Commit"},
+		Fields: []Field{{Name: "text", Kind: Text, Limit: Input}},
+	},
+	{
+		Name: "Event", Layout: Cite{"input.md", "Event"},
+		Alts: []Alt{
+			{Tag: 0, Type: "Key", Cite: Cite{"input.md", "0 Key("}},
+			{Tag: 1, Type: "Pointer", Cite: Cite{"input.md", "1 Pointer("}},
+			{Tag: 2, Type: "Paste", Cite: Cite{"input.md", "2 Paste("}},
+			{Tag: 3, Type: "Commit", Cite: Cite{"input.md", "3 Commit("}},
+		},
+	},
+	{
+		Name: "Cursor", Layout: Cite{"pictures-and-credit.md", "Cursor"},
+		Fields: []Field{
+			{Name: "column", Kind: U16},
+			{Name: "row", Kind: U16},
+			{Name: "shape", Kind: U8, Max: 3, Cites: []Cite{{"pictures-and-credit.md", "Cursor shapes 0 through 3 mean block, bar, underline, and hollow block."}}},
+			{Name: "visible", Kind: Bool},
+		},
+	},
+	{
+		Name: "Modes", Layout: Cite{"pictures-and-credit.md", "Modes"},
+		Fields: []Field{
+			{Name: "flags", Kind: U8, Max: 31, Cites: []Cite{{"pictures-and-credit.md", "Mode bits 0 through 4 select"}, {"pictures-and-credit.md", "All other mode bits are reserved."}}},
+			{Name: "reporting", Kind: U8, Max: 4, Cites: []Cite{{"pictures-and-credit.md", "Reporting values 0 through 4 mean off, X10, normal, button motion, and any motion."}}},
+			{Name: "encoding", Kind: U8, Max: 3, Cites: []Cite{{"pictures-and-credit.md", "Encoding values 0 through 3 mean X10, UTF-8, SGR, and URXVT."}, {"pictures-and-credit.md", "A receiver MUST reject encoding 4 in a version 1 `Picture`."}}},
+		},
+	},
+	{
+		Name: "Color", Layout: Cite{"pictures-and-credit.md", "Color"},
+		Fields: []Field{
+			{Name: "kind", Kind: U8, Max: 2, Cites: []Cite{{"pictures-and-credit.md", "Color kinds 0, 1, and 2 mean default, palette index, and RGB."}}},
+			{Name: "redOrIndex", Kind: U8},
+			{Name: "green", Kind: U8},
+			{Name: "blue", Kind: U8},
+		},
+	},
+	{
+		Name: "Cell", Layout: Cite{"pictures-and-credit.md", "Cell"},
+		Fields: []Field{
+			{Name: "width", Kind: U8, Max: 2, Cites: []Cite{{"pictures-and-credit.md", "Width values 0, 1, and 2 mean one column, wide head, and wide tail."}}},
+			{Name: "link", Kind: Bool},
+			{Name: "foreground", Kind: Struct, Ref: "Color"},
+			{Name: "background", Kind: Struct, Ref: "Color"},
+			{Name: "line", Kind: Struct, Ref: "Color"},
+			{Name: "attributes", Kind: U8},
+			{Name: "underline", Kind: U8, Max: 5, Cites: []Cite{{"pictures-and-credit.md", "Underline values 0 through 5 mean none, single, double, curly, dotted, and dashed."}}},
+			{Name: "length", Kind: U8, Limit: Cluster, Cites: []Cite{clusterBytes}},
+			{Name: "cluster", Kind: Array, Ref: "u8", Count: "length", UTF8: true, Cites: []Cite{clusterBytes}},
+		},
+	},
+	{
+		Name: "MoveRows", Layout: Cite{"pictures-and-credit.md", "MoveRows"},
+		Fields: []Field{
+			{Name: "source", Kind: U16},
+			{Name: "destination", Kind: U16},
+			{Name: "count", Kind: U16, Min: 1, Cites: []Cite{{"pictures-and-credit.md", "Move counts MUST be positive."}}},
+		},
+	},
+	{
+		Name: "Span", Layout: Cite{"pictures-and-credit.md", "Span"},
+		Fields: []Field{
+			{Name: "row", Kind: U16},
+			{Name: "column", Kind: U16},
+			{Name: "wrapped", Kind: Bool},
+			{Name: "count", Kind: U16, Limit: Columns, Cites: []Cite{{"pictures-and-credit.md", "Each span MUST start inside its target row and end at or before the row boundary."}}},
+			{Name: "cells", Kind: Array, Ref: "Cell", Count: "count"},
+		},
+	},
+	{
+		Name: "Line", Layout: Cite{"history.md", "Line"},
+		Fields: []Field{
+			{Name: "wrapped", Kind: Bool},
+			{Name: "cells", Kind: List, Ref: "Cell", Limit: Columns},
+		},
+	},
+	{
+		Name: "OptionalField", Layout: Cite{"framing.md", "optional fields of the form `"},
+		Fields: []Field{
+			{Name: "tag", Kind: U16, Min: 1, Cites: []Cite{{"framing.md", "The receiver MUST reject a zero, duplicate, or decreasing optional tag as malformed."}}},
+			{Name: "length", Kind: U32},
+			{Name: "value", Kind: Array, Ref: "u8", Count: "length"},
+		},
+	},
+}
+
+// FailureCodes lists every Failure code with the message that code requires.
+var FailureCodes = []FailureCode{
+	{1, "Version", "No common protocol version."},
+	{2, "Unsupported", "This operation is not supported."},
+	{3, "Invalid", "The message is invalid."},
+	{4, "Limit", "The size exceeds a limit."},
+	{5, "Denied", "This item is unavailable."},
+	{6, "Conflict", "The layout changed."},
+	{7, "Busy", "A request is already active."},
+	{8, "Exited", "The program has stopped."},
+	{9, "NotReady", "The screen is not ready for input."},
+	{10, "StaleRange", "This history range is no longer available."},
+	{11, "NoLease", "Request control of the size again."},
+	{12, "StaleReply", "This answer is no longer available."},
+	{13, "Failed", "The operation failed."},
+}

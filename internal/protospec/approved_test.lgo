@@ -1,0 +1,387 @@
+package protospec_test
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/internal/protospec"
+)
+
+// approvedBound is the approved range of one scalar field: least and
+// greatest values, the negotiated limit that bounds it, and whether it
+// must hold a Unicode scalar. Text and list capacities are not here: the
+// layout spelling in cite_test.lgo already states those.
+type approvedBound struct {
+	min, max uint64
+	limit    protospec.Limit
+	unicode  bool
+}
+
+// approvedNum gives the first number the approved chapter states after
+// quote.
+func approvedNum(t *testing.T, file, quote string) uint64 {
+	t.Helper()
+	text := approved(t, file)
+	i := strings.Index(text, quote)
+	if i < 0 {
+		t.Fatalf("approved %s does not state %q", file, quote)
+	}
+	s := text[i+len(quote):]
+	j := 0
+	for j < len(s) && (s[j] < '0' || s[j] > '9') {
+		j++
+	}
+	if j == len(s) {
+		t.Fatalf("approved %s states no number after %q", file, quote)
+	}
+	k := j
+	for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+		k++
+	}
+	n, err := strconv.ParseUint(s[j:k], 10, 64)
+	if err != nil {
+		t.Fatalf("approved number %q: %v", s[j:k], err)
+	}
+	return n
+}
+
+func approvedBoundedField(f protospec.Field) bool {
+	if f.Kind == protospec.Text || f.Kind == protospec.List {
+		return false
+	}
+	if f.Limit != protospec.NoLimit || f.UnicodeScalar {
+		return true
+	}
+	if f.Min == 0 && f.Max == 0 {
+		return false
+	}
+	return f.Kind.Integer() || f.Kind == protospec.F32
+}
+
+func approvedBoundMatches(f protospec.Field, want approvedBound) bool {
+	return approvedBound{min: f.Min, max: f.Max, limit: f.Limit, unicode: f.UnicodeScalar} == want
+}
+
+// approvedExpectedBounds gives the approved bound of every bounded
+// scalar, as stated by the approved chapters.
+func approvedExpectedBounds() map[string]approvedBound {
+	return map[string]approvedBound{
+		"Limits.frame":      {min: 2097152, max: 50331648, limit: protospec.Frame},
+		"Limits.columns":    {min: 1, max: 1024, limit: protospec.Columns},
+		"Limits.rows":       {min: 1, max: 512, limit: protospec.Rows},
+		"Limits.cluster":    {min: 1, max: 64, limit: protospec.Cluster},
+		"Limits.title":      {max: 4096, limit: protospec.Title},
+		"Limits.input":      {min: 1, max: 1048576, limit: protospec.Input},
+		"Limits.lines":      {min: 1, max: 256, limit: protospec.Lines},
+		"Header.length":     {min: 24},
+		"Hello.peerMode":    {max: 1},
+		"Hello.low":         {min: 1},
+		"Failure.code":      {min: 1, max: 13},
+		"Split.axis":        {max: 1},
+		"Divide.axis":       {max: 1},
+		"Split.ratio":       {min: 1, max: 9999},
+		"Proportion.ratio":  {min: 1, max: 9999},
+		"Park.remainingMs":  {min: 1, max: 8000},
+		"Park.kind":         {max: 2},
+		"Close.kind":        {max: 2},
+		"Pane.status":       {max: 1},
+		"Move.edge":         {max: 3},
+		"Prompt.kind":       {max: 2},
+		"Reply.kind":        {max: 2},
+		"Reply.action":      {max: 2},
+		"AgentStatus.label": {max: 5},
+		"Key.mods":          {max: 1023},
+		"Key.consumed":      {max: 1023},
+		"Pointer.mods":      {max: 1023},
+		"Key.action":        {max: 2},
+		"Pointer.action":    {max: 2},
+		"Pointer.button":    {max: 12},
+		"Pointer.x":         {max: 65535},
+		"Pointer.y":         {max: 65535},
+		"Key.unshifted":     {unicode: true},
+		"Cursor.shape":      {max: 3},
+		"Modes.flags":       {max: 31},
+		"Modes.reporting":   {max: 4},
+		"Modes.encoding":    {max: 3},
+		"Color.kind":        {max: 2},
+		"Cell.width":        {max: 2},
+		"Cell.underline":    {max: 5},
+		"MoveRows.count":    {min: 1},
+		"Span.count":        {limit: protospec.Columns},
+		"Cell.length":       {limit: protospec.Cluster},
+		"OptionalField.tag": {min: 1},
+		"Size.columns":      {min: 1, limit: protospec.Columns},
+		"Size.rows":         {min: 1, limit: protospec.Rows},
+		"SourceSize.columns": {limit: protospec.Columns},
+		"SourceSize.rows":   {limit: protospec.Rows},
+		"Range.count":       {min: 1, limit: protospec.Lines},
+	}
+}
+
+// TestApprovedScalarBounds requires every bounded scalar of the
+// declaration to hold its approved bound, and every approved bound to
+// have a bounded scalar. A missing bound and an extra bound both fail.
+func TestApprovedScalarBounds(t *testing.T) {
+	// Rules that state no number anchor the bounds that come from them:
+	// positive bounds, limit-only bounds, the Unicode scalar, and the
+	// reserved-bit counts behind the mods and flags maxima.
+	anchors := []struct{ file, quote string }{
+		{"negotiation.md", "`low > 0`"},
+		{"input.md", "Bits 10 through 15 are reserved"},
+		{"input.md", "Zero or a Unicode scalar"},
+		{"pictures-and-credit.md", "Mode bits 0 through 4 select"},
+		{"pictures-and-credit.md", "Move counts MUST be positive."},
+		{"pictures-and-credit.md", "Each span MUST start inside its target row and end at or before the row boundary."},
+		{"pictures-and-credit.md", "A cluster MUST contain valid UTF-8 within the cluster limit."},
+		{"pictures-and-credit.md", "MUST satisfy the positive `Size` bounds"},
+		{"framing.md", "The receiver MUST reject a zero, duplicate, or decreasing optional tag as malformed."},
+		{"commands.md", "`Size(columns:u16,rows:u16)` requires positive dimensions within the selected limits."},
+	}
+	for _, a := range anchors {
+		if !strings.Contains(approved(t, a.file), a.quote) {
+			t.Errorf("approved %s does not state %q", a.file, a.quote)
+		}
+	}
+
+	want := approvedExpectedBounds()
+	seen := map[string]bool{}
+	check := func(owner string, fields []protospec.Field) {
+		for _, f := range fields {
+			if !approvedBoundedField(f) {
+				continue
+			}
+			name := owner + "." + f.Name
+			exp, ok := want[name]
+			if !ok {
+				t.Errorf("%s: bounded scalar has no approved bound", name)
+				continue
+			}
+			seen[name] = true
+			if !approvedBoundMatches(f, exp) {
+				t.Errorf("%s: got min %d max %d limit %d unicode %v, approved min %d max %d limit %d unicode %v",
+					name, f.Min, f.Max, f.Limit, f.UnicodeScalar, exp.min, exp.max, exp.limit, exp.unicode)
+			}
+		}
+	}
+	check("Header", protospec.Header)
+	for _, r := range protospec.Records {
+		check(r.Name, r.Fields)
+	}
+	for _, td := range protospec.Types {
+		check(td.Name, td.Fields)
+	}
+	for name := range want {
+		if _, ok := seen[name]; !ok {
+			t.Errorf("%s: approved bound has no bounded scalar", name)
+		}
+	}
+}
+
+var approvedEventAlts = []protospec.Alt{
+	{Tag: 0, Type: "Key"}, {Tag: 1, Type: "Pointer"},
+	{Tag: 2, Type: "Paste"}, {Tag: 3, Type: "Commit"},
+}
+
+func approvedAltsMatch(want, got []protospec.Alt) bool {
+	if len(want) != len(got) {
+		return false
+	}
+	for i := range want {
+		if want[i].Tag != got[i].Tag || want[i].Type != got[i].Type {
+			return false
+		}
+	}
+	return true
+}
+
+func approvedChoiceQuotes(t *testing.T) {
+	t.Helper()
+	quotes := []struct{ file, quote string }{
+		{"tree-and-layout.md", "Node(tag:u8,body:Leaf|Split)"},
+		{"tree-and-layout.md", "Node tag 0 selects `Leaf` and tag 1 selects `Split`."},
+		{"input.md", "Event(tag:u8,body:Key|Pointer|Paste|Commit)"},
+	}
+	for _, q := range quotes {
+		if !strings.Contains(approved(t, q.file), q.quote) {
+			t.Errorf("approved %s does not state %q", q.file, q.quote)
+		}
+	}
+	for _, alt := range approvedEventAlts {
+		quote := strconv.FormatUint(uint64(alt.Tag), 10) + " " + alt.Type + "("
+		if !strings.Contains(approved(t, "input.md"), quote) {
+			t.Errorf("approved input.md does not state %q", quote)
+		}
+	}
+}
+
+func approvedOtherChoices(t *testing.T) {
+	t.Helper()
+	for _, td := range protospec.Types {
+		if td.Name != "Node" && td.MaxSplits != 0 {
+			t.Errorf("%s.MaxSplits: got %d, approved depth bound is on Node only", td.Name, td.MaxSplits)
+		}
+		if td.Name != "Node" && td.Name != "Event" && len(td.Alts) != 0 {
+			t.Errorf("%s: choice has no approved tags or types", td.Name)
+		}
+	}
+}
+
+// TestApprovedChoicesAndNodeDepth requires the exact tags and types
+// of Node and Event, no other choice, and the approved Node depth.
+func TestApprovedChoicesAndNodeDepth(t *testing.T) {
+	approvedChoiceQuotes(t)
+	approvedOtherChoices(t)
+	wantNode := []protospec.Alt{{Tag: 0, Type: "Leaf"}, {Tag: 1, Type: "Split"}}
+	node := approvedTypeDef(t, "Node")
+	if !approvedAltsMatch(wantNode, node.Alts) {
+		t.Errorf("Node: got %v, approved %v", node.Alts, wantNode)
+	}
+	if splits := approvedNum(t, "tree-and-layout.md", "A View contains a binary tree with at most "); uint64(node.MaxSplits) != splits {
+		t.Errorf("Node.MaxSplits: got %d, approved at most %d splits", node.MaxSplits, splits)
+	}
+	event := approvedTypeDef(t, "Event")
+	if !approvedAltsMatch(approvedEventAlts, event.Alts) {
+		t.Errorf("Event: got %v, approved %v", event.Alts, approvedEventAlts)
+	}
+}
+
+// approvedFailureRows gives the data rows of the failure table of
+// ../protocol.md, in order.
+func approvedFailureRows(t *testing.T) []string {
+	t.Helper()
+	var rows []string
+	inTable := false
+	for _, line := range strings.Split(approved(t, "../protocol.md"), "\n") {
+		if strings.HasPrefix(line, "| Code |") {
+			inTable = true
+			continue
+		}
+		if !inTable {
+			continue
+		}
+		if !strings.HasPrefix(line, "|") {
+			if len(rows) != 0 {
+				break
+			}
+			continue
+		}
+		cells := strings.Split(line, "|")
+		if len(cells) < 4 {
+			continue
+		}
+		if _, err := strconv.ParseUint(strings.TrimSpace(cells[1]), 10, 64); err != nil {
+			continue
+		}
+		rows = append(rows, line)
+	}
+	if len(rows) == 0 {
+		t.Fatal("approved ../protocol.md has no failure table")
+	}
+	return rows
+}
+
+func approvedFailureMatches(got protospec.FailureCode, row string) bool {
+	cells := strings.Split(row, "|")
+	if len(cells) < 4 {
+		return false
+	}
+	return strconv.FormatUint(uint64(got.Code), 10) == strings.TrimSpace(cells[1]) &&
+		got.Name == strings.TrimSpace(cells[2]) && got.Message == strings.TrimSpace(cells[3])
+}
+
+// TestApprovedFailureTable requires the declaration to state every
+// failure code of ../protocol.md in order, with its exact name and
+// message.
+func TestApprovedFailureTable(t *testing.T) {
+	rows := approvedFailureRows(t)
+	if len(rows) != len(protospec.FailureCodes) {
+		t.Errorf("approved ../protocol.md states %d failure codes, declaration states %d", len(rows), len(protospec.FailureCodes))
+	}
+	for i, row := range rows {
+		if i >= len(protospec.FailureCodes) {
+			break
+		}
+		got := protospec.FailureCodes[i]
+		if !approvedFailureMatches(got, row) {
+			t.Errorf("Failure[%d]: got %v, approved row %q", i, got, row)
+		}
+	}
+}
+
+func approvedRecordField(t *testing.T, owner, name string) protospec.Field {
+	t.Helper()
+	for _, r := range protospec.Records {
+		if r.Name != owner {
+			continue
+		}
+		for _, f := range r.Fields {
+			if f.Name == name {
+				return f
+			}
+		}
+	}
+	t.Fatalf("no field %s.%s", owner, name)
+	return protospec.Field{}
+}
+
+func approvedTypeDef(t *testing.T, name string) protospec.TypeDef {
+	t.Helper()
+	for _, td := range protospec.Types {
+		if td.Name == name {
+			return td
+		}
+	}
+	t.Fatalf("no type %s", name)
+	return protospec.TypeDef{}
+}
+
+// TestApprovedMutationsDetected requires the matching check to reject each mutated local copy.
+func TestApprovedMutationsDetected(t *testing.T) {
+	t.Run("DivideAxisMax2", func(t *testing.T) {
+		want, ok := approvedExpectedBounds()["Divide.axis"]
+		if !ok {
+			t.Fatal("no approved bound for Divide.axis")
+		}
+		f := approvedRecordField(t, "Divide", "axis")
+		f.Max = 2
+		if approvedBoundMatches(f, want) {
+			t.Fatal("Divide.axis with Max 2 matches the approved bound")
+		}
+	})
+
+	t.Run("EventTagsPlus4", func(t *testing.T) {
+		alts := append([]protospec.Alt(nil), approvedTypeDef(t, "Event").Alts...)
+		for i := range alts {
+			alts[i].Tag += 4
+		}
+		if approvedAltsMatch(approvedEventAlts, alts) {
+			t.Fatal("Event tags increased by 4 match the approved tags")
+		}
+	})
+
+	t.Run("CorruptedFailureMessage", func(t *testing.T) {
+		var mutated protospec.FailureCode
+		found := false
+		for _, code := range protospec.FailureCodes {
+			if code.Name == "Invalid" {
+				mutated = code
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("declaration states no Invalid failure code")
+		}
+		mutated.Message += " Changed."
+		for _, row := range approvedFailureRows(t) {
+			cells := strings.Split(row, "|")
+			if len(cells) >= 4 && strings.TrimSpace(cells[2]) == mutated.Name {
+				if approvedFailureMatches(mutated, row) {
+					t.Fatal("corrupted Invalid message matches approved ../protocol.md")
+				}
+				return
+			}
+		}
+		t.Fatal("approved ../protocol.md states no Invalid row")
+	})
+}

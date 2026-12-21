@@ -1,0 +1,355 @@
+package protospec
+
+import (
+	"fmt"
+	"slices"
+	"unicode/utf8"
+)
+
+var _ = mustValidate()
+
+// mustValidate stops the program at load time when the declaration does not hold.
+func mustValidate() error {
+	if err := Validate(); err != nil {
+		panic(err)
+	}
+	return nil
+}
+
+// Validate checks that the declaration is closed: every type resolves, has a
+// finite value and is used, every bound holds, every rule cites its sentence, and
+// the negotiation records have fixed fields.
+func Validate() error {
+	checkFinite()?
+	checkCitations()?
+	reached := map[string]bool{}
+	checkHeader(reached)?
+	checkRecords(reached)?
+	checkType("OptionalField", Struct, reached)?
+	checkTypes(reached)?
+	checkCodes()?
+	return checkTails()
+}
+
+// checkFinite requires a finite value of every type: a record whose required
+// records and choices have one, or a choice with an alternative that has one. It
+// also bounds the depth of a choice that an alternative holds in place.
+func checkFinite() error {
+	finite := map[string]bool{}
+	for grown := true; grown; {
+		grown = false
+		for _, t := range Types {
+			if !(finite[t.Name] ?? false) && hasFiniteValue(t, finite) {
+				finite[t.Name], grown = true, true
+			}
+		}
+	}
+	for _, t := range Types {
+		if !(finite[t.Name] ?? false) {
+			return fmt.Errorf("protospec: type %s has no finite value: it contains itself through required fields, or names an unknown type", t.Name)
+		}
+		if nested := slices.ContainsFunc(t.Alts, func(a Alt) bool { return Refers(fieldsOrNone(a.Type), t.Name) }); nested && t.MaxSplits == 0 {
+			return fmt.Errorf("protospec: choice %s holds itself without a depth bound", t.Name)
+		}
+	}
+	return nil
+}
+
+func hasFiniteValue(t TypeDef, finite map[string]bool) bool {
+	if len(t.Alts) != 0 {
+		return slices.ContainsFunc(t.Alts, func(a Alt) bool { return finite[a.Type] ?? false })
+	}
+	return !slices.ContainsFunc(t.Fields, func(f Field) bool {
+		return (f.Kind == Struct || f.Kind == Choice) && !(finite[f.Ref] ?? false)
+	})
+}
+
+func fieldsOrNone(name string) []Field {
+	t, _ := TypeByName(name)
+	return t.Fields
+}
+
+// checkCitations requires a citation of every layout and of every rule beyond a
+// layout. Only a layout field is a Handle.
+func checkCitations() error {
+	for k, c := range KindCites {
+		if c.File == "" || c.Quote == "" {
+			return fmt.Errorf("protospec: kind %d cites no sentence", k)
+		}
+	}
+	for _, r := range Records {
+		if r.Layout.File == "" || r.Sent.Quote == "" || TailCites[r.Tail].Quote == "" {
+			return fmt.Errorf("protospec: %s cites no layout, route or tail", r.Name)
+		}
+		checkFieldCitations(r.Name, r.Fields)?
+	}
+	for _, t := range Types {
+		if t.Layout.File == "" || t.MaxSplits != 0 && t.SplitCite.Quote == "" {
+			return fmt.Errorf("protospec: type %s cites no layout or depth", t.Name)
+		}
+		if slices.ContainsFunc(t.Alts, func(a Alt) bool { return a.Cite.Quote == "" }) {
+			return fmt.Errorf("protospec: choice %s cites no tag", t.Name)
+		}
+		checkFieldCitations(t.Name, t.Fields)?
+	}
+	for m, mode := range PeerModes {
+		if len(mode.Cites) == 0 {
+			return fmt.Errorf("protospec: Peer mode %d cites no sentence", m)
+		}
+	}
+	return checkFieldCitations("header", Header)
+}
+
+func checkFieldCitations(owner string, fields []Field) error {
+	for _, f := range fields {
+		if (f.Kind == Handle || f.Kind == OptionalHandle) && f.Name != "layout" {
+			return fmt.Errorf("protospec: %s.%s: only a layout field is a Handle", owner, f.Name)
+		}
+		if f.Rule() != (len(f.Cites) != 0) {
+			return fmt.Errorf("protospec: %s.%s: a rule needs a citation, and a citation needs a rule", owner, f.Name)
+		}
+		if slices.ContainsFunc(f.Cites, func(c Cite) bool { return c.File == "" || c.Quote == "" }) {
+			return fmt.Errorf("protospec: %s.%s: a citation names no file or quote", owner, f.Name)
+		}
+	}
+	return nil
+}
+
+func checkHeader(reached map[string]bool) error {
+	n, variable := Fixed(Header)?
+	if variable || n != HeaderSize {
+		return fmt.Errorf("protospec: the header takes %d bytes (variable %t); want %d fixed bytes", n, variable, HeaderSize)
+	}
+	if err := checkFields(Header, reached, "header"); err != nil {
+		return fmt.Errorf("protospec: header: %w", err)
+	}
+	return nil
+}
+
+func checkRecords(reached map[string]bool) error {
+	last := uint16(0)
+	names := map[string]bool{}
+	for _, r := range Records {
+		if r.Op <= last {
+			return fmt.Errorf("protospec: operation %d of %s is out of order", r.Op, r.Name)
+		}
+		last = r.Op
+		if r.Name == "" || (names[r.Name] ?? false) {
+			return fmt.Errorf("protospec: operation %d has an empty or repeated name %q", r.Op, r.Name)
+		}
+		if len(r.Routes) == 0 {
+			return fmt.Errorf("protospec: %s has no route", r.Name)
+		}
+		names[r.Name] = true
+		if err := checkMalformed(r); err != nil { return err }
+		if err := checkFields(r.Fields, reached, r.Name); err != nil {
+			return fmt.Errorf("protospec: %s: %w", r.Name, err)
+		}
+	}
+	return nil
+}
+
+// checkMalformed requires the presence of a malformed rule to mean silent
+// close: one rule per route of Welcome, Failure and Picture, and none
+// otherwise. Each such rule names its route once and cites its sentence.
+func checkMalformed(r Record) error {
+	want := 0
+	if r.Op == WelcomeOp || r.Op == FailureOp || r.Op == PictureOp {
+		want = len(r.Routes)
+	}
+	if len(r.Malformed) != want {
+		return fmt.Errorf("protospec: %s has %d malformed rules; want %d", r.Name, len(r.Malformed), want)
+	}
+	for i, rule := range r.Malformed {
+		if !slices.Contains(r.Routes, rule.Route) {
+			return fmt.Errorf("protospec: %s malformed rule names no route of the record", r.Name)
+		}
+		if slices.ContainsFunc(r.Malformed[:i], func(prev MalformedRule) bool { return prev.Route == rule.Route }) {
+			return fmt.Errorf("protospec: %s malformed rule repeats a route", r.Name)
+		}
+		if len(rule.Cites) == 0 || slices.ContainsFunc(rule.Cites, func(c Cite) bool { return c.File == "" || c.Quote == "" }) {
+			return fmt.Errorf("protospec: %s malformed rule cites no sentence", r.Name)
+		}
+	}
+	return nil
+}
+
+func checkTypes(reached map[string]bool) error {
+	names := map[string]bool{}
+	for _, t := range Types {
+		if t.Name == "" || (names[t.Name] ?? false) {
+			return fmt.Errorf("protospec: type %q is empty or declared twice", t.Name)
+		}
+		names[t.Name] = true
+		if (len(t.Fields) == 0) == (len(t.Alts) == 0) {
+			return fmt.Errorf("protospec: type %s declares either fields or choices", t.Name)
+		}
+		if !(reached[t.Name] ?? false) {
+			return fmt.Errorf("protospec: type %s is not reachable from a record", t.Name)
+		}
+	}
+	return nil
+}
+
+func checkCodes() error {
+	failure, ok := RecordByOp(FailureOp)
+	if !ok || len(failure.Fields) < 2 {
+		return fmt.Errorf("protospec: Failure has no code field")
+	}
+	maxVal := failure.Fields[0].MaxBound()?
+	if maxVal != uint64(len(FailureCodes)) {
+		return fmt.Errorf("protospec: Failure.code ends at %d; the table has %d codes", maxVal, len(FailureCodes))
+	}
+	messageLimit := failure.Fields[1].Capacity()?
+	for i, c := range FailureCodes {
+		if c.Code != uint16(i+1) || c.Name == "" || c.Message == "" {
+			return fmt.Errorf("protospec: failure code %d is malformed", c.Code)
+		}
+		if uint64(len(c.Message)) > messageLimit || !utf8.ValidString(c.Message) {
+			return fmt.Errorf("protospec: message of failure code %d is not UTF-8 within %d bytes", c.Code, messageLimit)
+		}
+	}
+	return nil
+}
+
+// checkTails requires the tag fields of each section tail, and a negotiation
+// frame within the negotiation limit when the tail is full.
+func checkTails() error {
+	for _, r := range Records {
+		first, last := r.Tail.TagFields()
+		if first == "" {
+			continue
+		}
+		if !countField(r.Fields, first) || !countField(r.Fields, last) {
+			return fmt.Errorf("protospec: %s has no integer fields %s and %s for its section tags", r.Name, first, last)
+		}
+		_, least, most, err := r.Lengths()
+		if err != nil {
+			return fmt.Errorf("protospec: %s: %w", r.Name, err)
+		}
+		if least > most || most > NegotiationLimit {
+			return fmt.Errorf("protospec: %s takes %d..%d bytes with a tail, beyond %d", r.Name, least, most, NegotiationLimit)
+		}
+	}
+	return nil
+}
+
+func checkFields(fields []Field, reached map[string]bool, owner string) error {
+	seen := map[string]bool{}
+	for i, f := range fields {
+		if f.Name == "" || (seen[f.Name] ?? false) {
+			return fmt.Errorf("protospec: field %q is empty or declared twice", f.Name)
+		}
+		seen[f.Name] = true
+		if owner != "Limits" && f.Limit != NoLimit && f.Max != 0 {
+			return fmt.Errorf("protospec: field %s: both Max and Limit supply a bound", f.Name)
+		}
+		if f.UTF8 && (f.Kind != Array || f.Ref != "u8") {
+			return fmt.Errorf("protospec: field %s: UTF-8 requires a byte array", f.Name)
+		}
+		if f.EmptyWhen.Field != "" && (f.Kind != Text || !countField(fields[:i], f.EmptyWhen.Field)) {
+			return fmt.Errorf("protospec: field %s: conditional text needs an earlier integer", f.Name)
+		}
+		checkField(f, fields[:i], reached)?
+	}
+	return nil
+}
+
+func checkField(f Field, before []Field, reached map[string]bool) error {
+	if f.Count != "" && (f.Kind != Array || !countField(before, f.Count)) {
+		return fmt.Errorf("protospec: field %s: count %q is not an earlier integer field", f.Name, f.Count)
+	}
+	if f.Kind == Array && f.Count == "" {
+		return fmt.Errorf("protospec: field %s: an array names no count field", f.Name)
+	}
+	if f.Kind == List || f.Kind == Text {
+		bound := f.Capacity()?
+		count := ListCount
+		if f.Kind == Text {
+			count = TextCount
+		}
+		if bound == 0 || bound > count.MaxUint() {
+			return fmt.Errorf("protospec: field %s: missing or unrepresentable count bound", f.Name)
+		}
+	}
+	switch f.Kind {
+	case Struct, List, Choice, Array:
+		return checkType(f.Ref, f.Kind, reached)
+	}
+	return checkScalarField(f)
+}
+
+func checkScalarField(f Field) error {
+	if f.UnicodeScalar && f.Kind != U32 {
+		return fmt.Errorf("protospec: field %s: only a u32 holds a Unicode scalar", f.Name)
+	}
+	if !f.Kind.Integer() {
+		return nil
+	}
+	maxVal, err := f.MaxBound()
+	if err != nil {
+		return fmt.Errorf("protospec: field %s: %w", f.Name, err)
+	}
+	if f.Min > maxVal || maxVal > f.Kind.MaxUint() {
+		return fmt.Errorf("protospec: field %s: minimum %d is above maximum %d", f.Name, f.Min, maxVal)
+	}
+	return nil
+}
+
+func countField(fields []Field, name string) bool {
+	for _, f := range fields {
+		if f.Name == name {
+			return f.Kind.Integer() && f.Kind.Width() <= 4
+		}
+	}
+	return false
+}
+
+// checkType checks one type reference. The kind of the reference must match the type before any shortcut.
+func checkType(name string, want Kind, reached map[string]bool) error {
+	if kind, ok := Scalar(name); ok {
+		return checkScalarElement(name, kind, want)
+	}
+	t, ok := TypeByName(name)
+	if !ok {
+		return fmt.Errorf("protospec: unknown type %s", name)
+	}
+	if len(t.Alts) != 0 && want != Choice {
+		return fmt.Errorf("protospec: choice %s is used where a record is needed", name)
+	}
+	if len(t.Alts) == 0 && want == Choice {
+		return fmt.Errorf("protospec: record %s is used where a choice is needed", name)
+	}
+	if reached[name] ?? false {
+		return nil
+	}
+	reached[name] = true
+	if len(t.Alts) != 0 {
+		return checkAlts(t, reached)
+	}
+	return checkFields(t.Fields, reached, t.Name)
+}
+
+func checkScalarElement(name string, kind, want Kind) error {
+	if want != List && want != Array {
+		return fmt.Errorf("protospec: %s is a scalar; only a list or an array holds it", name)
+	}
+	if !kind.Integer() {
+		return fmt.Errorf("protospec: scalar %s is not an integer element", name)
+	}
+	return nil
+}
+
+func checkAlts(t TypeDef, reached map[string]bool) error {
+	last := -1
+	for _, a := range t.Alts {
+		if int(a.Tag) <= last {
+			return fmt.Errorf("protospec: choice %s has repeated or unordered tags", t.Name)
+		}
+		last = int(a.Tag)
+		if err := checkType(a.Type, Struct, reached); err != nil {
+			return fmt.Errorf("protospec: choice %s: %w", t.Name, err)
+		}
+	}
+	return nil
+}
