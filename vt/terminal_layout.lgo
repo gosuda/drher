@@ -1,6 +1,10 @@
 package vt
 
-import "github.com/gosuda/drher/screen"
+import (
+	"image"
+
+	"github.com/gosuda/drher/screen"
+)
 
 type layout struct {
 	rows      []line
@@ -39,6 +43,11 @@ type layout struct {
 	dest     int
 	destLeft int
 	dropped  int // destination rows the history dropped
+	// imageRows holds primary-screen placement anchors by source row, and
+	// imageMapped holds their destination rows before the viewport shift.
+	imageRows   map[int][]imageAnchor
+	imageMapped map[uint32]image.Point
+	imageBase   int
 }
 
 // pinFate says where a resize leaves the cursor or the saved cursor.
@@ -87,6 +96,9 @@ func (l *layout) resizePage(p *page, base screen.State, history *scrollback) {
 		}
 		p.backing.grow(added, oldCols)
 	}
+	if l.wrap {
+		l.trackImages(p, oldCols)
+	}
 	l.source = make([]*span, 0, len(p.backing.spans))
 	l.source = append(l.source, p.backing.spans...)
 	l.src = -1
@@ -99,6 +111,7 @@ func (l *layout) resizePage(p *page, base screen.State, history *scrollback) {
 		l.addLine(history.row(i), i-history.count, p)
 	}
 	activeStart := l.y
+	l.imageBase = activeStart
 	trimmed := l.activeRows(p, history)
 	l.history.clearStale()
 	for i := range l.rows {
@@ -121,15 +134,7 @@ func (l *layout) resizePage(p *page, base screen.State, history *scrollback) {
 			r.source, r.end = y, uint16(l.cols)
 		}
 	}
-	p.cursorState = l.pin(l.cursor, offset, pinHome)
-	if p.hasSaved {
-		p.saved = l.pin(l.saved, offset, l.displaced)
-	}
-	*history = l.history
-	l.settle(p)
-	p.graphics.clip(l.cols, len(p.rows), offset-activeStart)
-	p.bind(l.host)
-	l.transfer(p)
+	l.finishResize(p, history, offset, activeStart)
 }
 
 // prepare chooses the destination pages for the new size and records which
@@ -241,7 +246,7 @@ func (l *layout) activeRows(p *page, history *scrollback) int {
 	if l.wrap && l.cols > cols {
 		viewport = len(p.rows)
 	}
-	end := p.trimBottom(viewport, cols)
+	end := l.trimSourceBottom(p, viewport, cols)
 	first := max(0, end-viewport)
 	if p.y == len(p.rows)-1 {
 		first = max(-history.count, end-viewport)
@@ -479,6 +484,7 @@ func (l *layout) reflowEnd(r *line, row int, p *page) int {
 	if l.y == 0 && !l.started || r.prompt != 0 {
 		end = max(1, end)
 	}
+	end = l.imageEnd(row, end)
 	if p.hasSaved && row == p.saved.y {
 		if p.saved.x >= end {
 			p.saved.x = min(p.saved.x, l.cols-l.x%l.cols-1)
@@ -563,6 +569,7 @@ func (l *layout) addCell(r *line, x, row int, p *page) {
 	if p.hasSaved && row == p.saved.y && x == p.saved.x {
 		l.saved.x, l.saved.y = min(l.x, l.cols-1), l.y
 	}
+	l.markImageCell(row, x)
 	if g.spacer || skipTail {
 		return
 	}

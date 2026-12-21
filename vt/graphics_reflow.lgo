@@ -1,0 +1,69 @@
+package vt
+
+import "image"
+
+// imageAnchor is the source cell of a placement tracked through a width
+// reflow.
+type imageAnchor struct {
+	id uint32
+	x  int
+}
+
+// trimSourceBottom keeps image rows in the rows a reflow copies even when
+// they have no text; their pins are content in Ghostty's PageList.
+func (l *layout) trimSourceBottom(p *page, rows, cols int) int {
+	end := len(p.rows)
+	for end > rows && end > p.y+1 {
+		if p.hasSaved && end == p.saved.y+1 || p.rows[end-1].hasText(cols) || len(l.imageRow(end-1)) != 0 {
+			break
+		}
+		end--
+	}
+	return end
+}
+
+// trackImages snapshots the active placements before the source rows are
+// rebuilt. Rows outside the active screen have no visible placement here.
+func (l *layout) trackImages(p *page, cols int) {
+	l.imageRows = make(map[int][]imageAnchor)
+	l.imageMapped = make(map[uint32]image.Point)
+	for _, pic := range p.graphics.placements {
+		if uint(pic.Row) < uint(len(p.rows)) && uint(pic.Column) < uint(cols) {
+			anchors, _ := l.imageRows[pic.Row]
+			l.imageRows[pic.Row] = append(anchors, imageAnchor{id: pic.ID, x: pic.Column})
+		}
+	}
+}
+
+func (l *layout) imageRow(row int) []imageAnchor {
+	anchors, _ := l.imageRows[row]
+	return anchors
+}
+
+// imageEnd extends the copied row to its placement anchors. As Ghostty's
+// tracked pins do, an anchor in the blank tail is clamped against the
+// current destination row width, then blank cells up to it are copied.
+func (l *layout) imageEnd(row, end int) int {
+	anchors := l.imageRow(row)
+	dstX := l.x
+	if dstX >= l.cols {
+		dstX = 0
+	}
+	for i := range anchors {
+		if anchors[i].x >= end {
+			anchors[i].x = min(anchors[i].x, l.cols-1-dstX)
+		}
+		end = max(end, anchors[i].x+1)
+	}
+	return end
+}
+
+// markImageCell records where a source placement anchor lands in the
+// reflowed primary screen.
+func (l *layout) markImageCell(row, x int) {
+	for _, anchor := range l.imageRow(row) {
+		if anchor.x == x {
+			l.imageMapped[anchor.id] = image.Pt(l.x, l.y-l.imageBase)
+		}
+	}
+}

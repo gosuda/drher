@@ -211,7 +211,7 @@ func (p *page) lastPromptLine(h *scrollback, reflow bool) rowRange {
 }
 
 func (l *layout) discardable(r *line, row int) bool {
-	if r.prompt != NoPrompt || row == l.redraw.first && l.redraw.end != 0 {
+	if r.prompt != NoPrompt || row == l.redraw.first && l.redraw.end != 0 || len(l.imageRow(row)) != 0 {
 		return false
 	}
 	return row >= l.redraw.first && row < l.redraw.end || r.contentEnd() == 0

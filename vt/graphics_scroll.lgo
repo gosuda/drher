@@ -54,9 +54,10 @@ func (ref imageRef) cut(img screen.Image, full, visible image.Rectangle) imageVi
 }
 
 type imageShift struct {
-	region image.Rectangle
-	rows   int
-	resize bool
+	region  image.Rectangle
+	rows    int
+	resize  bool
+	anchors map[uint32]image.Point
 }
 
 func imageCells(pic screen.Placement) image.Rectangle {
@@ -75,6 +76,13 @@ func (s imageShift) project(pic screen.Placement, ref imageRef) imageView {
 	if !s.resize && !cells.In(s.region) {
 		return ref.cut(pic.Image, cells, cells)
 	}
+	if s.resize {
+		if anchor, ok := s.anchors[pic.ID]; ok {
+			anchor.Y -= s.rows
+			cells = image.Rect(anchor.X, anchor.Y, anchor.X+cells.Dx(), anchor.Y+cells.Dy())
+			return ref.cut(pic.Image, cells, cells.Intersect(s.region))
+		}
+	}
 	return s.place(pic.Image, ref, cells)
 }
 
@@ -88,6 +96,10 @@ func (p *imagePage) scroll(top, bottom, delta int) {
 
 func (p *imagePage) clip(cols, rows, offset int) {
 	p.reposition(imageShift{region: image.Rect(0, 0, cols, rows), rows: offset, resize: true})
+}
+
+func (p *imagePage) clipReflow(cols, rows, offset int, anchors map[uint32]image.Point) {
+	p.reposition(imageShift{region: image.Rect(0, 0, cols, rows), rows: offset, resize: true, anchors: anchors})
 }
 
 func (p *imagePage) moveImages(region image.Rectangle, delta int) {

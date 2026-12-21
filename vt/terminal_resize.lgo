@@ -78,3 +78,19 @@ func (e *emulator) resize(base screen.State) {
 	primary.releaseResize()
 	alternate.releaseResize()
 }
+
+func (l *layout) finishResize(p *page, history *scrollback, offset, activeStart int) {
+	p.cursorState = l.pin(l.cursor, offset, pinHome)
+	if p.hasSaved {
+		p.saved = l.pin(l.saved, offset, l.displaced)
+	}
+	*history = l.history
+	l.settle(p)
+	if l.wrap {
+		p.graphics.clipReflow(l.cols, len(p.rows), offset-activeStart, l.imageMapped)
+	} else {
+		p.graphics.clip(l.cols, len(p.rows), offset-activeStart)
+	}
+	p.bind(l.host)
+	l.transfer(p)
+}
