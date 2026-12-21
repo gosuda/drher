@@ -1,0 +1,475 @@
+package wire
+
+type PromptEnc struct {
+	Serial   uint64
+	Kind     uint8
+	Actions  uint8
+	Question const []byte
+}
+
+type AgentEnc struct {
+	Run           uint64
+	Name          const []byte
+	Label         uint8
+	Completion    uint64
+	Prompt        PromptEnc
+	Authenticated bool
+}
+
+type PaneEnc struct {
+	ID      uint64
+	Status  uint8
+	Watch   uint64
+	Fits    bool
+	Dropped uint64
+	Agent   AgentEnc
+}
+
+type NodeEnc struct {
+	Tag    uint8
+	Pane   uint64
+	Axis   uint8
+	Ratio  uint16
+	First  []NodeEnc
+	Second []NodeEnc
+}
+
+type ViewEnc struct {
+	ID   uint64
+	Name const []byte
+	Root NodeEnc
+}
+
+type ProjectEnc struct {
+	ID     uint64
+	Name   const []byte
+	Views  []ViewEnc
+	Panes  []PaneEnc
+}
+
+type ParkEnc struct {
+	ID          uint64
+	Project     uint64
+	Kind        uint8
+	Target      uint64
+	RemainingMs uint16
+	Charge      Counts
+}
+
+type ScopeEnc struct {
+	Layout   uint64
+	Limits   Counts
+	Projects []ProjectEnc
+	Parks    []ParkEnc
+}
+
+type TreeView struct {
+	Count uint16
+	Raw   const []byte
+}
+
+type ScopeView struct {
+	Layout       uint64
+	Limits       Counts
+	ProjectCount uint16
+	ParkCount    uint16
+	projectsRaw  const []byte
+	parksRaw     const []byte
+}
+
+type ProjectView struct {
+	ID         uint64
+	Name       const []byte
+	ViewCount  uint16
+	PaneCount  uint16
+	viewsRaw   const []byte
+	panesRaw   const []byte
+}
+
+type ViewView struct {
+	ID   uint64
+	Name const []byte
+	Root NodeView
+}
+
+// NodeView lends one node of a View. Children lends the two nodes of a Split.
+type NodeView struct {
+	Tag   uint8
+	Pane  uint64
+	Axis  uint8
+	Ratio uint16
+	raw   const []byte
+}
+
+func checkPrompt(p PromptEnc) error {
+	if p.Kind > 2 {
+		return Invalid
+	}
+	if p.Kind == 0 && p.Actions != 0 {
+		return Invalid
+	}
+	if p.Kind == 1 && p.Actions != 0x01 {
+		return Invalid
+	}
+	if p.Kind == 2 && (p.Actions == 0 || p.Actions &^ 0x06 != 0) {
+		return Invalid
+	}
+	if uint64(len(p.Question)) > 1024 || !validUTF8(p.Question) || !forbidControls(p.Question) {
+		return Invalid
+	}
+	return nil
+}
+
+func promptIsZero(p PromptEnc) bool {
+	return p.Serial == 0 && p.Kind == 0 && p.Actions == 0 && len(p.Question) == 0
+}
+
+func checkAgent(a AgentEnc, status uint8) error {
+	if uint64(len(a.Name)) > 255 || !validUTF8(a.Name) || !forbidControls(a.Name) {
+		return Invalid
+	}
+	if a.Label > 5 {
+		return Invalid
+	}
+	checkPrompt(a.Prompt)?
+	if status == 1 {
+		if a.Run != 0 || a.Label != 5 {
+			return Invalid
+		}
+		return checkAgentNoRun(a)
+	}
+	if a.Run == 0 {
+		if a.Label != 4 {
+			return Invalid
+		}
+		return checkAgentNoRun(a)
+	}
+	return checkAgentRun(a)
+}
+
+func checkAgentNoRun(a AgentEnc) error {
+	if len(a.Name) != 0 || a.Completion != 0 || !promptIsZero(a.Prompt) || a.Authenticated {
+		return Invalid
+	}
+	return nil
+}
+
+func checkAgentRun(a AgentEnc) error {
+	if a.Label > 3 {
+		return Invalid
+	}
+	if !a.Authenticated {
+		if a.Completion != 0 || !promptIsZero(a.Prompt) {
+			return Invalid
+		}
+		return nil
+	}
+	if a.Completion != 0 && a.Label != 2 && a.Label != 3 {
+		return Invalid
+	}
+	if a.Prompt.Serial == 0 {
+		if !promptIsZero(a.Prompt) {
+			return Invalid
+		}
+		return nil
+	}
+	if a.Label != 0 {
+		return Invalid
+	}
+	return nil
+}
+
+func appendPrompt(dst []byte, p PromptEnc) ([]byte, error) {
+	if err := checkPrompt(p); err != nil {
+		return dst, err
+	}
+	dst = appendFixed[uint64](dst, p.Serial)
+	dst = append(dst, p.Kind, p.Actions)
+	return appendText(dst, p.Question, 1024)
+}
+
+func appendAgent(dst []byte, a AgentEnc, status uint8) ([]byte, error) {
+	if err := checkAgent(a, status); err != nil {
+		return dst, err
+	}
+	dst = appendFixed[uint64](dst, a.Run)
+	dst = appendText(dst, a.Name, 255)?
+	dst = append(dst, a.Label)
+	dst = appendFixed[uint64](dst, a.Completion)
+	dst = appendPrompt(dst, a.Prompt)?
+	return appendFixed[bool](dst, a.Authenticated), nil
+}
+
+// idSet holds up to max distinct IDs of one list and a seen bit for each.
+type idSet struct {
+	max  int
+	n    int
+	list [512]uint64
+	seen [8]uint64
+}
+
+func (s *idSet) add(id uint64) error {
+	for i := range s.n {
+		if s.list[i] == id {
+			return Invalid
+		}
+	}
+	if s.n >= s.max {
+		return Invalid
+	}
+	s.list[s.n] = id
+	s.n++
+	return nil
+}
+
+func (s *idSet) match(id uint64) error {
+	for i := range s.n {
+		if s.list[i] != id {
+			continue
+		}
+		bit := uint64(1) << (uint(i) % 64)
+		if s.seen[i/64]&bit != 0 {
+			return Invalid
+		}
+		s.seen[i/64] |= bit
+		return nil
+	}
+	return Invalid
+}
+
+// scope limits cap Views at 128 and Panes at 512 (checkCounts and the session
+// shares in AppendTree/DecodeTree), inside idSet's 512-slot list and its 8x64
+// seen bits, so one scope-wide set per kind holds every disclosed ID.
+type scopeIDs struct {
+	views idSet
+	panes idSet
+}
+
+func checkNodeEnc(n NodeEnc, depth int, scope uint8, leaves *idSet) error {
+	if depth > 32 || n.Tag > 1 {
+		return Invalid
+	}
+	if n.Tag == 0 {
+		if len(n.First) != 0 || len(n.Second) != 0 {
+			return Invalid
+		}
+		if scopeOf(n.Pane) != scope {
+			return Invalid
+		}
+		return leaves.add(n.Pane)
+	}
+	if n.Axis > 1 || n.Ratio < 1 || n.Ratio > 9999 {
+		return Invalid
+	}
+	if len(n.First) != 1 || len(n.Second) != 1 {
+		return Invalid
+	}
+	checkNodeEnc(n.First[0], depth+1, scope, leaves)?
+	return checkNodeEnc(n.Second[0], depth+1, scope, leaves)
+}
+
+func appendNode(dst []byte, n NodeEnc, depth int) ([]byte, error) {
+	if depth > 32 || n.Tag > 1 {
+		return dst, Invalid
+	}
+	dst = append(dst, n.Tag)
+	if n.Tag == 0 {
+		return scopeHandle.appendID(dst, n.Pane)
+	}
+	dst = append(dst, n.Axis)
+	dst = appendFixed[uint16](dst, n.Ratio)
+	dst = appendNode(dst, n.First[0], depth+1)?
+	return appendNode(dst, n.Second[0], depth+1)
+}
+
+func checkPaneEnc(p PaneEnc, scope uint8) error {
+	if !validHandle(p.ID) || scopeOf(p.ID) != scope || p.Status > 1 {
+		return Invalid
+	}
+	return checkAgent(p.Agent, p.Status)
+}
+
+func appendPane(dst []byte, p PaneEnc) ([]byte, error) {
+	dst = scopeHandle.appendID(dst, p.ID)?
+	dst = append(dst, p.Status)
+	dst = appendFixed[uint64](dst, p.Watch)
+	dst = appendFixed[bool](dst, p.Fits)
+	dst = appendFixed[uint64](dst, p.Dropped)
+	return appendAgent(dst, p.Agent, p.Status)
+}
+
+func checkParkEnc(p ParkEnc, scope uint8, lim Counts) error {
+	if !validHandle(p.ID) || !validHandle(p.Project) || !validHandle(p.Target) {
+		return Invalid
+	}
+	if scopeOf(p.ID) != scope || scopeOf(p.Project) != scope || scopeOf(p.Target) != scope {
+		return Invalid
+	}
+	if p.Kind > 2 || p.RemainingMs < 1 || p.RemainingMs > 8000 || p.Charge.Parks != 1 {
+		return Invalid
+	}
+	checkCounts(p.Charge)?
+	if p.Charge.Projects > lim.Projects || p.Charge.Views > lim.Views || p.Charge.Panes > lim.Panes {
+		return Invalid
+	}
+	return nil
+}
+
+func appendPark(dst []byte, p ParkEnc) ([]byte, error) {
+	dst = scopeHandle.appendID(dst, p.ID)?
+	dst = scopeHandle.appendID(dst, p.Project)?
+	dst = append(dst, p.Kind)
+	dst = scopeHandle.appendID(dst, p.Target)?
+	dst = appendFixed[uint16](dst, p.RemainingMs)
+	return appendFixed[Counts](dst, p.Charge), nil
+}
+
+func checkViewEnc(v ViewEnc, scope uint8, leaves *idSet) error {
+	if !validHandle(v.ID) || scopeOf(v.ID) != scope {
+		return Invalid
+	}
+	if uint64(len(v.Name)) > 255 || !validUTF8(v.Name) || !forbidControls(v.Name) {
+		return Invalid
+	}
+	return checkNodeEnc(v.Root, 0, scope, leaves)
+}
+
+func validProjectName(b const []byte) bool {
+	if uint64(len(b)) > 255 || !validUTF8(b) {
+		return false
+	}
+	for _, c := range b {
+		if c == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func checkProjectEnc(p ProjectEnc, scope uint8, scopeRem *Counts, ids *scopeIDs) error {
+	if !validHandle(p.ID) || scopeOf(p.ID) != scope {
+		return Invalid
+	}
+	if !validProjectName(p.Name) {
+		return Invalid
+	}
+	if len(p.Views) > int(scopeRem.Views) || len(p.Panes) > int(scopeRem.Panes) {
+		return Invalid
+	}
+	scopeRem.Views -= uint16(len(p.Views))
+	scopeRem.Panes -= uint16(len(p.Panes))
+	leaves := idSet{max: 512}
+	for _, v := range p.Views {
+		ids.views.add(v.ID)?
+		checkViewEnc(v, scope, &leaves)?
+	}
+	if len(p.Panes) != leaves.n {
+		return Invalid
+	}
+	for _, pn := range p.Panes {
+		checkPaneEnc(pn, scope)?
+		ids.panes.add(pn.ID)?
+		leaves.match(pn.ID)?
+	}
+	return nil
+}
+
+func checkScopeEnc(sc ScopeEnc, shareRem *Counts) error {
+	if !validHandle(sc.Layout) {
+		return Invalid
+	}
+	checkCounts(sc.Limits)?
+	deductCounts(shareRem, sc.Limits)?
+	scope := scopeOf(sc.Layout)
+	scopeRem := sc.Limits
+	if len(sc.Projects) > int(scopeRem.Projects) || len(sc.Parks) > int(scopeRem.Parks) {
+		return Invalid
+	}
+	scopeRem.Projects -= uint16(len(sc.Projects))
+	scopeRem.Parks -= uint16(len(sc.Parks))
+	projIDs := idSet{max: 64}
+	ids := scopeIDs{views: idSet{max: 128}, panes: idSet{max: 512}}
+	for _, p := range sc.Projects {
+		if err := projIDs.add(p.ID); err != nil {
+			return err
+		}
+		if err := checkProjectEnc(p, scope, &scopeRem, &ids); err != nil {
+			return err
+		}
+	}
+	parkIDs := idSet{max: 512}
+	for _, pk := range sc.Parks {
+		if err := parkIDs.add(pk.ID); err != nil {
+			return err
+		}
+		if err := checkParkEnc(pk, scope, sc.Limits); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func AppendTree(dst []byte, s Selected, scopes []ScopeEnc) ([]byte, error) {
+	if len(scopes) > 64 {
+		return dst, Limit
+	}
+	shareRem := Counts{64, 128, 512, 512}
+	prevScope := uint8(0)
+	for i, sc := range scopes {
+		if err := checkScopeEnc(sc, &shareRem); err != nil {
+			return dst, err
+		}
+		if i > 0 && scopeOf(sc.Layout) <= prevScope {
+			return dst, Invalid
+		}
+		prevScope = scopeOf(sc.Layout)
+	}
+	if err := checkSessionOut(s, 5, 0); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = appendListCount(dst, len(scopes), 64)?
+	for _, sc := range scopes {
+		dst = appendScope(dst, sc)?
+	}
+	out, err := finishHeader(dst, n, s, Header{Op: 5, Request: 0})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func appendScope(dst []byte, sc ScopeEnc) ([]byte, error) {
+	dst = scopeHandle.appendID(dst, sc.Layout)?
+	dst = appendFixed[Counts](dst, sc.Limits)
+	dst = appendListCount(dst, len(sc.Projects), 64)?
+	for _, p := range sc.Projects {
+		dst = appendProject(dst, p)?
+	}
+	dst = appendListCount(dst, len(sc.Parks), 512)?
+	for _, pk := range sc.Parks {
+		dst = appendPark(dst, pk)?
+	}
+	return dst, nil
+}
+
+func appendProject(dst []byte, p ProjectEnc) ([]byte, error) {
+	dst = scopeHandle.appendID(dst, p.ID)?
+	dst = appendText(dst, p.Name, 255)?
+	dst = appendListCount(dst, len(p.Views), 128)?
+	for _, v := range p.Views {
+		dst = appendView(dst, v)?
+	}
+	dst = appendListCount(dst, len(p.Panes), 512)?
+	for _, pn := range p.Panes {
+		dst = appendPane(dst, pn)?
+	}
+	return dst, nil
+}
+
+func appendView(dst []byte, v ViewEnc) ([]byte, error) {
+	dst = scopeHandle.appendID(dst, v.ID)?
+	dst = appendText(dst, v.Name, 255)?
+	return appendNode(dst, v.Root, 0)
+}

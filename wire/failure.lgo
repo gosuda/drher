@@ -1,0 +1,20 @@
+package wire
+
+func DecodeFailure(frame const []byte, s Selected, from Sender) (uint64, Code, error) {
+	f, err := decodeSession(frame, s, from, 3)
+	if err != nil {
+		return 0, 0, err
+	}
+	c, err := f.failure()
+	if err != nil {
+		return 0, 0, err
+	}
+	return requestNo(frame), c, nil
+}
+
+func CheckRequestOrder(last, req uint64) error {
+	if last == ^uint64(0) || req != last+1 {
+		return Invalid
+	}
+	return nil
+}

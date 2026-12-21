@@ -1,0 +1,332 @@
+package wire
+
+import (
+	"errors"
+	"io"
+)
+
+const (
+	HeaderSize       = 24
+	HelloPrefixSize  = 44
+	HelloFixedSize   = 70
+	WelcomeFixedSize = 84
+	NegotiationLimit = 8192
+)
+
+var (
+	ErrLength      = errors.New("wire: invalid frame length")
+	ErrEpoch       = errors.New("wire: frame belongs to another epoch")
+	ErrPeerFailure = errors.New("wire: peer sent a terminal failure")
+)
+
+type Op uint16
+
+type Header struct {
+	Length  uint32
+	Version uint16
+	Op      Op
+	Epoch   uint64
+	Request uint64
+}
+
+type Sender uint8
+
+const (
+	Client Sender = iota
+	Host
+)
+
+type Reader struct {
+	input io.Reader
+	head  [HelloFixedSize]byte
+	skip  [1024]byte
+	buf   []byte
+	last  Header
+	err   error
+}
+
+func NewReader(input io.Reader) *Reader {
+	return &Reader{input: input}
+}
+
+func (r *Reader) Header() Header {
+	return r.last
+}
+
+func readExact(input io.Reader, p []byte) error {
+	_, err := io.ReadFull(input, p)
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+func (r *Reader) discard(n uint32) error {
+	rem := n
+	for rem != 0 {
+		chunk := min(rem, uint32(len(r.skip)))
+		readExact(r.input, r.skip[:chunk])?
+		rem -= chunk
+	}
+	return nil
+}
+
+func (r *Reader) readBody(prefixLen int, total uint32) (const []byte, error) {
+	if int(total) > cap(r.buf) {
+		r.buf = make([]byte, total)
+	}
+	r.buf = r.buf[:total]
+	copy(r.buf[:prefixLen], r.head[:prefixLen])
+	if int(total) > prefixLen {
+		if err := readExact(r.input, r.buf[prefixLen:total]); err != nil {
+			r.err = err
+			return nil, err
+		}
+	}
+	return r.buf[:total:total], nil
+}
+
+func (r *Reader) readHeader(limit uint32) (Header, error) {
+	if r.err != nil {
+		return Header{}, r.err
+	}
+	_, err := io.ReadFull(r.input, r.head[:4])
+	if err != nil {
+		r.err = err
+		return Header{}, err
+	}
+	n := little32(r.head[:4])
+	if n < HeaderSize || n > limit {
+		r.err = ErrLength
+		return Header{}, ErrLength
+	}
+	if err := readExact(r.input, r.head[4:HeaderSize]); err != nil {
+		r.err = err
+		return Header{}, err
+	}
+	var h Header
+	f := fields{rest: r.head[:HeaderSize]}
+	if err := readFixed[Header](&f, &h); err != nil {
+		r.err = err
+		return Header{}, err
+	}
+	r.last = h
+	return h, nil
+}
+
+func (r *Reader) Next(s Selected, from Sender) (Header, const []byte, error) {
+	h, err := r.readHeader(s.frameLimit())
+	if err != nil {
+		return Header{}, nil, err
+	}
+	if s.Epoch != 0 && h.Epoch != s.Epoch {
+		if err := r.discard(h.Length - HeaderSize); err != nil {
+			r.err = err
+			return Header{}, nil, err
+		}
+		return Header{}, nil, ErrEpoch
+	}
+	if s.Epoch != 0 && h.Op == 3 && (from == Client || from == Host && h.Request == 0) {
+		r.err = ErrPeerFailure
+		return Header{}, nil, ErrPeerFailure
+	}
+	if err := h.validate(s, from); err != nil {
+		r.err = err
+		return Header{}, nil, err
+	}
+	frame, err := r.readBody(HeaderSize, h.Length)
+	if err != nil {
+		return Header{}, nil, err
+	}
+	return h, frame, nil
+}
+
+func (r *Reader) NextHello(host Offer) (const []byte, error) {
+	if c := host.rangeFailure(); c != 0 {
+		return nil, c
+	}
+	h, err := r.readHeader(NegotiationLimit)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.handshake(Client); err != nil {
+		r.err = err
+		return nil, err
+	}
+	if h.Length < HelloPrefixSize {
+		r.err = Invalid
+		return nil, Invalid
+	}
+	if err := readExact(r.input, r.head[HeaderSize:HelloPrefixSize]); err != nil {
+		r.err = err
+		return nil, err
+	}
+	if _, err := checkHelloPrefixVersion(r.head[:HelloPrefixSize], host); err != nil {
+		r.err = err
+		return nil, err
+	}
+	if helloLengthInvalid(h.Length) {
+		r.err = Invalid
+		return nil, Invalid
+	}
+	if err := readExact(r.input, r.head[HelloPrefixSize:HelloFixedSize]); err != nil {
+		r.err = err
+		return nil, err
+	}
+	low := little16(r.head[40:42])
+	high := little16(r.head[42:44])
+	frame := r.helloStorage(h.Length)
+	if err := r.readHelloSections(frame, h.Length, low, high); err != nil {
+		r.err = err
+		return nil, err
+	}
+	return frame[:h.Length:h.Length], nil
+}
+
+func helloLengthInvalid(length uint32) bool {
+	if length < HelloFixedSize {
+		return true
+	}
+	tail := length - HelloFixedSize
+	return tail > optionalBudget || (tail != 0 && tail < 6)
+}
+
+func (sec optionalHeader) fits(last, low, high uint16, rem uint32) bool {
+	if rem < 6 {
+		return false
+	}
+	if sec.tag == 0 || sec.tag <= last || sec.tag < low || sec.tag > high {
+		return false
+	}
+	if uint64(sec.length) > uint64(rem-6) {
+		return false
+	}
+	left := rem - 6 - sec.length
+	return left == 0 || left >= 6
+}
+
+func (r *Reader) helloStorage(total uint32) []byte {
+	if int(total) > cap(r.buf) {
+		r.buf = make([]byte, total)
+	}
+	r.buf = r.buf[:total]
+	copy(r.buf[:HelloFixedSize], r.head[:HelloFixedSize])
+	return r.buf
+}
+
+func (r *Reader) readHelloSections(frame []byte, total uint32, low, high uint16) error {
+	off := uint32(HelloFixedSize)
+	var last uint16
+	for off < total {
+		var hdr [6]byte
+		if err := readExact(r.input, hdr[:]); err != nil {
+			return err
+		}
+		sec := optionalHeader{tag: little16(hdr[0:2]), length: little32(hdr[2:6])}
+		if !sec.fits(last, low, high, total-off) {
+			return Invalid
+		}
+		copy(frame[off:off+6], hdr[:])
+		next := off + 6 + sec.length
+		if sec.length != 0 {
+			if err := readExact(r.input, frame[off+6:next]); err != nil {
+				return err
+			}
+		}
+		last = sec.tag
+		off = next
+	}
+	return nil
+}
+
+func (s Selected) frameLimit() uint32 {
+	if s.Epoch == 0 {
+		return NegotiationLimit
+	}
+	return min(s.Limits.Frame, MaxLimits.Frame)
+}
+
+func DecodeHeaderPrefix(frame const []byte, s Selected, from Sender) (Header, error) {
+	if len(frame) < 4 {
+		return Header{}, ErrLength
+	}
+	n := little32(frame)
+	if n < HeaderSize || n > s.frameLimit() {
+		return Header{}, ErrLength
+	}
+	if len(frame) < HeaderSize {
+		return Header{}, ErrLength
+	}
+	var h Header
+	f := fields{rest: frame[:HeaderSize]}
+	readFixed[Header](&f, &h)?
+	if s.Epoch != 0 && h.Epoch != s.Epoch {
+		return Header{}, ErrEpoch
+	}
+	h.validate(s, from)?
+	return h, nil
+}
+
+func DecodeHeader(frame const []byte, s Selected, from Sender) (Header, error) {
+	h := DecodeHeaderPrefix(frame, s, from)?
+	if uint64(len(frame)) != uint64(h.Length) {
+		return Header{}, ErrLength
+	}
+	return h, nil
+}
+
+func AppendHeader(dst []byte, h Header, s Selected, from Sender) ([]byte, error) {
+	if h.Length < HeaderSize || h.Length > s.frameLimit() {
+		return dst, Limit
+	}
+	if h.Epoch != s.Epoch {
+		return dst, Invalid
+	}
+	if err := h.validate(s, from); err != nil {
+		return dst, err
+	}
+	return appendFixed[Header](dst, h), nil
+}
+
+func (h Header) validate(s Selected, from Sender) error {
+	if from != Host && from != Client {
+		return Invalid
+	}
+	if s.Epoch == 0 {
+		return h.handshake(from)
+	}
+	if h.Version != s.Version || h.Version == 0 {
+		return Invalid
+	}
+	if h.Op < 1 || h.Op > 36 || (h.Op > 5 && h.Op < 10) || h.Op == 16 {
+		return Unsupported
+	}
+	if !h.matches(from) {
+		return Invalid
+	}
+	return nil
+}
+
+func (h Header) handshake(from Sender) error {
+	if h.Version != 0 || h.Epoch != 0 || h.Request != 0 {
+		return Invalid
+	}
+	if h.Op == 1 && from == Client || (h.Op == 2 || h.Op == 3) && from == Host {
+		return nil
+	}
+	return Invalid
+}
+
+func (h Header) matches(from Sender) bool {
+	switch h.Op {
+	case 3:
+		return from == Host || h.Request == 0
+	case 4, 33, 34, 35:
+		return from == Host && h.Request != 0
+	case 5, 30, 36:
+		return from == Host && h.Request == 0
+	case 31, 32:
+		return from == Client && h.Request == 0
+	}
+	return h.Op >= 10 && h.Op <= 29 && h.Op != 16 && from == Client && h.Request != 0
+}

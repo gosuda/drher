@@ -1,0 +1,179 @@
+package wire
+
+import "math"
+
+type Size struct {
+	Columns uint16
+	Rows    uint16
+}
+
+type Counts struct {
+	Projects uint16
+	Views    uint16
+	Panes    uint16
+	Parks    uint16
+}
+
+type SourceSize struct {
+	Columns uint16
+	Rows    uint16
+}
+
+type Cursor struct {
+	Column  uint16
+	Row     uint16
+	Shape   uint8
+	Visible bool
+}
+
+type Modes struct {
+	Flags     uint8
+	Reporting uint8
+	Encoding  uint8
+}
+
+type MoveRows struct {
+	Source      uint16
+	Destination uint16
+	Count       uint16
+}
+
+type Color struct {
+	Kind       uint8
+	RedOrIndex uint8
+	Green      uint8
+	Blue       uint8
+}
+
+func checkSize(v Size, lim Limits) error {
+	if v.Columns == 0 || v.Rows == 0 {
+		return Invalid
+	}
+	if v.Columns > lim.Columns || v.Rows > lim.Rows {
+		return Limit
+	}
+	return nil
+}
+
+func checkPositiveSizeLimit(v Size, lim Limits) error {
+	if v.Columns > 0 && v.Rows > 0 && (v.Columns > lim.Columns || v.Rows > lim.Rows) {
+		return Limit
+	}
+	return nil
+}
+
+func checkCounts(c Counts) error {
+	if c.Projects > 64 || c.Views > 128 || c.Panes > 512 || c.Parks > 512 {
+		return Invalid
+	}
+	return nil
+}
+
+func deductCounts(rem *Counts, used Counts) error {
+	if used.Projects > rem.Projects || used.Views > rem.Views || used.Panes > rem.Panes || used.Parks > rem.Parks {
+		return Invalid
+	}
+	rem.Projects -= used.Projects
+	rem.Views -= used.Views
+	rem.Panes -= used.Panes
+	rem.Parks -= used.Parks
+	return nil
+}
+
+func checkCursor(c Cursor, to Size) error {
+	if c.Shape > 3 {
+		return Invalid
+	}
+	if to.Columns == 0 || to.Rows == 0 {
+		return Invalid
+	}
+	if c.Column >= to.Columns || c.Row >= to.Rows {
+		return Invalid
+	}
+	return nil
+}
+
+func checkModes(m Modes) error {
+	if m.Flags &^ 0x1f != 0 {
+		return Invalid
+	}
+	if m.Reporting > 4 || m.Encoding > 3 {
+		return Invalid
+	}
+	return nil
+}
+
+func checkMove(m MoveRows, from SourceSize, to Size) error {
+	if m.Count == 0 {
+		return Invalid
+	}
+	if from.Columns == 0 || from.Rows == 0 || to.Columns == 0 || to.Rows == 0 {
+		return Invalid
+	}
+	if m.Source >= from.Rows || uint32(m.Source)+uint32(m.Count) > uint32(from.Rows) {
+		return Invalid
+	}
+	if m.Destination >= to.Rows || uint32(m.Destination)+uint32(m.Count) > uint32(to.Rows) {
+		return Invalid
+	}
+	return nil
+}
+
+func checkColor(c Color) error {
+	if c.Kind > 2 {
+		return Invalid
+	}
+	if c.Kind == 0 && (c.RedOrIndex != 0 || c.Green != 0 || c.Blue != 0) {
+		return Invalid
+	}
+	if c.Kind == 1 && (c.Green != 0 || c.Blue != 0) {
+		return Invalid
+	}
+	return nil
+}
+
+func checkUnshifted(v uint32) error {
+	if v == 0 {
+		return nil
+	}
+	if v > 0x10ffff || v >= 0xd800 && v <= 0xdfff {
+		return Invalid
+	}
+	return nil
+}
+
+func checkPointerFloat(v float32) error {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		return Invalid
+	}
+	if v < -65535 || v > 65535 {
+		return Invalid
+	}
+	return nil
+}
+
+func scopeOf(id uint64) uint8 {
+	return uint8(id >> 58)
+}
+
+func serialOf(id uint64) uint64 {
+	return id & (1<<58 - 1)
+}
+
+func validHandle(id uint64) bool {
+	return serialOf(id) != 0
+}
+
+func validPlain(id uint64) bool {
+	return id != 0
+}
+
+func checkReplyText(text const []byte, lim uint32) error {
+	if uint64(len(text)) > uint64(lim) {
+		return Limit
+	}
+	if !validUTF8(text) {
+		return Invalid
+	}
+	return nil
+}

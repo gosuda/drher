@@ -1,0 +1,271 @@
+package wire
+
+import (
+	"comptime"
+	"encoding/binary"
+	"math"
+	"unicode/utf8"
+)
+
+type Token [16]byte
+
+type fields struct {
+	rest const []byte
+}
+
+func (f *fields) take(n uint32) (const []byte, error) {
+	if uint64(n) > uint64(len(f.rest)) {
+		return nil, Invalid
+	}
+	b := f.rest[:n:n]
+	f.rest = f.rest[n:]
+	return b, nil
+}
+
+func appendFixed[T any](dst []byte, value T) []byte {
+	const if comptime.IsStruct[T]() {
+		const for _, field := range comptime.Fields[T]() {
+			dst = appendFixed[field.Type](dst, value.[field])
+		}
+	} else {
+		dst = appendScalar[T](dst, value)
+	}
+	return dst
+}
+
+func appendScalar[T any](dst []byte, value T) []byte {
+	const switch T {
+	case uint8:
+		dst = append(dst, value)
+	case ~uint16:
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(value))
+	case uint32:
+		dst = binary.LittleEndian.AppendUint32(dst, value)
+	case uint64:
+		dst = binary.LittleEndian.AppendUint64(dst, value)
+	case float32:
+		dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(value))
+	case Token:
+		dst = append(dst, value[:]...)
+	case bool:
+		var b byte
+		if value {
+			b = 1
+		}
+		dst = append(dst, b)
+	case any:
+		comptime.Error("not a fixed wire field")
+	}
+	return dst
+}
+
+func readFixed[T any](f *fields, value *T) error {
+	const if comptime.IsStruct[T]() {
+		const for _, field := range comptime.Fields[T]() {
+			readFixed[field.Type](f, &value.[field])?
+		}
+	} else {
+		readScalar[T](f, value)?
+	}
+	return nil
+}
+
+func readScalar[T any](f *fields, value *T) error {
+	const switch T {
+	case uint8:
+		b := f.take(1)?
+		*value = b[0]
+	case ~uint16:
+		b := f.take(2)?
+		*value = T(little16(b))
+	case uint32:
+		b := f.take(4)?
+		*value = little32(b)
+	case uint64:
+		b := f.take(8)?
+		*value = little64(b)
+	case float32:
+		b := f.take(4)?
+		*value = math.Float32frombits(little32(b))
+	case Token:
+		b := f.take(16)?
+		*value = Token(b)
+	case bool:
+		b := f.take(1)?
+		if b[0] > 1 {
+			return Invalid
+		}
+		*value = b[0] == 1
+	case any:
+		comptime.Error("not a fixed wire field")
+	}
+	return nil
+}
+
+func little16(p const []byte) uint16 {
+	return uint16(p[0]) | uint16(p[1]) << 8
+}
+
+func little32(p const []byte) uint32 {
+	return uint32(p[0]) | uint32(p[1]) << 8 | uint32(p[2]) << 16 | uint32(p[3]) << 24
+}
+
+func little64(p const []byte) uint64 {
+	return uint64(little32(p)) | uint64(little32(p[4:])) << 32
+}
+
+type idKind uint8
+
+const (
+	plainID idKind = iota
+	scopeHandle
+)
+
+func (k idKind) valid(id uint64) bool {
+	if k == scopeHandle {
+		return id & (1<<58 - 1) != 0
+	}
+	return id != 0
+}
+
+func (k idKind) readID(f *fields) (uint64, error) {
+	var id uint64
+	readFixed[uint64](f, &id)?
+	if !k.valid(id) {
+		return 0, Invalid
+	}
+	return id, nil
+}
+
+func (k idKind) appendID(dst []byte, id uint64) ([]byte, error) {
+	if !k.valid(id) {
+		return dst, Invalid
+	}
+	return binary.LittleEndian.AppendUint64(dst, id), nil
+}
+
+func (f *fields) listCount(limit, minimumWidth uint16) (uint16, error) {
+	var count uint16
+	readFixed[uint16](f, &count)?
+	if count > limit || uint64(count)*uint64(minimumWidth) > uint64(len(f.rest)) {
+		return 0, Invalid
+	}
+	return count, nil
+}
+
+func appendListCount(dst []byte, count int, limit uint16) ([]byte, error) {
+	if count < 0 || count > int(limit) {
+		return dst, Limit
+	}
+	return binary.LittleEndian.AppendUint16(dst, uint16(count)), nil
+}
+
+func (f *fields) text(limit uint32) (const []byte, error) {
+	var n uint32
+	readFixed[uint32](f, &n)?
+	if n > limit {
+		return nil, Invalid
+	}
+	b := f.take(n)?
+	if !validUTF8(b) {
+		return nil, Invalid
+	}
+	return b, nil
+}
+
+func appendText(dst []byte, text const []byte, limit uint32) ([]byte, error) {
+	if uint64(len(text)) > uint64(limit) {
+		return dst, Limit
+	}
+	if !validUTF8(text) {
+		return dst, Invalid
+	}
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(text)))
+	return append(dst, text...), nil
+}
+
+func validUTF8(b const []byte) bool {
+	for len(b) != 0 {
+		if b[0] < utf8.RuneSelf {
+			b = b[1:]
+			continue
+		}
+		n := scalarWidth(b)
+		if n == 0 {
+			return false
+		}
+		b = b[n:]
+	}
+	return true
+}
+
+func scalarWidth(b const []byte) int {
+	lead := b[0]
+	if lead < 0xc2 || lead > 0xf4 {
+		return 0
+	}
+	n := 2
+	if lead >= 0xf0 {
+		n = 4
+	} else if lead >= 0xe0 {
+		n = 3
+	}
+	if len(b) < n {
+		return 0
+	}
+	r := rune(lead & (0x7f >> n))
+	for i := 1; i < n; i++ {
+		c := b[i]
+		if c & 0xc0 != 0x80 {
+			return 0
+		}
+		r = r << 6 | rune(c & 63)
+	}
+	if utf8.RuneLen(r) != n {
+		return 0
+	}
+	return n
+}
+
+const optionalBudget = 4096
+
+type optionalFields struct {
+	last uint16
+	used uint32
+}
+
+type optionalHeader struct {
+	tag    uint16
+	length uint32
+}
+
+func (o *optionalFields) append(dst []byte, tag uint16, value const []byte, space uint32) ([]byte, error) {
+	if tag <= o.last {
+		return dst, Invalid
+	}
+	if uint64(len(value)) + 6 > uint64(min(space, optionalBudget - o.used)) {
+		return dst, Limit
+	}
+	h := optionalHeader{tag, uint32(len(value))}
+	o.last = tag
+	o.used += h.length + 6
+	dst = appendFixed[optionalHeader](dst, h)
+	return append(dst, value...), nil
+}
+
+func (f *fields) skipOptions() error {
+	if len(f.rest) > optionalBudget {
+		return Invalid
+	}
+	var last uint16
+	for len(f.rest) != 0 {
+		var h optionalHeader
+		readFixed[optionalHeader](f, &h)?
+		if h.tag <= last {
+			return Invalid
+		}
+		_ = f.take(h.length)?
+		last = h.tag
+	}
+	return nil
+}

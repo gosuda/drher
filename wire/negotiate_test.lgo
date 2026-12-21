@@ -1,0 +1,270 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math/rand/v2"
+	"testing"
+)
+
+func TestNegotiationIntersection(t *testing.T) {
+	rng := rand.New(rand.NewPCG(37, 239))
+	var offers []Offer
+	for low := uint16(1); low <= 5; low++ {
+		for high := low; high <= 5; high++ {
+			offers = append(offers, Offer{low, high, rng.Uint64(), randomLimits(rng)})
+		}
+	}
+	for _, client := range offers {
+		for _, host := range offers {
+			h := Hello{Offer: client}
+			h.Client[0] = 1
+			h.PeerMode = 0
+			checkMatch(t, h, host)
+		}
+	}
+}
+
+func randomLimits(r *rand.Rand) Limits {
+	return Limits{
+		Frame: 2097152 + r.Uint32N(48234497), Columns: uint16(1+r.IntN(1024)), Rows: uint16(1+r.IntN(512)),
+		Cluster: byte(1+r.IntN(64)), Title: uint16(r.IntN(4097)), Input: 1 + r.Uint32N(1048576), Lines: uint16(1+r.IntN(256)),
+	}
+}
+
+func checkMatch(t *testing.T, h Hello, host Offer) {
+	t.Helper()
+	h.Client[0] |= 1
+	h.PeerMode = 0
+	var highest uint16
+	for v := int(h.Low); v <= int(h.High); v++ {
+		if v >= int(host.Low) && v <= int(host.High) {
+			highest = uint16(v)
+		}
+	}
+	s, code := Select(&h, host)
+	if highest == 0 {
+		if code != Version {
+			t.Fatalf("no common version: %+v, %+v gave %v", h, host, code)
+		}
+		return
+	}
+	a, b := h.Limits, host.Limits
+	want := Limits{min(a.Frame, b.Frame), min(a.Columns, b.Columns), min(a.Rows, b.Rows), min(a.Cluster, b.Cluster),
+		min(a.Title, b.Title), min(a.Input, b.Input), min(a.Lines, b.Lines)}
+	if !fitsFull(want) {
+		if code != Limit {
+			t.Fatalf("full state cannot fit: %+v gave %v", want, code)
+		}
+		return
+	}
+	if code != 0 || s != (Selected{Version: highest, Limits: want}) {
+		t.Fatalf("%+v, %+v: want %d and %+v without reserved bits, got %+v, %v", h, host, highest, want, s, code)
+	}
+	w := Welcome{Peer: 1, Epoch: 9, Version: s.Version, Features: s.Features, Limits: s.Limits, PeerMode: 0}
+	w.Instance[0] = 1
+	if err := Check(&h, &w); err != nil {
+		t.Fatalf("client refused negotiated answer: %+v, %v", w, err)
+	}
+	checkCommandStreamMatch(t, h, host, w)
+}
+
+func checkCommandStreamMatch(t *testing.T, h Hello, host Offer, w Welcome) {
+	t.Helper()
+	stream := h
+	stream.PeerMode = 1
+	stream.Client = Token{}
+	streamSel, streamCode := Select(&stream, host)
+	if streamCode != 0 || streamSel != (Selected{Version: w.Version, Features: w.Features, Limits: w.Limits}) {
+		t.Fatalf("command stream %+v: got %+v, %v, want %+v, %v", stream, streamSel, streamCode, Selected{Version: w.Version, Features: w.Features, Limits: w.Limits}, 0)
+	}
+	c := Welcome{Peer: 17, Epoch: 1, PeerMode: 1, ..w}
+	if err := Check(&stream, &c); err != nil {
+		t.Fatalf("client refused command-stream answer: %+v, %v", c, err)
+	}
+	for _, bad := range []Welcome{{Peer: 16, ..c}, {Epoch: 2, ..c}, {PeerMode: 0, ..c}} {
+		if err := Check(&stream, &bad); err == nil {
+			t.Fatalf("accepted command-stream answer %+v", bad)
+		}
+	}
+}
+
+func fitsFull(l Limits) bool {
+	bytes := 24 + 4*8 + 2*4 + 6 + 3 + 4 + int(l.Title) + 2*2
+	for range l.Rows {
+		bytes += 7 + int(l.Columns)*(17 + int(l.Cluster))
+	}
+	return uint32(bytes) <= l.Frame
+}
+
+func TestNegotiationAtBounds(t *testing.T) {
+	minimum := Limits{2097152, 1, 1, 1, 0, 1, 1}
+	exact := Limits{42475089, 1024, 512, 64, 4096, 1048576, 256}
+	older := Hello{Offer: Offer{1, 1, 1, exact}}
+	older.Client[0] = 1
+	older.PeerMode = 0
+	host := Offer{1, 2, 1, MaxLimits}
+	checkMatch(t, older, host)
+	checkMatch(t, older, Offer{2, 2, 1, MaxLimits})
+	checkMatch(t, older, Offer{1, 2, 1, minimum})
+	host.Limits.Frame = exact.Frame - 1
+	checkMatch(t, older, host)
+	for _, bad := range []Limits{
+		{Frame: 2097151, ..minimum}, {Frame: 50331649, ..minimum},
+		{Columns: 0, ..minimum}, {Columns: 1025, ..minimum}, {Rows: 0, ..minimum}, {Rows: 513, ..minimum},
+		{Cluster: 0, ..minimum}, {Cluster: 65, ..minimum}, {Title: 4097, ..minimum},
+		{Input: 0, ..minimum}, {Input: 1048577, ..minimum}, {Lines: 0, ..minimum}, {Lines: 257, ..minimum},
+	} {
+		a := Hello{Offer: Offer{1, 1, 0, bad}}
+		a.Client[0] = 1
+		a.PeerMode = 0
+		if _, c := Select(&a, host); c != Limit {
+			t.Fatalf("out-of-range client %+v: %v", bad, c)
+		}
+		if _, c := Select(&older, a.Offer); c != Limit {
+			t.Fatalf("out-of-range host %+v: %v", bad, c)
+		}
+	}
+	for _, r := range [][2]uint16{{0, 1}, {3, 2}} {
+		bad := Hello{Offer: Offer{r[0], r[1], 0, minimum}}
+		bad.Client[0] = 1
+		bad.PeerMode = 0
+		if _, c := Select(&bad, host); c != Invalid {
+			t.Fatalf("malformed range %v: %v", r, c)
+		}
+	}
+}
+
+func TestCheckRejectsForgedSelections(t *testing.T) {
+	l := Limits{3000000, 512, 256, 1, 0, 128, 12}
+	h := Hello{Offer: Offer{1, 1, 1, l}}
+	h.Client[0] = 1
+	h.PeerMode = 0
+	w := Welcome{Peer: 1, Epoch: 1, Version: 1, Limits: l}
+	w.Instance[0] = 1
+	w.PeerMode = 0
+	for _, bad := range []Welcome{
+		{Peer: 0, ..w}, {Peer: 17, ..w}, {Epoch: 0, ..w}, {Version: 0, ..w}, {Version: 2, ..w},
+		{Features: 1, ..w}, {Features: 2, ..w},
+		{Limits: Limits{Frame: 3000001, ..l}, ..w}, {Limits: Limits{Columns: 513, ..l}, ..w},
+		{Limits: Limits{Rows: 257, ..l}, ..w}, {Limits: Limits{Cluster: 2, ..l}, ..w},
+		{Limits: Limits{Title: 1, ..l}, ..w}, {Limits: Limits{Input: 129, ..l}, ..w},
+		{Limits: Limits{Lines: 13, ..l}, ..w}, {Limits: Limits{Frame: 2361168, ..l}, ..w},
+		{Limits: Limits{Rows: 0, ..l}, ..w},
+	} {
+		if err := Check(&h, &bad); err == nil {
+			t.Fatalf("accepted selection %+v outside %+v", bad, h)
+		}
+	}
+}
+
+func limitsBytes(b []byte, l Limits) []byte {
+	b = binary.LittleEndian.AppendUint32(b, l.Frame)
+	b = binary.LittleEndian.AppendUint16(b, l.Columns)
+	b = binary.LittleEndian.AppendUint16(b, l.Rows)
+	b = append(b, l.Cluster)
+	b = binary.LittleEndian.AppendUint16(b, l.Title)
+	b = binary.LittleEndian.AppendUint32(b, l.Input)
+	return binary.LittleEndian.AppendUint16(b, l.Lines)
+}
+
+func TestHandshakeLayout(t *testing.T) {
+	rng := rand.New(rand.NewPCG(91, 16))
+	for range 128 {
+		l := randomLimits(rng)
+		l.Frame = 50331648
+		h := Hello{Offer: Offer{1, uint16(1+rng.IntN(65535)), rng.Uint64(), l}}
+		w := Welcome{Peer: 3, Epoch: rng.Uint64() | 1, Version: 1, Limits: l}
+		for i := range h.Client {
+			h.Client[i] = byte(rng.Uint32())
+			w.Instance[i] = byte(rng.Uint32())
+		}
+		h.Client[0] |= 1
+		h.PeerMode = 0
+		w.Instance[0] |= 1
+		w.PeerMode = 0
+		a, err := AppendHello(nil, &h, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := append(headerBytes(Header{Length: 70, Op: 1}), h.Client[:]...)
+		want = append(want, 1, 0, byte(h.High), byte(h.High >> 8))
+		want = binary.LittleEndian.AppendUint64(want, h.Features)
+		want = limitsBytes(want, l)
+		want = append(want, h.PeerMode)
+		if !bytes.Equal(a, want) {
+			t.Fatalf("Hello layout: %x", a)
+		}
+		got, err := DecodeHello(a, Offer{Low: 1, High: h.High, Limits: MaxLimits})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != h {
+			t.Fatalf("decoded Hello %+v, want %+v", got, h)
+		}
+		checkWelcomeLayout(t, w)
+		cmd := Welcome{Peer: uint64(17 + rng.IntN(1000)), Epoch: 1, Version: 1, Limits: l, PeerMode: 1}
+		cmd.Instance = w.Instance
+		checkWelcomeLayout(t, cmd)
+	}
+}
+
+func checkWelcomeLayout(t *testing.T, w Welcome) {
+	t.Helper()
+	b, err := AppendWelcome(nil, &w, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(headerBytes(Header{Length: 84, Op: 2}), w.Instance[:]...)
+	want = binary.LittleEndian.AppendUint64(want, w.Peer)
+	want = binary.LittleEndian.AppendUint64(want, w.Epoch)
+	want = append(want, 1, 0)
+	want = binary.LittleEndian.AppendUint64(want, 0)
+	want = limitsBytes(want, w.Limits)
+	want = append(want, w.PeerMode)
+	if !bytes.Equal(b, want) {
+		t.Fatalf("Welcome layout: %x", b)
+	}
+	got, refusal, err := DecodeAnswer(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refusal != 0 || got != w {
+		t.Fatalf("decoded Welcome %+v (%v), want %+v", got, refusal, w)
+	}
+}
+
+func TestNegotiationFailureIsPublic(t *testing.T) {
+	for _, tc := range []struct { code Code; message string }{
+		{1, "No common protocol version."}, {2, "This operation is not supported."},
+		{3, "The message is invalid."}, {4, "The size exceeds a limit."},
+	} {
+		b, err := AppendFailure(nil, Selected{}, 0, tc.code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := headerBytes(Header{Length: uint32(30+len(tc.message)), Op: 3})
+		want = append(want, byte(tc.code), 0, byte(len(tc.message)), 0, 0, 0)
+		if !bytes.Equal(b, append(want, tc.message...)) {
+			t.Fatalf("wrong Failure for code %d: %x", tc.code, b)
+		}
+		_, code, err := DecodeAnswer(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code != tc.code {
+			t.Fatalf("decoded code %d, want %d", code, tc.code)
+		}
+		b = append(b, 1, 0, 0, 0, 0, 0)
+		b[0] += 6
+		if _, _, err := DecodeAnswer(b); err != Invalid {
+			t.Fatalf("allowed optional fields on Failure: %v", err)
+		}
+		b = b[:len(b)-6]
+		b[0] -= 6
+		copy(b[30:], "/private/host")
+		if _, _, err := DecodeAnswer(b); err != Invalid {
+			t.Fatalf("did not mask private data: %v", err)
+		}
+	}
+}

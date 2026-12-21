@@ -1,0 +1,780 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+)
+
+type vector struct {
+	name string
+	note string
+	raw  []byte
+}
+
+type outcome int
+
+const (
+	decodes outcome = iota
+	refusesHeader
+	refusesRecord
+	refusesAdmission
+	prefixOnly
+)
+
+type verdict struct {
+	kind outcome
+	err  error
+}
+
+// outcomes lists the vectors whose stated outcome is a refusal or a prefix.
+// Every other vector must decode and re-encode byte for byte.
+var outcomes = map[string]verdict{
+	"H3": {prefixOnly, Version},
+	"A2": {refusesAdmission, Invalid},
+	"K3": {refusesRecord, Invalid},
+	"S1": {refusesHeader, ErrLength},
+	"S2": {refusesHeader, ErrEpoch},
+	"S3": {refusesHeader, Unsupported},
+	"S4": {refusesHeader, ErrLength},
+	"S5": {refusesHeader, Invalid},
+	"S6": {refusesAdmission, Invalid},
+	"S7": {refusesHeader, Unsupported},
+	"N3": {refusesRecord, Invalid},
+	"N4": {refusesHeader, ErrLength},
+}
+
+var groups = []string{"O", "T", "C", "I", "HC", "HR", "LC", "LH", "A", "P", "K", "R"}
+
+// loadVectors parses every fenced block of docs/protocol/vectors.md. A block
+// belongs to the list item before it whose label is letters and digits.
+func loadVectors(t testing.TB) map[string]vector {
+	t.Helper()
+	data, err := os.ReadFile("../docs/protocol/vectors.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]vector{}
+	cur := vector{}
+	inBlock := false
+	var toks []string
+	flush := func() {
+		if cur.name == "" || len(toks) == 0 {
+			return
+		}
+		raw, err := hex.DecodeString(strings.Join(toks, ""))
+		if err != nil {
+			t.Fatalf("vector %s: %v", cur.name, err)
+		}
+		out[cur.name] = vector{name: cur.name, note: cur.note, raw: raw}
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if item, note, ok := vectorItem(line); ok {
+			flush()
+			cur = vector{name: item, note: note}
+			inBlock = false
+			toks = nil
+		} else if line == "```text" {
+			inBlock = true
+		} else if line == "```" {
+			flush()
+			inBlock = false
+		} else if inBlock {
+			toks = append(toks, strings.Fields(line)...)
+		}
+	}
+	if len(out) < 52 {
+		t.Fatalf("parsed %d vectors, want at least 52", len(out))
+	}
+	return out
+}
+
+func vectorItem(line string) (string, string, bool) {
+	if !strings.HasPrefix(line, "- ") {
+		return "", "", false
+	}
+	rest := line[2:]
+	i := strings.Index(rest, ":")
+	if i <= 0 || !vectorName(rest[:i]) {
+		return "", "", false
+	}
+	return rest[:i], strings.TrimSpace(rest[i+1:]), true
+}
+
+func vectorName(s string) bool {
+	digit := false
+	for _, c := range s {
+		if c >= '0' && c <= '9' {
+			digit = true
+		} else if c < 'A' || c > 'Z' {
+			return false
+		}
+	}
+	return digit
+}
+
+func sessionSel() Selected {
+	return Selected{Version: 1, Limits: MaxLimits, Epoch: 1}
+}
+
+func hostOffer() Offer {
+	return Offer{Low: 1, High: 1, Limits: MaxLimits}
+}
+
+func sameBytes(t *testing.T, what string, got const []byte, want const []byte) {
+	t.Helper()
+	if string(got) != string(want) {
+		t.Fatalf("%s: got %x, want %x", what, string(got), string(want))
+	}
+}
+
+func opOf(raw []byte) Op {
+	return Op(binary.LittleEndian.Uint16(raw[6:8]))
+}
+
+func directionOf(op Op) Sender {
+	switch op {
+	case 3, 4, 5, 30, 33, 34, 35, 36:
+		return Host
+	}
+	return Client
+}
+
+// TestVectorsFileEveryVector decodes and re-encodes every vector of
+// docs/protocol/vectors.md. A new vector joins a known group without an edit.
+// A vector outside every group, or one that fails where no outcome is listed,
+// fails the test.
+func TestVectorsFileEveryVector(t *testing.T) {
+	for name, vec := range loadVectors(t) {
+		t.Run(name, func(t *testing.T) { checkVector(t, name, vec.raw) })
+	}
+}
+
+func checkVector(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	want := outcomes[name] ?? verdict{}
+	if want.kind == prefixOnly {
+		if _, err := DecodeHelloPrefix(raw, hostOffer()); err != Version {
+			t.Fatalf("%s prefix: %v, want Version", name, err)
+		}
+		return
+	}
+	if strings.HasPrefix(name, "N") {
+		checkNewVector(t, name, raw, want)
+		return
+	}
+	for _, group := range []string{"H", "W", "F", "S"} {
+		if strings.HasPrefix(name, group) {
+			checkNegotiationVector(t, name, raw, want)
+			return
+		}
+	}
+	for _, group := range groups {
+		if strings.HasPrefix(name, group) {
+			checkRecordVector(t, name, raw, want)
+			return
+		}
+	}
+	t.Fatalf("cannot classify vector %s", name)
+}
+
+// checkNewVector covers the exact vectors the protocol owner added after the
+// first 52: each name routes to the shape the document states, and an unknown
+// N vector fails so a new operation never slips through silently.
+func checkNewVector(t *testing.T, name string, raw []byte, want verdict) {
+	t.Helper()
+	switch name {
+	case "N1":
+		checkN1Vector(t, name, raw)
+	case "N2":
+		checkN2Vector(t, name, raw)
+	case "N3":
+		checkRecordVector(t, name, raw, want)
+	case "N4":
+		checkStreamVector(t, name, raw, want)
+	case "N5":
+		checkN5Vector(t, name, raw)
+	default:
+		t.Fatalf("cannot classify vector %s", name)
+	}
+}
+
+// checkN1Vector covers the maximum-optional-budget Detach: the document gives
+// the 30-byte option prefix in hex and describes the rest, so the test builds
+// the stream from the parsed prefix, a zero payload, and the parsed O1.
+func checkN1Vector(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	vecs := loadVectors(t)
+	o1 := vecs["O1"] ?? vector{}
+	if len(o1.raw) == 0 {
+		t.Fatal("missing vector O1")
+	}
+	full := append(append(append([]byte(nil), raw...), make([]byte, 4090)...), o1.raw...)
+	r := NewReader(bytes.NewReader(full))
+	_, frame, err := r.Next(sessionSel(), Client)
+	if err != nil {
+		t.Fatalf("%s: Detach: %v", name, err)
+	}
+	if len(frame) != 4120 {
+		t.Fatalf("%s: Detach frame %d bytes", name, len(frame))
+	}
+	again, _, err := decodeRecord(frame, sessionSel(), 19, 1)
+	if err != nil {
+		t.Fatalf("%s: record %v", name, err)
+	}
+	bare, err := AppendDetach(nil, sessionSel(), 1)
+	if err != nil {
+		t.Fatalf("%s: bare Detach: %v", name, err)
+	}
+	sameBytes(t, name, again, bare)
+	_, oframe, err := r.Next(sessionSel(), Host)
+	if err != nil {
+		t.Fatalf("%s: OK: %v", name, err)
+	}
+	sameBytes(t, name+" OK", oframe, o1.raw)
+	id, req, err := DecodeOK(oframe, sessionSel())
+	if err != nil {
+		t.Fatalf("%s: OK: %v", name, err)
+	}
+	if id != 0 || req != 1 {
+		t.Fatalf("%s: OK(%d) request %d", name, id, req)
+	}
+}
+
+// checkN2Vector covers the oversized Hello optional area: negotiation answers
+// Invalid at byte 44 without waiting for the other 4123 bytes.
+func checkN2Vector(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	if len(raw) != HelloPrefixSize {
+		t.Fatalf("%s: %d bytes", name, len(raw))
+	}
+	if _, err := NewReader(bytes.NewReader(raw)).NextHello(hostOffer()); err != Invalid {
+		t.Fatalf("%s: prefix: %v, want Invalid", name, err)
+	}
+	full := append(append([]byte(nil), raw...), make([]byte, 4167-len(raw))...)
+	if _, err := DecodeHello(full, hostOffer()); err != Invalid {
+		t.Fatalf("%s: full: %v, want Invalid", name, err)
+	}
+}
+
+// checkN5Vector covers the exact maximum-grid fit: the Hello decodes, its
+// frame is exactly the specification grid size for its other limits, and
+// selection against a host offering the hard maxima keeps the Hello limits.
+func checkN5Vector(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	if len(raw) == HelloFixedSize {
+		checkHelloVector(t, name, raw, verdict{})
+		h, err := DecodeHello(raw, hostOffer())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if h.Client != (Token{}) || h.Low != 1 || h.High != 1 || h.Features != 0 || h.PeerMode != 1 {
+			t.Fatalf("%s: hello %+v", name, h)
+		}
+		if h.Limits.Columns != 1024 || h.Limits.Rows != 512 || h.Limits.Cluster != 64 || h.Limits.Title != 4096 || h.Limits.Input != 1048576 || h.Limits.Lines != 256 {
+			t.Fatalf("%s: limits %+v", name, h.Limits)
+		}
+		wantFrame := uint64(81) + uint64(h.Limits.Title) + uint64(h.Limits.Rows)*(7+uint64(h.Limits.Columns)*(17+uint64(h.Limits.Cluster)))
+		if uint64(h.Limits.Frame) != wantFrame || wantFrame != 42475089 {
+			t.Fatalf("%s: frame %d, want exact grid fit %d", name, h.Limits.Frame, wantFrame)
+		}
+		sel, code := Select(&h, Offer{Low: 1, High: 1, Limits: MaxLimits})
+		if code != 0 {
+			t.Fatalf("%s: select %v", name, code)
+		}
+		if sel.Limits != h.Limits || sel.Version != 1 || sel.Features != 0 {
+			t.Fatalf("%s: selected %+v, want hello limits %+v version 1 features 0", name, sel, h.Limits)
+		}
+		return
+	}
+	t.Fatalf("%s: document contradiction: the note states a valid maximum-grid Hello but the printed block holds %d bytes, so no codec can satisfy both; the protocol owner must repair the N5 block", name, len(raw))
+}
+
+func options(seq func(func(Option))) []Option {
+	var out []Option
+	seq(func(o Option) { out = append(out, o) })
+	return out
+}
+
+func checkNegotiationVector(t *testing.T, name string, raw []byte, want verdict) {
+	t.Helper()
+	if name == "F2" {
+		checkF2Vector(t, raw)
+		return
+	}
+	if len(raw) >= HeaderSize && binary.LittleEndian.Uint16(raw[4:6]) == 0 && raw[6] == 1 {
+		checkHelloVector(t, name, raw, want)
+		return
+	}
+	switch {
+	case strings.HasPrefix(name, "F") && binary.LittleEndian.Uint16(raw[4:6]) == 0:
+		checkAnswerVector(t, name, raw)
+	case strings.HasPrefix(name, "W"):
+		checkAnswerVector(t, name, raw)
+	default:
+		checkStreamVector(t, name, raw, want)
+	}
+}
+
+func checkHelloVector(t *testing.T, name string, raw []byte, want verdict) {
+	t.Helper()
+	if len(raw) >= HeaderSize && uint64(binary.LittleEndian.Uint32(raw)) < uint64(len(raw)) {
+		checkHelloStream(t, name, raw)
+		return
+	}
+	h, err := DecodeHello(raw, hostOffer())
+	if err != nil {
+		t.Fatalf("%s: Hello: %v", name, err)
+	}
+	sections := options(func(visit func(Option)) {
+		for o := range HelloSections(raw) {
+			visit(o)
+		}
+	})
+	again, err := AppendHello(nil, &h, sections)
+	if err != nil {
+		t.Fatalf("%s: re-encode %v", name, err)
+	}
+	sameBytes(t, name, again, raw)
+}
+
+func checkAnswerVector(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	w, code, err := DecodeAnswer(raw)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if strings.HasPrefix(name, "F") {
+		checkFailureVector(t, name, raw, code)
+		return
+	}
+	sections := options(func(visit func(Option)) {
+		for o := range WelcomeSections(raw) {
+			visit(o)
+		}
+	})
+	again, err := AppendWelcome(nil, &w, sections)
+	if err != nil {
+		t.Fatalf("%s: re-encode %v", name, err)
+	}
+	sameBytes(t, name, again, raw)
+}
+
+func checkFailureVector(t *testing.T, name string, raw []byte, code Code) {
+	t.Helper()
+	if code == 0 {
+		t.Fatalf("%s: decoded a Welcome", name)
+	}
+	again, err := AppendFailure(nil, Selected{}, 0, code)
+	if err != nil {
+		t.Fatalf("%s: re-encode %v", name, err)
+	}
+	sameBytes(t, name, again, raw)
+}
+
+// checkF2Vector: F2 may stop at the header of its declared 62 bytes. Only
+// the first HeaderSize bytes are offered, in either fixture form.
+func checkF2Vector(t *testing.T, raw []byte) {
+	t.Helper()
+	if len(raw) < HeaderSize {
+		t.Fatalf("F2: %d bytes, want at least a header", len(raw))
+	}
+	checkF2Header(t, sessionSel(), raw[:HeaderSize], nil)
+}
+
+// checkF2Header: a current-epoch unnumbered Failure is decided at the
+// header. Next returns ErrPeerFailure, reads no body and no trailing frame,
+// and Header keeps the header it decided on.
+func checkF2Header(t *testing.T, sel Selected, head []byte, trailing []byte) {
+	t.Helper()
+	want := Header{Length: 62, Version: 1, Op: 3, Epoch: 1}
+	oracle := Header{binary.LittleEndian.Uint32(head[0:4]), binary.LittleEndian.Uint16(head[4:6]), opOf(head), binary.LittleEndian.Uint64(head[8:16]), requestOf(head)}
+	if oracle != want {
+		t.Fatalf("F2 header: %x decodes to %+v, want %+v", head, oracle, want)
+	}
+	src := bytes.NewReader(append(append([]byte(nil), head...), trailing...))
+	r := NewReader(src)
+	_, _, err := r.Next(sel, Client)
+	if !errors.Is(err, ErrPeerFailure) {
+		t.Fatalf("F2 header: %v, want ErrPeerFailure", err)
+	}
+	if r.Header() != want {
+		t.Fatalf("F2 header: header %+v, want %+v", r.Header(), want)
+	}
+	if src.Len() != len(trailing) {
+		t.Fatalf("F2 header: %d bytes unread, want %d, no read ahead", src.Len(), len(trailing))
+	}
+}
+
+// checkHelloStream covers a stream that starts with a Hello and then holds
+// what follows it: the Hello comes back whole, the rest gets its own verdict.
+func checkHelloStream(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	r := NewReader(bytes.NewReader(raw))
+	hello, err := r.NextHello(hostOffer())
+	if err != nil {
+		t.Fatalf("%s: Hello %v", name, err)
+	}
+	if len(raw) < len(hello) || string(hello) != string(raw[:len(hello)]) {
+		t.Fatalf("%s: Hello %s", name, string(hello))
+	}
+	if len(raw) == len(hello) {
+		return
+	}
+	if _, _, err := r.Next(sessionSel(), Host); err != ErrLength {
+		t.Fatalf("%s: bytes after Hello: %v, want ErrLength", name, err)
+	}
+}
+
+func checkStreamVector(t *testing.T, name string, raw []byte, want verdict) {
+	t.Helper()
+	sel := sessionSel()
+	frame, err := readOne(t, raw, sel)
+	if want.kind == refusesHeader {
+		if err != want.err {
+			t.Fatalf("%s: %v, want %v", name, err, want.err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	sameBytes(t, name, frame, raw)
+	if _, _, err := decodeRecord(raw, sel, opOf(raw), requestOf(raw)); err != nil {
+		t.Fatalf("%s: record %v", name, err)
+	}
+	if want.kind == refusesAdmission && !errors.Is(CheckRequestOrder(0, requestOf(raw)), Invalid) {
+		t.Fatalf("%s: first request %d must be refused", name, requestOf(raw))
+	}
+}
+
+// readOne offers the reader exactly the vector's bytes, so a decision that
+// waits for one more byte ends as io.ErrUnexpectedEOF instead of its code.
+func readOne(t *testing.T, raw []byte, sel Selected) (const []byte, error) {
+	t.Helper()
+	r := NewReader(bytes.NewReader(raw))
+	var from Sender
+	if len(raw) >= HeaderSize {
+		from = directionOf(opOf(raw))
+	}
+	_, frame, err := r.Next(sel, from)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) >= HeaderSize && opOf(raw) != r.Header().Op {
+		t.Fatalf("read operation %d, want %d", r.Header().Op, opOf(raw))
+	}
+	return frame, nil
+}
+
+func checkRecordVector(t *testing.T, name string, raw []byte, want verdict) {
+	t.Helper()
+	sel := sessionSel()
+	checkRecordHeader(t, name, raw, want)
+	again, admit, err := decodeRecord(raw, sel, opOf(raw), requestOf(raw))
+	if want.kind == refusesRecord {
+		if err != Invalid {
+			t.Fatalf("%s: %v, want Invalid", name, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("%s: record %v", name, err)
+	}
+	sameBytes(t, name, again, raw)
+	checkAdmission(t, name, admit, want)
+}
+
+// checkRecordHeader compares the decoded header with encoding/binary.
+func checkRecordHeader(t *testing.T, name string, raw []byte, want verdict) {
+	t.Helper()
+	if len(raw) < HeaderSize {
+		t.Fatalf("%s: %d bytes", name, len(raw))
+	}
+	h, err := DecodeHeader(raw, sessionSel(), directionOf(opOf(raw)))
+	if want.kind == refusesHeader {
+		if err != want.err {
+			t.Fatalf("%s: %v, want %v", name, err, want.err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("%s: header %v", name, err)
+	}
+	oracle := Header{binary.LittleEndian.Uint32(raw[0:4]), binary.LittleEndian.Uint16(raw[4:6]), opOf(raw), binary.LittleEndian.Uint64(raw[8:16]), requestOf(raw)}
+	if h != oracle || uint64(len(raw)) != uint64(h.Length) {
+		t.Fatalf("%s: header %+v, want %+v in %d bytes", name, h, oracle, len(raw))
+	}
+}
+
+func checkAdmission(t *testing.T, name string, admit func() error, want verdict) {
+	t.Helper()
+	if want.kind == refusesAdmission {
+		if admit == nil {
+			t.Fatalf("%s: no admission check", name)
+		}
+		if err := admit(); err != Invalid {
+			t.Fatalf("%s: admission %v, want Invalid", name, err)
+		}
+		return
+	}
+	if admit != nil {
+		if err := admit(); err != nil {
+			t.Fatalf("%s: admission %v", name, err)
+		}
+	}
+}
+
+func requestOf(frame const []byte) uint64 {
+	return little64(frame[16:24])
+}
+
+type recordDecoder func(raw const []byte, sel Selected, req uint64) ([]byte, func() error, error)
+
+// redo decodes one record, encodes it again under the header's request
+// number, and keeps its ordered admission check.
+func redo[Q any](decode func(const []byte, Selected) (Q, uint64, error), encode func([]byte, Selected, uint64, Q) ([]byte, error), admit func(Q, Selected) error) recordDecoder {
+	return func(raw const []byte, sel Selected, req uint64) ([]byte, func() error, error) {
+		v, decodedReq, err := decode(raw, sel)
+		if err != nil {
+			return nil, nil, err
+		}
+		if decodedReq != req {
+			return nil, nil, Invalid
+		}
+		again, err := encode(nil, sel, req, v)
+		if err != nil || admit == nil {
+			return again, nil, err
+		}
+		return again, func() error { return admit(v, sel) }, nil
+	}
+}
+
+func encodeOnly[Q any](decode func(const []byte, Selected) (Q, uint64, error), encode func([]byte, Selected, uint64, Q) ([]byte, error)) recordDecoder {
+	return redo(decode, encode, nil)
+}
+
+func encodeFixed[Q any](decode func(const []byte, Selected) (Q, error), encode func([]byte, Selected, Q) ([]byte, error)) recordDecoder {
+	return redo(func(raw const []byte, s Selected) (Q, uint64, error) {
+		v, err := decode(raw, s)
+		if err != nil {
+			var zero Q
+			return zero, 0, err
+		}
+		return v, requestOf(raw), nil
+	}, func(dst []byte, s Selected, _ uint64, v Q) ([]byte, error) { return encode(dst, s, v) }, nil)
+}
+
+var recordDecoders = map[Op]recordDecoder{
+	3:  redo(decodeFailureRecord, AppendFailure, nil),
+	4:  encodeOnly(DecodeOK, AppendOK),
+	5:  encodeFixed(decodeTreeRecord, appendTreeRecord),
+	10: redo(DecodeOpen, AppendOpen, func(o OpenReq, s Selected) error { return CheckOpenArgs(o, s.Limits) }),
+	11: redo(DecodeNewView, AppendNewView, func(v NewViewReq, s Selected) error { return CheckNewViewArgs(v, s.Limits) }),
+	12: redo(DecodeDivide, AppendDivide, func(d DivideReq, s Selected) error { return CheckDivideArgs(d, s.Limits) }),
+	13: redo(DecodeMove, AppendMove, func(m MoveReq, _ Selected) error { return CheckMoveArgs(m) }),
+	14: redo(DecodeSwap, AppendSwap, func(v SwapReq, _ Selected) error { return CheckSwapArgs(v) }),
+	15: redo(DecodeProportion, AppendProportion, func(v ProportionReq, _ Selected) error { return CheckProportionArgs(v) }),
+	17: redo(DecodeClose, AppendClose, func(v CloseReq, _ Selected) error { return CheckCloseArgs(v) }),
+	18: encodeOnly(DecodeRestore, AppendRestore),
+	19: redo(decodeDetachRecord, func(dst []byte, s Selected, req, _ uint64) ([]byte, error) { return AppendDetach(dst, s, req) }, nil),
+	20: encodeOnly(DecodeWatch, AppendWatch),
+	21: redo(decodeUnwatchRecord, AppendUnwatch, nil),
+	22: redo(DecodeInput, AppendInput, func(in Input, s Selected) error { return CheckInputArgs(in, s.Limits.Input) }),
+	23: redo(DecodeBounds, AppendBounds, nil),
+	24: redo(DecodeRange, AppendRange, func(r RangeReq, s Selected) error { return CheckRangeArgs(r, s.Limits.Lines) }),
+	25: encodeOnly(DecodeAcquire, AppendAcquire),
+	26: redo(DecodeResize, AppendResize, func(v ResizeReq, s Selected) error { return CheckResizeArgs(v, s.Limits) }),
+	27: encodeOnly(DecodeRelease, AppendRelease),
+	28: redo(DecodeReply, AppendReply, func(r ReplyReq, _ Selected) error { return CheckReplyArgs(r) }),
+	29: encodeOnly(DecodeSeen, AppendSeen),
+	30: encodeFixed(decodePictureRecord, appendPictureRecord),
+	31: encodeFixed(decodeAckRecord, appendAckRecord),
+	32: encodeFixed(decodeRejectRecord, appendRejectRecord),
+	33: encodeOnly(DecodeHistoryBounds, AppendHistoryBounds),
+	34: redo(decodeLinesRecord, AppendLines, nil),
+	35: encodeOnly(DecodeLease, AppendLease),
+	36: encodeFixed(DecodeLeaseEnded, AppendLeaseEnded),
+}
+
+func decodeDetachRecord(raw const []byte, s Selected) (uint64, uint64, error) {
+	req, err := DecodeDetach(raw, s)
+	if err != nil {
+		return 0, 0, err
+	}
+	return req, requestOf(raw), nil
+}
+
+func decodeFailureRecord(raw const []byte, s Selected) (Code, uint64, error) {
+	req, code, err := DecodeFailure(raw, s, Host)
+	if err != nil {
+		return 0, 0, err
+	}
+	return code, req, nil
+}
+
+func decodeUnwatchRecord(raw const []byte, s Selected) (UnwatchReq, uint64, error) {
+	pane, watch, req, err := DecodeUnwatch(raw, s)
+	if err != nil {
+		return UnwatchReq{}, 0, err
+	}
+	return UnwatchReq{pane, watch}, req, nil
+}
+
+func decodePictureRecord(raw const []byte, s Selected) (PictureEnc, error) {
+	h, err := DecodePicture(raw, s)
+	if err != nil {
+		return PictureEnc{}, err
+	}
+	return pictureEnc(h), nil
+}
+
+func appendPictureRecord(dst []byte, s Selected, enc PictureEnc) ([]byte, error) {
+	return AppendPicture(dst, s, enc)
+}
+
+func decodeAckRecord(raw const []byte, s Selected) (AckReq, error) {
+	pane, watch, base, target, err := DecodeAck(raw, s)
+	if err != nil {
+		return AckReq{}, err
+	}
+	return AckReq{pane, watch, base, target}, nil
+}
+
+func appendAckRecord(dst []byte, s Selected, a AckReq) ([]byte, error) {
+	return AppendAck(dst, s, a)
+}
+
+func decodeRejectRecord(raw const []byte, s Selected) (RejectReq, error) {
+	pane, watch, base, target, err := DecodeReject(raw, s)
+	if err != nil {
+		return RejectReq{}, err
+	}
+	return RejectReq{pane, watch, base, target}, nil
+}
+
+func appendRejectRecord(dst []byte, s Selected, r RejectReq) ([]byte, error) {
+	return AppendReject(dst, s, r)
+}
+
+func decodeTreeRecord(raw const []byte, s Selected) ([]ScopeEnc, error) {
+	tv, err := DecodeTree(raw, s)
+	if err != nil {
+		return nil, err
+	}
+	return scopeEncs(tv)
+}
+
+func appendTreeRecord(dst []byte, s Selected, scopes []ScopeEnc) ([]byte, error) {
+	return AppendTree(dst, s, scopes)
+}
+
+func decodeLinesRecord(raw const []byte, s Selected) (LinesReq, uint64, error) {
+	h, req, err := DecodeLines(raw, s)
+	if err != nil {
+		return LinesReq{}, 0, err
+	}
+	return linesReq(h), req, nil
+}
+
+func decodeRecord(raw const []byte, sel Selected, op Op, req uint64) ([]byte, func() error, error) {
+	decode := recordDecoders[op] ?? nil
+	if decode == nil {
+		return nil, nil, Invalid
+	}
+	return decode(raw, sel, req)
+}
+
+// pictureEnc, linesReq, scopeEncs and nodeEnc rebuild the encoder input
+// from what the decoded views lend.
+func pictureEnc(h PictureHead) PictureEnc {
+	enc := PictureEnc{Head: h}
+	for m := range h.AllMoves() {
+		enc.Moves = append(enc.Moves, m)
+	}
+	for sv := range h.AllSpans() {
+		sp := SpanEnc{Row: sv.Row, Column: sv.Column, Wrapped: sv.Wrapped}
+		for c := range sv.AllCells() {
+			sp.Cells = append(sp.Cells, c)
+		}
+		enc.Spans = append(enc.Spans, sp)
+	}
+	return enc
+}
+
+func linesReq(h LinesHead) LinesReq {
+	r := LinesReq{Pane: h.Pane, Generation: h.Generation, First: h.First}
+	for lv := range h.AllLines() {
+		ln := LineEnc{Wrapped: lv.Wrapped}
+		for c := range lv.AllCells() {
+			ln.Cells = append(ln.Cells, c)
+		}
+		r.Lines = append(r.Lines, ln)
+	}
+	return r
+}
+
+func scopeEncs(tv TreeView) ([]ScopeEnc, error) {
+	var out []ScopeEnc
+	for sv := range tv.AllScopes() {
+		sc, err := scopeEnc(sv)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sc)
+	}
+	return out, nil
+}
+
+func scopeEnc(sv ScopeView) (ScopeEnc, error) {
+	sc := ScopeEnc{Layout: sv.Layout, Limits: sv.Limits}
+	for pv := range sv.AllProjects() {
+		p, err := projectEnc(pv)
+		if err != nil {
+			return ScopeEnc{}, err
+		}
+		sc.Projects = append(sc.Projects, p)
+	}
+	for pk := range sv.AllParks() {
+		sc.Parks = append(sc.Parks, pk)
+	}
+	return sc, nil
+}
+
+func projectEnc(pv ProjectView) (ProjectEnc, error) {
+	p := ProjectEnc{ID: pv.ID, Name: pv.Name}
+	for vv := range pv.AllViews() {
+		root, err := nodeEnc(vv.Root)
+		if err != nil {
+			return ProjectEnc{}, err
+		}
+		p.Views = append(p.Views, ViewEnc{ID: vv.ID, Name: vv.Name, Root: root})
+	}
+	for pn := range pv.AllPanes() {
+		p.Panes = append(p.Panes, pn)
+	}
+	return p, nil
+}
+
+func nodeEnc(nv NodeView) (NodeEnc, error) {
+	if nv.Tag == 0 {
+		return NodeEnc{Pane: nv.Pane}, nil
+	}
+	first, second, err := nv.Children()
+	if err != nil {
+		return NodeEnc{}, err
+	}
+	a, err := nodeEnc(first)
+	if err != nil {
+		return NodeEnc{}, err
+	}
+	b, err := nodeEnc(second)
+	if err != nil {
+		return NodeEnc{}, err
+	}
+	return NodeEnc{Tag: 1, Axis: nv.Axis, Ratio: nv.Ratio, First: []NodeEnc{a}, Second: []NodeEnc{b}}, nil
+}

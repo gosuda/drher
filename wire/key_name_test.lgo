@@ -1,0 +1,145 @@
+package wire
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+func TestKeyNameAdmissionVocabulary(t *testing.T) {
+	sel := sessionSel()
+	// One independently selected example per key family, exercised through
+	// admission, encoding, and decoding. The exhaustive vocabulary
+	// comparison lives outside this file.
+	valid := []string{
+		"KeyA",           // main letter block (also the I1 fixture key)
+		"Digit5",         // main digit row
+		"Backquote",      // main punctuation
+		"Semicolon",      // main punctuation
+		"IntlBackslash",  // international main block
+		"Escape",         // special
+		"F12",            // function row
+		"Space",          // special
+		"Backspace",      // special
+		"ArrowLeft",      // navigation
+		"PageUp",         // navigation
+		"Home",           // navigation
+		"NumpadEnd",      // numpad navigation
+		"MediaPlayPause", // media
+		"AudioVolumeMute", // media volume
+		"BrowserHome",    // browser
+		"Unidentified",   // fallback
+	}
+	for _, name := range valid {
+		checkValidKeyName(t, sel, name)
+	}
+	invalid := []string{"KeyAA", "", "keya", "KEYA", "F26", "MediaPlay", "Arrow", "NumpadEnd "}
+	for _, name := range invalid {
+		checkInvalidKeyName(t, sel, name)
+	}
+}
+
+func checkValidKeyName(t *testing.T, sel Selected, name string) {
+	t.Helper()
+	k := Key{Action: 1, Key: []byte(name)}
+	if err := CheckKeyArgs(k); err != nil {
+		t.Fatalf("key %q admission: %v", name, err)
+	}
+	in := Input{Pane: 1, Watch: 1, Event: Event{Key: k}}
+	frame, err := AppendInput(nil, sel, 7, in)
+	if err != nil {
+		t.Fatalf("key %q encoding: %v", name, err)
+	}
+	got, _, err := DecodeInput(frame, sel)
+	if err != nil {
+		t.Fatalf("key %q decoding: %v", name, err)
+	}
+	if string(got.Event.Key.Key) != name {
+		t.Fatalf("key %q decoded as %q", name, string(got.Event.Key.Key))
+	}
+}
+
+func checkInvalidKeyName(t *testing.T, sel Selected, name string) {
+	t.Helper()
+	k := Key{Action: 1, Key: []byte(name)}
+	if err := CheckKeyArgs(k); err != Invalid {
+		t.Fatalf("key %q admission: %v, want Invalid", name, err)
+	}
+	in := Input{Pane: 1, Watch: 1, Event: Event{Key: k}}
+	if _, err := AppendInput(nil, sel, 7, in); err != Invalid {
+		t.Fatalf("key %q encoding: %v, want Invalid", name, err)
+	}
+}
+
+func TestKeyNameDecodeBeforeAdmission(t *testing.T) {
+	sel := sessionSel()
+	control := findingVector(t, "I1")
+	in, req, err := DecodeInput(control, sel)
+	if err != nil {
+		t.Fatalf("I1 control decode: %v", err)
+	}
+	if string(in.Event.Key.Key) != "KeyA" {
+		t.Fatalf("I1 control key %q, want KeyA", string(in.Event.Key.Key))
+	}
+	if err := CheckInputArgs(in, sel.Limits.Input); err != nil {
+		t.Fatalf("I1 control admission: %v", err)
+	}
+	keyLenAt := HeaderSize + 18
+	keyAt := keyLenAt + 4
+	raw := append([]byte(nil), control...)
+	if len(raw) < keyAt+4 || string(raw[keyAt:keyAt+4]) != "KeyA" {
+		t.Fatalf("I1 fixture does not carry KeyA at offset %d", keyAt)
+	}
+	mutated := make([]byte, 0, len(raw)+1)
+	mutated = append(mutated, raw[:keyAt+4]...)
+	mutated = append(mutated, 'A')
+	mutated = append(mutated, raw[keyAt+4:]...)
+	binary.LittleEndian.PutUint32(mutated, uint32(len(mutated)))
+	binary.LittleEndian.PutUint32(mutated[keyLenAt:], binary.LittleEndian.Uint32(mutated[keyLenAt:])+1)
+	in, req, err = DecodeInput(mutated, sel)
+	if err != nil {
+		t.Fatalf("KeyAA decode: %v", err)
+	}
+	if req != 4 {
+		t.Fatalf("KeyAA request %d, want 4", req)
+	}
+	if string(in.Event.Key.Key) != "KeyAA" {
+		t.Fatalf("decoded key %q, want KeyAA", string(in.Event.Key.Key))
+	}
+	if err := CheckInputArgs(in, sel.Limits.Input); err != Invalid {
+		t.Fatalf("KeyAA admission: %v, want Invalid", err)
+	}
+	if _, err := AppendInput(nil, sel, req, in); err != Invalid {
+		t.Fatalf("KeyAA encoding: %v, want Invalid", err)
+	}
+}
+
+func TestInputPanePlainID(t *testing.T) {
+	sel := sessionSel()
+	valid := Input{Pane: uint64(1) << 58, Watch: 1, Event: Event{Key: Key{Action: 1, Key: []byte("KeyA")}}}
+	if err := CheckInputArgs(valid, sel.Limits.Input); err != nil {
+		t.Fatalf("pane 1<<58 admission: %v", err)
+	}
+	frame, err := AppendInput(nil, sel, 7, valid)
+	if err != nil {
+		t.Fatalf("pane 1<<58 encoding: %v", err)
+	}
+	got, _, err := DecodeInput(frame, sel)
+	if err != nil {
+		t.Fatalf("pane 1<<58 decoding: %v", err)
+	}
+	if got.Pane != valid.Pane {
+		t.Fatalf("pane decoded as %d, want %d", got.Pane, valid.Pane)
+	}
+	zero := valid
+	zero.Pane = 0
+	if err := CheckInputArgs(zero, sel.Limits.Input); err != Invalid {
+		t.Fatalf("pane 0 admission: %v, want Invalid", err)
+	}
+	if _, err := AppendInput(nil, sel, 7, zero); err != Invalid {
+		t.Fatalf("pane 0 encoding: %v, want Invalid", err)
+	}
+	binary.LittleEndian.PutUint64(frame[HeaderSize:], 0)
+	if _, _, err := DecodeInput(frame, sel); err != Invalid {
+		t.Fatalf("pane 0 decoding: %v, want Invalid", err)
+	}
+}

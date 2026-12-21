@@ -1,0 +1,207 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"testing"
+)
+
+func scopeTestPane(id uint64) PaneEnc {
+	return PaneEnc{ID: id, Agent: AgentEnc{Label: 4}}
+}
+
+func scopeTestProject(id uint64, name string, viewID uint64, paneID uint64) ProjectEnc {
+	return ProjectEnc{
+		ID:     id,
+		Name:   []byte(name),
+		Views:  []ViewEnc{{ID: viewID, Name: []byte("v"), Root: NodeEnc{Pane: paneID}}},
+		Panes:  []PaneEnc{scopeTestPane(paneID)},
+	}
+}
+
+func scopeTestScope(projects []ProjectEnc) ScopeEnc {
+	n := uint16(len(projects))
+	return ScopeEnc{Layout: 1, Limits: Counts{Projects: n, Views: n, Panes: n}, Projects: projects}
+}
+
+func scopeTestFrame(t *testing.T, scopes []ScopeEnc) []byte {
+	t.Helper()
+	frame, err := AppendTree(nil, sessionSel(), scopes)
+	if err != nil {
+		t.Fatalf("tree encode: %v", err)
+	}
+	return frame
+}
+
+func scopeTestDecodeOK(t *testing.T, frame []byte) {
+	t.Helper()
+	if _, err := DecodeTree(frame, sessionSel()); err != nil {
+		t.Fatalf("tree decode: %v", err)
+	}
+}
+
+func scopeTestIDOffsets(frame []byte, id uint64) []int {
+	var pat [8]byte
+	binary.LittleEndian.PutUint64(pat[:], id)
+	var offs []int
+	for i := 0; i+8 <= len(frame); i++ {
+		if bytes.Equal(frame[i:i+8], pat[:]) {
+			offs = append(offs, i)
+		}
+	}
+	return offs
+}
+
+func scopeTestSetID(frame []byte, off int, id uint64) {
+	binary.LittleEndian.PutUint64(frame[off:], id)
+}
+
+func TestTreeDuplicatePaneAcrossProjectsRejectedOnEncode(t *testing.T) {
+	scopes := []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "a", 0x3333, 0x1111),
+		scopeTestProject(0x6666, "b", 0x4444, 0x1111),
+	})}
+	if _, err := AppendTree(nil, sessionSel(), scopes); !errors.Is(err, Invalid) {
+		t.Fatalf("duplicate pane across projects encode: %v, want Invalid", err)
+	}
+}
+
+func TestTreeDuplicatePaneAcrossProjectsRejectedOnDecode(t *testing.T) {
+	frame := scopeTestFrame(t, []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "a", 0x3333, 0x1111),
+		scopeTestProject(0x6666, "b", 0x4444, 0x2222),
+	})})
+	scopeTestDecodeOK(t, frame)
+	offs := scopeTestIDOffsets(frame, 0x2222)
+	if len(offs) != 2 {
+		t.Fatalf("second pane ID occurrences: %v, want leaf and pane entry", offs)
+	}
+	for _, off := range offs {
+		scopeTestSetID(frame, off, 0x1111)
+	}
+	if _, err := DecodeTree(frame, sessionSel()); !errors.Is(err, Invalid) {
+		t.Fatalf("duplicate pane across projects decode: %v, want Invalid", err)
+	}
+}
+
+func TestTreeDuplicateViewAcrossProjectsRejectedOnEncode(t *testing.T) {
+	scopes := []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "a", 0x3333, 0x1111),
+		scopeTestProject(0x6666, "b", 0x3333, 0x2222),
+	})}
+	if _, err := AppendTree(nil, sessionSel(), scopes); !errors.Is(err, Invalid) {
+		t.Fatalf("duplicate view across projects encode: %v, want Invalid", err)
+	}
+}
+
+func TestTreeDuplicateViewAcrossProjectsRejectedOnDecode(t *testing.T) {
+	frame := scopeTestFrame(t, []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "a", 0x3333, 0x1111),
+		scopeTestProject(0x6666, "b", 0x4444, 0x2222),
+	})})
+	scopeTestDecodeOK(t, frame)
+	offs := scopeTestIDOffsets(frame, 0x4444)
+	if len(offs) != 1 {
+		t.Fatalf("second view ID occurrences: %v, want one", offs)
+	}
+	scopeTestSetID(frame, offs[0], 0x3333)
+	if _, err := DecodeTree(frame, sessionSel()); !errors.Is(err, Invalid) {
+		t.Fatalf("duplicate view across projects decode: %v, want Invalid", err)
+	}
+}
+
+func TestTreeDisjointProjectsAcceptedOnBothPaths(t *testing.T) {
+	frame := scopeTestFrame(t, []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "a", 0x3333, 0x1111),
+		scopeTestProject(0x6666, "b", 0x4444, 0x2222),
+	})})
+	scopeTestDecodeOK(t, frame)
+}
+
+func TestTreeMatchingIDsAcrossKindsAcceptedOnBothPaths(t *testing.T) {
+	frame := scopeTestFrame(t, []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x1111, "a", 0x1111, 0x2222),
+		scopeTestProject(0x5555, "b", 0x2222, 0x1111),
+	})})
+	scopeTestDecodeOK(t, frame)
+}
+
+func TestTreeCrossProjectPaneSwapRejectedOnEncode(t *testing.T) {
+	projA := ProjectEnc{ID: 0x5555, Name: []byte("a"), Views: []ViewEnc{{ID: 0x3333, Name: []byte("v"), Root: NodeEnc{Pane: 0x1111}}}, Panes: []PaneEnc{scopeTestPane(0x2222)}}
+	projB := ProjectEnc{ID: 0x6666, Name: []byte("b"), Views: []ViewEnc{{ID: 0x4444, Name: []byte("v"), Root: NodeEnc{Pane: 0x2222}}}, Panes: []PaneEnc{scopeTestPane(0x1111)}}
+	scopes := []ScopeEnc{scopeTestScope([]ProjectEnc{projA, projB})}
+	if _, err := AppendTree(nil, sessionSel(), scopes); !errors.Is(err, Invalid) {
+		t.Fatalf("cross-project pane swap encode: %v, want Invalid", err)
+	}
+}
+
+func TestTreeCrossProjectPaneSwapRejectedOnDecode(t *testing.T) {
+	frame := scopeTestFrame(t, []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "a", 0x3333, 0x1111),
+		scopeTestProject(0x6666, "b", 0x4444, 0x2222),
+	})})
+	scopeTestDecodeOK(t, frame)
+	aOffs := scopeTestIDOffsets(frame, 0x1111)
+	bOffs := scopeTestIDOffsets(frame, 0x2222)
+	if len(aOffs) != 2 || len(bOffs) != 2 {
+		t.Fatalf("pane ID occurrences: %v and %v, want leaf and pane entry each", aOffs, bOffs)
+	}
+	scopeTestSetID(frame, aOffs[1], 0x2222)
+	scopeTestSetID(frame, bOffs[1], 0x1111)
+	if _, err := DecodeTree(frame, sessionSel()); !errors.Is(err, Invalid) {
+		t.Fatalf("cross-project pane swap decode: %v, want Invalid", err)
+	}
+}
+
+func TestTreeTabbedProjectNameAcceptedOnBothPaths(t *testing.T) {
+	frame := scopeTestFrame(t, []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "work\t2026", 0x3333, 0x1111),
+	})})
+	tv, err := DecodeTree(frame, sessionSel())
+	if err != nil {
+		t.Fatalf("tabbed project name decode: %v", err)
+	}
+	name := ""
+	for sv := range tv.AllScopes() {
+		for pv := range sv.AllProjects() {
+			name = string(pv.Name)
+		}
+	}
+	if name != "work\t2026" {
+		t.Fatalf("tabbed project name decoded as %q", name)
+	}
+}
+
+func TestTreeProjectNameWithNULRejectedOnEncode(t *testing.T) {
+	scopes := []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "a\x00b", 0x3333, 0x1111),
+	})}
+	if _, err := AppendTree(nil, sessionSel(), scopes); !errors.Is(err, Invalid) {
+		t.Fatalf("project name with NUL encode: %v, want Invalid", err)
+	}
+}
+
+func TestTreeProjectNameWithNULRejectedOnDecode(t *testing.T) {
+	frame := scopeTestFrame(t, []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "work2026", 0x3333, 0x1111),
+	})})
+	scopeTestDecodeOK(t, frame)
+	off := bytes.Index(frame, []byte("work2026"))
+	if off < 0 {
+		t.Fatal("project name not found in frame")
+	}
+	frame[off+2] = 0
+	if _, err := DecodeTree(frame, sessionSel()); !errors.Is(err, Invalid) {
+		t.Fatalf("project name with NUL decode: %v, want Invalid", err)
+	}
+}
+
+func TestTreeProjectNameWithInvalidUTF8RejectedOnEncode(t *testing.T) {
+	scopes := []ScopeEnc{scopeTestScope([]ProjectEnc{
+		scopeTestProject(0x5555, "a\xffb", 0x3333, 0x1111),
+	})}
+	if _, err := AppendTree(nil, sessionSel(), scopes); !errors.Is(err, Invalid) {
+		t.Fatalf("project name with invalid UTF-8 encode: %v, want Invalid", err)
+	}
+}

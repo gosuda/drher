@@ -1,0 +1,275 @@
+package wire
+
+import "iter"
+
+func AppendBounds(dst []byte, s Selected, req uint64, pane uint64) ([]byte, error) {
+	if !validPlain(pane) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 23, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = plainID.appendID(dst, pane)?
+	return finishHeader(dst, n, s, Header{Op: 23, Request: req})
+}
+
+func DecodeBounds(frame const []byte, s Selected) (uint64, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 23)
+	if err != nil {
+		return 0, 0, err
+	}
+	pane := plainID.readID(&f)?
+	f.skipOptions()?
+	return pane, requestNo(frame), nil
+}
+
+type RangeReq struct {
+	Pane       uint64
+	Generation uint64
+	First      uint64
+	Count      uint16
+}
+
+func AppendRange(dst []byte, s Selected, req uint64, r RangeReq) ([]byte, error) {
+	if !validPlain(r.Pane) || !validPlain(r.Generation) {
+		return dst, Invalid
+	}
+	if r.Count == 0 {
+		return dst, Invalid
+	}
+	if r.Count > s.Limits.Lines {
+		return dst, Limit
+	}
+	if err := checkSessionOut(s, 24, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = plainID.appendID(dst, r.Pane)?
+	dst = appendFixed[uint64](dst, r.Generation)
+	dst = appendFixed[uint64](dst, r.First)
+	dst = appendFixed[uint16](dst, r.Count)
+	return finishHeader(dst, n, s, Header{Op: 24, Request: req})
+}
+
+func DecodeRange(frame const []byte, s Selected) (RangeReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 24)
+	if err != nil {
+		return RangeReq{}, 0, err
+	}
+	var r RangeReq
+	r.Pane = plainID.readID(&f)?
+	r.Generation = plainID.readID(&f)?
+	readFixed[uint64](&f, &r.First)?
+	readFixed[uint16](&f, &r.Count)?
+	f.skipOptions()?
+	return r, requestNo(frame), nil
+}
+
+func CheckRangeArgs(r RangeReq, lim uint16) error {
+	if r.Count == 0 {
+		return Invalid
+	}
+	if r.Count > lim {
+		return Limit
+	}
+	return nil
+}
+
+type HistoryBoundsRes struct {
+	Pane       uint64
+	Generation uint64
+	First      uint64
+	End        uint64
+}
+
+func AppendHistoryBounds(dst []byte, s Selected, req uint64, v HistoryBoundsRes) ([]byte, error) {
+	if !validPlain(v.Pane) || !validPlain(v.Generation) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 33, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = plainID.appendID(dst, v.Pane)?
+	dst = appendFixed[uint64](dst, v.Generation)
+	dst = appendFixed[uint64](dst, v.First)
+	dst = appendFixed[uint64](dst, v.End)
+	return finishHeader(dst, n, s, Header{Op: 33, Request: req})
+}
+
+func DecodeHistoryBounds(frame const []byte, s Selected) (HistoryBoundsRes, uint64, error) {
+	f, err := decodeSession(frame, s, Host, 33)
+	if err != nil {
+		return HistoryBoundsRes{}, 0, err
+	}
+	var v HistoryBoundsRes
+	v.Pane = plainID.readID(&f)?
+	v.Generation = plainID.readID(&f)?
+	readFixed[uint64](&f, &v.First)?
+	readFixed[uint64](&f, &v.End)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+type LineEnc struct {
+	Wrapped bool
+	Cells   []CellEnc
+}
+
+type LinesReq struct {
+	Pane       uint64
+	Generation uint64
+	First      uint64
+	Lines      []LineEnc
+}
+
+func checkLinesEnc(s Selected, r LinesReq) error {
+	if !validPlain(r.Pane) || !validPlain(r.Generation) {
+		return Invalid
+	}
+	if len(r.Lines) > int(s.Limits.Lines) {
+		return Limit
+	}
+	for _, ln := range r.Lines {
+		if len(ln.Cells) > int(s.Limits.Columns) {
+			return Limit
+		}
+		for _, c := range ln.Cells {
+			checkCellBasic(c, s.Limits.Cluster)?
+		}
+		checkCellsAdj(ln.Cells, adjPolicy{})?
+	}
+	return nil
+}
+
+func AppendLines(dst []byte, s Selected, req uint64, r LinesReq) ([]byte, error) {
+	if err := checkLinesEnc(s, r); err != nil {
+		return dst, err
+	}
+	if err := checkSessionOut(s, 34, req); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = plainID.appendID(dst, r.Pane)?
+	dst = appendFixed[uint64](dst, r.Generation)
+	dst = appendFixed[uint64](dst, r.First)
+	dst = appendListCount(dst, len(r.Lines), s.Limits.Lines)?
+	for _, ln := range r.Lines {
+		dst = appendFixed[bool](dst, ln.Wrapped)
+		dst = appendListCount(dst, len(ln.Cells), s.Limits.Columns)?
+		for _, c := range ln.Cells {
+			dst = appendCell(dst, c, s.Limits.Cluster)?
+		}
+	}
+	out, err := finishHeader(dst, n, s, Header{Op: 34, Request: req})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+type LinesHead struct {
+	Pane       uint64
+	Generation uint64
+	First      uint64
+	Count      uint16
+	Raw        const []byte
+	columns    uint16
+	cluster    uint8
+}
+
+type LineView struct {
+	Wrapped  bool
+	Count    uint16
+	cellsRaw const []byte
+	cluster  uint8
+}
+
+func DecodeLines(frame const []byte, s Selected) (LinesHead, uint64, error) {
+	f, err := decodeSession(frame, s, Host, 34)
+	if err != nil {
+		return LinesHead{}, 0, err
+	}
+	var h LinesHead
+	h.Pane = plainID.readID(&f)?
+	h.Generation = plainID.readID(&f)?
+	readFixed[uint64](&f, &h.First)?
+	count := f.listCount(s.Limits.Lines, 3)?
+	h.Count = count
+	rawStart := len(frame) - len(f.rest)
+	for range count {
+		var wrapped bool
+		readFixed[bool](&f, &wrapped)?
+		ncells := f.listCount(s.Limits.Columns, 17)?
+		validateCells(&f, ncells, s.Limits.Cluster, adjPolicy{})?
+		_ = wrapped
+	}
+	rawEnd := len(frame) - len(f.rest)
+	f.skipOptions()?
+	h.Raw = frame[rawStart:rawEnd:rawEnd]
+	h.columns = s.Limits.Columns
+	h.cluster = s.Limits.Cluster
+	return h, requestNo(frame), nil
+}
+
+func readLineView(f *fields, maxCols uint16, cluster uint8) (LineView, error) {
+	var lv LineView
+	readFixed[bool](f, &lv.Wrapped)?
+	lv.Count = f.listCount(maxCols, 17)?
+	cellsStart := f.rest
+	rest := skipCells(cellsStart, lv.Count)?
+	cellsLen := len(cellsStart) - len(rest)
+	lv.cellsRaw = cellsStart[:cellsLen:cellsLen]
+	lv.cluster = cluster
+	f.rest = rest
+	return lv, nil
+}
+
+func (h LinesHead) AllLines() iter.Seq[LineView] {
+	f := fields{rest: h.Raw}
+	for range h.Count {
+		lv, err := readLineView(&f, h.columns, h.cluster)
+		if err != nil {
+			return
+		}
+		yield lv
+	}
+}
+
+func (h LinesHead) LineAt(index int) (LineView, error) {
+	if index < 0 || index >= int(h.Count) {
+		return LineView{}, Invalid
+	}
+	f := fields{rest: h.Raw}
+	for i := range index + 1 {
+		lv := readLineView(&f, h.columns, h.cluster)?
+		if i == index {
+			return lv, nil
+		}
+	}
+	return LineView{}, Invalid
+}
+
+func (lv LineView) AllCells() iter.Seq[CellEnc] {
+	f := fields{rest: lv.cellsRaw}
+	for range lv.Count {
+		var c CellEnc
+		if err := readCell(&f, &c, lv.cluster); err != nil {
+			return
+		}
+		yield c
+	}
+}
+
+func (lv LineView) CellAt(index int) (CellEnc, error) {
+	return cellAtRaw(lv.cellsRaw, lv.Count, index, lv.cluster)
+}
+
+func requestNo(frame const []byte) uint64 {
+	if len(frame) < HeaderSize {
+		return 0
+	}
+	return little64(frame[16:24])
+}
