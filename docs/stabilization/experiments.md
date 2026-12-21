@@ -15,7 +15,9 @@ Run each block in a **fresh Bash process** at the repository root on Linux. The 
 
 ## Tagged tests
 
-Inspect the [recipe](https://github.com/gosuda/drher/blob/5282631841a8dc6f325d1783b76e4e9ceacf0896/justfile#L90-L95) alongside this count. The 14 names are the functions defined in the four tagged VT test files. Unrelated untagged tests in the same package are outside this count.
+The count below reconstructs the old encoder-only filter. [PR #53](https://github.com/gosuda/drher/pull/53) removed it. The script counts names and does not invoke the live parity suite.
+
+Inspect the [original recipe](https://github.com/gosuda/drher/blob/5282631841a8dc6f325d1783b76e4e9ceacf0896/justfile#L90-L95) alongside this count. The 14 names are the functions defined in the four tagged VT test files. Unrelated untagged tests in the same package are outside this count.
 
 ```bash
 set -euo pipefail
