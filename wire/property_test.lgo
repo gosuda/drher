@@ -211,7 +211,7 @@ func randTree(r *rand.Rand) []ScopeEnc {
 func randEvent(r *rand.Rand) Event {
 	switch r.IntN(4) {
 	case 0:
-		k := Key{Action: uint8(r.IntN(3)), Key: randText(r, r.IntN(8)), Mods: uint16(r.IntN(1024)), Composing: r.IntN(2) == 1, Unshifted: uint32(r.IntN(2)) * 97}
+		k := Key{Action: uint8(r.IntN(3)), Key: []byte(keyNames[r.IntN(len(keyNames))]), Mods: uint16(r.IntN(1024)), Composing: r.IntN(2) == 1, Unshifted: uint32(r.IntN(2)) * 97}
 		k.Consumed = k.Mods & uint16(r.IntN(1024))
 		if k.Action != 0 && !k.Composing {
 			k.Text = randText(r, r.IntN(5))

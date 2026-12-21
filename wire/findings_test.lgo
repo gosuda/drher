@@ -142,14 +142,23 @@ func TestDecodeThenAdmit(t *testing.T) {
 	if err := CheckRangeArgs(RangeReq{Count: 300}, 256); !errors.Is(err, Limit) {
 		t.Fatalf("count over the line limit: %v, want Limit", err)
 	}
-	folder := findingVector(t, "C1")
-	folder[36] = 1
-	o, _, err := DecodeOpen(folder, sel)
+	tabbed := findingVector(t, "C1")
+	tabbed[37] = '\t'
+	o, _, err := DecodeOpen(tabbed, sel)
 	if err != nil {
-		t.Fatalf("a control byte in the folder must stay decodable: %v", err)
+		t.Fatalf("a tab in the folder must stay decodable: %v", err)
+	}
+	if err := CheckOpenArgs(o, sel.Limits); err != nil {
+		t.Fatalf("tab in the folder: %v, want admission", err)
+	}
+	folder := findingVector(t, "C1")
+	folder[37] = 0
+	o, _, err = DecodeOpen(folder, sel)
+	if err != nil {
+		t.Fatalf("a NUL in the folder must stay decodable: %v", err)
 	}
 	if err := CheckOpenArgs(o, sel.Limits); !errors.Is(err, Invalid) {
-		t.Fatalf("control byte in the folder: %v, want Invalid", err)
+		t.Fatalf("NUL in the folder: %v, want Invalid", err)
 	}
 }
 

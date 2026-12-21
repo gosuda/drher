@@ -1,0 +1,162 @@
+package wire
+
+import (
+	"encoding/binary"
+	"errors"
+	"testing"
+)
+
+// The catalog declares every pane field in these records as ID, a nonzero
+// u64. A pane whose low 58 bits are zero is therefore a decodable object
+// reference, not a malformed Handle. Zero stays malformed on both sides.
+
+const referencePane uint64 = 3
+const highOnlyPane uint64 = 1 << 58
+
+func checkEncodedPane(t *testing.T, frame []byte, want uint64) {
+	t.Helper()
+	if len(frame) < HeaderSize+8 {
+		t.Fatalf("frame too short: %d bytes", len(frame))
+	}
+	if got := binary.LittleEndian.Uint64(frame[HeaderSize:]); got != want {
+		t.Fatalf("pane bytes = %x, want %x", got, want)
+	}
+}
+
+func paneFrame(t *testing.T, frame []byte, pane uint64) []byte {
+	t.Helper()
+	out := append([]byte(nil), frame...)
+	if len(out) < HeaderSize+8 {
+		t.Fatalf("frame too short: %d bytes", len(out))
+	}
+	binary.LittleEndian.PutUint64(out[HeaderSize:], pane)
+	return out
+}
+
+func checkPaneID(t *testing.T, encode func(uint64) ([]byte, error), decode func([]byte) (uint64, error)) {
+	t.Helper()
+	ordinary, err := encode(referencePane)
+	if err != nil {
+		t.Fatalf("encode ordinary pane: %v", err)
+	}
+	checkEncodedPane(t, ordinary, referencePane)
+	got, err := decode(ordinary)
+	if err != nil {
+		t.Fatalf("decode ordinary pane: %v", err)
+	}
+	if got != referencePane {
+		t.Fatalf("decode ordinary pane = %x, want %x", got, referencePane)
+	}
+	high, err := encode(highOnlyPane)
+	if err != nil {
+		t.Fatalf("encode high-only pane: %v", err)
+	}
+	checkEncodedPane(t, high, highOnlyPane)
+	got, err = decode(paneFrame(t, ordinary, highOnlyPane))
+	if err != nil {
+		t.Fatalf("decode high-only pane: %v", err)
+	}
+	if got != highOnlyPane {
+		t.Fatalf("decode high-only pane = %x, want %x", got, highOnlyPane)
+	}
+	if _, err := encode(0); !errors.Is(err, Invalid) {
+		t.Fatalf("encode zero pane: %v, want Invalid", err)
+	}
+	if _, err := decode(paneFrame(t, ordinary, 0)); !errors.Is(err, Invalid) {
+		t.Fatalf("decode zero pane: %v, want Invalid", err)
+	}
+}
+
+func TestBoundsPaneIDAcceptsHighOnly(t *testing.T) {
+	sel := sessionSel()
+	checkPaneID(t, func(pane uint64) ([]byte, error) {
+		return AppendBounds(nil, sel, 7, pane)
+	}, func(frame []byte) (uint64, error) {
+		pane, _, err := DecodeBounds(frame, sel)
+		if err != nil {
+			return 0, err
+		}
+		return pane, nil
+	})
+}
+
+func TestRangePaneIDAcceptsHighOnly(t *testing.T) {
+	sel := sessionSel()
+	checkPaneID(t, func(pane uint64) ([]byte, error) {
+		return AppendRange(nil, sel, 7, RangeReq{Pane: pane, Generation: 1, First: 2, Count: 1})
+	}, func(frame []byte) (uint64, error) {
+		r, _, err := DecodeRange(frame, sel)
+		if err != nil {
+			return 0, err
+		}
+		return r.Pane, nil
+	})
+}
+
+func TestHistoryBoundsPaneIDAcceptsHighOnly(t *testing.T) {
+	sel := sessionSel()
+	checkPaneID(t, func(pane uint64) ([]byte, error) {
+		return AppendHistoryBounds(nil, sel, 7, HistoryBoundsRes{Pane: pane, Generation: 1, First: 2, End: 9})
+	}, func(frame []byte) (uint64, error) {
+		v, _, err := DecodeHistoryBounds(frame, sel)
+		if err != nil {
+			return 0, err
+		}
+		return v.Pane, nil
+	})
+}
+
+func TestLinesPaneIDAcceptsHighOnly(t *testing.T) {
+	sel := sessionSel()
+	checkPaneID(t, func(pane uint64) ([]byte, error) {
+		return AppendLines(nil, sel, 7, LinesReq{Pane: pane, Generation: 1, First: 2, Lines: []LineEnc{{Cells: []CellEnc{{Width: 0}}}}})
+	}, func(frame []byte) (uint64, error) {
+		h, _, err := DecodeLines(frame, sel)
+		if err != nil {
+			return 0, err
+		}
+		return h.Pane, nil
+	})
+}
+
+func TestPicturePaneIDAcceptsHighOnly(t *testing.T) {
+	sel := sessionSel()
+	checkPaneID(t, func(pane uint64) ([]byte, error) {
+		return AppendPicture(nil, sel, PictureEnc{
+			Head:  PictureHead{Pane: pane, Watch: 2, Base: 1, Target: 2, From: SourceSize{2, 1}, To: Size{2, 1}, Cursor: Cursor{Visible: true}, Spans: 1},
+			Spans: []SpanEnc{{Cells: []CellEnc{{Width: 1, Cluster: []byte("한")}}}},
+		})
+	}, func(frame []byte) (uint64, error) {
+		h, err := DecodePicture(frame, sel)
+		if err != nil {
+			return 0, err
+		}
+		return h.Pane, nil
+	})
+}
+
+func TestAckPaneIDAcceptsHighOnly(t *testing.T) {
+	sel := sessionSel()
+	checkPaneID(t, func(pane uint64) ([]byte, error) {
+		return AppendAck(nil, sel, AckReq{Pane: pane, Watch: 2, Base: 1, Target: 2})
+	}, func(frame []byte) (uint64, error) {
+		pane, _, _, _, err := DecodeAck(frame, sel)
+		if err != nil {
+			return 0, err
+		}
+		return pane, nil
+	})
+}
+
+func TestRejectPaneIDAcceptsHighOnly(t *testing.T) {
+	sel := sessionSel()
+	checkPaneID(t, func(pane uint64) ([]byte, error) {
+		return AppendReject(nil, sel, RejectReq{Pane: pane, Watch: 2, Base: 1, Target: 2})
+	}, func(frame []byte) (uint64, error) {
+		pane, _, _, _, err := DecodeReject(frame, sel)
+		if err != nil {
+			return 0, err
+		}
+		return pane, nil
+	})
+}

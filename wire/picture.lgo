@@ -52,7 +52,7 @@ func checkSpanHead(row, column uint16, count uint16, to Size) error {
 }
 
 func checkPictureHead(s Selected, h PictureHead) error {
-	if !validHandle(h.Pane) || !validPlain(h.Watch) || !validPlain(h.Target) {
+	if !validPlain(h.Pane) || !validPlain(h.Watch) || !validPlain(h.Target) {
 		return Invalid
 	}
 	if h.Base != 0 && h.Target <= h.Base {
@@ -122,7 +122,7 @@ func AppendPicture(dst []byte, s Selected, enc PictureEnc) ([]byte, error) {
 	sized := enc.Head.Base == 0 || enc.Head.From.Columns != enc.Head.To.Columns || enc.Head.From.Rows != enc.Head.To.Rows
 	keep := len(dst)
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, enc.Head.Pane)?
+	dst = plainID.appendID(dst, enc.Head.Pane)?
 	dst = appendFixed[uint64](dst, enc.Head.Watch)
 	dst = appendFixed[uint64](dst, enc.Head.Base)
 	dst = plainID.appendID(dst, enc.Head.Target)?
@@ -282,7 +282,7 @@ func readPictureSpans(f *fields, ctx spanCtx, nspans uint16) error {
 }
 
 func readPictureMeta(f *fields, s Selected, p *PictureHead) error {
-	p.Pane = scopeHandle.readID(f)?
+	p.Pane = plainID.readID(f)?
 	p.Watch = plainID.readID(f)?
 	readFixed[uint64](f, &p.Base)?
 	p.Target = plainID.readID(f)?
@@ -430,14 +430,14 @@ type AckReq struct {
 }
 
 func AppendAck(dst []byte, s Selected, a AckReq) ([]byte, error) {
-	if !validHandle(a.Pane) || !validPlain(a.Watch) || !validPlain(a.Target) {
+	if !validPlain(a.Pane) || !validPlain(a.Watch) || !validPlain(a.Target) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 31, 0); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, a.Pane)?
+	dst = plainID.appendID(dst, a.Pane)?
 	dst = appendFixed[uint64](dst, a.Watch)
 	dst = appendFixed[uint64](dst, a.Base)
 	dst = plainID.appendID(dst, a.Target)?
@@ -449,7 +449,7 @@ func DecodeAck(frame const []byte, s Selected) (uint64, uint64, uint64, uint64, 
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	pane := scopeHandle.readID(&f)?
+	pane := plainID.readID(&f)?
 	watch := plainID.readID(&f)?
 	var base uint64
 	readFixed[uint64](&f, &base)?
@@ -466,14 +466,14 @@ type RejectReq struct {
 }
 
 func AppendReject(dst []byte, s Selected, r RejectReq) ([]byte, error) {
-	if !validHandle(r.Pane) || !validPlain(r.Watch) || !validPlain(r.Target) {
+	if !validPlain(r.Pane) || !validPlain(r.Watch) || !validPlain(r.Target) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 32, 0); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, r.Pane)?
+	dst = plainID.appendID(dst, r.Pane)?
 	dst = appendFixed[uint64](dst, r.Watch)
 	dst = appendFixed[uint64](dst, r.Base)
 	dst = plainID.appendID(dst, r.Target)?
@@ -485,7 +485,7 @@ func DecodeReject(frame const []byte, s Selected) (uint64, uint64, uint64, uint6
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	pane := scopeHandle.readID(&f)?
+	pane := plainID.readID(&f)?
 	watch := plainID.readID(&f)?
 	var base uint64
 	readFixed[uint64](&f, &base)?

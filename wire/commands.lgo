@@ -97,14 +97,14 @@ type WatchReq struct {
 }
 
 func AppendWatch(dst []byte, s Selected, req uint64, pane uint64) ([]byte, error) {
-	if !validHandle(pane) {
+	if !validPlain(pane) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 20, req); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, pane)?
+	dst = plainID.appendID(dst, pane)?
 	return finishHeader(dst, n, s, Header{Op: 20, Request: req})
 }
 
@@ -113,7 +113,7 @@ func DecodeWatch(frame const []byte, s Selected) (uint64, uint64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	pane := scopeHandle.readID(&f)?
+	pane := plainID.readID(&f)?
 	f.skipOptions()?
 	return pane, requestNo(frame), nil
 }
@@ -124,14 +124,14 @@ type UnwatchReq struct {
 }
 
 func AppendUnwatch(dst []byte, s Selected, req uint64, v UnwatchReq) ([]byte, error) {
-	if !validHandle(v.Pane) || !validPlain(v.Watch) {
+	if !validPlain(v.Pane) || !validPlain(v.Watch) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 21, req); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = plainID.appendID(dst, v.Pane)?
 	dst = appendFixed[uint64](dst, v.Watch)
 	return finishHeader(dst, n, s, Header{Op: 21, Request: req})
 }
@@ -141,7 +141,7 @@ func DecodeUnwatch(frame const []byte, s Selected) (uint64, uint64, uint64, erro
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	pane := scopeHandle.readID(&f)?
+	pane := plainID.readID(&f)?
 	watch := plainID.readID(&f)?
 	f.skipOptions()?
 	return pane, watch, requestNo(frame), nil
@@ -152,14 +152,14 @@ type AcquireReq struct {
 }
 
 func AppendAcquire(dst []byte, s Selected, req uint64, pane uint64) ([]byte, error) {
-	if !validHandle(pane) {
+	if !validPlain(pane) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 25, req); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, pane)?
+	dst = plainID.appendID(dst, pane)?
 	return finishHeader(dst, n, s, Header{Op: 25, Request: req})
 }
 
@@ -168,7 +168,7 @@ func DecodeAcquire(frame const []byte, s Selected) (uint64, uint64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	pane := scopeHandle.readID(&f)?
+	pane := plainID.readID(&f)?
 	f.skipOptions()?
 	return pane, requestNo(frame), nil
 }
@@ -180,7 +180,7 @@ type ResizeReq struct {
 }
 
 func AppendResize(dst []byte, s Selected, req uint64, v ResizeReq) ([]byte, error) {
-	if !validHandle(v.Pane) || !validPlain(v.Lease) {
+	if !validPlain(v.Pane) || !validPlain(v.Lease) {
 		return dst, Invalid
 	}
 	if err := checkSize(v.Size, s.Limits); err != nil {
@@ -190,7 +190,7 @@ func AppendResize(dst []byte, s Selected, req uint64, v ResizeReq) ([]byte, erro
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = plainID.appendID(dst, v.Pane)?
 	dst = appendFixed[uint64](dst, v.Lease)
 	dst = appendFixed[Size](dst, v.Size)
 	return finishHeader(dst, n, s, Header{Op: 26, Request: req})
@@ -202,7 +202,7 @@ func DecodeResize(frame const []byte, s Selected) (ResizeReq, uint64, error) {
 		return ResizeReq{}, 0, err
 	}
 	var v ResizeReq
-	v.Pane = scopeHandle.readID(&f)?
+	v.Pane = plainID.readID(&f)?
 	v.Lease = plainID.readID(&f)?
 	readFixed[Size](&f, &v.Size)?
 	f.skipOptions()?
@@ -215,14 +215,14 @@ type ReleaseReq struct {
 }
 
 func AppendRelease(dst []byte, s Selected, req uint64, v ReleaseReq) ([]byte, error) {
-	if !validHandle(v.Pane) || !validPlain(v.Lease) {
+	if !validPlain(v.Pane) || !validPlain(v.Lease) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 27, req); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = plainID.appendID(dst, v.Pane)?
 	dst = appendFixed[uint64](dst, v.Lease)
 	return finishHeader(dst, n, s, Header{Op: 27, Request: req})
 }
@@ -233,7 +233,7 @@ func DecodeRelease(frame const []byte, s Selected) (ReleaseReq, uint64, error) {
 		return ReleaseReq{}, 0, err
 	}
 	var v ReleaseReq
-	v.Pane = scopeHandle.readID(&f)?
+	v.Pane = plainID.readID(&f)?
 	v.Lease = plainID.readID(&f)?
 	f.skipOptions()?
 	return v, requestNo(frame), nil
@@ -250,7 +250,7 @@ type ReplyReq struct {
 }
 
 func AppendReply(dst []byte, s Selected, req uint64, r ReplyReq) ([]byte, error) {
-	if !validHandle(r.Pane) || !validPlain(r.Watch) || !validPlain(r.Run) || !validPlain(r.Prompt) {
+	if !validPlain(r.Pane) || !validPlain(r.Watch) || !validPlain(r.Run) || !validPlain(r.Prompt) {
 		return dst, Invalid
 	}
 	if r.Kind > 2 || r.Action > 2 {
@@ -264,7 +264,7 @@ func AppendReply(dst []byte, s Selected, req uint64, r ReplyReq) ([]byte, error)
 	}
 	keep := len(dst)
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, r.Pane)?
+	dst = plainID.appendID(dst, r.Pane)?
 	dst = appendFixed[uint64](dst, r.Watch)
 	dst = appendFixed[uint64](dst, r.Run)
 	dst = appendFixed[uint64](dst, r.Prompt)
@@ -283,7 +283,7 @@ func DecodeReply(frame const []byte, s Selected) (ReplyReq, uint64, error) {
 		return ReplyReq{}, 0, err
 	}
 	var r ReplyReq
-	r.Pane = scopeHandle.readID(&f)?
+	r.Pane = plainID.readID(&f)?
 	r.Watch = plainID.readID(&f)?
 	r.Run = plainID.readID(&f)?
 	r.Prompt = plainID.readID(&f)?
@@ -301,7 +301,7 @@ func CheckReplyArgs(r ReplyReq) error {
 	if r.Kind > 2 || r.Action > 2 {
 		return Invalid
 	}
-	if !forbidControls(r.Text) {
+	if !validUTF8(r.Text) {
 		return Invalid
 	}
 	return nil
@@ -318,14 +318,14 @@ type SeenReq struct {
 }
 
 func AppendSeen(dst []byte, s Selected, req uint64, v SeenReq) ([]byte, error) {
-	if !validHandle(v.Pane) || !validPlain(v.Run) || !validPlain(v.Completion) {
+	if !validPlain(v.Pane) || !validPlain(v.Run) || !validPlain(v.Completion) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 29, req); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = plainID.appendID(dst, v.Pane)?
 	dst = appendFixed[uint64](dst, v.Run)
 	dst = appendFixed[uint64](dst, v.Completion)
 	return finishHeader(dst, n, s, Header{Op: 29, Request: req})
@@ -337,7 +337,7 @@ func DecodeSeen(frame const []byte, s Selected) (SeenReq, uint64, error) {
 		return SeenReq{}, 0, err
 	}
 	var v SeenReq
-	v.Pane = scopeHandle.readID(&f)?
+	v.Pane = plainID.readID(&f)?
 	v.Run = plainID.readID(&f)?
 	v.Completion = plainID.readID(&f)?
 	f.skipOptions()?
@@ -351,7 +351,7 @@ type LeaseGrant struct {
 }
 
 func AppendLease(dst []byte, s Selected, req uint64, v LeaseGrant) ([]byte, error) {
-	if !validHandle(v.Pane) || !validPlain(v.Lease) || v.Lease != req {
+	if !validPlain(v.Pane) || !validPlain(v.Lease) || v.Lease != req {
 		return dst, Invalid
 	}
 	if v.Duration < 1 || v.Duration > 30000 {
@@ -361,7 +361,7 @@ func AppendLease(dst []byte, s Selected, req uint64, v LeaseGrant) ([]byte, erro
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = plainID.appendID(dst, v.Pane)?
 	dst = appendFixed[uint64](dst, v.Lease)
 	dst = appendFixed[uint32](dst, v.Duration)
 	return finishHeader(dst, n, s, Header{Op: 35, Request: req})
@@ -373,7 +373,7 @@ func DecodeLease(frame const []byte, s Selected) (LeaseGrant, uint64, error) {
 		return LeaseGrant{}, 0, err
 	}
 	var v LeaseGrant
-	v.Pane = scopeHandle.readID(&f)?
+	v.Pane = plainID.readID(&f)?
 	v.Lease = plainID.readID(&f)?
 	req := requestNo(frame)
 	if v.Lease != req {
@@ -393,14 +393,14 @@ type LeaseEndedNt struct {
 }
 
 func AppendLeaseEnded(dst []byte, s Selected, v LeaseEndedNt) ([]byte, error) {
-	if !validHandle(v.Pane) || !validPlain(v.Lease) {
+	if !validPlain(v.Pane) || !validPlain(v.Lease) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 36, 0); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = plainID.appendID(dst, v.Pane)?
 	dst = appendFixed[uint64](dst, v.Lease)
 	return finishHeader(dst, n, s, Header{Op: 36, Request: 0})
 }
@@ -411,7 +411,7 @@ func DecodeLeaseEnded(frame const []byte, s Selected) (LeaseEndedNt, error) {
 		return LeaseEndedNt{}, err
 	}
 	var v LeaseEndedNt
-	v.Pane = scopeHandle.readID(&f)?
+	v.Pane = plainID.readID(&f)?
 	v.Lease = plainID.readID(&f)?
 	f.skipOptions()?
 	return v, nil

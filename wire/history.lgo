@@ -3,14 +3,14 @@ package wire
 import "iter"
 
 func AppendBounds(dst []byte, s Selected, req uint64, pane uint64) ([]byte, error) {
-	if !validHandle(pane) {
+	if !validPlain(pane) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 23, req); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, pane)?
+	dst = plainID.appendID(dst, pane)?
 	return finishHeader(dst, n, s, Header{Op: 23, Request: req})
 }
 
@@ -19,7 +19,7 @@ func DecodeBounds(frame const []byte, s Selected) (uint64, uint64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	pane := scopeHandle.readID(&f)?
+	pane := plainID.readID(&f)?
 	f.skipOptions()?
 	return pane, requestNo(frame), nil
 }
@@ -32,7 +32,7 @@ type RangeReq struct {
 }
 
 func AppendRange(dst []byte, s Selected, req uint64, r RangeReq) ([]byte, error) {
-	if !validHandle(r.Pane) || !validPlain(r.Generation) {
+	if !validPlain(r.Pane) || !validPlain(r.Generation) {
 		return dst, Invalid
 	}
 	if r.Count == 0 {
@@ -45,7 +45,7 @@ func AppendRange(dst []byte, s Selected, req uint64, r RangeReq) ([]byte, error)
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, r.Pane)?
+	dst = plainID.appendID(dst, r.Pane)?
 	dst = appendFixed[uint64](dst, r.Generation)
 	dst = appendFixed[uint64](dst, r.First)
 	dst = appendFixed[uint16](dst, r.Count)
@@ -58,7 +58,7 @@ func DecodeRange(frame const []byte, s Selected) (RangeReq, uint64, error) {
 		return RangeReq{}, 0, err
 	}
 	var r RangeReq
-	r.Pane = scopeHandle.readID(&f)?
+	r.Pane = plainID.readID(&f)?
 	r.Generation = plainID.readID(&f)?
 	readFixed[uint64](&f, &r.First)?
 	readFixed[uint16](&f, &r.Count)?
@@ -84,14 +84,14 @@ type HistoryBoundsRes struct {
 }
 
 func AppendHistoryBounds(dst []byte, s Selected, req uint64, v HistoryBoundsRes) ([]byte, error) {
-	if !validHandle(v.Pane) || !validPlain(v.Generation) {
+	if !validPlain(v.Pane) || !validPlain(v.Generation) {
 		return dst, Invalid
 	}
 	if err := checkSessionOut(s, 33, req); err != nil {
 		return dst, err
 	}
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = plainID.appendID(dst, v.Pane)?
 	dst = appendFixed[uint64](dst, v.Generation)
 	dst = appendFixed[uint64](dst, v.First)
 	dst = appendFixed[uint64](dst, v.End)
@@ -104,7 +104,7 @@ func DecodeHistoryBounds(frame const []byte, s Selected) (HistoryBoundsRes, uint
 		return HistoryBoundsRes{}, 0, err
 	}
 	var v HistoryBoundsRes
-	v.Pane = scopeHandle.readID(&f)?
+	v.Pane = plainID.readID(&f)?
 	v.Generation = plainID.readID(&f)?
 	readFixed[uint64](&f, &v.First)?
 	readFixed[uint64](&f, &v.End)?
@@ -125,7 +125,7 @@ type LinesReq struct {
 }
 
 func checkLinesEnc(s Selected, r LinesReq) error {
-	if !validHandle(r.Pane) || !validPlain(r.Generation) {
+	if !validPlain(r.Pane) || !validPlain(r.Generation) {
 		return Invalid
 	}
 	if len(r.Lines) > int(s.Limits.Lines) {
@@ -152,7 +152,7 @@ func AppendLines(dst []byte, s Selected, req uint64, r LinesReq) ([]byte, error)
 	}
 	keep := len(dst)
 	dst, n := reserveHeader(dst)
-	dst = scopeHandle.appendID(dst, r.Pane)?
+	dst = plainID.appendID(dst, r.Pane)?
 	dst = appendFixed[uint64](dst, r.Generation)
 	dst = appendFixed[uint64](dst, r.First)
 	dst = appendListCount(dst, len(r.Lines), s.Limits.Lines)?
@@ -193,7 +193,7 @@ func DecodeLines(frame const []byte, s Selected) (LinesHead, uint64, error) {
 		return LinesHead{}, 0, err
 	}
 	var h LinesHead
-	h.Pane = scopeHandle.readID(&f)?
+	h.Pane = plainID.readID(&f)?
 	h.Generation = plainID.readID(&f)?
 	readFixed[uint64](&f, &h.First)?
 	count := f.listCount(s.Limits.Lines, 3)?

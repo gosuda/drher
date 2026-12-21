@@ -49,6 +49,9 @@ func checkKey(k Key) error {
 	if uint64(len(k.Key)) > 32 || !validUTF8(k.Key) {
 		return Invalid
 	}
+	if !validKeyName(k.Key) {
+		return Invalid
+	}
 	checkKeyMods(k.Mods, k.Consumed)?
 	if uint64(len(k.Text)) > 64 || !validUTF8(k.Text) {
 		return Invalid
@@ -133,6 +136,9 @@ func CheckKeyArgs(k Key) error {
 	if k.Action > 2 {
 		return Invalid
 	}
+	if !validKeyName(k.Key) {
+		return Invalid
+	}
 	if k.Consumed &^ k.Mods != 0 {
 		return Invalid
 	}
@@ -199,7 +205,7 @@ func CheckEventArgs(e Event, lim uint32) error {
 }
 
 func CheckInputArgs(in Input, lim uint32) error {
-	if !validHandle(in.Pane) || !validPlain(in.Watch) {
+	if !validPlain(in.Pane) || !validPlain(in.Watch) {
 		return Invalid
 	}
 	return CheckEventArgs(in.Event, lim)
@@ -276,7 +282,7 @@ func readEvent(f *fields, e *Event, lim uint32) error {
 }
 
 func AppendInput(dst []byte, s Selected, req uint64, in Input) ([]byte, error) {
-	if !validHandle(in.Pane) || !validPlain(in.Watch) {
+	if !validPlain(in.Pane) || !validPlain(in.Watch) {
 		return dst, Invalid
 	}
 	if err := checkEvent(in.Event, s.Limits.Input); err != nil {
@@ -306,7 +312,7 @@ func DecodeInput(frame const []byte, s Selected) (Input, uint64, error) {
 		return Input{}, 0, err
 	}
 	var in Input
-	in.Pane = scopeHandle.readID(&f)?
+	in.Pane = plainID.readID(&f)?
 	in.Watch = plainID.readID(&f)?
 	if err := readEvent(&f, &in.Event, s.Limits.Input); err != nil {
 		return Input{}, 0, err
