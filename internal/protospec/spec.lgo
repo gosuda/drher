@@ -63,6 +63,7 @@ type Step struct {
 // The steps of the numbered failure order that the arguments of a command can fail.
 var (
 	EmptyTextStep = Step{6, "Invalid", Cite{"../protocol.md", "6. For a kind 2 `Reply` with nonempty decision text, return numbered `Invalid`"}}
+	PromptStep    = Step{6, "StaleReply", Cite{"../protocol.md", "6. For a kind 2 `Reply` with nonempty decision text, return numbered `Invalid` before the other prompt checks. Otherwise return `StaleReply` for a failed prompt check, including a repeat answer, or for `Input` to a Pane with a structured prompt."}}
 	LimitStep     = Step{9, "Limit", Cite{"../protocol.md", "9. `Limit`: the command or result exceeds a resource limit."}}
 	ArgumentStep  = Step{10, "Invalid", Cite{"../protocol.md", "10. `Invalid`: the arguments fail another command condition."}}
 )
@@ -160,6 +161,7 @@ const (
 	CommandArgument                // the admission of a command; record validation in a record that is not a command
 	NegotiatedLimit                // the offer and selection checks of negotiation
 	NegotiatedMode                 // the mode test, step 5 of the negotiation Host decision
+	PromptCheck // the prompt check, step 6 after the decision-text check; a failed check returns StaleReply
 )
 
 // Tail says what follows the fields of a record.
@@ -242,8 +244,15 @@ type Field struct {
 
 // Record declares one frame record. Layout cites its approved layout: the quote
 // is the text that precedes its field list. Sent cites the sentence that gives its
-// routes. A Client closes without a reply on a malformed record with a
-// ClientClose citation, and fails any other malformed record with Invalid.
+// routes. Malformed lists the Routes of the record on which the receiver closes
+// silently on a malformed record instead of failing it with Invalid; the
+// receiver is the end opposite its sender. In negotiation an invalid Welcome
+// or Failure answer closes silently. In the session a stale epoch skips the
+// frame first, a wrong version fails with Invalid except for Failure, and a
+// current-epoch Failure closes silently whatever its request number, because
+// the header operation field is 3. A valid numbered Failure that matches an
+// outstanding command on the Client is not malformed: it resolves that command
+// without closing.
 type Record struct {
 	Op          uint16
 	Name        string
@@ -252,7 +261,7 @@ type Record struct {
 	Owner       string // the chapter that states the rules of the record
 	Layout      Cite
 	Sent        Cite
-	ClientClose Cite
+	Malformed   []MalformedRule
 	Fields      []Field
 }
 
@@ -284,24 +293,25 @@ type FailureCode struct {
 
 // Approved sentences that several fields cite.
 var (
-	argumentOrder = Cite{"../protocol.md", "10. `Invalid`: the arguments fail another command condition."}
-	sizeOrder     = Cite{"../protocol.md", "At step 9, a positive requested size above the selected maximum requires `Limit`."}
-	layoutOrder   = Cite{"../protocol.md", "At step 10, zero requested size or an invalid axis, edge, kind, or ratio requires `Invalid`."}
-	axisValues    = Cite{"tree-and-layout.md", "Axis 0 places the first child on the left and axis 1 places it above the second child."}
-	ratioValues   = Cite{"tree-and-layout.md", "The ratio gives the share of the first child in ten-thousandths, from 1 through 9999."}
-	kindValues    = Cite{"tree-and-layout.md", "For `Close` and `Park`, kind 0 means Pane, 1 means View, and 2 means Project."}
-	sizeValues    = Cite{"commands.md", "`Size(columns:u16,rows:u16)` requires positive dimensions within the selected limits."}
-	promptKinds   = Cite{"agent.md", "Kind 2 permits approval with action 1 and bit 1 or denial with action 2 and bit 2."}
-	offerRanges   = Cite{"negotiation.md", "For each field of `Limits`, both offers MUST be within the"}
-	gridLimits    = Cite{"limits.md", "`columns`, 1..1024 per row, and `rows`, 1..512 per grid"}
-	clusterLimits = Cite{"limits.md", "`cluster`, 1..64 bytes per cluster, and `title`, 0..4096 UTF-8 bytes per title"}
-	keyMods       = Cite{"input.md", "Bits 10 through 15 are reserved"}
-	reservedBits  = Cite{"limits.md", "Invalid UTF-8, record lengths, choice tags, booleans, and reserved bits are malformed."}
-	clusterBytes  = Cite{"pictures-and-credit.md", "A cluster MUST contain valid UTF-8 within the cluster limit."}
-	pointerPlace  = Cite{"input.md", "Finite values from -65535 through 65535"}
-	hostSends     = Cite{"framing.md", "The Host sends results, `Tree`, `Picture` and `LeaseEnded`."}
-	clientSends   = Cite{"framing.md", "In the session the Client sends commands, `Ack` and `Reject`."}
-	commandOps    = Cite{"commands.md", "Only operations 10 through 15 and 17 through 29 are commands."}
+	argumentOrder       = Cite{"../protocol.md", "10. `Invalid`: the arguments fail another command condition."}
+	sizeOrder           = Cite{"../protocol.md", "At step 9, a positive requested size above the selected maximum requires `Limit`."}
+	layoutOrder         = Cite{"../protocol.md", "At step 10, zero requested size or an invalid axis, edge, kind, or ratio requires `Invalid`."}
+	axisValues          = Cite{"tree-and-layout.md", "Axis 0 places the first child on the left and axis 1 places it above the second child."}
+	ratioValues         = Cite{"tree-and-layout.md", "The ratio gives the share of the first child in ten-thousandths, from 1 through 9999."}
+	kindValues          = Cite{"tree-and-layout.md", "For `Close` and `Park`, kind 0 means Pane, 1 means View, and 2 means Project."}
+	sizeValues          = Cite{"commands.md", "`Size(columns:u16,rows:u16)` requires positive dimensions within the selected limits."}
+	promptKinds         = Cite{"agent.md", "Kind 2 permits approval with action 1 and bit 1 or denial with action 2 and bit 2."}
+	promptOrder         = PromptStep.Cite
+	offerRanges         = Cite{"negotiation.md", "For each field of `Limits`, both offers MUST be within the"}
+	gridLimits          = Cite{"limits.md", "`columns`, 1..1024 per row, and `rows`, 1..512 per grid"}
+	clusterLimits       = Cite{"limits.md", "`cluster`, 1..64 bytes per cluster, and `title`, 0..4096 UTF-8 bytes per title"}
+	keyMods             = Cite{"input.md", "Bits 10 through 15 are reserved"}
+	reservedBits        = Cite{"limits.md", "Invalid UTF-8, record lengths, choice tags, booleans, and reserved bits are malformed."}
+	clusterBytes        = Cite{"pictures-and-credit.md", "A cluster MUST contain valid UTF-8 within the cluster limit."}
+	pointerPlace        = Cite{"input.md", "Finite values from -65535 through 65535"}
+	hostSends           = Cite{"framing.md", "The Host sends results, `Tree`, `Picture` and `LeaseEnded`."}
+	clientSends         = Cite{"framing.md", "In the session the Client sends commands, `Ack` and `Reject`."}
+	commandOps          = Cite{"commands.md", "Only operations 10 through 15 and 17 through 29 are commands."}
 )
 
 // Types lists every named field type once.

@@ -189,3 +189,172 @@ func typeIndex(t *testing.T, name string) int {
 	t.Fatalf("no type %s", name)
 	return 0
 }
+
+func TestMalformedOutcome(t *testing.T) {
+	byName := func(name string) protospec.Record {
+		t.Helper()
+		for _, r := range protospec.Records {
+			if r.Name == name {
+				return r
+			}
+		}
+		t.Fatalf("no record %s", name)
+		return protospec.Record{}
+	}
+	negToClient := protospec.Route{Phase: protospec.Negotiation, Dir: protospec.ToClient, Req: protospec.ZeroRequest}
+	sessToHost := protospec.Route{Phase: protospec.Session, Dir: protospec.ToHost, Req: protospec.ZeroRequest}
+	sessToHostNumbered := protospec.Route{Phase: protospec.Session, Dir: protospec.ToHost, Req: protospec.Numbered}
+	sessToClient := protospec.Route{Phase: protospec.Session, Dir: protospec.ToClient, Req: protospec.ZeroRequest}
+	sessToClientNumbered := protospec.Route{Phase: protospec.Session, Dir: protospec.ToClient, Req: protospec.Numbered}
+	tests := []struct {
+		record protospec.Record
+		route  protospec.Route
+		header protospec.HeaderState
+		want   protospec.MalformedAction
+	}{
+		{byName("Welcome"), negToClient, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Welcome"), negToClient, protospec.WrongVersion, protospec.SilentClose},
+		{byName("Welcome"), negToClient, protospec.StaleEpoch, protospec.SilentClose},
+		{byName("Failure"), negToClient, protospec.CurrentHeader, protospec.SilentClose},
+		// Session Failure skips in a stale epoch first; in the current epoch it closes silently even with a wrong version or an unmatched request number, because the header decides.
+		{byName("Failure"), sessToHost, protospec.StaleEpoch, protospec.SkipFrame},
+		{byName("Failure"), sessToHost, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Failure"), sessToHost, protospec.WrongVersion, protospec.SilentClose},
+		{byName("Failure"), sessToHostNumbered, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Failure"), sessToHostNumbered, protospec.WrongVersion, protospec.SilentClose},
+		{byName("Failure"), sessToClient, protospec.StaleEpoch, protospec.SkipFrame},
+		{byName("Failure"), sessToClient, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Failure"), sessToClientNumbered, protospec.CurrentHeader, protospec.SilentClose},
+		// A rule closes silently only in the current header state.
+		{byName("Picture"), sessToClient, protospec.CurrentHeader, protospec.SilentClose},
+		{byName("Picture"), sessToClient, protospec.StaleEpoch, protospec.SkipFrame},
+		{byName("Picture"), sessToClient, protospec.WrongVersion, protospec.ReplyInvalid},
+		{byName("Tree"), sessToClient, protospec.CurrentHeader, protospec.ReplyInvalid},
+		{byName("Tree"), sessToClient, protospec.StaleEpoch, protospec.SkipFrame},
+		{byName("Tree"), sessToClient, protospec.WrongVersion, protospec.ReplyInvalid},
+	}
+	for _, tc := range tests {
+		if got := tc.record.MalformedOutcome(tc.route, tc.header); got != tc.want {
+			t.Errorf("%s %v header %v: malformed outcome = %v, want %v", tc.record.Name, tc.route, tc.header, got, tc.want)
+		}
+	}
+	failure := byName("Failure")
+	found := false
+	for _, route := range failure.Routes {
+		if route == sessToClientNumbered {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("Failure has no session numbered route to the client")
+	}
+}
+
+// TestMalformedRulesNameRealRoutes breaks one malformed rule at a time, requires Validate to refuse it, and restores the declaration each case broke.
+func TestMalformedRulesNameRealRoutes(t *testing.T) {
+	recordIndex := func(name string) int {
+		t.Helper()
+		for i := range protospec.Records {
+			if protospec.Records[i].Name == name {
+				return i
+			}
+		}
+		t.Fatalf("no record %s", name)
+		return 0
+	}
+	t.Run("rule names no route", func(t *testing.T) {
+		i := recordIndex("Picture")
+		original := protospec.Records[i].Malformed
+		t.Cleanup(func() { protospec.Records[i].Malformed = original })
+		rules := append([]protospec.MalformedRule(nil), original...)
+		bogus := protospec.Route{Phase: protospec.Negotiation, Dir: protospec.ToHost, Req: protospec.ZeroRequest}
+		rules[0].Route = bogus
+		protospec.Records[i].Malformed = rules
+		if err := protospec.Validate(); err == nil || !strings.Contains(err.Error(), "names no route") {
+			t.Fatalf("Validate accepted a malformed rule that names no route: %v", err)
+		}
+	})
+	t.Run("silent-close rule removed", func(t *testing.T) {
+		i := recordIndex("Failure")
+		original := protospec.Records[i].Malformed
+		t.Cleanup(func() { protospec.Records[i].Malformed = original })
+		host := protospec.Route{Phase: protospec.Session, Dir: protospec.ToHost, Req: protospec.ZeroRequest}
+		kept := make([]protospec.MalformedRule, 0, len(original))
+		for _, rule := range original {
+			if rule.Route != host {
+				kept = append(kept, rule)
+			}
+		}
+		if len(kept) == len(original) {
+			t.Fatal("Failure has no malformed rule for the session route to the host")
+		}
+		protospec.Records[i].Malformed = kept
+		if err := protospec.Validate(); err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Fatalf("Validate accepted Failure without a silent-close rule for the session route to the host: %v", err)
+		}
+	})
+	if err := protospec.Validate(); err != nil {
+		t.Fatalf("the restored declaration fails: %v", err)
+	}
+}
+
+func TestReplyBoundsArePromptChecks(t *testing.T) {
+	reply, ok := protospec.RecordByOp(28)
+	if !ok {
+		t.Fatal("missing Reply")
+	}
+	field := func(name string) protospec.Field {
+		t.Helper()
+		for _, f := range reply.Fields {
+			if f.Name == name {
+				return f
+			}
+		}
+		t.Fatalf("missing Reply.%s", name)
+		return protospec.Field{}
+	}
+	hasCite := func(f protospec.Field, want protospec.Cite) bool {
+		for _, c := range f.Cites {
+			if c == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, name := range []string{"kind", "action"} {
+		f := field(name)
+		if f.Check != protospec.PromptCheck || f.Max != 2 {
+			t.Errorf("Reply.%s Check/Max = %v/%v, want PromptCheck/2", name, f.Check, f.Max)
+		}
+		if !hasCite(f, protospec.PromptStep.Cite) {
+			t.Errorf("Reply.%s does not cite PromptStep %v", name, protospec.PromptStep.Cite)
+		}
+		if hasCite(f, protospec.ArgumentStep.Cite) {
+			t.Errorf("Reply.%s cites ArgumentStep %v, want only the prompt step", name, protospec.ArgumentStep.Cite)
+		}
+	}
+	text := field("text")
+	if text.EmptyWhen != (protospec.Condition{Field: "kind", Value: 2}) {
+		t.Errorf("Reply.text EmptyWhen = %v, want kind 2", text.EmptyWhen)
+	}
+	if !hasCite(text, protospec.EmptyTextStep.Cite) {
+		t.Errorf("Reply.text does not cite EmptyTextStep %v", protospec.EmptyTextStep.Cite)
+	}
+}
+
+func TestReplyAdmissionStepSix(t *testing.T) {
+	if protospec.EmptyTextStep.Order != 6 || protospec.EmptyTextStep.Code != "Invalid" {
+		t.Errorf("EmptyTextStep = order %v code %v, want order 6 code Invalid", protospec.EmptyTextStep.Order, protospec.EmptyTextStep.Code)
+	}
+	if protospec.PromptStep.Order != 6 || protospec.PromptStep.Code != "StaleReply" {
+		t.Errorf("PromptStep = order %v code %v, want order 6 code StaleReply", protospec.PromptStep.Order, protospec.PromptStep.Code)
+	}
+	if !strings.Contains(protospec.EmptyTextStep.Cite.Quote, "kind 2 `Reply` with nonempty decision text") {
+		t.Errorf("EmptyTextStep quote %q does not name the decision text", protospec.EmptyTextStep.Cite.Quote)
+	}
+	quote := protospec.PromptStep.Cite.Quote
+	invalid, stale := strings.Index(quote, "`Invalid`"), strings.Index(quote, "`StaleReply`")
+	if !strings.Contains(quote, "before the other prompt checks") || invalid < 0 || stale < 0 || invalid > stale {
+		t.Errorf("PromptStep quote %q does not put the decision-text Invalid before the prompt checks", quote)
+	}
+}

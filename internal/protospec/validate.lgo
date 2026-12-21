@@ -141,8 +141,34 @@ func checkRecords(reached map[string]bool) error {
 			return fmt.Errorf("protospec: %s has no route", r.Name)
 		}
 		names[r.Name] = true
+		if err := checkMalformed(r); err != nil { return err }
 		if err := checkFields(r.Fields, reached, r.Name); err != nil {
 			return fmt.Errorf("protospec: %s: %w", r.Name, err)
+		}
+	}
+	return nil
+}
+
+// checkMalformed requires the presence of a malformed rule to mean silent
+// close: one rule per route of Welcome, Failure and Picture, and none
+// otherwise. Each such rule names its route once and cites its sentence.
+func checkMalformed(r Record) error {
+	want := 0
+	if r.Op == WelcomeOp || r.Op == FailureOp || r.Op == PictureOp {
+		want = len(r.Routes)
+	}
+	if len(r.Malformed) != want {
+		return fmt.Errorf("protospec: %s has %d malformed rules; want %d", r.Name, len(r.Malformed), want)
+	}
+	for i, rule := range r.Malformed {
+		if !slices.Contains(r.Routes, rule.Route) {
+			return fmt.Errorf("protospec: %s malformed rule names no route of the record", r.Name)
+		}
+		if slices.ContainsFunc(r.Malformed[:i], func(prev MalformedRule) bool { return prev.Route == rule.Route }) {
+			return fmt.Errorf("protospec: %s malformed rule repeats a route", r.Name)
+		}
+		if len(rule.Cites) == 0 || slices.ContainsFunc(rule.Cites, func(c Cite) bool { return c.File == "" || c.Quote == "" }) {
+			return fmt.Errorf("protospec: %s malformed rule cites no sentence", r.Name)
 		}
 	}
 	return nil

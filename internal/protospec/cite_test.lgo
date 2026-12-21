@@ -34,12 +34,15 @@ func approved(t *testing.T, file string) string {
 	return text
 }
 
+// prose collapses line breaks and runs of space so a quote spanning lines matches.
+func prose(s string) string { return strings.Join(strings.Fields(s), " ") }
+
 type cited struct {
 	owner string
 	cite  protospec.Cite
 }
 
-var steps = []protospec.Step{protospec.EmptyTextStep, protospec.LimitStep, protospec.ArgumentStep}
+var steps = []protospec.Step{protospec.EmptyTextStep, protospec.PromptStep, protospec.LimitStep, protospec.ArgumentStep}
 
 // citations lists every citation of the declaration with the rule that cites it.
 func citations() []cited {
@@ -52,6 +55,8 @@ func citations() []cited {
 	for _, c := range protospec.Constants {
 		add(c.Name, c.Cite)
 	}
+	add("stale epoch", protospec.StaleEpochSkipCite)
+	add("version mismatch", protospec.VersionMismatchCite)
 	for _, s := range steps {
 		add("step "+strconv.FormatUint(s.Order, 10), s.Cite)
 	}
@@ -71,8 +76,8 @@ func citations() []cited {
 	}
 	for _, r := range protospec.Records {
 		add(r.Name, r.Sent)
-		if r.ClientClose.Quote != "" {
-			add(r.Name, r.ClientClose)
+		for _, rule := range r.Malformed {
+			add(r.Name, rule.Cites...)
 		}
 		fields(r.Name, r.Fields)
 	}
@@ -94,7 +99,7 @@ func citations() []cited {
 // does not state cannot cite a sentence, and Validate refuses it without one.
 func TestCitationsQuoteTheApprovedProtocol(t *testing.T) {
 	for _, c := range citations() {
-		if !strings.Contains(approved(t, c.cite.File), c.cite.Quote) {
+		if !strings.Contains(prose(approved(t, c.cite.File)), prose(c.cite.Quote)) {
 			t.Errorf("%s cites %s %q, which the approved protocol does not state", c.owner, c.cite.File, c.cite.Quote)
 		}
 	}

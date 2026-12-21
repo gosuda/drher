@@ -26,6 +26,7 @@ var Records = []Record{
 	{
 		Op: WelcomeOp, Name: "Welcome", Routes: []Route{{Negotiation, ToClient, ZeroRequest}}, Tail: SelectedSection, Owner: "negotiation.md",
 		Layout: Cite{"negotiation.md", "2 Welcome"}, Sent: Cite{"negotiation.md", "The Host MUST answer with one `Welcome` or `Failure` unless a close rule applies."},
+		Malformed: []MalformedRule{{Route: Route{Negotiation, ToClient, ZeroRequest}, Cites: []Cite{welcomeAnswerCite, welcomeCloseCite}}},
 		Fields: []Field{
 			{Name: "instance", Kind: Token},
 			{Name: "peer", Kind: ID},
@@ -44,6 +45,12 @@ var Records = []Record{
 			{Session, ToHost, ZeroRequest},
 			{Session, ToClient, ZeroRequest},
 			{Session, ToClient, Numbered},
+		},
+		Malformed: []MalformedRule{
+			{Route: Route{Negotiation, ToClient, ZeroRequest}, Cites: []Cite{welcomeAnswerCite, welcomeCloseCite}},
+			{Route: Route{Session, ToHost, ZeroRequest}, Cites: []Cite{failureEpochCite, StaleEpochSkipCite, failureCloseCite}},
+			{Route: Route{Session, ToClient, ZeroRequest}, Cites: []Cite{failureEpochCite, StaleEpochSkipCite, failureCloseCite}},
+			{Route: Route{Session, ToClient, Numbered}, Cites: []Cite{failureEpochCite, StaleEpochSkipCite, failureCloseCite, validFailureCite}},
 		},
 		Fields: []Field{
 			{Name: "code", Kind: U16, Min: 1, Max: 13, Cites: []Cite{{"../protocol.md", "The receiver MUST reject an unknown code or a message that differs from the table without echoing it."}}},
@@ -208,8 +215,8 @@ var Records = []Record{
 			{Name: "watch", Kind: ID},
 			{Name: "run", Kind: ID},
 			{Name: "prompt", Kind: ID},
-			{Name: "kind", Kind: U8, Check: CommandArgument, Max: 2, Cites: []Cite{promptKinds, layoutOrder}},
-			{Name: "action", Kind: U8, Check: CommandArgument, Max: 2, Cites: []Cite{promptKinds, argumentOrder}},
+			{Name: "kind", Kind: U8, Check: PromptCheck, Max: 2, Cites: []Cite{promptKinds, promptOrder}},
+			{Name: "action", Kind: U8, Check: PromptCheck, Max: 2, Cites: []Cite{promptKinds, promptOrder}},
 			{Name: "text", Kind: Text, Limit: Input, EmptyWhen: Condition{Field: "kind", Value: 2}, Cites: []Cite{EmptyTextStep.Cite}},
 		},
 	},
@@ -225,7 +232,7 @@ var Records = []Record{
 	{
 		Op: PictureOp, Name: "Picture", Routes: []Route{{Session, ToClient, ZeroRequest}}, Owner: "pictures-and-credit.md",
 		Layout: Cite{"pictures-and-credit.md", "30 Picture"}, Sent: hostSends,
-		ClientClose: Cite{"framing.md", "After step 2 succeeds, the Client MUST apply case 3 without a reply on an unexpected result or an invalid `Picture`."},
+		Malformed: []MalformedRule{{Route: Route{Session, ToClient, ZeroRequest}, Cites: []Cite{pictureCloseCite, VersionMismatchCite}}},
 		Fields: []Field{
 			{Name: "pane", Kind: ID},
 			{Name: "watch", Kind: ID},
