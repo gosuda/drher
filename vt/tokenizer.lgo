@@ -1,7 +1,9 @@
 package vt
 
 const (
-	MaxParams         = 24
+	// MaxParams covers the fullest SGR status reply: the initial reset,
+	// three direct colors, a styled underline, and every attribute need 29 parameters.
+	MaxParams         = 30
 	MaxParamValue     = 65535
 	MaxIntermediates  = 4
 	MaxTextBytes      = 4096

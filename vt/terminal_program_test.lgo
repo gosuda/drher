@@ -64,6 +64,36 @@ func TestDECRQSSSGRReplyRestoresUnderlineColor(t *testing.T) {
 	}
 }
 
+func TestDECRQSSSGRReplyRestoresFullStyle(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1b[1;2;3;4:3m" +
+		"\x1b[58:2::4:5:6m" +
+		"\x1b[53;5;7;8;9m" +
+		"\x1b[38:2::10:11:12m" +
+		"\x1b[48:2::13:14:15m" +
+		"\x1bP$qm\x1b\\"))
+	prefix := []byte("\x1bP1$r")
+	suffix := []byte("\x1b\\")
+	if !bytes.HasPrefix(got, prefix) || !bytes.HasSuffix(got, suffix) {
+		t.Fatalf("SGR status reply envelope: %q", got)
+	}
+	payload := got[len(prefix):len(got)-len(suffix)]
+	replay := newTerm(t, 8, 2)
+	input := append([]byte("\x1b["), payload...)
+	replay.Feed(append(input, 'A'))
+	style := screen.Style(picture(t, replay).Row(0)[0].Style)
+	want := screen.Style{
+		Foreground:     screen.Color{Kind: screen.RGB, RedOrIndex: 10, Green: 11, Blue: 12},
+		Background:     screen.Color{Kind: screen.RGB, RedOrIndex: 13, Green: 14, Blue: 15},
+		UnderlineColor: screen.Color{Kind: screen.RGB, RedOrIndex: 4, Green: 5, Blue: 6},
+		Attributes:     screen.Bold | screen.Faint | screen.Italic | screen.Overline | screen.Blink | screen.Inverse | screen.Invisible | screen.Strikethrough,
+		Underline:      screen.CurlyUnderline,
+	}
+	if style != want {
+		t.Fatalf("replayed full style:\n got %+v\nwant %+v\nreply %q", style, want, payload)
+	}
+}
+
 func TestDECRQSSIgnoresOverlongRequests(t *testing.T) {
 	term := newTerm(t, 8, 2)
 	got := term.Feed([]byte("\x1bP$qfoob\x1b\\\x1bP$qm\x1b\\"))
