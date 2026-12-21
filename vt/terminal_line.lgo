@@ -1,0 +1,183 @@
+package vt
+
+import (
+	"slices"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func (r *line) written(previous screen.State, start, end int) {
+	if r.source >= 0 && (r.start != 0 || int(r.end) != len(r.cells)) {
+		r.record(previous, start, end)
+	}
+}
+
+func (r *line) record(previous screen.State, start, end int) {
+	if r.end != 0 || !r.matches(previous, start, end) {
+		r.changed(start, end)
+	}
+}
+
+func (r *line) changed(start, end int) {
+	if r.cells[start].width == screen.WideTail {
+		start--
+	}
+	if r.cells[end-1].width == screen.WideHead {
+		end++
+	}
+	if r.end == 0 || start < int(r.start) {
+		r.start = uint16(start)
+	}
+	r.end = max(r.end, uint16(end))
+}
+
+func (r *line) matches(previous screen.State, start, end int) bool {
+	cells := previous.Row(r.source)
+	for x := start; x < end; x++ {
+		c := cells[x]
+		g := &r.cells[x]
+		p := r.paintAt(x)
+		want := inked(c.Style, nil).ink
+		if g.width != c.Width || p.ink[0] != want[0] || p.ink[1]&^erasedInk != want[1] || (p.link != nil) != c.Hyperlink {
+			return false
+		}
+		if !r.sameCluster(x, c.Cluster) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *line) sameCluster(x int, text string) bool {
+	g := &r.cells[x]
+	if text == "" {
+		return g.scalar == 0
+	}
+	if len(text) == 1 {
+		return !g.extended && g.scalar == rune(text[0])
+	}
+	cp, n := utf8.DecodeRuneInString(text)
+	if g.scalar != cp {
+		return false
+	}
+	if !g.extended {
+		return n == len(text)
+	}
+	m := &r.marks[x]
+	return string(m.suffix[:m.length]) == text[n:]
+}
+
+func (p paint) empty() bool {
+	return p.link == nil && p.ink == ink{}
+}
+
+func (r *line) paintAt(x int) paint {
+	if x < len(r.paints) {
+		return r.paints[x]
+	}
+	return paint{}
+}
+
+// growPaints extends the paints to cover the cells before end. Storage grows
+// to the painted cells, not to the row width; the cells it exposes take the
+// default paint.
+func (r *line) growPaints(end int) {
+	n := len(r.paints)
+	if end <= n {
+		return
+	}
+	r.paints = slices.Grow(r.paints, end-n)[:end]
+	clear(r.paints[n:end])
+}
+
+func (r *line) color(start, end int, value paint) {
+	if value.empty() {
+		end = min(end, len(r.paints))
+	} else {
+		r.growPaints(end)
+	}
+	valid := r.valid()
+	for x := start; x < end; x++ {
+		if old := r.paints[x]; x < valid && old.ink == value.ink && same(old.link, value.link) {
+			continue
+		}
+		if s := r.page; s != nil {
+			if x < valid {
+				s.drop(r.paints[x])
+			}
+			value = s.applyPaint(value)
+		}
+		r.paints[x] = value
+	}
+}
+
+func (s *span) applyPaint(value paint) paint {
+	if styled(value) {
+		s.addStyle(value.ink, s)
+	}
+	if value.link != nil {
+		value.link = s.printLink()
+	}
+	return value
+}
+
+func (r *line) move(dst int, src *line, from, n int) {
+	r.transfer(dst, src, from, n)
+	if s := r.page; s != nil {
+		s.takeCells(r, dst, n, src.page)
+	}
+}
+
+func (r *line) transfer(dst int, src *line, from, n int) {
+	if touchCells != nil {
+		touchCells(n)
+	}
+	if r.page != nil {
+		r.release(dst, dst+n)
+	}
+	live := max(0, min(n, len(src.marks)-from))
+	clusters := live > 0 && extended(src.cells[from:from+live])
+	copy(r.cells[dst:dst+n], src.cells[from:from+n])
+	if n > 0 && (dst+n != len(r.cells) || !r.wrapped) {
+		r.cells[dst+n-1].spacer = false
+	}
+	if clusters {
+		r.mark(dst + live - 1)
+		copy(r.marks[dst:dst+live], src.marks[from:from+live])
+	}
+	colored := min(n, max(0, len(src.paints)-from))
+	if colored > 0 {
+		r.growPaints(dst+colored)
+		copy(r.paints[dst:dst+colored], src.paints[from:from+colored])
+	}
+	if end := min(dst+n, len(r.paints)); dst+colored < end {
+		clear(r.paints[dst+colored : end])
+	}
+}
+
+// touchCells counts the cells that row copies and clears touch. Tests set it
+// to measure resize work; it is nil otherwise.
+var touchCells func(int)
+
+// extended reports a glyph with cluster storage. A row keeps its storage
+// after its clusters are overwritten, so a copy allocates storage only for
+// glyphs that still use it.
+func extended(cells []glyph) bool {
+	for i := range cells {
+		if cells[i].extended {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *line) detach(x int) {
+	if x > 0 && x < len(r.cells) && r.cells[x].width == screen.WideTail {
+		r.unmark(x-1, x)
+		head := &r.cells[x-1]
+		head.scalar, head.width, head.extended = 0, screen.Narrow, false
+		r.cells[x].width = screen.Narrow
+		r.changed(x-1, x+1)
+	}
+}

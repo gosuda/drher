@@ -33,4 +33,23 @@
 // three bytes. APC allows 65 MiB after G or 1 MiB after 25a1;. Prefix
 // bytes are delivered too. Excess bytes are discarded until the stream
 // ends, and the end callback reports Overflow.
+//
+// Scrollback is a ring of physical rows. After each Feed and each Resize it
+// holds the newest min(rows, cells/cols) rows, 10000 rows and 2097152 cells
+// by default; WithHistory sets both. Eviction drops whole rows and records
+// nothing about them, as Ghostty forgets a pruned page: after a resize the
+// kept part of a cut line starts at column 0 and is not a continuation.
+// A resize reflows the primary screen, keeps fixed rows on the alternate
+// screen and erases the alternate history, which only ED 22 makes.
+// Inspection.History is the primary history and Inspection.OtherHistory is
+// the alternate history. Each screen also keeps Ghostty's backing pages: a
+// fixed-row resize that widens the screen keeps the wrap and continuation
+// flags of a page that is wide enough and holds no spacer head at the old
+// right edge, and clears them on every other page (terminal_pages.lgo). The
+// rows a page holds follow from the capacity of its style, grapheme,
+// string and hyperlink tables, which grow with what the page holds and pass
+// to the pages after it; vt counts what each page holds and applies
+// Ghostty's capacity policy (terminal_tables.lgo, terminal_usage.lgo). An
+// implicit hyperlink the cursor carries to another page takes a new ID, as
+// Ghostty adds it to that page again.
 package vt

@@ -1,0 +1,295 @@
+package vt
+
+import (
+	"image"
+
+	"github.com/gosuda/drher/screen"
+)
+
+const (
+	imagePageBytes     = 32 << 20
+	maxImageAssets     = 256
+	maxImagePlacements = 256
+)
+
+// Kitty scopes a placement number to an image. A zero placement number
+// creates a new placement instead of addressing a previous one.
+type imageName struct {
+	image, placement uint32
+}
+
+func (name imageName) replaces(current imageName, all bool) bool {
+	return name.image != 0 && name.image == current.image && (all || name.placement != 0 && name.placement == current.placement)
+}
+
+type imagePage struct {
+	placements []screen.Placement
+	assets     map[uint32]screen.Image
+	refs       map[uint32]imageRef // local ID to client name and original scale
+	next       uint32
+}
+
+// Placements returns the active page's images in paint order. The view is
+// read-only and stays valid across later feeds, resizes and page changes.
+func (t *Terminal) Placements() []screen.Placement {
+	pics := t.term.graphics.placements
+	return pics[:len(pics):len(pics)]
+}
+
+func (p *imagePage) ref(id uint32) imageRef {
+	return p.refs[id] ?? imageRef{}
+}
+
+func (p *imagePage) assign(ref imageRef, id uint32) uint32 {
+	if p.refs == nil {
+		p.refs = make(map[uint32]imageRef)
+	}
+	for id == 0 {
+		p.next++
+		if _, used := p.refs[p.next]; !used {
+			id = p.next
+		}
+	}
+	p.refs[id] = ref
+	return id
+}
+
+// A new transmission supersedes every placement of the old image. Copy
+// on the first removal so a painter can keep reading an earlier view.
+func (p *imagePage) detach(name imageName, all bool) uint32 {
+	var id uint32
+	var next []screen.Placement
+	for i, pic := range p.placements {
+		current := p.ref(pic.ID).name
+		if !name.replaces(current, all) {
+			if next != nil {
+				next = append(next, pic)
+			}
+			continue
+		}
+		if next == nil {
+			next = make([]screen.Placement, i, len(p.placements))
+			copy(next, p.placements[:i])
+		}
+		if name.placement != 0 && current == name {
+			id = pic.ID
+		}
+		delete(p.refs, pic.ID)
+	}
+	if next != nil {
+		p.placements = next
+	}
+	return id
+}
+
+func (p *imagePage) assetSpace(except uint32) int {
+	free := imagePageBytes
+	for id, img := range p.assets {
+		if id != except {
+			free -= len(img.RGBA)
+		}
+	}
+	return free
+}
+
+// Model the final page without touching names, pixels, rows or the cursor.
+// A command may retire its own replacements and scroll images out of view,
+// but must not evict visible placements to pay for a crop.
+func (p *imagePage) canInstall(c imageCommand, img screen.Image, plan *imagePlan) bool {
+	cost := plan.view.cost()
+	if c.Action == 'p' && plan.scroll.rows == 0 && cost == 0 && len(p.placements) < maxImagePlacements {
+		return true
+	}
+	free := p.assetSpace(c.ImageID) - cost
+	if c.ImageID != 0 {
+		free -= len(img.RGBA)
+	}
+	assets, placements := len(p.assets), 0
+	if _, replacing := p.assets[c.ImageID]; !replacing {
+		assets++
+	}
+	name := imageName{c.ImageID, c.PlacementID}
+	for _, pic := range p.placements {
+		ref := p.ref(pic.ID)
+		if name.replaces(ref.name, c.Action != 'p') {
+			continue
+		}
+		view := plan.scroll.project(pic, ref)
+		if view.cells.Empty() {
+			continue
+		}
+		placements++
+		if ref.name.image == 0 {
+			assets++
+		}
+		free -= view.cost()
+		if free < 0 {
+			return false
+		}
+	}
+	return assets <= maxImageAssets && free >= 0 && (c.Action == 't' || placements < maxImagePlacements)
+}
+
+func (p *imagePage) deleteImages(c imageCommand) string {
+	switch c.Delete {
+	case 'a', 'A':
+		if c.Delete == 'A' {
+			for _, pic := range p.placements {
+				delete(p.assets, p.ref(pic.ID).name.image)
+			}
+		}
+		p.placements, p.refs = nil, nil
+	case 'i', 'I':
+		if c.ImageID == 0 {
+			return "EINVAL"
+		}
+		all := c.PlacementID == 0
+		id := p.detach(imageName{c.ImageID, c.PlacementID}, all)
+		if c.Delete == 'I' && (all || id != 0) && !p.placements.any(pic => p.ref(pic.ID).name.image == c.ImageID) {
+			delete(p.assets, c.ImageID)
+		}
+	default:
+		return "EINVAL"
+	}
+	return "OK"
+}
+
+func (e *emulator) graphicsCommand(c imageCommand, img screen.Image) {
+	e.graphicsReply(c, e.applyImage(c, img))
+}
+
+func (e *emulator) applyImage(c imageCommand, img screen.Image) string {
+	p := &e.graphics
+	switch c.Action {
+	case 'q':
+		e.act()
+		if c.ImageID == 0 {
+			return "EINVAL"
+		}
+		return "OK"
+	case 'd':
+		e.act()
+		return p.deleteImages(c)
+	case 'p':
+		if c.ImageID == 0 {
+			return "EINVAL"
+		}
+		var ok bool
+		img, ok = p.assets[c.ImageID]
+		if !ok {
+			return "ENOENT"
+		}
+	default:
+		if c.Action != 't' && c.Action != 'T' {
+			return "EINVAL"
+		}
+	}
+	return e.installImage(c, img)
+}
+
+func (e *emulator) installImage(c imageCommand, img screen.Image) string {
+	p := &e.graphics
+	plan := e.planImage(c, img)
+	if !p.canInstall(c, img, &plan) {
+		return "ENOSPC"
+	}
+	e.act()
+	var id uint32
+	if c.ImageID != 0 && (c.Action != 'p' || c.PlacementID != 0) {
+		id = p.detach(imageName{c.ImageID, c.PlacementID}, c.Action != 'p')
+	}
+	if c.Action != 'p' && c.ImageID != 0 {
+		if p.assets == nil {
+			p.assets = make(map[uint32]screen.Image)
+		}
+		p.assets[c.ImageID] = img
+	}
+	if c.Action == 't' {
+		return "OK"
+	}
+	if !c.KeepCursor {
+		e.afterImage(&plan)
+	}
+	if !plan.view.cells.Empty() {
+		id = p.assign(plan.view.ref, id)
+		pic := plan.view.placement(id, img, &imageCrops{}, false)
+		p.placements = append(p.placements, pic)
+	}
+	return "OK"
+}
+
+// An 8 by 16 cell is twice as tall as it is wide. With one dimension
+// specified, preserve the pixel aspect ratio and round up to a whole cell.
+func imageGrid(c imageCommand, img screen.Image) (int, int) {
+	cols, rows := c.Columns, c.Rows
+	switch {
+	case cols == 0 && rows == 0:
+		return (img.Width+7)/8, (img.Height+15)/16
+	case cols == 0:
+		cols = (2*rows*img.Width + img.Height - 1) / img.Height
+	case rows == 0:
+		rows = (cols*img.Height + 2*img.Width - 1) / (2*img.Width)
+	}
+	return cols, rows
+}
+
+type imagePlan struct {
+	view     imageView
+	scroll   imageShift
+	x, lines int
+}
+
+func (e *emulator) planImage(c imageCommand, img screen.Image) imagePlan {
+	pane := image.Rect(0, 0, e.cols, e.height)
+	plan := imagePlan{scroll: imageShift{region: pane}}
+	if c.Action == 't' {
+		return plan
+	}
+	cols, rows := imageGrid(c, img)
+	if !c.KeepCursor {
+		e.planImageCursor(&plan, cols, rows)
+	}
+	// The incoming image needs at most one terminal of displacement, shared
+	// by the placement, budget projection and commit.
+	plan.scroll.rows = min(plan.scroll.rows, e.height)
+	ref := imageRef{name: imageName{c.ImageID, c.PlacementID}, grid: image.Pt(cols, rows), size: image.Pt(img.Width, img.Height)}
+	plan.view = plan.scroll.place(img, ref, image.Rect(e.x, e.y, e.x+cols, e.y+rows))
+	return plan
+}
+
+func (e *emulator) planImageCursor(plan *imagePlan, cols, rows int) {
+	steps := rows-1
+	plan.x = e.x+cols
+	if plan.x >= e.cols {
+		plan.x, steps = 0, steps+1
+	}
+	limit := e.bottom
+	if e.y > e.bottom {
+		limit = e.height-1
+	}
+	plan.lines = min(steps, limit-e.y)
+	if steps == plan.lines || e.y+plan.lines != e.bottom || e.x < e.left || e.x > e.right {
+		return
+	}
+	plan.scroll.rows = steps-plan.lines
+	plan.scroll.region = image.Rect(e.left, e.top, e.right+1, e.bottom+1)
+}
+
+func (e *emulator) afterImage(plan *imagePlan) {
+	for range plan.lines {
+		e.index()
+	}
+	if n := plan.scroll.rows; n > 0 {
+		defer e.endRows(e.beginRows())
+		e.scroll(e.top, n, captureLines)
+		switch e.input {
+		case CommandInputUntilEOL:
+			e.input = CommandOutput
+		case PromptText, CommandInput:
+			for i := range min(n, e.bottom-e.top+1) {
+				e.row(e.bottom-i).prompt = PromptContinuation
+			}
+		}
+	}
+	e.x, e.pending = plan.x, false
+}

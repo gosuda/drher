@@ -1,0 +1,364 @@
+//go:build parity
+
+package parity
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+var csiAlphabet = [...]string{
+	"\x1b[2@", "\x1b[A", "\x1b[2B", "\x1b[C", "\x1b[D", "\x1b[E", "\x1b[F", "\x1b[2G", "\x1b[1;2H", "\x1b[999;999H",
+	"\x1b[I", "\x1b[2I", "\x1b[J", "\x1b[?J", "\x1b[?2J", "\x1b[1J", "\x1b[2J", "\x1b[3J", "\x1b[22J",
+	"\x1b[K", "\x1b[?K", "\x1b[?2K", "\x1b[1K", "\x1b[2K", "\x1b[4K", "\x1b[L", "\x1b[M", "\x1b[P",
+	"\x1b[S", "\x1b[T", "\x1b[W", "\x1b[2W", "\x1b[5W", "\x1b[?5W", "\x1b[X", "\x1b[Z", "\x1b[2Z",
+	"\x1b[2`", "\x1b[2a", "\x1b[b", "\x1b[c", "\x1b[>c", "\x1b[=c", "\x1b[2d", "\x1b[2e", "\x1b[1;1f",
+	"\x1b[g", "\x1b[3g", "\x1b[2h", "\x1b[4h", "\x1b[12h", "\x1b[20h", "\x1b[2j", "\x1b[k",
+	"\x1b[2l", "\x1b[4l", "\x1b[12l", "\x1b[20l",
+	"\x1b[30;47m", "\x1b[91;102m", "\x1b[38:5:100m", "\x1b[38:2::10:20:30m", "\x1b[48:2::40:50:60m", "\x1b[58:2::70:80:90m",
+	"\x1b[1;31m", "\x1b[31:m", "\x1b[38;2;31m",
+	// The overflow probe stays outside both the reference limit (24) and this terminal's limit (30).
+	"\x1b[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;31m",
+	"\x1b[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;32m",
+	"\x1b[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;33m",
+	"\x1b[?6n", "\x1b[5n", "\x1b[6n", "\x1b[?15n", "\x1b[?25n", "\x1b[?26n", "\x1b[?55n", "\x1b[?56n",
+	"\x1b[?62n", "\x1b[?63;7n", "\x1b[?75n", "\x1b[?85n", "\x1b[?996n", "\x1b[?998n",
+	"\x1b[!p", "\x1b[1;3r", "\x1b[4;2r", "\x1b[s", "\x1b[1;3s", "\x1b[5;2s", "\x1b[u", "\x1b[?u",
+	"\x1b[>u", "\x1b[<u", "\x1b[=5;1u", "\x1b[=3;2u", "\x1b[=1;3u",
+	"\x1b[1$}", "\x1b[0$}", "\x1b[1'}", "\x1b[1'~",
+	"\x1b[4$p", "\x1b[?7$p", "\x1b[?2033$p", "\x1b[?5522$p",
+	"\x1b[?69h", "\x1b[?69l", "\x1b[?1045h", "\x1b[?1045l", "\x1b[?2033h", "\x1b[?5522h",
+	"\x1b[?h", "\x1b[?l", "\x1b[?s", "\x1b[?r", "\x1b[?4m", "\x1b[>q", "\x1b[>4;2m", "\x1b[>4n", "\x1b[>1s", "\x1b[>0s",
+	"\x1b[ q", "\x1b[1\"q", "\x1b[0\"q",
+}
+
+var escAlphabet = [...]string{
+	"\x1bD", "\x1bE", "\x1bM", "\x1bH", "\x1b7", "\x1b8", "\x1b6", "\x1b9", "\x1bZ", "\x1b\\",
+	"\x1b=", "\x1b>", "\x1bc", "\x1bV", "\x1bW", "\x1bN", "\x1bO", "\x1bn", "\x1bo", "\x1b~",
+	"\x1b}", "\x1b|", "\x1b#8", "\x1b(0", "\x1b(A", "\x1b(B", "\x1b)A", "\x1b*B", "\x1b+0",
+}
+
+var oscAlphabet = [...]string{
+	"\x1b]0;title\x07", "\x1b]1;icon\x07", "\x1b]2;t\x1b\\", "\x1b]4;1;rgb:01/02/03;1;?\x07",
+	"\x1b]5;?\x07", "\x1b]7;file:///tmp/x\x07", "\x1b]8;;x\x07", "\x1b]8;id=a;y\x07", "\x1b]8;;\x07",
+	"\x1b]9;12\x07", "\x1b]9;1\x07", "\x1b]10;?\x07", "\x1b]11;#123456\x07", "\x1b]12;?\x07",
+	"\x1b]13;?\x07", "\x1b]14;?\x07", "\x1b]15;?\x07", "\x1b]16;?\x07", "\x1b]17;?\x07",
+	"\x1b]18;?\x07", "\x1b]19;?\x07", "\x1b]21;foreground=rgb:01/02/03;1=?\x07",
+	"\x1b]21;background=?;cursor=\x07", "\x1b]22;pointer\x07", "\x1b]22;\x07", "\x1b]104\x07",
+	"\x1b]104;5\x07", "\x1b]105\x07", "\x1b]110\x07", "\x1b]111\x07", "\x1b]112\x07", "\x1b]113\x07",
+	"\x1b]114\x07", "\x1b]115;?\x07", "\x1b]116;?\x07", "\x1b]117;?\x07", "\x1b]118;?\x07", "\x1b]119\x07",
+	"\x1b]133;A\x07", "\x1b]133;A;cl=m;redraw=0\x07", "\x1b]133;B\x07", "\x1b]133;C\x07", "\x1b]133;D;0\x07",
+	"\x1b]133;I\x07", "\x1b]133;L\x07", "\x1b]133;N\x07", "\x1b]133;P;k=s\x07",
+	"\x1b]5522;type=read\x07", "\x1b]5522;type=read:id=x;dGV4dA==\x1b\\", "\x1b]5522;type=write:id=x\x1b\\",
+	"\x1b]999;?\x07",
+}
+
+var dcsAlphabet = [...]string{
+	"\x1bP$qm\x1b\\", "\x1bP$qr\x1b\\", "\x1bP$qs\x1b\\", "\x1bP$q q\x1b\\", "\x1bP$q>4m\x1b\\",
+	"\x1bP$qz\x1b\\", "\x1bP$qfoob\x1b\\", "\x1bP$qm\x18",
+	"\x1bP+q436F\x1b\\", "\x1bP+q616D\x1b\\", "\x1bP+q544E\x1b\\", "\x1bP+q524742\x1b\\",
+	"\x1bP+q5463\x1b\\", "\x1bP+q536D756C78\x1b\\", "\x1bP+q66756C6C6B6264\x1b\\",
+	"\x1bP+q436F;616D\x1b\\", "\x1bP+q5A5A\x1b\\",
+	"\x1bPqdata\x1b\\", "\x1bP1000p\x1b\\",
+}
+
+var controlAlphabet = [...]string{
+	"\r", "\n", "\r\n", "\b", "\t", "\x07", "\x05", "\x0b", "\x0c", "\x0e", "\x0f", "\x18", "\x1a",
+	"\x00", "\x01", "\x02", "\x7f", "\x9b1m", "\x9d2;t\x9c", "\x1bXsos\x1b\\", "\x1b^pm\x1b\\",
+}
+
+type excludedFamily struct {
+	kind   string
+	key    string
+	sample string
+	reason string
+}
+
+// Families excluded from the generator alphabet because the probe publishes no
+// observable state or reply for them. TestExcludedFamiliesStaleness verifies
+// behaviorally against the live probe that each sample produces neither state
+// changes nor replies, and that no excluded family overlaps the active alphabet.
+var excludedFamilies = [...]excludedFamily{
+	{"CSI", "t", "\x1b[14t\x1b[18t\x1b[22;0t", "XTWINOPS reports need window, cell and pixel geometry the probe does not publish"},
+	{"CSI", "y", "\x1b[1;1;1;1;2;2*y", "DECRQCRA and XTCHECKSUM are disabled in the probe"},
+	{"CSI", "q", "\x1b[0q", "DECLL has no observable state in the probe"},
+	{"CSI", "p", "\x1b[62;1\"p", "DECSCL conformance level is not changed by the probe"},
+	{"ESC", "_", "\x1b_Ga=q,i=1;\x1b\\", "APC Kitty graphics and glyph protocol are disabled in the probe build"},
+	{"DCS", "1000p", "\x1bP1000p\x1b\\", "tmux control mode is disabled in the probe build"},
+	{"OSC", "52", "\x1b]52;c;?\x07", "OSC 52 clipboard grants require a host clipboard effect absent in the probe"},
+	{"OSC", "66", "\x1b]66;s=2;hi\x07", "Kitty text sizing is not compiled into the probe"},
+	{"OSC", "72", "\x1b]72;t=r\x07", "Kitty drag and drop requires a host effect absent in the probe"},
+	{"OSC", "99", "\x1b]99;;hi\x07", "Kitty desktop notifications require a host effect absent in the probe"},
+	{"OSC", "777", "\x1b]777;notify;t;b\x07", "rxvt notifications require a host effect absent in the probe"},
+	{"OSC", "1337", "\x1b]1337;SetUserVar=a=MQ==\x07", "iTerm2 extensions require host effects absent in the probe"},
+	{"OSC", "3008", "\x1b]3008;start=1\x07", "OSC 3008 context metadata has no terminal state in the probe"},
+	{"OSC", "7501", "\x1b]7501;state=busy\x07", "OSC 7501 program status is an external host effect absent in the probe"},
+}
+
+type dispatchWitness struct {
+	name   string
+	kind   string
+	key    string
+	input  string
+	effect bool
+}
+
+const tbcSetup = "\x1b[6G\x1bH\x1b[3G\x1bH"
+
+var dispatchWitnesses = [...]dispatchWitness{
+	{"CSI-ICH", "CSI", "@", "AB\r\x1b[1@", true},
+	{"CSI-CUU", "CSI", "A", "\x1b[3;1H\x1b[A", true},
+	{"CSI-CUD", "CSI", "B", "\x1b[B", true},
+	{"CSI-CUF", "CSI", "C", "\x1b[C", true},
+	{"CSI-CUB", "CSI", "D", "AB\x1b[D", true},
+	{"CSI-CNL", "CSI", "E", "A\x1b[E", true},
+	{"CSI-CPL", "CSI", "F", "\x1b[3;3H\x1b[F", true},
+	{"CSI-CHA", "CSI", "G", "\x1b[3G", true},
+	{"CSI-CUP", "CSI", "H", "\x1b[2;3H", true},
+	{"CSI-CHT", "CSI", "I", "\x1b[1I", true},
+	{"CSI-ED", "CSI", "J", "A\r\x1b[2J", true},
+	{"CSI-DECSED", "CSI", "?J", "\x1b[1\"qA\x1b[0\"qB\r\x1b[?2J", true},
+	{"CSI-EL", "CSI", "K", "AB\r\x1b[2K", true},
+	{"CSI-DECSEL", "CSI", "?K", "\x1b[1\"qA\x1b[0\"qB\r\x1b[?2K", true},
+	{"CSI-IL", "CSI", "L", "A\r\nB\x1b[H\x1b[L", true},
+	{"CSI-DL", "CSI", "M", "A\r\nB\x1b[H\x1b[M", true},
+	{"CSI-DCH", "CSI", "P", "AB\r\x1b[P", true},
+	{"CSI-SU", "CSI", "S", "A\r\nB\x1b[S", true},
+	{"CSI-SD", "CSI", "T", "A\r\nB\x1b[T", true},
+	{"CSI-CTC", "CSI", "W", "\x1b[3G\x1b[0W", true},
+	{"CSI-DECST8C", "CSI", "?W", "\x1b[2G\x1bH\x1b[4;4H\x1b[?5W", true},
+	{"CSI-ECH", "CSI", "X", "AB\r\x1b[X", true},
+	{"CSI-CBT", "CSI", "Z", "\x1b[2;8H\x1b[Z", true},
+	{"CSI-HPA", "CSI", "`", "\x1b[3`", true},
+	{"CSI-HPR", "CSI", "a", "\x1b[2a", true},
+	{"CSI-REP", "CSI", "b", "A\x1b[2b", true},
+	{"CSI-DA1", "CSI", "c", "\x1b[c", true},
+	{"CSI-DA2", "CSI", ">c", "\x1b[>c", true},
+	{"CSI-DA3", "CSI", "=c", "\x1b[=c", true},
+	{"CSI-VPA", "CSI", "d", "\x1b[2d", true},
+	{"CSI-VPR", "CSI", "e", "\x1b[1e", true},
+	{"CSI-HVP", "CSI", "f", "\x1b[2;3f", true},
+	{"CSI-TBC", "CSI", "g", tbcSetup + "\x1b[g\r\t", true},
+	{"CSI-TBC-ALL", "CSI", "g", tbcSetup + "\x1b[3g\r\t", true},
+	{"CSI-SM", "CSI", "h", "\x1b[4h", true},
+	{"CSI-DECSET", "CSI", "?h", "\x1b[?1h", true},
+	{"CSI-RM", "CSI", "l", "\x1b[4h\x1b[4l", false},
+	{"CSI-DECRST", "CSI", "?l", "\x1b[?7l", true},
+	{"CSI-DECSM-SAVE", "CSI", "?s", "\x1b[?7l\x1b[?7s", true},
+	{"CSI-DECSM-RESTORE", "CSI", "?r", "\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?7r", true},
+	{"CSI-SGR", "CSI", "m", "\x1b[1;31m", true},
+	{"CSI-XTQMODKEYS", "CSI", "?m", "\x1b[?4m", true},
+	{"CSI-XTMODKEYS-SET", "CSI", ">m", "\x1b[>4;2m", true},
+	{"CSI-XTMODKEYS-DIS", "CSI", ">n", "\x1b[>4;2m\x1b[>4n", false},
+	{"CSI-DSR", "CSI", "n", "\x1b[6n", true},
+	{"CSI-DECDSR", "CSI", "?n", "\x1b[?15n\x1b[?63;7n", true},
+	{"CSI-DECRQM", "CSI", "$p", "\x1b[4$p", true},
+	{"CSI-DECRQM-PRIV", "CSI", "?$p", "\x1b[?7$p", true},
+	{"CSI-DECSTR", "CSI", "!p", "\x1b[1$}\x1b[!p", false},
+	{"CSI-XTVERSION", "CSI", ">q", "\x1b[>q", true},
+	{"CSI-DECSCUSR", "CSI", " q", "\x1b[5 q", true},
+	{"CSI-DECSCA", "CSI", "\"q", "\x1b[1\"q", true},
+	{"CSI-DECSTBM", "CSI", "r", "\x1b[1;2r", true},
+	{"CSI-SCOSC", "CSI", "s", "\x1b[2;2H\x1b[s", true},
+	{"CSI-XTSHIFTESCAPE", "CSI", ">s", "\x1b[>1s", true},
+	{"CSI-SCORC", "CSI", "u", "\x1b[2;2H\x1b[s\x1b[H\x1b[u", true},
+	{"CSI-KITTY-QUERY", "CSI", "?u", "\x1b[?u", true},
+	{"CSI-KITTY-PUSH", "CSI", ">u", "\x1b[>5u", true},
+	{"CSI-KITTY-POP", "CSI", "<u", "\x1b[>5u\x1b[<u", false},
+	{"CSI-KITTY-SET", "CSI", "=u", "\x1b[=5;1u", true},
+	{"CSI-DECSASD", "CSI", "$}", "\x1b[1$}", true},
+	{"CSI-DECIC", "CSI", "'}", "ABCD\x1b[1;2H\x1b[1'}", true},
+	{"CSI-DECDC", "CSI", "'~", "ABCD\x1b[1;2H\x1b[1'~", true},
+	{"ESC-DECBI", "ESC", "6", "AB\x1b[H\x1b6", true},
+	{"ESC-DECFI", "ESC", "9", "AB\x1b[1;8H\x1b9", true},
+	{"ESC-DECALN", "ESC", "#8", "\x1b#8", true},
+	{"ESC-BRITISH", "ESC", "(A", "\x1b(A#", true},
+	{"OSC-5522-READ", "OSC", "5522", "\x1b]5522;type=read\x07", true},
+	{"OSC-5522-WRITE", "OSC", "5522", "\x1b]5522;type=write:id=x\x1b\\", true},
+	{"DCS-DECRQSS", "DCS", "$q", "\x1bP$qm\x1b\\", true},
+	{"DCS-XTGETTCAP", "DCS", "+q", "\x1bP+q5463;536D756C78\x1b\\", true},
+}
+
+func parseCSIKey(form string) (string, bool) {
+	body, ok := strings.CutPrefix(form, "\x1b[")
+	if !ok || len(body) == 0 {
+		return "", false
+	}
+	var priv byte
+	i := 0
+	if body[0] >= '<' && body[0] <= '?' {
+		priv = body[0]
+		i = 1
+	}
+	for i < len(body) && ((body[i] >= '0' && body[i] <= '9') || body[i] == ';' || body[i] == ':') {
+		i++
+	}
+	if i >= len(body) {
+		return "", false
+	}
+	key := body[i:]
+	if priv != 0 {
+		return string(priv) + key, true
+	}
+	return key, true
+}
+
+func parseESCKey(form string) (string, bool) {
+	body, ok := strings.CutPrefix(form, "\x1b")
+	if !ok || len(body) == 0 {
+		return "", false
+	}
+	return body, true
+}
+
+func parseOSCKey(form string) (string, bool) {
+	body, ok := strings.CutPrefix(form, "\x1b]")
+	if !ok {
+		return "", false
+	}
+	sel, _, _ := strings.Cut(body, ";")
+	sel = strings.TrimSuffix(sel, "\x07")
+	sel = strings.TrimSuffix(sel, "\x1b\\")
+	return sel, sel != ""
+}
+
+func parseDCSKey(form string) (string, bool) {
+	body, ok := strings.CutPrefix(form, "\x1bP")
+	if !ok || len(body) < 2 {
+		return "", false
+	}
+	i := 0
+	for i < len(body) && ((body[i] >= '0' && body[i] <= '9') || body[i] == ';') {
+		i++
+	}
+	start := i
+	for i < len(body) && body[i] >= 0x20 && body[i] <= 0x2f {
+		i++
+	}
+	if i >= len(body) {
+		return "", false
+	}
+	return body[start : i+1], true
+}
+
+func alphabetHasKey(kind, key string) bool {
+	switch kind {
+	case "CSI":
+		return csiHasKey(key)
+	case "ESC":
+		return escHasKey(key)
+	case "OSC":
+		return oscHasKey(key)
+	case "DCS":
+		return dcsHasKey(key)
+	}
+	return false
+}
+
+func csiHasKey(key string) bool {
+	for _, f := range csiAlphabet {
+		if k, ok := parseCSIKey(f); ok && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func escHasKey(key string) bool {
+	for _, f := range escAlphabet {
+		if k, ok := parseESCKey(f); ok && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func oscHasKey(key string) bool {
+	for _, f := range oscAlphabet {
+		if k, ok := parseOSCKey(f); ok && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func dcsHasKey(key string) bool {
+	for _, f := range dcsAlphabet {
+		if k, ok := parseDCSKey(f); ok && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func checkTabClear(t *testing.T, name string, control, after Dump) {
+	t.Helper()
+	want := 5
+	if name == "CSI-TBC-ALL" {
+		want = 7
+	}
+	if control.Cursor.Col != 2 || after.Cursor.Col != want || control.Tabs == after.Tabs {
+		t.Errorf("%s: HT without clear landed at %d with tabs %q, after clear at %d with tabs %q; want columns 2 and %d with different stops", name, control.Cursor.Col, control.Tabs, after.Cursor.Col, after.Tabs, want)
+	}
+}
+
+func TestGeneratorAlphabetWitnesses(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, smallCap)
+	defer p.close(t)
+	empty := script{name: "empty", cols: 8, rows: 3, steps: []step{feed("\x00")}}
+	baseline, err := p.runProbeOnly(empty)
+	if err != nil {
+		t.Fatalf("baseline probe: %v", err)
+	}
+	control := script{name: "TBC-control", cols: 8, rows: 3, steps: []step{feed(tbcSetup + "\r\t")}}
+	p.require(t, control.name, control)
+	uncleared, err := p.runProbeOnly(control)
+	if err != nil {
+		t.Fatalf("TBC control probe: %v", err)
+	}
+	for _, w := range dispatchWitnesses {
+		if !alphabetHasKey(w.kind, w.key) {
+			t.Errorf("%s (%s %q): key missing from generator alphabet", w.name, w.kind, w.key)
+		}
+		s := script{name: w.name, cols: 8, rows: 3, steps: []step{feed(w.input)}}
+		p.require(t, w.name, s)
+		if !w.effect {
+			continue
+		}
+		after, err := p.runProbeOnly(s)
+		if err != nil {
+			t.Fatalf("%s probe check: %v", w.name, err)
+		}
+		if w.kind == "CSI" && w.key == "g" {
+			checkTabClear(t, w.name, uncleared, after)
+		}
+		if Compare(baseline, after) == "" {
+			t.Errorf("%s (%q): witness had no observable effect on Ghostty", w.name, w.input)
+		}
+	}
+}
+
+func TestExcludedFamiliesStaleness(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, smallCap)
+	defer p.close(t)
+	baseline, err := p.runProbeOnly(script{name: "baseline", cols: 8, rows: 3, steps: []step{feed("\x00")}})
+	if err != nil {
+		t.Fatalf("baseline probe: %v", err)
+	}
+	for _, ex := range excludedFamilies {
+		if ex.reason == "" {
+			t.Errorf("%s %q: excluded family has empty reason", ex.kind, ex.key)
+		}
+		if ex.kind != "DCS" && alphabetHasKey(ex.kind, ex.key) {
+			t.Errorf("%s %q: stale exclusion is already in the generator alphabet", ex.kind, ex.key)
+		}
+		after, err := p.runProbeOnly(script{name: ex.kind + "-" + ex.key, cols: 8, rows: 3, steps: []step{feed(ex.sample)}})
+		if err != nil {
+			t.Fatalf("%s %q probe check: %v", ex.kind, ex.key, err)
+		}
+		if diff := Compare(baseline, after); diff != "" {
+			t.Errorf("%s %q: stale exclusion now changes observable Ghostty state or replies (%s)", ex.kind, ex.key, diff)
+		}
+	}
+}

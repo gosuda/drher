@@ -1,0 +1,75 @@
+package vt
+
+// The controls here are chosen by the program running in the terminal, not by
+// the host. Their state is visible in an inspection, so a comparison sees each
+// value the program set.
+
+// mouseShapes maps the shape names an OSC 22 may carry to the tag names the
+// inspection reports. The W3C names and the xterm and freedesktop aliases
+// follow the reference's table; an unknown name leaves the shape unchanged.
+var mouseShapes = [...]struct{ name, tag string }{
+	{"default", "default"}, {"context-menu", "context_menu"}, {"help", "help"}, {"pointer", "pointer"},
+	{"progress", "progress"}, {"wait", "wait"}, {"cell", "cell"}, {"crosshair", "crosshair"},
+	{"text", "text"}, {"vertical-text", "vertical_text"}, {"alias", "alias"}, {"copy", "copy"},
+	{"move", "move"}, {"no-drop", "no_drop"}, {"not-allowed", "not_allowed"}, {"grab", "grab"},
+	{"grabbing", "grabbing"}, {"all-scroll", "all_scroll"}, {"col-resize", "col_resize"},
+	{"row-resize", "row_resize"}, {"n-resize", "n_resize"}, {"e-resize", "e_resize"},
+	{"s-resize", "s_resize"}, {"w-resize", "w_resize"}, {"ne-resize", "ne_resize"},
+	{"nw-resize", "nw_resize"}, {"se-resize", "se_resize"}, {"sw-resize", "sw_resize"},
+	{"ew-resize", "ew_resize"}, {"ns-resize", "ns_resize"}, {"nesw-resize", "nesw_resize"},
+	{"nwse-resize", "nwse_resize"}, {"zoom-in", "zoom_in"}, {"zoom-out", "zoom_out"},
+	{"left_ptr", "default"}, {"question_arrow", "help"}, {"hand", "pointer"}, {"left_ptr_watch", "progress"},
+	{"watch", "wait"}, {"cross", "crosshair"}, {"xterm", "text"}, {"dnd-link", "alias"},
+	{"dnd-copy", "copy"}, {"dnd-move", "move"}, {"dnd-no-drop", "no_drop"}, {"crossed_circle", "not_allowed"},
+	{"hand1", "grab"}, {"right_side", "e_resize"}, {"top_side", "n_resize"}, {"top_right_corner", "ne_resize"},
+	{"top_left_corner", "nw_resize"}, {"bottom_side", "s_resize"}, {"bottom_right_corner", "se_resize"},
+	{"bottom_left_corner", "sw_resize"}, {"left_side", "w_resize"}, {"fleur", "all_scroll"},
+}
+
+// setMouseShape runs OSC 22. An empty name restores the text pointer.
+func (e *emulator) setMouseShape(name string) {
+	if name == "" {
+		e.mouseShape = "text"
+		return
+	}
+	for _, shape := range mouseShapes {
+		if shape.name == name {
+			e.mouseShape = shape.tag
+			return
+		}
+	}
+}
+
+// shiftEscape runs XTSHIFTESCAPE, CSI > Ps s. No parameter and 0 clear the
+// capture, 1 sets it, and any other value leaves it unchanged.
+func (e *emulator) shiftEscape(s BorrowedSequence) {
+	if len(s.Params) > 1 {
+		return
+	}
+	switch param(s, 0) {
+	case 0:
+		e.shiftCapture = shiftCaptureOff
+	case 1:
+		e.shiftCapture = shiftCaptureOn
+	}
+}
+
+const (
+	shiftCaptureNull byte = iota
+	shiftCaptureOff
+	shiftCaptureOn
+)
+
+// statusDisplay runs DECSASD, CSI Ps $ }. While the status line is selected,
+// printed text is discarded and the main display keeps its cursor and text.
+func (e *emulator) statusDisplay(s BorrowedSequence) {
+	if len(s.Params) != 1 {
+		return
+	}
+	switch param(s, 0) {
+	case 0:
+		e.statusLine = false
+	case 1:
+		e.statusLine = true
+	}
+}

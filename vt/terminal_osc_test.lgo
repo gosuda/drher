@@ -1,0 +1,177 @@
+package vt
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func newOSCTerm(t testing.TB, cols, rows int) *Terminal {
+	t.Helper()
+	term, err := NewTerminal(screen.Size{Columns: cols, Rows: rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return term
+}
+
+func pictureOSCTerm(t testing.TB, term *Terminal) screen.State {
+	t.Helper()
+	state, err := term.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func inspectOSCTerm(t testing.TB, term *Terminal) Inspection {
+	t.Helper()
+	view, err := term.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+func TestTerminalOSCGrammarAndOwnership(t *testing.T) {
+	term := newOSCTerm(t, 8, 2)
+	data := []byte("\x1b]2;작업\x07\x1b]8;id=one;https://example.org/a;b\x1b\\a")
+	term.Feed(data)
+	clear(data)
+	term.Feed([]byte("\x1b]2\x07\x1b]8;abc\x07\x1b]52;x\x07\x1b]104\x07b\x1b]8;;\x07c"))
+	v := inspectOSCTerm(t, term)
+	if v.State.Metadata().Title != "작업" || v.Rows[0].LinkIDs[0] != "one" {
+		t.Fatal("borrowed title or link ID changed after tokenizer reuse")
+	}
+	for _, x := range []int{0, 1} {
+		if v.State.Row(0)[x].Hyperlink == false || v.Rows[0].Links[x] != "https://example.org/a;b" {
+			t.Fatalf("malformed frame changed link at %d", x)
+		}
+	}
+	if v.State.Row(0)[2].Hyperlink || v.Rows[0].Links[2] != "" {
+		t.Fatal("OSC 8 close did not terminate link")
+	}
+	term.Feed([]byte("\x1b]0;bad\xff\x07\x1b]2;" + strings.Repeat("x", 2049) + "\x07"))
+	if pictureOSCTerm(t, term).Metadata().Title != "작업" {
+		t.Fatal("invalid UTF-8 or overlong title replaced prior title")
+	}
+	term.Feed([]byte("\x1b]2;" + strings.Repeat("a", 1024) + "\xff\x07"))
+	if pictureOSCTerm(t, term).Metadata().Title != "작업" {
+		t.Fatal("invalid UTF-8 past the 1024-byte prefix replaced prior title")
+	}
+	title := strings.Repeat("한", 341)
+	full := title + "글"
+	term.Feed([]byte("\x1b]2;" + full + "\x07"))
+	if got := term.term.title; got != full[:1024] {
+		t.Fatalf("title %q, want raw 1024-byte prefix %q", got, full[:1024])
+	}
+	if got := pictureOSCTerm(t, term).Metadata().Title; got != full[:1024] {
+		t.Fatalf("snapshot title %q, want raw 1024-byte prefix %q", got, full[:1024])
+	}
+}
+
+func TestTerminalOSCColorNamesFoldASCIIOnly(t *testing.T) {
+	term := newOSCTerm(t, 8, 2)
+	term.Feed([]byte("\x1b]4;1;Light Goldenrod Yellow\x07"))
+	for _, tc := range []struct{ name, reply string }{
+		{"blac\u212a", "\x1b]4;1;rgb:fafa/fafa/d2d2\x07"},
+		{"BlAcK", "\x1b]4;1;rgb:0000/0000/0000\x07"},
+	} {
+		got := term.Feed([]byte("\x1b]4;1;" + tc.name + "\x07\x1b]4;1;?\x07"))
+		if string(got) != tc.reply {
+			t.Errorf("OSC 4 color %q: %q, want %q", tc.name, got, tc.reply)
+		}
+	}
+}
+
+func TestTerminalRGBIIntensityDigitLimit(t *testing.T) {
+	for _, tc := range []struct{ spec, reply string }{
+		{"0.999999999999999/0/0", "\x1b]4;1;rgb:fefe/0000/0000\x07"},
+		{"0.9999999999999999/0/0", "\x1b]4;1;rgb:fefe/0000/0000\x07"},
+		{"0.99999999999999999/0/0", "\x1b]4;1;rgb:fefe/0000/0000\x07"},
+		{"1.0000000000000002/0/0", "\x1b]4;1;rgb:ffff/0000/0000\x07"},
+		{"0.9999999999999999x/0/0", "\x1b]4;1;rgb:cccc/6666/6666\x07"},
+	} {
+		term := newOSCTerm(t, 8, 3)
+		got := term.Feed([]byte("\x1b]4;1;rgbi:" + tc.spec + "\x07\x1b]4;1;?\x07"))
+		if string(got) != tc.reply {
+			t.Errorf("rgbi %s: %q, want %q", tc.spec, got, tc.reply)
+		}
+	}
+}
+
+func TestTerminalIgnoresTitleStack(t *testing.T) {
+	term := newOSCTerm(t, 8, 3)
+	term.Feed([]byte("\x1b]2;A\x07\x1b[22;0t\x1b]2;B\x07\x1b[23;0t"))
+	if got := pictureOSCTerm(t, term).Metadata().Title; got != "B" {
+		t.Fatalf("title pop changed current title to %q", got)
+	}
+}
+
+func TestLinkGroupsAtAutomaticWrap(t *testing.T) {
+	for _, text := range []string{
+		"\x1b[45;1024H\x1b]8;;x\x07ABC",
+		"\x1b[45;1024H\x1b]8;;x\x07A\x1b[2b",
+		"\x1b[45;1023H\x1b]8;;x\x07A界",
+	} {
+		term := newOSCTerm(t, 1024, 46)
+		term.Feed([]byte(text))
+		view := inspectOSCTerm(t, term)
+		first, next := view.Rows[44].ImplicitLinkIDs, view.Rows[45].ImplicitLinkIDs
+		if len(first) == 0 || len(next) == 0 || first[1023] == 0 || next[0] == 0 || first[1023] == next[0] || next[0] != next[1] {
+			t.Errorf("%q: the active hyperlink did not migrate at the page edge", text)
+		}
+	}
+}
+
+func TestTerminalLinkGroupsSurviveScrolling(t *testing.T) {
+	term := newOSCTerm(t, 8, 3)
+	term.Feed([]byte("\x1b]8;;x\x07AB\x1b]8;;\x07\x1b]8;;x\x07C"))
+	ids := inspectOSCTerm(t, term).Rows[0].ImplicitLinkIDs
+	if len(ids) != 8 || ids[0] == 0 || ids[0] != ids[1] || ids[1] == ids[2] {
+		t.Fatalf("consecutive implicit links merged: %v", ids)
+	}
+	term.Feed([]byte("\x1b]8;id=1;x\x07D\r\n\r\n\r\n"))
+	h := inspectOSCTerm(t, term).History[0]
+	if h.ImplicitLinkIDs[0] != ids[0] || h.ImplicitLinkIDs[2] != ids[2] || h.ImplicitLinkIDs[3] != 0 || h.LinkIDs[3] != "1" {
+		t.Fatal("scroll lost a link group")
+	}
+}
+
+func TestTerminalIncompleteKeyEndsLinkOptions(t *testing.T) {
+	term := newOSCTerm(t, 8, 3)
+	term.Feed([]byte("\x1b]8;;x\x07A\x1b]8;bad:id=k;\x07B"))
+	row := pictureOSCTerm(t, term).Row(0)
+	if row[0].Hyperlink == false || row[1].Hyperlink == true {
+		t.Fatal("malformed key did not end option parsing")
+	}
+}
+
+func TestTerminalOSCReservesTerminator(t *testing.T) {
+	term := newOSCTerm(t, 8, 3)
+	term.Feed([]byte("\x1b]2;A\x07\x1b]2;" + strings.Repeat("x", 2048) + "\x07"))
+	if pictureOSCTerm(t, term).Metadata().Title != "A" {
+		t.Error("full title buffer replaced prior title")
+	}
+	term.Feed([]byte("\x1b]8;;" + strings.Repeat("x", 2047) + "\x07B"))
+	if pictureOSCTerm(t, term).Row(0)[0].Hyperlink == true {
+		t.Error("full link buffer opened a link")
+	}
+	term.Feed([]byte("\x1b]8;;" + strings.Repeat("x", 2046) + "\x07C"))
+	if pictureOSCTerm(t, term).Row(0)[1].Hyperlink == false {
+		t.Error("last fitting link rejected")
+	}
+}
+
+func TestTerminalImplicitGroupsFollowBufferCopies(t *testing.T) {
+	for _, mode := range []string{"47", "1047"} {
+		term := newOSCTerm(t, 4, 3)
+		term.Feed([]byte("\x1b[?1049h\x1b]8;;x\x07A\x1b[?1049l\x1b[?"+mode+"h\x1b[2G\x1b]8;;x\x07B"))
+		term.Feed([]byte("\x1b7\x1b]8;;x\x07C\x1b8\x1b[4G\x1b]8;;x\x07D"))
+		ids := inspectOSCTerm(t, term).Rows[0].ImplicitLinkIDs
+		if len(ids) != 4 || ids[0] == 0 || ids[0] != ids[1] || ids[1] == ids[2] || ids[2] == ids[3] {
+			t.Errorf("mode %s implicit groups after cursor copy and DECRC: %v", mode, ids)
+		}
+	}
+}

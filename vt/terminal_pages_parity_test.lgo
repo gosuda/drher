@@ -1,0 +1,538 @@
+//go:build parity
+
+package vt
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/internal/parity"
+	"github.com/gosuda/drher/screen"
+)
+
+// randomTables draws page tables: standard ones, ones a page grew to, and
+// ones a page carries from what it used, up to the field limits.
+func randomTables(r *rand.Rand) tables {
+	pick := func(standard, limit int) int {
+		switch r.IntN(4) {
+		case 0:
+			return standard
+		case 1:
+			return standard << r.IntN(8)
+		case 2:
+			return r.IntN(standard*4 + 1)
+		}
+		return r.IntN(min(limit, standard<<10) + 1)
+	}
+	return tables{
+		styles:        min(pick(standardTables.styles, maxCount), maxCount),
+		graphemeBytes: pick(standardTables.graphemeBytes, 1<<24),
+		stringBytes:   pick(standardTables.stringBytes, 1<<24),
+		linkBytes:     min(pick(standardTables.linkBytes, maxCount), maxCount),
+		linkCells:     min(pick(standardTables.linkCells, maxCount), maxCount),
+	}
+}
+
+// TestPageArithmeticMatchesGhostty checks the page arithmetic against the
+// probe, which runs Ghostty's own layout code: the standard page at every
+// width, clones of standard pages to every width, the set sizes for counts,
+// and the full layout of generated capacities with non-standard tables
+// (more styles, grapheme and string bytes, hyperlinks and linked cells).
+func TestPageArithmeticMatchesGhostty(t *testing.T) {
+	r := rand.New(rand.NewPCG(11, 12))
+	var queries []capacity
+	var in bytes.Buffer
+	for range 4000 {
+		c := capacity{cols: 1 + r.IntN(screen.MaxColumns), rows: 1 + r.IntN(1024), tables: randomTables(r)}
+		queries = append(queries, c)
+		fmt.Fprintln(&in, c.cols, c.rows, c.styles, c.graphemeBytes, c.stringBytes, c.linkBytes, c.linkCells)
+	}
+	out, err := parity.PageLayouts(t.Context(), &in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		kind, numbers, err := probeLine(scanner.Text())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkPageLine(kind, numbers, queries, counts[kind] ?? 0); err != nil {
+			t.Error(err)
+		}
+		counts[kind]++
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{"m": 1, "x": 1, "r": screen.MaxColumns, "a": 16 * screen.MaxColumns, "f": 4097, "q": len(queries)}
+	for kind, n := range want {
+		if (counts[kind] ?? 0) != n {
+			t.Errorf("probe printed %d %q lines, want %d", counts[kind] ?? 0, kind, n)
+		}
+	}
+}
+
+func probeLine(text string) (string, []int, error) {
+	fields := strings.Fields(text)
+	numbers := make([]int, len(fields)-1)
+	for i, f := range fields[1:] {
+		n, err := strconv.Atoi(f)
+		if err != nil {
+			return "", nil, fmt.Errorf("probe line %q: %w", text, err)
+		}
+		numbers[i] = n
+	}
+	return fields[0], numbers, nil
+}
+
+// checkPageLine checks the i-th probe line of a kind.
+func checkPageLine(kind string, n []int, queries []capacity, i int) error {
+	switch kind {
+	case "m":
+		return expect("page tables", []int{standardTables.meta(), metaAlign}, n)
+	case "x":
+		return expect("limits", []int{maxCount, maxBytes, maxBytes, maxCount, maxBytes}, n)
+	case "r":
+		c := initialCapacity(n[0])
+		return expect(fmt.Sprintf("standard page at %d columns", n[0]), []int{n[0], c.rows, c.bytes()}, n)
+	case "a":
+		c, _ := initialCapacity(n[0]).adjust(n[1])
+		return expect(fmt.Sprintf("clone from %d to %d columns", n[0], n[1]), []int{n[0], n[1], c.rows}, n)
+	case "f":
+		return expect(fmt.Sprintf("count %d", n[0]), []int{n[0], countCapacity(n[0]), linkBytesFor(n[0])}, n)
+	case "q":
+		return checkLayout(queries[i], n)
+	}
+	return fmt.Errorf("unknown probe line kind %q", kind)
+}
+
+func expect(what string, vt, ghostty []int) error {
+	if fmt.Sprint(vt) != fmt.Sprint(ghostty) {
+		return fmt.Errorf("%s: Ghostty %v, vt %v", what, ghostty, vt)
+	}
+	return nil
+}
+
+func checkLayout(c capacity, n []int) error {
+	styles, styleItems := setLayout(c.styles, styleItem, styleAlign)
+	graphemes, _ := bitmapLayout(c.graphemeBytes, graphemeChunk)
+	strs, _ := bitmapLayout(c.stringBytes, stringChunk)
+	links, linkItems := setLayout(c.linkBytes/linkItem, linkItem, linkAlign)
+	fit, ok := c.fit(standardBytes)
+	if !ok {
+		fit.rows = 0
+	}
+	got := []int{
+		c.bytes(), c.meta(), styles, styleItems, graphemes,
+		mapSize(graphemeSlots(c.graphemeBytes), 16, 8), graphemeSlots(c.graphemeBytes), strs, links, linkItems,
+		mapSize(linkSlots(c.linkCells), 2, 2), linkSlots(c.linkCells), fit.rows,
+	}
+	if fmt.Sprint(got) != fmt.Sprint(n) {
+		return fmt.Errorf("capacity %+v: Ghostty layout %v, vt %v", c, n, got)
+	}
+	return nil
+}
+
+// pageProbe runs scripts through the probe and returns the page records.
+type pageProbe struct {
+	stream *parity.ScriptProbe
+	buf    []byte
+}
+
+type pageStep struct {
+	text string
+	size screen.Size
+}
+
+// step sends one step and returns the probe's page records, active screen
+// first, and whether Ghostty pruned a page by its own policy.
+func (p *pageProbe) step(op pageStep) ([]string, bool, error) {
+	b := p.buf[:0]
+	if op.text != "" {
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(op.text)))
+		b = append(b, op.text...)
+	} else {
+		b = binary.LittleEndian.AppendUint32(b, ^uint32(0))
+		b = binary.LittleEndian.AppendUint16(b, uint16(op.size.Columns))
+		b = binary.LittleEndian.AppendUint16(b, uint16(op.size.Rows))
+	}
+	p.buf = b
+	p.stream.Send(b)?
+	record := p.stream.Record()?
+	var pages []string
+	pruned := false
+	for line := range strings.SplitSeq(record, "\n") {
+		if strings.HasPrefix(line, "pages") {
+			pages = append(pages, line)
+		}
+		pruned = pruned || line == "pruned 1"
+	}
+	return pages, pruned, nil
+}
+
+// pages formats the pages of a screen as the probe does.
+func (p *page) pagesRecord() string {
+	var b strings.Builder
+	b.WriteString("pages")
+	for _, s := range p.backing.spans {
+		c, u := &s.capacity, &s.usage
+		fmt.Fprintf(&b, " %d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", s.rows, c.rows, c.cols, c.styles, c.graphemeBytes, c.stringBytes,
+			c.linkBytes, c.linkCells, len(u.styles), u.graphemes*graphemeChunk, u.strings*stringChunk, len(u.links), u.linked)
+	}
+	return b.String()
+}
+
+func openPageProbe(t *testing.T, caps [2]int) *pageProbe {
+	t.Helper()
+	stream, err := parity.OpenScript(t.Context(), caps[0], caps[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &pageProbe{stream: stream}
+}
+
+func (p *pageProbe) close(t *testing.T) {
+	t.Helper()
+	if err := p.stream.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestHyperlinkReuseUnderStringPressure(t *testing.T) {
+	caps := [2]int{48, 1024}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	tag := func(uri string) string {
+		return "\x1b]8;;" + uri + "\x1b\\a\x1b]8;;\x1b\\"
+	}
+	overwrite := tag(strings.Repeat("a", 512)) + tag("b") + tag("c") + "\rZ\x1b[1;4H"
+	split := tag(strings.Repeat("j", 384)) + tag(strings.Repeat("z", 1216))
+	for _, body := range []string{
+		tag("u3") + split,
+		tag("u4") + split,
+		tag("u3") + tag(strings.Repeat("z", 1536)),
+	} {
+		steps := []pageStep{{text: overwrite + body}}
+		if err := probe.compare(steps, screen.Size{Columns: 200, Rows: 87}, caps); err != nil {
+			t.Errorf("after overwrite, %q (%d bytes): %v", body[:8], len(body), err)
+		}
+	}
+}
+
+func TestResizeShrinkColsGrowsRowsAtOldWidth(t *testing.T) {
+	caps := [2]int{MaxHistoryRows, MaxHistoryCells}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	line := "\x1b]8;;http://h\x1b\\" + strings.Repeat("x", 300) + "\x1b]8;;\x1b\\\r\n"
+	steps := []pageStep{
+		{text: strings.Repeat(line, 6)},
+		{size: screen.Size{Columns: 8, Rows: 47}},
+		{size: screen.Size{Columns: 200, Rows: 47}},
+		{text: "\x1b[2J\x1b]8;;http://h\x1b\\y\x1b]8;;\x1b\\\r\n" + strings.Repeat("z\r\n", 230)},
+	}
+	if err := probe.compare(steps, screen.Size{Columns: 1024, Rows: 2}, caps); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStyleGrowthAfterOverwritingLiveCells(t *testing.T) {
+	caps := [2]int{48, 1024}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	for _, erase := range []int{0, 1, 3, 6, 8} {
+		var b strings.Builder
+		for i := range 108 {
+			if i == 95 {
+				b.WriteString("\x1b[m\r" + strings.Repeat(" ", erase) + "\x1b[1;96H")
+			}
+			fmt.Fprintf(&b, "\x1b[38;2;%d;0;2mX", i)
+		}
+		steps := []pageStep{{text: b.String()}}
+		if err := probe.compare(steps, screen.Size{Columns: 200, Rows: 12}, caps); err != nil {
+			t.Errorf("overwrote %d styled cells: %v", erase, err)
+		}
+	}
+}
+
+func TestReflowReservesStringsBeforeDeduplication(t *testing.T) {
+	caps := [2]int{48, 1024}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	for _, tc := range []struct {
+		length int
+		id     string
+	}{{1024, ""}, {1025, ""}, {1024, "id=k"}} {
+		steps := []pageStep{
+			{text: "\x1b]8;" + tc.id + ";" + strings.Repeat("z", tc.length) + "\x1b\\ee\x1b]8;;\x1b\\"},
+			{size: screen.Size{Columns: 132, Rows: 4}},
+		}
+		if err := probe.compare(steps, screen.Size{Columns: 200, Rows: 4}, caps); err != nil {
+			t.Errorf("URI length %d, %q: %v", tc.length, tc.id, err)
+		}
+	}
+}
+
+// TestPagesMatchGhostty runs generated programs through vt and the probe and
+// requires, after every step, the same pages on both screens: rows, capacity,
+// tables and the table usage that Ghostty's growCapacity reads. The programs
+// write hyperlinks, many styles and grapheme clusters, scroll, erase, switch
+// screens and resize with and without reflow, at small and product caps.
+//
+// Two facts are not derivable from the counts vt keeps (stated in
+// vt/terminal_tables.lgo). A style or hyperlink set with dead items may run
+// out of ids while it holds fewer living items than vt's rule needs, and
+// whether an insert reuses a dead item depends on the value's hash; a page
+// keeps the strings of a dead hyperlink until its set deletes the item. So
+// once the probe reports a dead item in a set, that set's table (styles; or
+// hyperlinks with the string table) is not compared, and a later difference
+// in any other field discards the program, counted.
+func TestPagesMatchGhostty(t *testing.T) {
+	for _, caps := range [][2]int{{48, 1024}, {MaxHistoryRows, MaxHistoryCells}} {
+		pagePrograms(t, caps)
+	}
+}
+
+// pagePrograms compares 300 generated programs at one pair of caps.
+func pagePrograms(t *testing.T, caps [2]int) {
+	t.Helper()
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	r := rand.New(rand.NewPCG(uint64(caps[0]), 23))
+	pruned, dead := 0, 0
+	for program := range 300 {
+		steps, size := pageProgram(r)
+		switch err := probe.compare(steps, size, caps); {
+		case errors.Is(err, errPagePruned):
+			pruned++
+		case errors.Is(err, errDeadItems):
+			dead++
+			t.Logf("caps %v program %d discarded: %v", caps, program, err)
+		case err != nil:
+			t.Fatalf("caps %v program %d: %v\nprogram %v %q", caps, program, err, size, steps)
+		}
+	}
+	t.Logf("caps %v: of 300 programs, %d discarded for a page Ghostty pruned by its own policy, %d for dead set items", caps, pruned, dead)
+	if pruned+dead > 150 {
+		t.Errorf("caps %v: %d of 300 programs discarded; the comparison has lost its power", caps, pruned+dead)
+	}
+}
+
+var errPagePruned = errors.New("Ghostty pruned a page by its own policy")
+
+// errDeadItems reports a difference after a page's set held dead items
+// (G/ref_counted_set.zig:299-374): see TestPagesMatchGhostty.
+var errDeadItems = errors.New("Ghostty's sets held dead items")
+
+func (p *pageProbe) compare(steps []pageStep, size screen.Size, caps [2]int) error {
+	term, err := NewTerminal(size, WithHistory(caps[0], caps[1]))
+	if err != nil {
+		return err
+	}
+	head := binary.LittleEndian.AppendUint16(nil, uint16(size.Columns))
+	head = binary.LittleEndian.AppendUint16(head, uint16(size.Rows))
+	p.stream.Send(head)?
+	err = p.run(term, steps)
+	end := p.stream.Send(binary.LittleEndian.AppendUint32(nil, 0))
+	return errors.Join(err, end)
+}
+
+// fieldMask marks the fields of a page record that are not compared.
+type fieldMask [13]bool
+
+// The fields of a page record that a dead item makes underivable: the style
+// table; the hyperlink table, the string table and the string usage.
+var (
+	deadStyleFields = []int{3}
+	deadLinkFields  = []int{5, 6, 10}
+)
+
+func (p *pageProbe) run(term *Terminal, steps []pageStep) error {
+	var masked fieldMask
+	for i, op := range steps {
+		want, pruned, err := p.step(op)
+		if err != nil {
+			return err
+		}
+		if pruned {
+			return errPagePruned
+		}
+		if op.text != "" {
+			term.Feed([]byte(op.text))
+		} else if err := term.Resize(op.size); err != nil {
+			return err
+		}
+		e := &term.term
+		e.act()
+		got := []string{e.page.pagesRecord()}
+		if len(e.other.rows) > 0 {
+			got = append(got, e.other.pagesRecord())
+		}
+		want = deadItems(want, &masked)
+		if err := classify(want, got, masked); err != nil {
+			return fmt.Errorf("step %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// deadItems strips the dead item counts from the probe's page records and
+// masks the fields they make underivable.
+func deadItems(records []string, masked *fieldMask) []string {
+	stripped := make([]string, len(records))
+	for i, record := range records {
+		fields := strings.Fields(record)
+		for j := 1; j < len(fields); j++ {
+			parts := strings.Split(fields[j], "/")
+			if len(parts) != 15 {
+				continue
+			}
+			masked.set(deadStyleFields, parts[13] != "0")
+			masked.set(deadLinkFields, parts[14] != "0")
+			fields[j] = strings.Join(parts[:13], "/")
+		}
+		stripped[i] = strings.Join(fields, " ")
+	}
+	return stripped
+}
+
+func (m *fieldMask) set(fields []int, dead bool) {
+	for _, f := range fields {
+		m[f] = m[f] || dead
+	}
+}
+
+// classify compares the page records of one step. A difference only in the
+// masked fields passes; any other difference fails the program, or discards
+// it once a field is masked.
+func classify(want, got []string, masked fieldMask) error {
+	if fmt.Sprint(got) == fmt.Sprint(want) {
+		return nil
+	}
+	if masked == (fieldMask{}) {
+		return fmt.Errorf("Ghostty %v, vt %v", want, got)
+	}
+	if fmt.Sprint(mask(got, masked)) == fmt.Sprint(mask(want, masked)) {
+		return nil
+	}
+	return fmt.Errorf("%w: Ghostty %v, vt %v", errDeadItems, want, got)
+}
+
+// mask replaces the masked fields of every page record.
+func mask(records []string, masked fieldMask) []string {
+	out := make([]string, len(records))
+	for i, record := range records {
+		fields := strings.Fields(record)
+		for j := 1; j < len(fields); j++ {
+			fields[j] = masked.apply(fields[j])
+		}
+		out[i] = strings.Join(fields, " ")
+	}
+	return out
+}
+
+// apply replaces the masked fields of one page.
+func (m fieldMask) apply(page string) string {
+	parts := strings.Split(page, "/")
+	for f := range min(len(parts), len(m)) {
+		if m[f] {
+			parts[f] = "-"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+var pageWidths = [...]int{1, 2, 3, 5, 12, 80, 132, 200, 215, 533, 534, 1024}
+
+// pageProgram draws a program that fills pages with content their tables
+// count.
+func pageProgram(r *rand.Rand) ([]pageStep, screen.Size) {
+	cols := pageWidths[r.IntN(len(pageWidths))]
+	rows := 1 + r.IntN(min(100, (1<<20)/cols))
+	var steps []pageStep
+	for range 4 + r.IntN(20) {
+		if r.IntN(6) == 0 {
+			cols = pageWidths[r.IntN(len(pageWidths))]
+			rows = 1 + r.IntN(min(100, (1<<20)/cols))
+			steps = append(steps, pageStep{size: screen.Size{Columns: cols, Rows: rows}})
+			continue
+		}
+		steps = append(steps, pageStep{text: pageText(r, cols, rows)})
+	}
+	return steps, screen.Size{Columns: pageWidths[r.IntN(len(pageWidths))], Rows: 1 + r.IntN(40)}
+}
+
+func pageText(r *rand.Rand, cols, rows int) string {
+	var b strings.Builder
+	for range 1 + r.IntN(8) {
+		pageWriters[r.IntN(len(pageWriters))](&b, r, cols, rows)
+	}
+	return b.String()
+}
+
+// pageWriters write content that fills pages: hyperlinks, many styles,
+// grapheme clusters, plain and wrapped rows, cursor moves, screen switches
+// and erases, margins with line edits, and column mode.
+var pageWriters = [...]func(b *strings.Builder, r *rand.Rand, cols, rows int){
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		for i := range 1 + r.IntN(300) {
+			fmt.Fprintf(b, "\x1b]8;%s;file://h/%s/%d\x1b\\%s\x1b]8;;\x1b\\\r\n", linkParams(r), strings.Repeat("p", r.IntN(80)), i, strings.Repeat("f", 1+r.IntN(30)))
+		}
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		for i := range 1 + r.IntN(400) {
+			fmt.Fprintf(b, "\x1b[38;2;%d;%d;%dm%s%s", r.IntN(256), r.IntN(256), r.IntN(4), strings.Repeat("s", 1+r.IntN(4)), [...]string{"", "\r\n"}[i%8/7])
+		}
+		b.WriteString("\x1b[m")
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		for i := range 1 + r.IntN(900) {
+			b.WriteString("e" + strings.Repeat("\u0301", 1+r.IntN(9)) + [...]string{"\r\n", ""}[min(1, i%16)])
+		}
+	},
+	func(b *strings.Builder, r *rand.Rand, cols, _ int) {
+		b.WriteString(strings.Repeat(strings.Repeat("x", 1+r.IntN(2*cols))+"\r\n", 1+r.IntN(500)))
+	},
+	func(b *strings.Builder, r *rand.Rand, cols, rows int) {
+		fmt.Fprintf(b, "\x1b[%d;%dH", 1+r.IntN(rows), 1+r.IntN(cols))
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		b.WriteString([...]string{"\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b[22J", "\x1b[3J", "\x1b[2J", "\x1b[?7l", "\x1b[?7h"}[r.IntN(9)])
+	},
+	func(b *strings.Builder, r *rand.Rand, _, rows int) {
+		fmt.Fprintf(b, "\x1b[%d;%dr\x1b[%dH%s\x1b[r", 1+r.IntN(rows), 1+r.IntN(rows), 1+r.IntN(rows), [...]string{"\x1b[3L", "\x1b[2M", "\x1b[4S", "\x1b[2T", "\n\n\n"}[r.IntN(5)])
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		fmt.Fprintf(b, "\x1b[41m\x1b]8;;http://link/%d\x1b\\w\x1b[%db\x1b]8;;\x1b\\\x1b[m", r.IntN(9), r.IntN(4000))
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		b.WriteString([...]string{"界", "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466", "\u2764\ufe0f", "a\u0308\u0323"}[r.IntN(4)])
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		fmt.Fprintf(b, "\x1b[%d%c", r.IntN(9), "@PXKJLM"[r.IntN(7)])
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		b.WriteString("\x1b[3" + strconv.Itoa(r.IntN(8)) + "m" + strings.Repeat("c\r\n", r.IntN(300)) + "\x1b[m")
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		b.WriteString("\x1b]8;;http://cursor\x1b\\" + strings.Repeat("y\r\n", r.IntN(400)) + "\x1b]8;;\x1b\\")
+	},
+	func(b *strings.Builder, r *rand.Rand, _, _ int) {
+		b.WriteString("\x1b[?40h\x1b[?3" + [...]string{"h", "l"}[r.IntN(2)] + "\x1b[?40l")
+	},
+}
+
+func linkParams(r *rand.Rand) string {
+	if r.IntN(3) == 0 {
+		return "id=" + strconv.Itoa(r.IntN(5))
+	}
+	return ""
+}

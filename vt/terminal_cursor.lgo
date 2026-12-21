@@ -1,0 +1,309 @@
+package vt
+
+import "github.com/gosuda/drher/screen"
+
+func (e *emulator) position(row, col int) {
+	row, col = max(1, row)-1, max(1, col)-1
+	e.pending = false
+	if e.dec[6] {
+		e.x, e.y = min(e.right, e.left+col), min(e.bottom, e.top+row)
+		return
+	}
+	e.x, e.y = min(e.cols-1, col), min(e.height-1, row)
+}
+
+func (e *emulator) relative() (int, int) {
+	if e.dec[6] {
+		return max(0, e.y-e.top)+1, max(0, e.x-e.left)+1
+	}
+	return e.y+1, e.x+1
+}
+
+func (e *emulator) address(s BorrowedSequence) {
+	row, col := e.relative()
+	switch s.Final {
+	case 'H', 'f':
+		row, col = param(s, 0), param(s, 1)
+	case 'G', '`':
+		col = param(s, 0)
+	case 'd':
+		row = param(s, 0)
+	case 'a':
+		col += optionalCount(s)
+	case 'e':
+		row += optionalCount(s)
+	}
+	e.position(row, col)
+}
+
+func (e *emulator) margins(s BorrowedSequence) {
+	if s.Final == 's' && !e.dec[69] {
+		if len(s.Params) == 0 {
+			e.saveCursor()
+		}
+		return
+	}
+	limit := e.height
+	if s.Final == 's' {
+		limit = e.cols
+	}
+	start, end := max(1, param(s, 0)), min(limit, param(s, 1))
+	if end == 0 {
+		end = limit
+	}
+	if start >= end {
+		return
+	}
+	if s.Final == 's' {
+		e.left, e.right = start-1, end-1
+	} else {
+		e.top, e.bottom = start-1, end-1
+	}
+	e.position(1, 1)
+}
+
+func (e *emulator) carriageReturn() {
+	e.pending = false
+	if e.dec[6] || e.x >= e.left {
+		e.x = e.left
+	} else {
+		e.x = 0
+	}
+}
+
+func (e *emulator) index() {
+	e.pending = false
+	if e.y != e.bottom {
+		e.y = min(e.height-1, e.y+1)
+		e.track()
+	} else if e.x >= e.left && e.x <= e.right {
+		e.scroll(e.top, 1, captureLines)
+	}
+	switch e.input {
+	case CommandInputUntilEOL:
+		e.input = CommandOutput
+	case PromptText, CommandInput:
+		e.row(e.y).prompt = PromptContinuation
+	}
+}
+
+func (e *emulator) indexCommand(s BorrowedSequence) {
+	if s.Final == 'M' {
+		if e.y == e.top && e.x >= e.left && e.x <= e.right {
+			e.scroll(e.top, -1, shiftLines)
+		} else {
+			e.up(1)
+		}
+		return
+	}
+	e.index()
+	if s.Final == 'E' {
+		e.carriageReturn()
+	}
+}
+
+func (e *emulator) up(n int) {
+	e.pending = false
+	if e.y >= e.top {
+		e.y = max(e.top, e.y-n)
+		return
+	}
+	e.y = max(0, e.y-n)
+}
+
+func (e *emulator) move(s BorrowedSequence) {
+	n := count(s)
+	switch s.Final {
+	case 'A', 'F', 'k':
+		e.up(n)
+	case 'B', 'E':
+		limit := e.bottom
+		if e.y > limit {
+			limit = e.height-1
+		}
+		e.y, e.pending = min(limit, e.y+n), false
+	case 'C':
+		e.x, e.pending = min(e.rightEdge(), e.x+n), false
+	case 'D', 'j':
+		e.back(n)
+	}
+	if s.Final == 'E' || s.Final == 'F' {
+		e.carriageReturn()
+	}
+}
+
+func (e *emulator) rightEdge() int {
+	if e.x > e.right {
+		return e.cols-1
+	}
+	return e.right
+}
+
+func (e *emulator) back(n int) {
+	left := e.left
+	if e.x < left {
+		left = 0
+	}
+	reverse := e.dec[7] && (e.dec[45] || e.dec[1045])
+	if reverse && e.pending {
+		n--
+	}
+	e.pending = false
+	if reverse && !e.dec[1045] && n > 0 && e.x == left && e.y <= e.top {
+		e.y = e.top
+		return
+	}
+	for n > 0 {
+		distance := min(n, e.x-left)
+		e.x -= distance
+		n -= distance
+		if !reverse || n == 0 || !e.reverseLine() {
+			return
+		}
+		n--
+	}
+}
+
+func (e *emulator) reverseLine() bool {
+	if e.y == e.top && e.dec[1045] {
+		e.y, e.x = e.bottom, e.right
+		return true
+	}
+	if e.y == 0 || e.y == e.top || !e.dec[1045] && !e.row(e.y-1).wrapped {
+		return false
+	}
+	e.x, e.y = e.right, e.y-1
+	return true
+}
+
+func (e *emulator) defaultTabs() {
+	clear(e.tabs[:])
+	for i := 8; i < e.cols-1; i += 8 {
+		e.tabs[i] = true
+	}
+}
+
+func (e *emulator) tab(n int) {
+	limit := 0
+	if e.dec[6] {
+		limit = e.left
+	}
+	for n > 0 && e.x < e.right {
+		e.x++
+		if e.tabs[e.x] {
+			n--
+		}
+	}
+	for n < 0 && e.x > limit {
+		e.x--
+		if e.tabs[e.x] {
+			n++
+		}
+	}
+}
+
+func (e *emulator) tabTravel(s BorrowedSequence) {
+	n := param(s, 0)
+	if len(s.Params) == 0 {
+		n = 1
+	}
+	if s.Final == 'Z' {
+		n = -n
+	}
+	e.tab(n)
+}
+
+func (e *emulator) tabCommand(s BorrowedSequence) {
+	n := param(s, 0)
+	switch s.Final {
+	case 'H':
+		e.tabs[e.x] = true
+	case 'g':
+		if n == 0 {
+			e.tabs[e.x] = false
+		} else if n == 3 {
+			clear(e.tabs[:])
+		}
+	case 'W':
+		e.tabControl(s.Private, n)
+	}
+}
+
+func (e *emulator) tabControl(private byte, n int) {
+	if private == '?' {
+		if n == 5 {
+			e.defaultTabs()
+		}
+		return
+	}
+	switch n {
+	case 0:
+		e.tabs[e.x] = true
+	case 2:
+		e.tabs[e.x] = false
+	case 5:
+		clear(e.tabs[:])
+	}
+}
+
+func (e *emulator) saveCursor() {
+	e.saved, e.savedOrigin, e.hasSaved = e.cursorState, e.dec[6], true
+}
+
+func (e *emulator) restoreCursor() {
+	if !e.hasSaved {
+		e.cursorState, e.dec[6] = cursorState{gr: 2}, false
+		return
+	}
+	e.cursorState, e.dec[6] = e.saved, e.savedOrigin
+	e.x, e.y = min(e.x, e.cols-1), min(e.y, e.height-1)
+}
+
+func (e *emulator) cursorCommand(s BorrowedSequence) {
+	if s.Final == '7' {
+		e.saveCursor()
+		return
+	}
+	e.restoreCursor()
+}
+
+func (e *emulator) cursorStyle(s BorrowedSequence) {
+	n := param(s, 0)
+	switch n {
+	case 0, 1, 2:
+		e.shape = screen.CursorBlock
+	case 3, 4:
+		e.shape = screen.CursorUnderline
+	case 5, 6:
+		e.shape = screen.CursorBar
+	default:
+		return
+	}
+	e.dec[12] = n%2 == 1
+	e.styledCursor = n != 0
+}
+
+func (e *emulator) backIndex(BorrowedSequence) {
+	e.pending = false
+	if e.x == e.left {
+		e.columnEdit(1)
+		return
+	}
+	if e.x > 0 {
+		e.x--
+	}
+}
+
+func (e *emulator) forwardIndex(BorrowedSequence) {
+	e.pending = false
+	if e.x == e.right {
+		x := e.x
+		e.x = e.left
+		e.columnEdit(-1)
+		e.x = x
+		return
+	}
+	if e.x < e.cols-1 {
+		e.x++
+	}
+}

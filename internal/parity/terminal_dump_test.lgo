@@ -1,0 +1,514 @@
+//go:build parity
+
+package parity
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+const parityClusterBytes = 64
+
+type comparisonExclusion struct {
+	field      string
+	difference string
+}
+
+var comparisonExclusions = [...]comparisonExclusion{
+	{"Continuation", "vt.Terminal exposes no tokenizer replay suffix; script mode omits probe continuation serialization and tests mid-sequence state by completing partial inputs across checkpoints"},
+	{"Prompt.Seen", "Ghostty reads Prompt.Seen only alongside Content != output, which implies it; vt derives prompt state from PromptInput and PromptMark directly"},
+	{"Cell.Text", "Ghostty caps grapheme clusters by suffix codepoint count; vt keeps the longest UTF-8 prefix within 64 bytes"},
+	{"Replies", "Ghostty invokes write_pty per reply callback; vt streams reply bytes through a bounded staging buffer, so parity compares the ordered byte delta emitted in each step"},
+	{"DefaultModes,SavedModes(ANSI),DefaultShape,DefaultBlink,Focused", "fixed probe host defaults without host events in scripts; all program-settable modes, cursor styles, display, mouse shape, and shift capture are compared live from vt"},
+}
+
+// project applies the adapter's two defined differences: script mode has no
+// continuation suffix, and replies are joined per step. History of both
+// pages is compared as it is, head row included.
+func project(want, got *Dump) {
+	want.Continuation, got.Continuation = "", ""
+	want.Replies = []string{strings.Join(want.Replies, "")}
+	for _, d := range []*Dump{want, got} {
+		for _, page := range []*Screen{&d.Screen, &d.Other} {
+			page.Prompt.Seen = false
+			projectRows(page.History)
+			projectRows(page.Rows)
+		}
+	}
+}
+
+func projectRows(rows []Row) {
+	var previous, projected []Cell
+	for i := range rows {
+		cells := rows[i].Cells
+		if !repeatsCells(cells, previous) {
+			projected = projectCells(cells)
+		}
+		previous, rows[i].Cells = cells, projected
+	}
+}
+
+func projectCells(cells []Cell) []Cell {
+	projected := cells
+	for i := range cells {
+		text := cells[i].Text
+		if len(text) <= parityClusterBytes {
+			continue
+		}
+		if &projected[0] == &cells[0] {
+			projected = slices.Clone(cells)
+		}
+		n := parityClusterBytes
+		for !utf8.RuneStart(text[n]) {
+			n--
+		}
+		projected[i].Text = text[:n]
+	}
+	return projected
+}
+
+func checkInspection(v *vt.Inspection, m screen.Metadata) error {
+	if size := v.State.Size(); size.Rows != len(v.Rows) || size.Columns != len(v.Tabs) {
+		return fmt.Errorf("snapshot is %dx%d, inspection covers %dx%d", size.Columns, size.Rows, len(v.Tabs), len(v.Rows))
+	}
+	if v.ModifyOtherKeys != 1 && v.ModifyOtherKeys != 2 {
+		return fmt.Errorf("modifyOtherKeys level %d is neither 1 nor 2", v.ModifyOtherKeys)
+	}
+	if int(v.PrimaryKitty.Index) >= len(v.PrimaryKitty.Flags) {
+		return fmt.Errorf("primary Kitty stack index %d out of range [0,%d)", v.PrimaryKitty.Index, len(v.PrimaryKitty.Flags))
+	}
+	if int(v.AlternateKitty.Index) >= len(v.AlternateKitty.Flags) {
+		return fmt.Errorf("alternate Kitty stack index %d out of range [0,%d)", v.AlternateKitty.Index, len(v.AlternateKitty.Flags))
+	}
+	for _, mode := range []struct {
+		dec int
+		active bool
+	}{
+		{1, m.Modes.ApplicationCursorKeys}, {66, m.Modes.ApplicationKeypad},
+		{1004, m.Modes.FocusReporting}, {2004, m.Modes.BracketedPaste},
+		{v.BufferMode, m.Modes.AlternateScreen}, {25, m.Cursor.Visible}, {12, v.Blink},
+	} {
+		if mode.active != v.DEC[mode.dec] {
+			return fmt.Errorf("snapshot disagrees with inspected DEC %d: got %t, want %t", mode.dec, mode.active, v.DEC[mode.dec])
+		}
+	}
+	return nil
+}
+
+func terminalDump(v *vt.Inspection, replies string, cache *rowMatches) (Dump, error) {
+	m := v.State.Metadata()
+	checkInspection(v, m)?
+	d := Dump{Cols: v.State.Size().Columns, Buffer: "primary", Replies: []string{replies}}
+	d.Core = terminalCore(v)
+	d.Modes = terminalModes(v.ANSI, &v.DEC)
+	d.SavedModes = terminalModes([21]bool{12: true}, &v.SavedDEC)
+	d.DefaultModes = []string{"a12", "d7", "d25", "d1007", "d1035", "d1036"}
+	d.Input = InputState{
+		MouseEvent: [...]string{"none", "x10", "normal", "button", "any"}[m.Modes.MouseReporting],
+		MouseFormat: [...]string{"x10", "utf8", "sgr", "urxvt", "sgr_pixels"}[m.Modes.MouseEncoding],
+		ShiftCapture: v.ShiftCapture, MouseShape: v.MouseShape, Focused: true, ModifyOtherKeys2: v.ModifyOtherKeys == 2,
+	}
+	active, other := v.PrimaryKitty, v.AlternateKitty
+	primary := &d.Screen
+	if m.Modes.AlternateScreen {
+		d.Buffer = "alternate"
+		primary = &d.Other
+		active, other = other, active
+	}
+	d.Screen = terminalPage(v.PageRegisters, m.Cursor, active, v.Blink)
+	d.Link = terminalLink(v.Link, v.LinkID, v.ImplicitLinkID)
+	cache.used = 0
+	d.Rows = terminalVisible(v, cache)?
+	if len(v.OtherRows) != 0 {
+		d.Other = terminalPage(v.OtherRegisters, v.OtherCursor, other, v.Blink)
+		d.Other.Rows = cache.terminalRows(v.OtherRows)?
+	}
+	// Histories follow their page: History is the primary page, OtherHistory the alternate page.
+	primary.History = cache.terminalRows(v.History)?
+	alternate := &d.Other
+	if primary == &d.Other {
+		alternate = &d.Screen
+	}
+	alternate.History = cache.terminalRows(v.OtherHistory)?
+	clear(cache.converted[cache.used:])
+	cache.converted = cache.converted[:cache.used]
+	return d, nil
+}
+
+type convertedRow struct {
+	source const []screen.Cell
+	details vt.RowDetails
+	cells []Cell
+}
+
+type rowMatches struct {
+	previous screen.State
+	equal [screen.MaxRows]bool
+	converted []convertedRow
+	used int
+}
+
+func (m *rowMatches) adjacent(s screen.State, y int) bool {
+	a, b := s.Row(y), s.Row(y-1)
+	if m.previous.Size() == s.Size() && &a[0] == &m.previous.Row(y)[0] && &b[0] == &m.previous.Row(y-1)[0] {
+		return m.equal[y]
+	}
+	return sameCells(a, b)
+}
+
+func terminalVisible(v *vt.Inspection, cache *rowMatches) ([]Row, error) {
+	size := v.State.Size()
+	rows := make([]Row, size.Rows)
+	for y := range rows {
+		extra := &v.Rows[y]
+		if y > 0 {
+			cache.equal[y] = cache.adjacent(v.State, y)
+		}
+		if cache.equal[y] && sameDetails(extra, &v.Rows[y-1]) {
+			rows[y] = Row{Wrap: v.State.Wrapped(y), Continuation: extra.Continuation, Prompt: promptMarks[extra.Prompt], Cells: rows[y-1].Cells}
+			continue
+		}
+		rows[y] = cache.convert(v.State.Row(y), extra, v.State.Wrapped(y))?
+	}
+	cache.previous = v.State
+	return rows, nil
+}
+
+func terminalModes(ansi [21]bool, dec *[9002]bool) []string {
+	var enabled []string
+	for _, name := range modeOrder {
+		n, err := strconv.Atoi(name[1:])
+		if err != nil {
+			panic(err)
+		}
+		if name[0] == 'a' && ansi[n] || name[0] == 'd' && dec[n] {
+			enabled = append(enabled, name)
+		}
+	}
+	return enabled
+}
+
+func terminalCore(v *vt.Inspection) Core {
+	var tabs strings.Builder
+	for _, stop := range v.Tabs {
+		bit := "0"
+		if stop {
+			bit = "1"
+		}
+		tabs.WriteString(bit)
+	}
+	var palette []string
+	for i, c := range v.Palette[:256] {
+		if c.Kind != screen.Default {
+			palette = append(palette, strconv.Itoa(i)+":"+terminalColor(c))
+		}
+	}
+	return Core{
+		Title: v.State.Metadata().Title, Directory: v.Directory, Previous: v.Previous, Display: v.Display, Redraw: v.PromptRedraw,
+		CursorDefault: v.CursorDefault, DefaultShape: "block", DefaultBlink: "0",
+		Tabs: tabs.String(), Margins: Margins{v.Top, v.Bottom, v.Left, v.Right},
+		Colors: Colors{terminalColor(v.Palette[256]), terminalColor(v.Palette[257]), terminalColor(v.Palette[258])},
+		Palette: strings.Join(palette, " "),
+	}
+}
+
+const promptMarks = [...]string{"none", "prompt_continuation", "prompt"}
+
+func terminalPrompt(p *vt.PageRegisters) Prompt {
+	return Prompt{
+		Content: [...]string{"output", "prompt", "input", "input"}[p.PromptInput],
+		ClearEOL: p.PromptInput == vt.CommandInputUntilEOL,
+		Click: [...]string{"none", "absolute", "relative", "line", "multiple", "conservative_vertical", "smart_vertical"}[p.PromptClick],
+	}
+}
+
+func terminalPage(p vt.PageRegisters, c screen.Cursor, stack vt.KittyStack, blink bool) Screen {
+	var s Screen
+	s.Cursor = Cursor{
+		Row: c.Row, Col: c.Column, Visible: c.Visible, PendingWrap: p.PendingWrap, Protected: p.Protected,
+		Blinking: blink, Shape: [...]string{"block", "bar", "underline", "block_hollow"}[c.Shape],
+	}
+	s.Protection = [...]string{"off", "iso", "dec"}[p.Protection]
+	s.Pen = terminalPen(p.Pen)
+	s.NextLinkID = uint32(p.NextLinkID)
+	s.Prompt = terminalPrompt(&p)
+	s.Charset = terminalCharset(p.Charset)
+	for i := range s.Kitty {
+		s.Kitty[i] = stack.Flags[(int(stack.Index)-i+len(stack.Flags))%len(stack.Flags)]
+	}
+	if saved := p.Saved; saved.Present {
+		s.Saved = SavedCursor{
+			Present: true, Row: saved.Row, Col: saved.Column, Origin: saved.Origin, PendingWrap: saved.PendingWrap,
+			Protected: saved.Protected, Pen: terminalPen(saved.Pen), Charset: terminalCharset(saved.Charset),
+		}
+	}
+	return s
+}
+
+func terminalCharset(c vt.Charset) Charset {
+	const slots = [4]string{"G0", "G1", "G2", "G3"}
+	out := Charset{GL: slots[c.GL], GR: slots[c.GR], SingleShift: "-"}
+	if c.SingleShift != 0 {
+		out.SingleShift = slots[c.SingleShift]
+	}
+	for i, set := range c.Sets {
+		switch set {
+		case 0:
+			out.Sets[i] = "utf8"
+		case 'B':
+			out.Sets[i] = "ascii"
+		case 'A':
+			out.Sets[i] = "british"
+		case '0':
+			out.Sets[i] = "dec_special"
+		}
+	}
+	return out
+}
+
+// terminalRows converts rows, oldest first. A wide row equal to the row before
+// it shares that row's cells, as a script dump does, so a product-size
+// history compares without one cell set for each row.
+func (cache *rowMatches) terminalRows(src []vt.HistoryRow) ([]Row, error) {
+	rows := make([]Row, len(src))
+	for i := range src {
+		r := &src[i]
+		if i > 0 && sameCells(r.Cells, src[i-1].Cells) && sameDetails(&r.RowDetails, &src[i-1].RowDetails) {
+			rows[i] = Row{Wrap: r.Wrapped, Continuation: r.Continuation, Prompt: promptMarks[r.Prompt], Cells: rows[i-1].Cells}
+			continue
+		}
+		rows[i] = cache.convert(r.Cells, &r.RowDetails, r.Wrapped)?
+	}
+	return rows, nil
+}
+
+func sameCells(a, b const []screen.Cell) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	if &a[0] == &b[0] {
+		return true
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sameSlice[T comparable](a, b []T) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0] || slices.Equal(a, b))
+}
+
+func sameDetails(x, y *vt.RowDetails) bool {
+	return sameSlice(x.Protected, y.Protected) && sameSlice(x.SpacerHeads, y.SpacerHeads) &&
+		sameSlice(x.DetachedTails, y.DetachedTails) && sameSlice(x.Erased, y.Erased) && sameSlice(x.Links, y.Links) &&
+		sameSlice(x.LinkIDs, y.LinkIDs) && sameSlice(x.ImplicitLinkIDs, y.ImplicitLinkIDs) && sameSlice(x.Content, y.Content)
+}
+
+func terminalWidth(width screen.Width, extra *vt.RowDetails, i int) string {
+	if len(extra.SpacerHeads) != 0 && extra.SpacerHeads[i] {
+		return "spacer_head"
+	}
+	if len(extra.DetachedTails) != 0 && extra.DetachedTails[i] {
+		return "spacer_tail"
+	}
+	return [...]string{"narrow", "wide", "spacer_tail"}[width]
+}
+
+func (cache *rowMatches) convert(src const []screen.Cell, extra *vt.RowDetails, wrap bool) (Row, error) {
+	i := cache.used
+	cache.used++
+	if i < len(cache.converted) {
+		last := &cache.converted[i]
+		if sameCells(last.source, src) && sameDetails(&last.details, extra) {
+			return Row{Wrap: wrap, Continuation: extra.Continuation, Prompt: promptMarks[extra.Prompt], Cells: last.cells}, nil
+		}
+	} else {
+		cache.converted = append(cache.converted, convertedRow{})
+	}
+	row := terminalRow(src, extra, wrap)?
+	cache.converted[i] = convertedRow{source: src, details: *extra, cells: row.Cells}
+	return row, nil
+}
+
+func terminalRow(src const []screen.Cell, extra *vt.RowDetails, wrap bool) (Row, error) {
+	r := Row{Wrap: wrap, Continuation: extra.Continuation, Prompt: promptMarks[extra.Prompt], Cells: make([]Cell, len(src))}
+	hasErased := len(extra.Erased) != 0
+	hasContent := len(extra.Content) != 0
+	hasImplicit := len(extra.ImplicitLinkIDs) != 0
+	for i, cell := range src {
+		if cell.Hyperlink != (extra.Links[i] != "") {
+			return Row{}, fmt.Errorf("cell %d: snapshot hyperlink flag %t disagrees with URI presence", i, cell.Hyperlink)
+		}
+		if i > 0 && cell == src[i-1] && sameCellDetails(extra, i, cell.Hyperlink) {
+			r.Cells[i] = r.Cells[i-1]
+			continue
+		}
+		c := &r.Cells[i]
+		c.Text = cell.Cluster
+		c.Width = terminalWidth(cell.Width, extra, i)
+		pen := terminalPen(cell.Style)
+		c.Foreground, c.Background = pen.Foreground, pen.Background
+		c.Flags, c.UnderlineColor = pen.Flags, pen.UnderlineColor
+		c.Protected = extra.Protected[i]
+		c.Content = "output"
+		if hasContent {
+			c.Content = [...]string{"output", "prompt", "input"}[extra.Content[i]]
+		}
+		c.ContentTag = terminalTag(c, hasErased && extra.Erased[i])
+		if cell.Hyperlink {
+			var implicit uint64
+			if hasImplicit {
+				implicit = extra.ImplicitLinkIDs[i]
+			}
+			c.Hyperlink = terminalLink(extra.Links[i], extra.LinkIDs[i], implicit)
+		}
+	}
+	return r, nil
+}
+
+func sameAdjacent[T comparable](values []T, i int) bool {
+	return len(values) == 0 || values[i] == values[i-1]
+}
+
+func sameCellDetails(extra *vt.RowDetails, i int, hyperlink bool) bool {
+	if extra.Protected[i] != extra.Protected[i-1] || !sameAdjacent(extra.SpacerHeads, i) ||
+		!sameAdjacent(extra.DetachedTails, i) || !sameAdjacent(extra.Erased, i) || !sameAdjacent(extra.Content, i) {
+		return false
+	}
+	return !hyperlink || extra.Links[i] == extra.Links[i-1] && extra.LinkIDs[i] == extra.LinkIDs[i-1] &&
+		sameAdjacent(extra.ImplicitLinkIDs, i)
+}
+
+func terminalTag(c *Cell, erased bool) string {
+	if c.Text != "" {
+		_, n := utf8.DecodeRuneInString(c.Text)
+		if n != len(c.Text) {
+			return "codepoint_grapheme"
+		}
+	}
+	if erased {
+		if c.Background[0] == 'p' {
+			return "bg_color_palette"
+		}
+		return "bg_color_rgb"
+	}
+	return "codepoint"
+}
+
+func terminalLink(uri, id string, implicit uint64) string {
+	if uri == "" {
+		return ""
+	}
+	if implicit != 0 {
+		return fmt.Sprintf("i%d:%x", implicit, uri)
+	}
+	return fmt.Sprintf("e%x:%x", id, uri)
+}
+
+func terminalColor(c screen.Color) string {
+	switch c.Kind {
+	case screen.RGB:
+		return fmt.Sprintf("#%02x%02x%02x", c.RedOrIndex, c.Green, c.Blue)
+	case screen.Palette:
+		return $"p{c.RedOrIndex}"
+	}
+	return "-"
+}
+
+func terminalPen(s screen.Style) Pen {
+	flags := "--------u0"
+	if s.Attributes != 0 || s.Underline != 0 {
+		bits := [...]screen.Attributes{screen.Bold, screen.Italic, screen.Faint, screen.Blink, screen.Inverse, screen.Invisible, screen.Strikethrough, screen.Overline}
+		f := []byte(flags)
+		for i, bit := range bits {
+			if s.Attributes&bit != 0 {
+				f[i] = "BIFKRHSO"[i]
+			}
+		}
+		f[9] += byte(s.Underline)
+		flags = string(f)
+	}
+	return Pen{terminalColor(s.Foreground), terminalColor(s.Background), terminalColor(s.UnderlineColor), flags}
+}
+
+func TestTerminalRowsKeepDetachedTailDistinct(t *testing.T) {
+	plain := vt.HistoryRow{
+		Cells: make([]screen.Cell, 3),
+		RowDetails: vt.RowDetails{
+			Protected: []bool{false, true, true}, Links: make([]string, 3), LinkIDs: make([]string, 3),
+		},
+	}
+	marked := plain
+	marked.DetachedTails = []bool{false, true, false}
+	rows, err := (&rowMatches{}).terminalRows([]vt.HistoryRow{marked, plain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blank := Cell{
+		Width: "narrow", Foreground: "-", Background: "-", UnderlineColor: "-",
+		Flags: "--------u0", Protected: true, Content: "output", ContentTag: "codepoint",
+	}
+	tail := blank
+	tail.Width = "spacer_tail"
+	if rows[0].Cells[1] != tail || rows[0].Cells[2] != blank || rows[1].Cells[1] != blank {
+		t.Fatalf("sharing conflated a detached tail and protected blanks: %+v", rows)
+	}
+}
+
+func TestRejectsOutOfRangeKittyIndex(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 8, Rows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushes := strings.Repeat("\x1b[>1u", 8)
+	term.Feed([]byte(pushes + "\x1b[?47h" + pushes + "\x1b[?47l"))
+	view, err := term.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := terminalDump(&view, "", &rowMatches{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		page string
+		stack *vt.KittyStack
+	}{{"primary", &view.PrimaryKitty}, {"alternate", &view.AlternateKitty}} {
+		old := tc.stack.Index
+		tc.stack.Index = byte(len(tc.stack.Flags))
+		_, err := terminalDump(&view, "", &rowMatches{})
+		tc.stack.Index = old
+		if err == nil {
+			t.Errorf("adapter accepted out-of-range %s Kitty stack index", tc.page)
+		}
+	}
+}
+
+func TestComparisonExclusions(t *testing.T) {
+	for i, exclusion := range comparisonExclusions {
+		if exclusion.field == "" {
+			t.Errorf("comparisonExclusions[%d] has empty field", i)
+		}
+		if exclusion.difference == "" {
+			t.Errorf("comparisonExclusions[%d] (%q) has empty difference", i, exclusion.field)
+		}
+	}
+	if screen.MaxClusterBytes < parityClusterBytes {
+		t.Errorf("screen.MaxClusterBytes = %d, below parity policy %d", screen.MaxClusterBytes, parityClusterBytes)
+	}
+	if vt.MaxHistoryRows != 10000 || vt.MaxHistoryCells != 2097152 {
+		t.Errorf("product history cap = (%d rows, %d cells), want (10000, 2097152)", vt.MaxHistoryRows, vt.MaxHistoryCells)
+	}
+}

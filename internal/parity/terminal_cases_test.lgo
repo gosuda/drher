@@ -1,0 +1,699 @@
+//go:build parity
+
+package parity
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func unsavedCase(name string) script {
+	return script{name, 4, 2, []step{feed("A\r\nB\r\nC"), resize(4, 3), feed("\x1b8X")}}
+}
+
+func printCases() []script {
+	const clusters = "\x1b[?2027h"
+	const displaced = "abc界\r\x1b[@"
+	return []script{
+		{"A1-margin-tail", 133, 3, []step{feed("\x1b[132G界\x1b[?69h\x1b[1;132s\x1b[132G界\x1b[?40;3h")}},
+		{"A2-overwrite", 4, 3, []step{feed("abc界\rX"), resize(8, 3)}},
+		{"A2-tail", 4, 3, []step{feed("abc界\bX"), resize(8, 3)}},
+		{"A3-pirate", 5, 5, []step{feed(clusters + "\U0001f3f4\u200d\u2620\ufe0f")}},
+		{"A4-modifier", 5, 2, []step{feed("\u270c\ufe0f")}},
+		{"A5-long-zwj", 8, 2, []step{feed(clusters + "\U0001f469" + strings.Repeat("\u200d", 21) + "\U0001f467")}},
+		{"overflow-vs15", 8, 2, []step{feed(clusters + strings.Repeat("\u2614\u200d", 10) + "\u2614\ufe0eX")}},
+		{"A6-narrow", 5, 5, []step{feed(clusters + "\x1b[?7l\x1b[4G\u2614\x1b[?69h\x1b[1;4s\x1b[4G\ufe0e")}},
+		{"A7-retry", 3, 2, []step{feed(clusters + "\x1b[?7lab\u2764\ufe0f\x1b[?7h\ufe0f")}},
+		{"A8-promote", 6, 2, []step{feed("\x1b[?69;2027h\x1b[1;4s\x1b[4G\u2764\x1b[5G\ufe0f")}},
+		{"A9-narrow-style", 5, 2, []step{feed(clusters + "\x1b[31m\u2614\ufe0e")}},
+		{"A9-wide-style", 5, 2, []step{feed(clusters + "\x1b[31m\u2764\x1b[32m\ufe0f")}},
+		{"A10-align", 3, 2, []step{feed("\x1b[1;31m\x1b#8X")}},
+		{"A11-reverse", 5, 4, []step{feed("\x1b[2;4r\x1b[?45h\bX")}},
+		{"A12-relative", 5, 3, []step{feed("\x1b[0a\x1b[0eX")}},
+		unsavedCase("A13-unsaved"),
+		{"A14-stops", 20, 4, []step{feed("\x1b[3g\x1b[?5W\tA\b\x1b[2W\r\tB")}},
+		{"A15-charset", 8, 3, []step{feed("\x1b(0q\x1b(B\x1b[2b")}},
+		{"A16-wide-span", 6, 2, []step{feed("한글\x1b[bX")}},
+		{"A16-split", 6, 2, []step{feed("한"), feed("글\x1b[bX")}},
+		{"2a-1-xy", 4, 3, []step{feed(displaced + "XY"), resize(8, 3)}},
+		{"2a-1-split", 4, 3, []step{feed(displaced + "X"), feed("Y"), resize(8, 3)}},
+		{"2a-1-wide", 4, 3, []step{feed(displaced + "語"), resize(8, 3)}},
+		{"3a-1-extend", 4, 3, []step{feed(clusters + displaced + "\u2764"), feed("\ufe0fZ"), resize(8, 3)}},
+	}
+}
+
+func editCases() []script {
+	const home = "A\r\nB\r\nC\x1b[H"
+	const region = "abcdefg\r\n1234567\r\nABCDEFG\r\n.......\x1b[?69h\x1b[2;6s\x1b[2;4r\x1b[?6h" +
+		"\x1b[1;2H\x1b[2@X\x1b[P\x1b[L\x1b[M\x1b[2;1H\x1b[4h?\x1b[4l\x1b[H\x1bM\x1b[S"
+	return []script{
+		{"B1-grow", 4, 2, []step{feed(home), resize(4, 3)}},
+		{"B1-cleared", 4, 2, []step{feed(home + "\x1b[2J"), resize(5, 2)}},
+		{"B2-trim-red", 4, 3, []step{feed("A\x1b[41m\x1b[J"), resize(4, 2)}},
+		{"B3-pin", 4, 3, []step{feed("A\r\nB\r\nC\x1b[1;3H\x1b7"), resize(4, 2), feed("X\x1b8Y")}},
+		{"B5-ED22", 4, 2, []step{feed("A\r\nB\x1b[22JX")}},
+		{"B6-color-only", 4, 2, []step{feed("\x1b[41m\x1b[2J\x1b[0m\x1b[22J")}},
+		{"B6-default", 4, 2, []step{feed("\x1b[41mA\x1b[22J")}},
+		{"B7-ECH", 4, 2, []step{feed("abc界Z\x1b[2;1H\x1b[2X"), resize(8, 2)}},
+		{"B7-DCH", 4, 2, []step{feed("abc界Z\x1b[2;1H\x1b[2P"), resize(8, 2)}},
+		{"B8-iso", 4, 1, []step{feed("\x1bV界\x1bW\x1b[2G\x1b[X")}},
+		{"B9-margin", 5, 2, []step{feed("\x1b[41m界\x1b[0m\x1b[?69h\x1b[2;4s\x1b[1;2H\x1b[L")}},
+		{"B9-cut", 3, 3, []step{feed("\x1b[41mab界\x1b[0m\x1b[2;1H\x1b[L")}},
+		{"B10-ED1", 3, 2, []step{feed("abcXY\x1b[2;1H\x1b[1J")}},
+		unsavedCase("B11-unsaved"),
+		{"B12-save-blank", 6, 3, []step{feed("A\x1b[1;6H\x1b7\x1b[H"), resize(3, 3), feed("\x1b8X")}},
+		{"B12-save-row", 4, 3, []step{feed("A\x1b[3;1H\x1b7\x1b[H"), resize(4, 2)}},
+		{"B13-skip-tail", 4, 3, []step{feed("ab界\x1b[1;4H"), resize(1, 3), feed("X")}},
+		{"B14-empty", 3, 3, []step{feed("abcX\x1b[2;1H\x1b[2K\x1b[3;1HZ"), resize(5, 3)}},
+		{"B15-widen", 3, 2, []step{feed("ab界\x1b[?7l"), resize(5, 2), feed("\x1b[?7h"), resize(8, 2)}},
+		{"B16-up", 7, 4, []step{feed(region)}},
+		{"B16-down", 7, 4, []step{feed(region + "\x1b[T")}},
+		{"B17-history", 1024, 2, []step{feed(strings.Repeat("x\r\x1bD", 66) + "y\x1b[22J")}},
+		{"B18-ED22-link", 1024, 46, []step{feed("\x1b]8;;x\aA\x1b[45;1H\x1b[22JB")}},
+		{"B19-EL-protected-spacer", 4, 2, []step{feed("abc\x1b[1\"q\x1b[31m界\x1b[0\"q\x1b[0m\x1b[H\x1b[?2K")}},
+	}
+}
+
+func resizeCases() []script {
+	const red = "abc\x1b[41m界\x1b[0m\x1b[H\x1b["
+	rows := "\x1b[H" + strings.Repeat("X\r\n", 511)
+	return []script{
+		{"B4-ED2", 1024, 512, []step{feed("\x1b[2J")}},
+		{"2a-2-sparse", 1024, 512, []step{feed(rows + "X"), feed(rows + "Y")}},
+		{"2b-B4-repaint", 1024, 512, []step{feed("\x1b[41m\x1b[2J"), feed("\x1b[2J")}},
+		{"2b-1-widen", 4, 3, []step{feed("abcde\r\nZ\x1b[H"), resize(8, 2)}},
+		{"2b-2-crop", 4, 3, []step{feed("\x1b[?1049hA\r\nB\x1b[3;4HZ\x1b[H"), resize(3, 2)}},
+		{"2b-3-retry", 4, 3, []step{feed("ab界\x1b[1;3H"), resize(3, 3)}},
+		{"2b-4-pending", 4, 3, []step{feed("\x1b[2;1HB\r\nC\x1b[Habcd"), resize(4, 2), feed("X")}},
+		{"2b-B12-fit", 6, 3, []step{feed("abcde\x1b7\r"), resize(3, 3), feed("\x1b8X")}},
+		{"3b-1-grow", 4, 2, []step{feed("abcdef\r\nB\r\nC\x1b[H"), resize(5, 3)}},
+		{"3b-2-spacer", 4, 3, []step{feed("abc界Z\x1b[A"), resize(3, 3), feed("X")}},
+		{"3b-3-DCH", 4, 2, []step{feed(red + "P")}},
+		{"3b-3-ECH", 4, 2, []step{feed(red + "X")}},
+		{"3b-4-noop", 1024, 512, []step{feed("\x1b[41m\x1b[2J"), feed(strings.Repeat("\x1b[P\n", 511) + "\x1b[P")}},
+	}
+}
+
+func modeCases() []script {
+	var cases []script
+	for _, tc := range []struct{ name, text string }{
+		{"C1-title", "\x1b]2;A\a\x1b[22;0t\x1b]2;B\a\x1b[23;0t"},
+		{"C2-groups", "\x1b]8;;x\aAB\x1b]8;;\a\x1b]8;;x\aC"},
+		{"C3-RIS", "\x1b]10;#123456\a\x1bc\x1b]10;?\a"},
+		{"C4-zero", "AB\r\x1b[0P\x1b[0a\x1b[0e\x1b[6n"},
+		{"C5-restore", "A\x1b7B\x1b[0uX"},
+		{"C6-truncated", "\x1b[38;2;31mX"},
+		{"C7-colon", "\x1b[31:mX\x1b[4:3:mY"},
+		{"C8-scale", "\x1b]4;1;rgb:8000/800/ff;1;?\a"},
+		{"C10-invalid", "\x1b]4;1;!;2;?\a"},
+		{"C11-empty", "\x1b]10;;#123456\a\x1b]10;?\a"},
+		{"C12-special", "\x1b]4;256;?;1;?\a"},
+		{"C13-visible", "\x1b[?2033h\x1b[?998n\x1b[?2033$p"},
+		{"C14-close", "\x1b]8;;x\aA\x1b]8;bad:id=k;\aB"},
+		{"C15-title", "\x1b]2;A\a\x1b]2;" + strings.Repeat("x", 2048) + "\a"},
+		{"C15-link", "\x1b]8;;" + strings.Repeat("x", 2047) + "\aB"},
+		{"C16-exit", "\x1b[?47hX\x1b[?1047l\x1b[?47h"},
+		{"C16-enter", "\x1b[?47hX\x1b[?47l\x1b[?1049h"},
+		{"C17-ring", "\x1b[>1u\x1b[>2u\x1b[>3u\x1b[>4u\x1b[>5u\x1b[>6u\x1b[>7u\x1b[>8u\x1b[>9u\x1b[<2u\x1b[?u"},
+		{"C18-reset", "\x1b]10;#123456;#234567;#345678\a\x1b]111\a\x1b]112\a\x1b]11;?;?\x1b\\"},
+		{"host-identity", "\x1b[c\x1b[>c\x1b[>q"},
+		{"directory", "\x1b]7;file:///tmp/work\a"},
+	} {
+		cases = append(cases, script{tc.name, 8, 3, []step{feed(tc.text)}})
+	}
+	for _, match := range []string{"L", "M", "S", "T"} {
+		cases = append(cases, script{"C4-" + match, 8, 3, []step{feed("A\x1b[0" + match)}})
+	}
+	for i, color := range []string{"red", "ff0000", "rgbi:1/0/0", " #ff0000 "} {
+		cases = append(cases, script{$"C9-color-{i}", 8, 3, []step{feed("\x1b]12;" + color + "\a\x1b]12;?\a")}})
+	}
+	for _, n := range []int{47, 1047} {
+		text := "\x1b[?1049h\x1b]8;;x\aA\x1b[?1049l\x1b[?" + $"{n}" + "h\x1b[2G\x1b]8;;x\aB"
+		cases = append(cases, script{$"2c-C2-{n}", 4, 3, []step{feed(text)}})
+	}
+	cases = append(cases,
+		script{"C19-reset104", 8, 2, []step{feed("\x1b]4;1;#123456\a\x1b]104;bad\a\x1b]4;1;?\a")}},
+		script{"C20-reset104-special", 8, 2, []step{feed("\x1b]4;1;#123456\a\x1b]10;#123456\a\x1b]104;256\a\x1b]4;1;?\a\x1b]10;?\a")}},
+		script{"C21-zeroSU", 1024, 46, []step{feed("\x1b]8;;x\aA\x1b[0SB")}},
+		script{"C22-zeroSD", 1024, 46, []step{feed("\x1b[46;1H\x1b]8;;x\aA\x1b[0TB")}},
+		script{"ascii-color", 8, 2, []step{feed("\x1b]4;1;BlAcK\a\x1b]4;1;?\a")}},
+		script{"unicode-color", 8, 2, []step{feed("\x1b]4;1;blac\u212a\a\x1b]4;1;?\a")}},
+		script{"short-fg", 8, 2, []step{feed("\x1b[38:2mX")}},
+		script{"short-bg", 8, 2, []step{feed("\x1b[48:2mX")}},
+		script{"short-ul", 8, 2, []step{feed("\x1b[58:2mX")}},
+	)
+	return cases
+}
+
+func generatedCases() []script {
+	const margins = "\x1b[?69h"
+	return []script{
+		{"generated-tabs", 9, 1, nil},
+		{"generated-implicit-group", 2, 1, []step{feed("\x1b]8;;x\aA"), resize(3, 1), feed("A")}},
+		{"generated-colored-tail", 3, 1, []step{feed("\x1b[?2027h\x1b[41m\u231a\ufe0e")}},
+		{"generated-empty-tail", 3, 3, []step{feed("\x1b[41mab界\x1b[L"), resize(4, 3)}},
+		{"generated-retained-width", 4, 1, []step{feed("\x1b[?47h"), resize(2, 2), feed("abc"), resize(4, 2)}},
+		{"generated-alt-continuation", 2, 2, []step{feed("\x1b[?47habc\x1b[S")}},
+		{"generated-retained-spacer", 6, 2, []step{feed("abcde界" + margins + "\x1b[3;4s\x1b[S")}},
+		{"generated-shifted-spacer", 4, 2, []step{feed("abc界" + margins + "\x1b[1;2s\x1b[S")}},
+		{"generated-started", 4, 1, []step{feed(margins + "\x1b[2;3s\x1b[1;4H語"), resize(3, 3)}},
+		{"generated-erased-rows", 4, 3, []step{feed("\x1b[41m12345\x1b[J"), resize(5, 2)}},
+		{"generated-saved-tail", 2, 1, []step{feed("abc\x1b7"), resize(3, 2)}},
+		{"generated-alt-saved-tail", 4, 2, []step{feed("\x1b[?47habcd\x1b7界"), resize(4, 1)}},
+		{"generated-retained-top", 5, 2, []step{feed("\x1b]8;;x\a" + margins + "\x1b[2;3s界\x1b[S\x1b[2;2H"), resize(6, 2)}},
+		{"generated-empty-history", 3, 1, []step{feed(margins + "\x1b[2;3sabcd\x1b[2K\x1b[1;3s\x1b[S界"), resize(2, 3)}},
+		{"generated-shrink-before-wrap", 4, 1, []step{feed(margins + "\x1b[3;4sabcde"), resize(3, 2)}},
+		{"generated-spacer-pin", 4, 3, []step{feed("abc界xyz\x1b[1;4H"), resize(3, 1), feed("\x1b[T"), resize(8, 1)}},
+	}
+}
+
+func checkpointCases() []script {
+	const prompt = "\x1b]133;A\a"
+	const input = "\x1b[?1;66;1004;2004"
+	return []script{
+		{"prompt-before-RIS", 8, 3, []step{feed("abc" + prompt + "$ "), feed("\x1bc")}},
+		{"prompt-decaln-clears-marks", 4, 2, []step{feed("\x1b]133;A\a\x1b#8")}},
+		{"prompt-redraw", 8, 3, []step{feed("abc" + prompt), feed("$ "), resize(6, 4)}},
+		{"prompt-wrap", 4, 3, []step{feed("abcde\r"), feed(prompt + ">"), resize(6, 3)}},
+		{"prompt-command", 6, 3, []step{feed(prompt + "$ \x1b]133;B\aecho"), feed("\x1b]133;C\a"), resize(5, 3)}},
+		{"prompt-spacer-redraw", 3, 2, []step{feed("ab\x1b]133;B\a界"), resize(2, 2)}},
+		{"prompt-margin-scroll", 4, 2, []step{feed("\x1b[2;1H" + prompt + "\x1b[?69h\x1b[;2s\x1b[Sx"), resize(3, 2)}},
+		{"prompt-scrollback", 5, 2, []step{feed("ab" + prompt + "$ "), feed("\x1b[H\x1b[2J")}},
+		{"prompt-keep", 8, 3, []step{feed("abc\x1b]133;A;redraw=0\a$ "), resize(6, 3)}},
+		{"prompt-last", 8, 3, []step{feed("abc\x1b]133;A;redraw=last\a$ \r\nabc"), resize(6, 3)}},
+		{"prompt-input-grow", 2, 2, []step{feed("\x1b]133;B\aabc"), resize(8, 2)}},
+		{"prompt-new-redraw", 3, 3, []step{feed("\x1b]133;N\ax"), resize(5, 3)}},
+		{"prompt-shrink-history", 4, 2, []step{feed("\x1b]133;P\aabc"), resize(2, 1)}},
+		{"prompt-shrink-wrap", 4, 2, []step{feed(prompt + "abc\r"), resize(2, 2)}},
+		{"prompt-shrink-displaced", 3, 4, []step{feed("\x1b[4HX\x1b[2H" + prompt), resize(2, 2)}},
+		{"prompt-option-first", 8, 3, []step{
+			feed("\x1b]133;A;redraw=bad;redraw=0\a"), feed("\x1b]133;A;redraw=0;redraw=1\a"), feed("\x1b]133;A;k=x;k=s\a"),
+		}},
+		{"prompt-click-events", 8, 3, []step{feed("\x1b]133;A;click_events=1\a$ \x1b]133;B\aabc")}},
+		{"fish-click-events", 8, 3, []step{
+			feed("\x1b]133;D\a\x1b]133;A;click_events=1\a~> "), feed("ls"),
+			feed("\r\n\x1b]133;C\aout\r\n\x1b]133;D;0\a"), feed("\x1b]133;A;click_events=1\a~> "),
+		}},
+		{"prompt-click-history", 4, 2, []step{feed("\x1b]133;A;click_events=2\a$ \x1b]133;B\a"), feed("ab\r\ncd\r\nef")}},
+		{"prompt-click-modes", 8, 3, []step{
+			feed("\x1b]133;A;cl=line\a"), feed("\x1b]133;A;click_events=0;cl=m\a"), feed("\x1b]133;N;cl=m;click_events=2\a"),
+			feed("\x1b]133;P;click_events=1\a\x1b]133;L;cl=w\a"), feed("\x1b]133;A;click_events;cl=v\a"), feed("\x1bc"),
+		}},
+		{"prompt-click-screens", 8, 3, []step{
+			feed("\x1b]133;A;click_events=1\a$ "), feed("\x1b[?1049h"), feed("\x1b]133;A;click_events=2\a"),
+			feed("\x1b[?1049l"), feed("\x1b[?1049h"),
+		}},
+		{"prompt-reflow-after-ED1", 2, 2, []step{feed("\x1b]133;A\a12345"), feed("\x1b[1J"), resize(10, 1)}},
+		{"prompt-reflow-after-ED2", 2, 2, []step{feed("\x1b]133;A\a12345"), feed("\x1b]133;D\a\x1b[2J"), resize(8, 2)}},
+		{"prompt-reflow-continuation-after-ED1", 2, 2, []step{feed("\x1b]133;B\a\x1bD12345"), feed("\x1b[1J"), resize(10, 1)}},
+		{"same-glyph-relink-unlink", 4, 2, []step{feed("\x1b]8;;x\aA"), feed("\r\x1b]8;;y\aA"), feed("\x1b]8;;\a\rA")}},
+		{"split-CSI-UTF8", 4, 2, []step{feed("\x1b[3"), feed("1m\xe7"), feed("\x95\x8c")}},
+		{"split-OSC-DCS", 4, 2, []step{feed("\x1b]2;ti"), feed("tle\x1b"), feed("\\\x1bPq"), feed("data\x1b"), feed("\\Z")}},
+		{"CPR-before-input", 4, 2, []step{feed("\x1b[6n"), feed("X"), feed("\x1b[c\x1b[5n"), feed("Y")}},
+		{"application-input", 4, 2, []step{feed(input + "h"), feed(input + "s"), feed(input + "l"), feed(input + "r")}},
+		{"restore-wrap", 4, 2, []step{feed("\x1b[?7l\x1b[?7s"), feed("\x1b[?7h"), feed("\x1b[?7r")}},
+		{"mouse-and-sync", 4, 2, []step{feed("\x1b[?1002;1006h"), feed("\x1b[?2026h"), resize(5, 2), feed("\x1b[?1002;1006l")}},
+		{"cursor-style", 4, 2, []step{feed("\x1b[5 q"), feed("\x1b[4 q"), feed("\x1b[2 q"), feed("\x1b[0 q")}},
+		{"foreground-SGR", 8, 2, []step{feed("\x1b[38;5;108mA"), feed("\x1b[38;2;12;34;56mX\x1b[39mY")}},
+		{"modify-other-keys", 8, 2, []step{
+			feed("\x1b[?4m"), feed("\x1b[>4;2m"), feed("\x1b[?4m"), feed("\x1b[>4m"), feed("\x1b[?4m"),
+			feed("\x1b[>4;2m\x1b[!p"), feed("\x1b[?4m"), feed("\x1b[>4;2m\x1bc"), feed("\x1b[?4m"),
+		}},
+	}
+}
+
+func promptContentCases() []script {
+	const prompt = "\x1b]133;A\a"
+	return []script{
+		{"prompt-content-early-B", 8, 2, []step{feed("\x1b]133;A;cl=line\a$ \x1b]133;B\aabc")}},
+		{"prompt-content-late-B", 8, 2, []step{feed("\x1b]133;A;cl=line\a$ a\x1b]133;B\abc")}},
+		{"prompt-content-repaint", 8, 2, []step{
+			feed(prompt + "a"), feed("\r\x1b]133;B\aa"), feed("\r\x1b]133;D\aa"),
+		}},
+		{"prompt-content-scroll-left-edge", 8, 1, []step{feed(prompt + "\x1b[3G界\x1b[?69h\x1b[4;7s\x1b[S")}},
+		{"prompt-content-scroll-right-edge", 8, 1, []step{feed(prompt + "\x1b[4G界\x1b[?69h\x1b[1;4s\x1b[S")}},
+		{"prompt-content-pages", 5, 2, []step{
+			feed(prompt + "$ \x1b]133;I\a界x\r\ny\r\nz"), feed("\x1b[?47h\x1b]133;B\aab"),
+			feed("\x1b[H\x1b[@\x1b[P\x1b[X"), feed("\x1b[?47l"), resize(3, 3),
+		}},
+	}
+}
+
+func controlCases() []script {
+	return []script{
+		{"status-display", 4, 3, []step{feed("X\x1b[2K\x1b[1$}Y")}},
+		{"status-display-main", 4, 3, []step{feed("X\x1b[2K\x1b[1$}Y\x1b[0$}Z")}},
+		{"dcs-decrqss-sgr", 8, 2, []step{feed("\x1b[1m\x1bP$qm\x1b\\")}},
+		{"dcs-decrqss-margin", 8, 2, []step{feed("\x1b[2;5r\x1bP$qr\x1b\\")}},
+		{"dcs-decrqss-lrmm", 8, 2, []step{feed("\x1b[?69h\x1b[2;5s\x1bP$qs\x1b\\")}},
+		{"dcs-decrqss-cursor", 8, 2, []step{feed("\x1b[4 q\x1bP$q q\x1b\\")}},
+		{"dcs-decrqss-modkeys", 8, 2, []step{feed("\x1b[>4;2m\x1bP$q>4m\x1b\\")}},
+		{"dcs-decrqss-invalid", 8, 2, []step{feed("\x1bP$qz\x1b\\\x1bP$qfoob\x1b\\\x1bP$qm\x1b\\")}},
+		{"dcs-xtgettcap", 8, 2, []step{feed("\x1bP+q436F\x1b\\\x1bP+q616D\x1b\\\x1bP+q5A5A\x1b\\")}},
+		{"dcs-xtgettcap-name", 8, 2, []step{feed("\x1bP+q544E\x1b\\")}},
+		{"dsr-private", 8, 2, []step{feed("\x1b[?15n\x1b[?63;123n")}},
+		{"dsr-private-rest", 8, 2, []step{feed("\x1b[?25n\x1b[?55n\x1b[?56n\x1b[?62n\x1b[?75n\x1b[?85n\x1b[?996n")}},
+		{"osc21-set-query", 8, 2, []step{feed("\x1b]21;foreground=rgb:12/34/56;2=rgb:aa/bb/cc\x1b\\"), feed("\x1b]21;foreground=?;background=?;2=?\x1b\\")}},
+		{"osc21-reset", 8, 2, []step{feed("\x1b]21;background=rgb:78/9a/bc;cursor=rgb:de/f0/12\x1b\\"), feed("\x1b]21;background=;cursor=?\x07")}},
+		{"column-back-index", 4, 2, []step{feed("AB\r\nCD\x1b[H\x1b6")}},
+		{"column-forward-index", 4, 2, []step{feed("AB\r\nCD\x1b[H\x1b9")}},
+		{"column-insert", 4, 2, []step{feed("ABCD\r\nEFGH\x1b[1;2H\x1b[1'}")}},
+		{"column-delete", 4, 2, []step{feed("ABCD\r\nEFGH\x1b[1;2H\x1b[1'~")}},
+		{"column-margins", 6, 2, []step{feed("abcdef\r\nghijkl\x1b[?69h\x1b[2;5s\x1b[1;3H\x1b[2'~")}},
+		{"mouse-shape", 8, 2, []step{feed("\x1b]22;pointer\x1b\\\x1b[>1s")}},
+		{"mouse-shape-reset", 8, 2, []step{feed("\x1b]22;pointer\x1b\\\x1b[>1s\x1b]22;\x1b\\\x1b[>0s")}},
+		{"osc133-invalid-option", 8, 2, []step{feed("\x1b]133;A\a$ \x1b]133;B\ax\r\n\x1b]133;C;cmdline=\xff\aout"), resize(9, 2)}},
+		{"osc9-prompt", 8, 2, []step{feed("x\x1b]9;12\a$")}},
+		{"osc8-raw-bytes", 8, 2, []step{feed("\x1b]8;id=\xff\xfe;http://example/\x80\x81\aX\x1b]8;;\a")}},
+		{"osc7-raw-directory", 8, 2, []step{feed("\x1b]7;file:///tmp/\xff\xfe\a")}},
+		{"osc4-10-raw-bytes", 8, 2, []step{feed("\x1b]4;1;#ff0000;2;\xff\a\x1b]10;#00ff00;\xfe\a")}},
+		{"protection-wide-tail", 4, 2, []step{feed("\x1b]133;A\a\x1bV界\x1bW\r\x1b[X")}},
+		{"styled-zero-history", 1, 2, []step{feed("\x1b]133;A\a\x1b[41m界\x1b[0m\x1b[2J")}},
+		{"alt-history", 4, 2, []step{feed("\x1b[?47h\x1b]133;A\ax\x1b[22J")}},
+		{"alt-scrollclear-pull", 6, 2, []step{feed("\x1b[?1047hX"), resize(10, 1), feed("\x1b[22J"), resize(10, 4)}},
+		{"alt-shrink-erase-history", 11, 1, []step{feed("\x1b[?1047hxyz\r\nABC"), resize(1, 5), resize(12, 1), resize(7, 4)}},
+		{"history-eviction-widen-trailer", 6, 2, []step{resize(5, 4), feed("\x1b[0L"), feed("X"), feed("Y"), feed("\x1b[65535b"), resize(10, 6)}},
+		{"kitty-alt-flags", 4, 2, []step{feed("\x1b[>2u\x1b[?1049h\x1b[>17u"), feed("\x1b[?1049l")}},
+		{"truncated-wrap-reflow", 5, 4, []step{feed("Y\x1b[6000b"), resize(12, 6), feed("\x1b[6nZ")}},
+		{"truncated-wrap-wide-odd", 9, 2, []step{feed("한글\x1b[65535b\x1b[6n"), resize(7, 2), feed("\x1b[6nZ"), resize(5, 2), feed("\x1b[6nW")}},
+		{"seed-314159-case-295", 5, 4, []step{feed("\x1b]9;1\a"), feed("\x1b"), feed("[?6n"), feed("12345678"), resize(7, 4), feed("\x1b[48"), feed(";2;25"), feed(";50;75m"), feed("X"), feed("\x1b[49"), feed("mY"), feed("\x1b[?56n"), feed("\x1b"), feed("[8m"), feed("X"), feed("\x1b[28mY"), feed("\x1b[6"), feed("553"), feed("5b"), feed("\x1b[?1048s"), feed("\x1b[?1048h"), feed("\x1b[?1048r"), feed("\x1bP"), feed("qdata\x1b\\"), feed("\x05"), feed("\x1b[6"), feed("n"), feed("\xe8\xaa"), feed("\x9e"), feed("Z"), feed("\x1b[?2004"), feed("s"), feed("\x1b[?2004l"), feed("\x1b[?2004r"), resize(12, 6)}},
+		{"seed-271828-case-830", 9, 2, []step{feed("한글"), feed("\x1b["), feed("65535"), feed("b"), feed("\x1bH"), feed("\x1b[c"), feed("\xe8"), feed("\xaa"), feed("\x9eZ"), resize(6, 2), feed("\x1b[65535P"), feed("\x1b]13"), feed("3;B\a"), feed("\x1b"), feed("["), feed(">c"), feed("a\xe7\x95"), feed("\x8c"), feed("\x01"), feed("\x1b"), feed("]1"), feed("13\a"), feed("\x1b[4:2;58"), feed(";2;33;77;99mX"), feed("\x1b[59;24mY")}},
+		{"status-display-decstr", 4, 2, []step{feed("\x1b[1$}\x1b[!pX")}},
+		{"dcs-xtgettcap-deferred", 8, 2, []step{feed("\x1bP+q436F;"), feed("616D\x1b\\")}},
+		{"dcs-xtgettcap-terminfo", 8, 2, []step{feed("\x1bP+q5463;66756C6C6B6264;636F6C6F7273;7061697273;6B6631;6B6273;62656C;536D756C78;536574756C63;73657472676266;5A5A\x1b\\")}},
+		{"history-eviction-narrow", 1024, 2, []step{feed("\x1b[?7l" + strings.Repeat("x\r\n", 66)), resize(512, 2)}},
+		{"history-eviction-widen", 64, 2, []step{resize(1024, 2), feed(strings.Repeat("A\r\n", 66))}},
+		{"history-eviction-deccolm", 4, 2, []step{feed("\x1b[?40h\x1b[?3hA\x1b[65535b\x1b[600b")}},
+		{"dsr-private-extra-param", 8, 2, []step{feed("\x1b[?15;1n\x1b[?6;1n\x1b[?998;1n\x1b[?63;7n\x1b[?63n\x1b[?63;7;8n")}},
+		{"dcs-unhook-can-sub", 8, 2, []step{feed("\x1bP$qm\x18\x1bP$qr\x1a\x1bP+q436F\x18\x1bP$qfoob\x18")}},
+		{"da3-tertiary", 8, 2, []step{feed("\x1b[=c\x1b[=0c")}},
+		{"osc5522-no-host", 8, 2, []step{feed("\x1b]5522;type=read\x07"), feed("\x1b]5522;type=read:loc=primary:id=*4 2*;dGV4dC9wbGFpbg==\x1b\\"), feed("\x1b]5522;type=read;!!!\x1b\\"), feed("\x1b]5522;type=write:id=x\x1b\\"), feed("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;R2hvc3Q=\x1b\\")}},
+	}
+}
+
+func (s script) fragmented() script {
+	split := script{name: s.name, cols: s.cols, rows: s.rows}
+	for _, op := range s.steps {
+		if op.text == "" {
+			split.steps = append(split.steps, op)
+			continue
+		}
+		for i := range len(op.text) {
+			split.steps = append(split.steps, feed(op.text[i:i+1]))
+		}
+	}
+	return split
+}
+
+type feedCuts struct {
+	step, first, end int
+}
+
+func (p *scripts) checkCuts(t *testing.T, s script, cuts feedCuts) {
+	t.Helper()
+	i := cuts.step
+	text := s.steps[i].text
+	split := s
+	split.steps = make([]step, len(s.steps)+1)
+	copy(split.steps[:i], s.steps[:i])
+	copy(split.steps[i+2:], s.steps[i+1:])
+	for cut := cuts.first; cut < cuts.end; cut++ {
+		split.steps[i], split.steps[i+1] = feed(text[:cut]), feed(text[cut:])
+		p.require(t, $"feed {i+1} cut {cut}", split)
+	}
+}
+
+func liveCorpusScripts() []script {
+	var scripts []script
+	for _, tc := range corpus() {
+		steps := []step{}
+		if tc.grapheme {
+			steps = append(steps, feed("\x1b[?2027h"))
+		}
+		steps = append(steps, feed(tc.input))
+		scripts = append(scripts, script{"live-" + tc.name, 4, 3, steps})
+	}
+	return scripts
+}
+
+type scriptFamily struct {
+	caps  historyCap
+	cases []script
+}
+
+func namedCases(t *testing.T) []scriptFamily {
+	t.Helper()
+	live := liveCorpusScripts()
+	if len(live) == 0 {
+		t.Fatal("liveCorpusScripts() returned no scripts")
+	}
+	return []scriptFamily{
+		{smallCap, slices.Concat(checkpointCases(), promptContentCases(), controlCases(), printCases(), editCases(), modeCases(), resizeCases(), generatedCases(), evictionCases(), live)},
+		{productCap, []script{
+			{"two-erases", 6, 2, []step{feed("\x1b[?2027h\u2764\x1b[1\"q\ufe0f\x1b[0\"q\x1b[41m\x1b[?2K\x1b[0m\x1b[2G\x1b[K")}},
+		}},
+	}
+}
+
+func TestTerminalOracle(t *testing.T) {
+	for _, set := range namedCases(t) {
+		p := startScripts(t, scriptTimeFactor*90*time.Second, set.caps)
+		scope defer p.close(t)
+		for _, s := range set.cases {
+			t.Run(s.name, func(t *testing.T) {
+				p.require(t, "as written", s)
+				switch s.name {
+				case "A16-split", "2a-1-split", "split-CSI-UTF8", "split-OSC-DCS", "C18-reset", "dcs-xtgettcap-deferred":
+					p.require(t, "one byte per step", s.fragmented())
+				}
+			})
+		}
+	}
+}
+
+func cutBatches(s script) []feedCuts {
+	const batch = 64
+	var batches []feedCuts
+	for i, op := range s.steps {
+		for first := 1; first < len(op.text); first += batch {
+			batches = append(batches, feedCuts{i, first, min(first+batch, len(op.text))})
+		}
+	}
+	return batches
+}
+
+func runNamedCuts(t *testing.T, caps historyCap, cases ...script) {
+	t.Helper()
+	for _, s := range cases {
+		for _, cuts := range cutBatches(s) {
+			t.Run($"{s.name}-feed-{cuts.step+1}-cuts-{cuts.first}-{cuts.end-1}", func(t *testing.T) {
+				t.Parallel()
+				p := startScripts(t, 10*time.Minute, caps)
+				defer p.close(t)
+				p.checkCuts(t, s, cuts)
+			})
+		}
+	}
+}
+
+func TestTerminalNamedCuts(t *testing.T) {
+	sets := namedCases(t)
+	if scriptTimeFactor != 1 {
+		t.Skip("the non-race parity gate runs every named cut")
+	}
+	for _, set := range sets {
+		runNamedCuts(t, set.caps, set.cases...)
+	}
+	runNamedCuts(t, smallCap, osc7LengthCases()...)
+	head, cells := productCapCases()
+	runNamedCuts(t, productCap, head, cells)
+}
+
+func osc7LengthCases() []script {
+	return []script{
+		{"osc7-length-2047", 8, 2, []step{feed("\x1b]7;file:///" + strings.Repeat("a", 2039) + "\a")}},
+		{"osc7-length-2048", 8, 2, []step{feed("\x1b]7;file:///" + strings.Repeat("a", 2040) + "\a")}},
+	}
+}
+
+func TestOSC7LengthBoundary(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, smallCap)
+	defer p.close(t)
+	for _, tc := range osc7LengthCases() {
+		t.Run(tc.name, func(t *testing.T) { p.require(t, "as written", tc) })
+	}
+}
+
+func TestLargeScriptBoundaries(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, smallCap)
+	defer p.close(t)
+	for _, s := range []script{
+		{"dcs-xtgettcap-overflow-retracts", 8, 2, []step{feed("\x1bP+q436F;"), feed(strings.Repeat("0", 1<<20) + "\x1b\\")}},
+		{"script-long-partial-csi", 4, 2, []step{feed("\x1b[" + strings.Repeat("0", 1<<20)), feed("31mX")}},
+	} {
+		t.Run(s.name, func(t *testing.T) {
+			p.require(t, "as written", s)
+		})
+	}
+}
+
+var alphabetLine = strings.Repeat("abcdefghijklmnopqrstuvwxyz", 45)
+
+// evictionCases are the eviction reproducers of the two reviews, run at the
+// small cap so that eviction falls inside a line, plus the pin and alternate
+// history contracts. Expected values come from the probe alone.
+func evictionCases() []script {
+	line := "\x1b[?7l" + strings.Repeat("A\r\n", 66)
+	refill := strings.Repeat("A\r\n", 65)
+	return []script{
+		{"head-forgotten-5x4", 5, 4, []step{feed("Y\x1b[6000b"), resize(12, 6), resize(5, 4), feed("\x1b[6nZ")}},
+		{"head-forgotten-5x6", 5, 4, []step{feed("Y\x1b[6000b"), resize(12, 6), resize(5, 6), feed("\x1b[6nZ")}},
+		{"head-published-widen", 2, 2, []step{feed("Y\x1b[2052b"), resize(80, 26)}},
+		{"head-mixed-width", 6, 2, []step{feed("ab界cdX\x1b[6150b"), resize(3, 2), feed("\x1b[6nZ")}},
+		{"head-fractional-boundary", 5, 4, []step{feed("Y\x1b[6000b"), resize(13, 6), resize(8, 6), feed("\x1b[6nZ")}},
+		{"clear-refill-same-feed", 1024, 2, []step{feed(line), resize(512, 2), feed("\x1b[3J" + refill)}},
+		{"alt-saved-pending-erased", 4, 2, []step{feed("\x1b[?47habcd\x1b7X"), resize(4, 1), feed("\x1b8\x1b[6nZ")}},
+		{"pin-saved-historical-pending", 4, 3, []step{feed("abcd\x1b7\x1b[3;1HZ"), resize(4, 2)}},
+		{"pin-cursor-displaced-pending", 4, 3, []step{feed("\x1b[3;1HZ\x1b[Habcd"), resize(4, 2), feed("\x1b[6nX")}},
+		{"fixed-primary-multiple-pages", 1024, 128, []step{feed("\x1b[?7l"), resize(3, 128), feed("\x1b[?7habcd\x1b[120;1Hab界\x1b[?7l"), resize(4, 128), feed("\x1b[?7h"), resize(6, 128)}},
+		{"fixed-alternate-multiple-pages", 1024, 100, []step{feed("\x1b[?47h"), resize(4, 100), feed("abc界\x1b[99;1Habcde"), resize(5, 100), feed("\x1b[?45h\x1b[100;1H\x1b[DX")}},
+		{"fixed-partial-page-regrowth", 1024, 46, []step{feed("\x1b[?47h"), resize(4, 46), feed("abc界\x1b[45;1Habcde"), resize(5, 46)}},
+		// REP fills a page inside one action, so the window spans two pages;
+		// the first growth clones the spacer page into the spare rows of the
+		// first page, and the second growth then clones every row.
+		{"fixed-clone-fills-previous-page", 1024, 4, []step{feed("x\x1b[48000b\x1b[?7l"), resize(4, 4), feed("\x1b[?7h\x1b[1;1Habcde\x1b[3;1Habc界\x1b[?7l"), resize(5, 4), resize(4, 4), feed("\x1b[?7h\x1b[1;1Habcde\x1b[3;1Habc界\x1b[?7l"), resize(5, 4)}},
+		// A clone to 1024 columns splits the 100 rows of a 4-column page into
+		// three pages; the next growth keeps the pages without the spacer.
+		{"fixed-clone-splits-pages", 4, 100, []step{feed("\x1b[?47habc界"), resize(1024, 100), resize(4, 100), feed("\x1b[1;1Habcde\x1b[95;1Habc界"), resize(1024, 100)}},
+		// A reflow of a hundred written rows builds 45-row pages at 1024
+		// columns; the fixed growth then keeps the first page.
+		{"reflow-then-fixed-pages", 4, 100, []step{feed(strings.Repeat("x\r\n", 99) + "abcdefgh"), resize(1024, 100), feed("\x1b[?7l"), resize(4, 100), feed("\x1b[?7h\x1b[1;1Habcde\x1b[95;1Habc界\x1b[?7l"), resize(1024, 100)}},
+		{"row-pull-after-cap", 4, 2, []step{feed(strings.Repeat("x\r\n", 50)), resize(512, 5)}},
+		{"pin-saved-erased-pending", 4, 3, []step{feed("\x1b[?1049habcd\x1b7\x1b[3;1HZ"), resize(4, 2)}},
+		{"pin-wide-head-then-tail", 3, 2, []step{feed("\x1b]8;;x\aA界\x1b[1;2H\x1b7\x1b[1;3H"), resize(2, 2), resize(1, 2), resize(3, 2)}},
+		{"alt-history-both-directions", 4, 2, []step{feed("\x1b[?47h\x1b]8;;x\aX\x1b[22J"), feed("\x1b[?47l"), feed("\x1b[?47h"), feed("\x1b[?47l")}},
+		{"alt-history-same-size-resize", 4, 2, []step{feed("\x1b[?47habc\r\ndef\x1b[22J"), resize(4, 2), feed("q\x1b[22J")}},
+		{"alt-history-fixed-rows-widen", 4, 2, []step{feed("\x1b[?47habc\r\ndef\x1b[22Jxyz"), resize(7, 2)}},
+		{"deccolm-restore-in-feed", 40, 2, []step{feed("\x1b[?40h\x1b[?3s" + alphabetLine + "\x1b[?3r")}},
+		{"deccolm-restore-after-cut", 40, 2, []step{feed("\x1b[?40h\x1b[?3s" + alphabetLine), feed("\x1b[?3r")}},
+		{"alt-widen-after-history-spacer", 132, 2, []step{feed("\x1b[?1047h"), resize(5, 2), feed("abcd界\x1b[22J123456"), resize(12, 2)}},
+		{"alt-fixed-osc8-pending-shrink-grow", 4, 2, []step{feed("\x1b[?47h\x1b]8;;https://example.test\aABCD\x1b7"), resize(2, 2), resize(6, 2), feed("\x1b8\x1b[6nZ")}},
+		{"numeric-deccolm-and-ed22", 40, 2, []step{feed("\x1b[?40;03h" + alphabetLine + "\x1b[?03l\x1b[?47hXY\x1b[022JZ"), resize(40, 2)}},
+	}
+}
+
+// rowText concatenates the text of a dumped row.
+func rowText(r Row) string {
+	var b strings.Builder
+	for _, cell := range r.Cells {
+		b.WriteString(cell.Text)
+	}
+	return b.String()
+}
+
+// TestHistoryPartitionInvariance feeds each program whole and split at every
+// byte of one feed. Both terminals must reach the same state, so a cut moves
+// the trim, never the result.
+func TestHistoryPartitionInvariance(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, historyCap{rows: 1, cells: 4096})
+	defer p.close(t)
+	for _, s := range []script{
+		{"partial-trim-then-wrap", 4, 2, []step{feed("A\r\nB\r\nC\r\nD"), feed("EFGH" + alphabetLine[:80]), resize(6, 3)}},
+		{"deccolm-restore", 40, 2, []step{feed("\x1b[?40h\x1b[?3s" + alphabetLine + "\x1b[?3r"), resize(40, 2)}},
+		{"alt-ed22-then-resize", 4, 2, []step{feed("\x1b[?47habc\r\ndef\x1b[22Jxyz"), resize(3, 1), resize(6, 3)}},
+		{"numeric-deccolm-and-ed22", 40, 2, []step{feed("\x1b[?40;03h" + alphabetLine + "\x1b[?03l\x1b[?47hXY\x1b[022JZ"), resize(40, 2)}},
+	} {
+		t.Run(s.name, func(t *testing.T) {
+			base, baseGot, err := p.final(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cutStep := 0
+			if s.name == "partial-trim-then-wrap" {
+				cutStep = 1
+			}
+			text := s.steps[cutStep].text
+			for cut := 1; cut < len(text); cut++ {
+				split := s
+				split.steps = slices.Concat(s.steps[:cutStep], []step{feed(text[:cut]), feed(text[cut:])}, s.steps[cutStep+1:])
+				splitWant, splitGot, err := p.final(split)
+				if err != nil {
+					t.Fatalf("cut %d: %v", cut, err)
+				}
+				if diff := Compare(base, splitWant); diff != "" {
+					t.Fatalf("cut %d: probe differs from the whole feed: %s", cut, diff)
+				}
+				if diff := Compare(baseGot, splitGot); diff != "" {
+					t.Fatalf("cut %d: vt differs from the whole feed: %s", cut, diff)
+				}
+			}
+		})
+	}
+}
+
+// TestCappedParityIsNotNativeParity pins that the capped reference is a
+// contract, not native Ghostty: at 4 columns with a one-row history limit, the
+// capped input to the reflow starts at E while native Ghostty starts at A.
+// Never describe capped parity as native byte-budget parity.
+func TestCappedParityIsNotNativeParity(t *testing.T) {
+	s := script{"widen-after-eviction", 4, 2, []step{feed("ABCDEFGHIJKLM"), resize(6, 2)}}
+	native := startScripts(t, scriptTimeFactor*90*time.Second, historyCap{})
+	defer native.close(t)
+	want, _, err := native.final(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want.Screen.History) != 1 || rowText(want.Screen.History[0]) != "ABCDEF" {
+		t.Errorf("native history: %v", want.Screen.History)
+	}
+	if rowText(want.Screen.Rows[0]) != "GHIJKL" || rowText(want.Screen.Rows[1]) != "M" {
+		t.Errorf("native rows: %q %q", rowText(want.Screen.Rows[0]), rowText(want.Screen.Rows[1]))
+	}
+	capped := startScripts(t, scriptTimeFactor*90*time.Second, historyCap{rows: 1, cells: 64})
+	defer capped.close(t)
+	cappedWant, _, err := capped.final(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cappedWant.Screen.History) != 0 {
+		t.Errorf("capped history: %v", cappedWant.Screen.History)
+	}
+	if rowText(cappedWant.Screen.Rows[0]) != "EFGHIJ" || rowText(cappedWant.Screen.Rows[1]) != "KLM" {
+		t.Errorf("capped rows: %q %q", rowText(cappedWant.Screen.Rows[0]), rowText(cappedWant.Screen.Rows[1]))
+	}
+	capped.require(t, "capped", s)
+}
+
+func productCapCases() (script, script) {
+	head := script{"product-cap-head", 5, 4, []step{feed("Y\x1b[60000b"), resize(12, 6), resize(7, 4), feed("\x1b[6nZ")}}
+	cells := script{"product-cell-cap", 1024, 2, []step{feed(strings.Repeat("x\r\n", 2051)), resize(512, 2), resize(1024, 2)}}
+	return head, cells
+}
+
+func TestProductCap(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, productCap)
+	defer p.close(t)
+	s, cells := productCapCases()
+	p.require(t, "product cap", s)
+	evicted := false
+	for _, m := range p.marks {
+		evicted = evicted || m.trim > 0
+	}
+	if !evicted {
+		t.Error("product-cap program never evicted")
+	}
+	p.require(t, "product cell cap", cells)
+}
+
+// TestAlternateResizePruneRejected is the negative control of the pruned
+// flag. ED 22 fills two 45-row alternate pages at 1024 columns; growing the
+// rows with the cursor at the top needs a third page under Ghostty's
+// two-page minimum, so Ghostty prunes the history page by its own policy
+// during the resize, before the resize erases the alternate history. The
+// probe must reject the step, not report pruned 0.
+func TestAlternateResizePruneRejected(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, productCap)
+	defer p.close(t)
+	s := script{"alt-resize-prune", 1024, 45, []step{feed("\x1b[?47h\x1b[45;1HX\x1b[22J"), resize(512, 46)}}
+	if _, err := p.difference(s); !errors.Is(err, errPruned) {
+		t.Fatalf("alternate resize after a prune: got %v, want %v", err, errPruned)
+	}
+}
+
+// TestAlternateFeedPruneRejected is the negative control of the pruned flag
+// for a feed. Each ED 22 at 1024 columns moves a 45-row page of the alternate
+// screen into its history; the second needs a third page, and Ghostty prunes
+// the first by its own byte policy while the feed runs. The probe must
+// report the prune, and the harness must reject the step as outside the
+// oracle domain.
+func TestAlternateFeedPruneRejected(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, productCap)
+	defer p.close(t)
+	s := script{"alt-feed-prune", 1024, 45, []step{feed("\x1b[?47h\x1b[45;1HX\x1b[22J\x1b[45;1HY\x1b[22J")}}
+	if _, err := p.difference(s); !errors.Is(err, errPruned) {
+		t.Fatalf("feed that prunes an alternate page: got %v, want %v", err, errPruned)
+	}
+	if _, _, err := p.final(s); !errors.Is(err, errPruned) {
+		t.Fatalf("final state of a pruned feed: %v", err)
+	}
+	// Make a stale reader finish even if it mistakes the 2x1 header for
+	// a byte count. The following script must start on a new screen.
+	p.require(t, "fresh script", script{"after-prune", 2, 1, []step{feed(strings.Repeat("\x00", 1<<16)+"A")}})
+}
+
+// tableLines is the content of the first page in the page-table cases: n rows
+// that each hold one hyperlink, one style, or the given text.
+func tableLines(n int, row func(i int) string) string {
+	var b strings.Builder
+	for i := range n {
+		b.WriteString(row(i) + "\r\n")
+	}
+	return b.String()
+}
+
+// tablePageCase fills a 231-row page at 200 columns with first, then plain
+// rows, then pages of soft-wrapped rows; narrows without reflow, writes a
+// spacer head at the right edge of row 37, and widens without reflow. The
+// wraps the widening keeps depend on where Ghostty's second page starts,
+// which depends on the tables the first page grew (review 2a, high).
+func tablePageCase(name, first string) script {
+	head := first + strings.Repeat(strings.Repeat("B", 250)+"\r\n", 120)
+	return script{name, 200, 50, []step{feed(head), feed("\x1b[?7l"), resize(100, 50), feed("\x1b[37;100H\x1b[?7h界\x1b[?7l"), resize(150, 50)}}
+}
+
+func pageTableCases() []script {
+	link := func(i int) string {
+		return fmt.Sprintf("\x1b]8;;file://host/home/user/project/src/file000_%02d.txt\x1b\\f\x1b]8;;\x1b\\", i+1)
+	}
+	style := func(i int) string { return fmt.Sprintf("\x1b[38;2;%d;%d;7mX\x1b[m", i%256, i/256) }
+	plain := func(int) string { return "S" }
+	// A blank row in the middle of the source defers its destination row:
+	// Ghostty puts it in a page only when the next row writes, with the page
+	// of that row (review 2a, medium); the control writes the row.
+	deferred := func(name, middle string) script {
+		return script{name, 533, 80, []step{feed("\x1b[?7l"), resize(200, 80),
+			feed(strings.Repeat("a\r\n", 85) + middle + "\r\n" + strings.Repeat("b\r\n", 88) + "b"),
+			feed("\x1b[?7h"), resize(534, 80), feed("\x1b[?7l"), resize(100, 80),
+			feed("\x1b[?7h\x1b[26;1H" + strings.Repeat("w", 101) + "\x1b[76;100H界\x1b[?7l"), resize(150, 80)}}
+	}
+	return []script{
+		tablePageCase("tables-5-links", tableLines(5, link)+tableLines(226, plain)),
+		tablePageCase("tables-20-links", tableLines(20, link)+tableLines(211, plain)),
+		tablePageCase("tables-231-links", tableLines(231, link)),
+		tablePageCase("tables-110-styles", tableLines(110, style)+tableLines(121, plain)),
+		tablePageCase("tables-100-styles", tableLines(100, style)+tableLines(131, plain)),
+		tablePageCase("tables-231-styles", tableLines(231, style)),
+		tablePageCase("tables-693-clusters", strings.Repeat("e\u0301", 693)+"\r\n"+tableLines(230, plain)),
+		deferred("deferred-blank-row", ""),
+		deferred("deferred-blank-row-control", "c"),
+	}
+}
+
+func TestCursorLinkAfterPageGrowth(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, productCap)
+	defer p.close(t)
+	for _, length := range []int{1920, 1952, 1984} {
+		first := "\x1b]8;;" + strings.Repeat("s", length) + "\x1b\\" + strings.Repeat("x", 96) + "\x1b]8;;\x1b\\"
+		second := "\x1b]8;id=w;file://g\x1b\\" + strings.Repeat("f", 17)
+		for _, steps := range [][]step{
+			{feed(first + second), feed("z")},
+			{feed(first), feed(second[:len(second)-11]), feed("f"), feed("ffffffffff"), feed("z")},
+		} {
+			p.require(t, $"first URI {length} bytes", script{"cursor-link-growth", 200, 4, steps})
+		}
+	}
+}
+
+// TestPageTablesMatchGhostty runs the page-table and deferred-row cases at
+// the product cap, which keeps every page of them.
+func TestPageTablesMatchGhostty(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, productCap)
+	defer p.close(t)
+	for _, s := range pageTableCases() {
+		p.require(t, s.name, s)
+	}
+}

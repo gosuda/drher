@@ -1,0 +1,237 @@
+package vt
+
+import "strings"
+
+type PromptInput byte
+
+const (
+	CommandOutput PromptInput = iota
+	PromptText
+	CommandInput
+	CommandInputUntilEOL
+)
+
+type CellContent byte
+
+const (
+	OutputCell CellContent = iota
+	PromptCell
+	InputCell
+)
+
+func (e *emulator) cellStamp() cellStamp {
+	stamp := cellStamp(min(e.input, CommandInput))
+	if e.protected {
+		stamp |= protectedCell
+	}
+	return stamp
+}
+
+type PromptMark byte
+
+const (
+	NoPrompt PromptMark = iota
+	PromptContinuation
+	PromptStart
+)
+
+type PromptClick byte
+
+const (
+	NoPromptClick PromptClick = iota
+	ClickEventsAbsolute
+	ClickEventsRelative
+	ClickMovesLine
+	ClickMovesMultiple
+	ClickMovesConservativeVertical
+	ClickMovesSmartVertical
+)
+
+type promptRedraw byte
+
+const (
+	redrawAll promptRedraw = iota
+	redrawNone
+	redrawLast
+)
+
+func (e *emulator) promptMark(payload string) {
+	action, options, _ := strings.Cut(payload, ";")
+	switch action {
+	case "A", "N":
+		e.freshLine()
+		if e.x == 0 && e.row(e.y).continuation {
+			e.cutWrap(e.y)
+		}
+		e.setRedraw(options)
+		e.setClick(options)
+		e.startPrompt(options)
+	case "L":
+		if payload == "L" {
+			e.freshLine()
+		}
+	case "P":
+		e.startPrompt(options)
+	case "B":
+		e.input = CommandInput
+	case "I":
+		e.input = CommandInputUntilEOL
+	case "C", "D":
+		e.input = CommandOutput
+		if action == "C" && e.x == 0 {
+			e.row(e.y).prompt = NoPrompt
+		}
+	}
+}
+
+func (e *emulator) freshLine() {
+	if e.x != 0 && e.x != e.left {
+		e.carriageReturn()
+		e.index()
+	}
+}
+
+func promptOption(options, key string) string {
+	for option := range strings.SplitSeq(options, ";") {
+		if name, value, found := strings.Cut(option, "="); found && name == key {
+			return value
+		}
+	}
+	return ""
+}
+
+func (e *emulator) setRedraw(options string) {
+	switch promptOption(options, "redraw") {
+	case "0":
+		e.redraw = redrawNone
+	case "1":
+		e.redraw = redrawAll
+	case "last":
+		e.redraw = redrawLast
+	}
+}
+
+func (e *emulator) setClick(options string) {
+	switch promptOption(options, "click_events") {
+	case "1":
+		e.click = ClickEventsAbsolute
+		return
+	case "2":
+		e.click = ClickEventsRelative
+		return
+	}
+	switch promptOption(options, "cl") {
+	case "line":
+		e.click = ClickMovesLine
+	case "m":
+		e.click = ClickMovesMultiple
+	case "v":
+		e.click = ClickMovesConservativeVertical
+	case "w":
+		e.click = ClickMovesSmartVertical
+	}
+}
+
+func (e *emulator) startPrompt(options string) {
+	e.input = PromptText
+	mark := PromptStart
+	if kind := promptOption(options, "k"); kind == "s" || kind == "c" {
+		mark = PromptContinuation
+	}
+	e.row(e.y).prompt = mark
+}
+
+func (e *emulator) atPrompt() bool {
+	if e.alternate || e.input == CommandOutput {
+		return false
+	}
+	for y := e.height-1; y >= 0; y-- {
+		r := e.row(y)
+		if r.prompt != NoPrompt {
+			return true
+		}
+		if !r.blank && r.hasText(e.cols) {
+			break
+		}
+	}
+	return false
+}
+
+type rowRange struct {
+	first, end int
+}
+
+func (p *page) promptRow(h *scrollback, y int) *line {
+	if y < 0 {
+		return &h.lines[(h.start+h.count+y)%len(h.lines)]
+	}
+	return p.row(y)
+}
+
+func (p *page) redrawRows(h *scrollback, mode promptRedraw, reflow bool) rowRange {
+	if p.input == CommandOutput || mode == redrawNone {
+		return rowRange{}
+	}
+	if mode == redrawLast {
+		return p.lastPromptLine(h, reflow)
+	}
+	y := p.y
+	for y >= -h.count && p.promptRow(h, y).prompt == NoPrompt {
+		y--
+	}
+	if y < -h.count {
+		return rowRange{}
+	}
+	first := y
+	for p.promptRow(h, first).prompt == PromptContinuation {
+		if first == -h.count {
+			first = y
+			break
+		}
+		if p.promptRow(h, first-1).prompt == NoPrompt {
+			break
+		}
+		first--
+	}
+	return rowRange{first, len(p.rows)}
+}
+
+func (p *page) lastPromptLine(h *scrollback, reflow bool) rowRange {
+	first, last := p.y, p.y
+	if reflow {
+		for first > -h.count && p.promptRow(h, first).continuation && p.promptRow(h, first-1).prompt != NoPrompt {
+			first--
+		}
+		last = first
+		for last+1 < len(p.rows) && p.promptRow(h, last).wrapped && p.promptRow(h, last+1).prompt != NoPrompt {
+			last++
+		}
+	}
+	return rowRange{first, last+1}
+}
+
+func (l *layout) discardable(r *line, row int) bool {
+	if r.prompt != NoPrompt || row == l.redraw.first && l.redraw.end != 0 || len(l.imageRow(row)) != 0 {
+		return false
+	}
+	return row >= l.redraw.first && row < l.redraw.end || r.contentEnd() == 0
+}
+
+func (l *layout) blankPrompt(r *line, row int, p *page) {
+	if l.started && l.x != 0 {
+		l.y++
+		l.started = false
+	}
+	if !l.started {
+		l.begin(true)
+	}
+	l.x, l.started = 0, false
+	l.rows[l.y%len(l.rows)].prompt = r.prompt
+	if row == p.y {
+		l.cursor.y = l.y
+	}
+	if p.hasSaved && row == p.saved.y {
+		l.saved.y = l.y
+	}
+	l.y++
+}

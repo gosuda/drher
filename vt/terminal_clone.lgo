@@ -1,0 +1,211 @@
+package vt
+
+import (
+	"maps"
+	"slices"
+)
+
+// A fixed-width clone fills a page row by row and a row either fits the
+// page as it stands or the page stops before it (G/PageList.zig:3390-3469
+// resizeWithoutReflowGrowCols). Counting what a row needs is not enough:
+// grapheme and hyperlink string chunks live in bitmap allocators and an
+// allocation cannot span two bitmap words, so a row can fail on packing
+// while the page still has free chunks in total. clonePage carries the
+// packing state of the page being filled: the usage its rows tally to and
+// its two chunk indexes, with chunk and table limits cached from its
+// capacity. Trials mutate those indexes in place, in row order as the
+// clone allocates them (G/page.zig:964-1185 clonePartialRowFromMode). A
+// failed row leaves its partial allocations in the indexes, so the caller
+// discards the clonePage instead of reusing it.
+type clonePage struct {
+	page       *span
+	glyphs     chunkIndex
+	strings    chunkIndex
+	gwords     int
+	swords     int
+	slots      int
+	room       int
+	styleItems int
+	linkItems  int
+}
+
+func newClonePage(page *span) *clonePage {
+	c := &clonePage{page: page}
+	_, gc := bitmapLayout(page.capacity.graphemeBytes, graphemeChunk)
+	c.gwords = gc / 64
+	c.swords = page.stringWords()
+	c.slots = graphemeSlots(page.capacity.graphemeBytes)
+	c.room = page.capacity.linkCellRoom()
+	_, c.styleItems = setLayout(page.capacity.styles, styleItem, styleAlign)
+	_, c.linkItems = setLayout(page.capacity.linkBytes/linkItem, linkItem, linkAlign)
+	return c
+}
+
+// takeLinkStrings allocates the uri chunks of l and then its id chunks,
+// as linkIndex.allocate does on the page itself. It reports false when
+// either allocation finds no contiguous run, undoing the uri allocation.
+func takeLinkStrings(b *chunkIndex, l *link, limit int) bool {
+	uri := chunks(len(l.uri), stringChunk)
+	at, ok := b.take(uri, limit)
+	if !ok {
+		return false
+	}
+	if l.id != "" {
+		if _, ok := b.take(chunks(len(l.id), stringChunk), limit); !ok {
+			b.release(at, uri)
+			return false
+		}
+	}
+	return true
+}
+
+func (s *span) seedBackfill(src *span) {
+	s.usage = src.usage
+	s.usage.styles = maps.Clone(src.usage.styles)
+	s.usage.links = maps.Clone(src.usage.links)
+	s.glyphs = chunkIndex{words: slices.Clone(src.glyphs.words), first: src.glyphs.first}
+	s.links.strings = chunkIndex{words: slices.Clone(src.links.strings.words), first: src.links.strings.first}
+}
+
+// rowAttempt is the trial state for one row of a clone: the page's chunk indexes, borrowed and mutated in place, and the tallies the row would add to its usage. A failed attempt is discarded with its clonePage, never rolled back.
+type rowAttempt struct {
+	page       *span
+	glyphs     *chunkIndex
+	strings    *chunkIndex
+	gwords     int
+	swords     int
+	slots      int
+	room       int
+	styleItems int
+	linkItems  int
+	clusters   int
+	linked     int
+	styles     int
+	links      int
+	newStyles  []ink
+	newLinks   []link
+}
+
+// newAttempt seeds a trial from the page being filled: its chunk indexes are borrowed, not copied, and its counters and cached limits are read from the clonePage and its current usage. The caller discards the attempt (and its clonePage) when accountCell fails.
+func (c *clonePage) newAttempt() rowAttempt {
+	return rowAttempt{
+		page:       c.page,
+		glyphs:     &c.glyphs,
+		strings:    &c.strings,
+		gwords:     c.gwords,
+		swords:     c.swords,
+		slots:      c.slots,
+		room:       c.room,
+		styleItems: c.styleItems,
+		linkItems:  c.linkItems,
+		clusters:   c.page.usage.clusters,
+		linked:     c.page.usage.linked,
+		styles:     len(c.page.usage.styles),
+		links:      len(c.page.usage.links),
+	}
+}
+
+// accountGrapheme allocates an extended cell's grapheme chunks, if any.
+func (a *rowAttempt) accountGrapheme(r *line, x int) (bool, dimension) {
+	if r.cells[x].extended {
+		if a.clusters >= a.slots {
+			return false, graphemeTable
+		}
+		if _, ok := a.glyphs.take(graphemeChunks(r.codepoints(x)), a.gwords); !ok {
+			return false, graphemeTable
+		}
+		a.clusters++
+	}
+	return true, tableCount
+}
+
+// isNewLink reports that l is not yet on the page and has not already
+// been allocated for an earlier cell of this row.
+func (a *rowAttempt) isNewLink(l *link) bool {
+	return (a.page.usage.links[*l] ?? 0) == 0 && !slices.Contains(a.newLinks, *l)
+}
+
+// accountLink allocates a linked cell's room and, for a new link, its
+// strings and set slot.
+func (a *rowAttempt) accountLink(p paint) (bool, dimension) {
+	if l := p.link; l != nil {
+		if a.linked >= a.room {
+			return false, linkCellTable
+		}
+		if a.isNewLink(l) {
+			if !takeLinkStrings(a.strings, l, a.swords) {
+				return false, stringTable
+			}
+			if a.links+1 > a.linkItems-1 {
+				return false, linkTable
+			}
+			a.newLinks = append(a.newLinks, *l)
+			a.links++
+		}
+		a.linked++
+	}
+	return true, tableCount
+}
+
+// accountStyle allocates the set slot of a cell's style, if it is new.
+func (a *rowAttempt) accountStyle(p paint) (bool, dimension) {
+	if styled(p) && (a.page.usage.styles[p.ink] ?? 0) == 0 && !slices.Contains(a.newStyles, p.ink) {
+		if a.styles+1 > a.styleItems-1 {
+			return false, styleTable
+		}
+		a.newStyles = append(a.newStyles, p.ink)
+		a.styles++
+	}
+	return true, tableCount
+}
+
+// accountCell accounts one cell in Ghostty's allocation order: grapheme
+// chunks, then the linked-cell room, the new link's strings and set slot,
+// then the style slot.
+func (a *rowAttempt) accountCell(r *line, x int) (bool, dimension) {
+	if ok, dim := a.accountGrapheme(r, x); !ok {
+		return false, dim
+	}
+	p := r.paintAt(x)
+	if ok, dim := a.accountLink(p); !ok {
+		return false, dim
+	}
+	return a.accountStyle(p)
+}
+
+// plainRow reports that r is plain: it has no grapheme marks and only
+// default paint in its valid cells, so it needs no table allocations and
+// tallies to nothing.
+func plainRow(r *line) bool {
+	if r.marks != nil {
+		return false
+	}
+	for _, p := range r.paints[:min(len(r.paints), r.valid())] {
+		if !p.empty() {
+			return false
+		}
+	}
+	return true
+}
+
+// tryRow reports that the page takes row r without growing any table, in
+// the order Ghostty's clone allocates a cell: grapheme chunks, then the
+// linked-cell room, the new link's strings and set slot, then the style
+// slot (G/page.zig:1042-1135). A plain row takes no per-cell accounting.
+// On success it tallies the row into the page usage, its allocations
+// already in place. On failure it leaves the partial allocations in the
+// clonePage indexes and returns the dimension that ran out; the caller
+// must discard the clonePage instead of reusing it.
+func (c *clonePage) tryRow(r *line) (bool, dimension) {
+	if plainRow(r) {
+		return true, tableCount
+	}
+	a := c.newAttempt()
+	for x := range r.valid() {
+		if ok, dim := a.accountCell(r, x); !ok {
+			return false, dim
+		}
+	}
+	r.tally(&c.page.usage)
+	return true, tableCount
+}

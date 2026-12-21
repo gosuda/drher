@@ -1,0 +1,165 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+// Each image has two opaque pixels: red first, then blue. C=1 keeps
+// the adjacent text marker on the same row as the image anchor.
+const (
+	scrollVerticalPair   = "\x1b_Ga=T,f=32,s=1,v=2,c=1,r=2,C=1,i=31,q=2;/wAA/wAA//8=\x1b\\"
+	scrollHorizontalPair = "\x1b_Ga=T,f=32,s=2,v=1,c=2,r=1,C=1,i=32,q=2;/wAA/wAA//8=\x1b\\"
+	scrollRedPixel       = "\xff\x00\x00\xff"
+	scrollBluePixel      = "\x00\x00\xff\xff"
+)
+
+func expectScrollPairAt(t *testing.T, pics []screen.Placement, x, y int) {
+	t.Helper()
+	if len(pics) != 1 || pics[0].Column != x || pics[0].Row != y || pics[0].Image.RGBA != scrollRedPixel+scrollBluePixel {
+		t.Fatalf("want intact red-blue pair at (%d,%d), got %+v", x, y, pics)
+	}
+}
+
+func expectScrollPixel(t *testing.T, p screen.Placement, rgba string) {
+	t.Helper()
+	if p.Columns != 1 || p.Rows != 1 || p.Image.Width != 1 || p.Image.Height != 1 || p.Image.RGBA != rgba {
+		t.Fatalf("want one cell with pixel %x, got %+v", rgba, p)
+	}
+}
+
+func TestTerminalImagesFollowFullScrollOnceAndKeepPublishedPixels(t *testing.T) {
+	term := newTerm(t, 6, 4)
+	term.Feed([]byte("\x1b[2;2H" + scrollVerticalPair + "\x1b[CX"))
+	initial := term.Placements()
+	expectScrollPairAt(t, initial, 1, 1)
+	term.Feed([]byte("\x1b[4H\n"))
+	moved := term.Placements()
+	expectScrollPairAt(t, moved, 1, 0)
+	if picture(t, term).Row(0)[2].Cluster != "X" {
+		t.Fatal("scroll detached the image from its text row")
+	}
+	term.Feed([]byte("\x1b[S"))
+	clipped := term.Placements()
+	if len(clipped) != 1 || clipped[0].Row != 0 || clipped[0].Column != 1 || clipped[0].ID != initial[0].ID {
+		t.Fatalf("top-clipped image lost its anchor or identity: %+v", clipped)
+	}
+	expectScrollPixel(t, clipped[0], scrollBluePixel)
+	if clipped[0].Image.Key == initial[0].Image.Key {
+		t.Fatal("cropped pixels retained the original native image key")
+	}
+	term.Feed([]byte("\x1b[S"))
+	if len(term.Placements()) != 0 {
+		t.Fatal("a fully scrolled-out image is still visible")
+	}
+	term.Feed([]byte("\x1b[H\x1b_Ga=p,i=31,p=7,c=1,r=2,C=1,q=2;\x1b\\"))
+	expectScrollPairAt(t, term.Placements(), 0, 0)
+	expectScrollPairAt(t, initial, 1, 1)
+	expectScrollPairAt(t, moved, 1, 0)
+	expectScrollPixel(t, clipped[0], scrollBluePixel)
+}
+
+func TestTerminalImageCursorScrollKeepsTheNewImageIntact(t *testing.T) {
+	term := newTerm(t, 6, 4)
+	term.Feed([]byte("\x1b[4;2H\x1b_Ga=T,f=32,s=1,v=3,c=1,r=3,i=33,q=2;/wAA/wD/AP8AAP//\x1b\\"))
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Row != 1 || pics[0].Column != 1 || pics[0].Rows != 3 {
+		t.Fatalf("two lines of cursor scroll clipped or moved the image twice: %+v", pics)
+	}
+	if pics[0].Image.RGBA != scrollRedPixel+"\x00\xff\x00\xff"+scrollBluePixel {
+		t.Fatal("the image was cropped before the cursor finished scrolling")
+	}
+}
+
+func TestTerminalImageScrollRespectsBothMarginsAndDirection(t *testing.T) {
+	term := newTerm(t, 6, 5)
+	term.Feed([]byte("\x1b[2;3H" + scrollVerticalPair + "\x1b[3;1H" + scrollHorizontalPair))
+	before := term.Placements()
+	for _, edit := range []string{"\x1b[H\x1b[L", "\x1b[M"} {
+		term.Feed([]byte(edit))
+		pics := term.Placements()
+		if len(pics) != 2 || pics[0].Row != 1 || pics[1].Row != 2 {
+			t.Fatalf("text edit %q moved a placement: %+v", edit, pics)
+		}
+	}
+	term.Feed([]byte("\x1b[?69h\x1b[2;5s\x1b[2;4r\x1b[2T"))
+	pics := term.Placements()
+	if len(pics) != 2 || pics[0].Row != 3 || pics[0].Column != 2 {
+		t.Fatalf("scroll down did not clip at the bottom margin: %+v", pics)
+	}
+	expectScrollPixel(t, pics[0], scrollRedPixel)
+	expectScrollPairAt(t, pics[1:], 0, 2)
+	term.Feed([]byte("\x1b[99S"))
+	expectScrollPairAt(t, term.Placements(), 0, 2)
+	if len(before) != 2 || before[0].Row != 1 || before[0].Rows != 2 || before[0].Image.RGBA != scrollRedPixel+scrollBluePixel {
+		t.Fatalf("scroll changed a published placement: %+v", before)
+	}
+}
+
+func TestTerminalImageClearsRespectHistoryAndAlternateLifetime(t *testing.T) {
+	term := newTerm(t, 6, 4)
+	term.Feed([]byte("old\x1b[S\x1b[2;2H" + scrollVerticalPair + "\x1b[3J"))
+	primary := term.Placements()
+	expectScrollPairAt(t, primary, 1, 1)
+	term.Feed([]byte("\x1b[?1049h\x1b[4;3H" + scrollHorizontalPair + "\x1b[?1049l"))
+	expectScrollPairAt(t, term.Placements(), 1, 1)
+	term.Feed([]byte("\x1b[?47h"))
+	alternate := term.Placements()
+	expectScrollPairAt(t, alternate, 2, 3)
+	for _, erase := range []string{"\x1b[?1047l\x1b[?47h", "\x1b[?47l\x1b[?1049h", "\x1b[2J", "\x1b[22J"} {
+		term.Feed([]byte(erase))
+		if len(term.Placements()) != 0 {
+			t.Fatalf("%q left an alternate image visible", erase)
+		}
+		term.Feed([]byte("\x1b[4;3H" + scrollHorizontalPair))
+	}
+	term.Feed([]byte("\x1b[?47l"))
+	expectScrollPairAt(t, term.Placements(), 1, 1)
+	term.Feed([]byte("\x1bc\x1b[?47h"))
+	if len(term.Placements()) != 0 {
+		t.Fatal("reset retained the inactive alternate screen's image")
+	}
+	expectScrollPairAt(t, primary, 1, 1)
+	expectScrollPairAt(t, alternate, 2, 3)
+}
+
+func TestTerminalImageChunksDoNotCrossScreens(t *testing.T) {
+	const start = "\x1b_Ga=T,f=32,s=1,v=2,c=1,r=2,C=1,i=31,q=2,m=1;/wAA\x1b\\"
+	const finish = "\x1b_Gm=0;/wAA//8=\x1b\\"
+	term := newTerm(t, 6, 4)
+	term.Feed([]byte(start + "\x1b[?47h" + finish))
+	if len(term.Placements()) != 0 {
+		t.Fatal("an alternate screen completed the primary screen's transfer")
+	}
+	term.Feed([]byte(start + finish))
+	expectScrollPairAt(t, term.Placements(), 0, 0)
+}
+
+func TestTerminalResizeClipsImagesOnBothPagesWithoutChangingHeldViews(t *testing.T) {
+	term := newTerm(t, 6, 4)
+	term.Feed([]byte("\x1b[1;4H" + scrollHorizontalPair + "\x1b[2;6H" + scrollVerticalPair + "\x1b[H"))
+	primary := term.Placements()
+	term.Feed([]byte("\x1b[?47h\x1b[2;1H" + scrollVerticalPair + "\x1b[H"))
+	alternate := term.Placements()
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Column != 0 || pics[0].Row != 1 {
+		t.Fatalf("resize left wrong alternate placement: %+v", pics)
+	}
+	expectScrollPixel(t, pics[0], scrollRedPixel)
+	term.Feed([]byte("\x1b[?47l"))
+	pics = term.Placements()
+	if len(pics) != 2 || pics[0].Column != 3 || pics[0].Row != 0 || pics[1].Column != 3 || pics[1].Row != 1 {
+		t.Fatalf("resize left wrong primary placements: %+v", pics)
+	}
+	for _, pic := range pics {
+		expectScrollPixel(t, pic, scrollRedPixel)
+	}
+	if len(primary) != 2 || primary[0].Columns != 2 || primary[1].Column != 5 {
+		t.Fatalf("resize compacted a published slice: %+v", primary)
+	}
+	expectScrollPairAt(t, alternate, 0, 1)
+}

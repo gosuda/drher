@@ -13,6 +13,16 @@ const screenBody = "kitty 17 2 0 0 0 0 0 1\nprompt 1 input 1 line\ncharset ascii
 	"history 0\nrow 0 wrap=1 cont=0 prompt\nc 0 U+D55C,U+0301 wide p255 #00ff01 p2 BIFKRHSOu5 i2:62 1 prompt 1\n" +
 	"c 1 - spacer_tail - - - --------u0 - 0 output 0\n"
 
+const scriptScreenBody = "kitty 17 2 0 0 0 0 0 1\nprompt 1 input 1 line\ncharset ascii utf8 british dec_special G0 G1 G2\n" +
+	"saved 0 0 0 1 1\npen - - - --------u0\ncharset utf8 utf8 utf8 utf8 G0 G2 -\n" +
+	"history 0\npages 1/45/1024/128/8192/2048/192/64/0/0/0/0/0/0/0\nrow 0 wrap=1 cont=0 prompt\nc 0 U+D55C,U+0301 wide p255 #00ff01 p2 BIFKRHSOu5 i2:62 1 prompt 1\n" +
+	"c 1 - spacer_tail - - - --------u0 - 0 output 0\n"
+
+const scriptRecords = "v5\ndim 2 1\nscreen alternate\ntrim 0\nepoch 0\npruned 0\ntitle 6162\ndirectory 2f\ncontinuation 1b5b\n" +
+	"modes a4 d7 d25 d47 d1000 d1006\nsaved-modes d25\ndefault-modes d7\ninput normal sgr 1 false pointer 1\n" +
+	"core main 65 last 0 block 1\nmargins 0 0 0 1\ntabs 01\ncolors - #000000 -\npalette 1:#ffaa00\n" +
+	cursorRecords + "link 3 e61:62\n" + scriptScreenBody + "other primary\n" + cursorRecords + "link 3 -\n" + scriptScreenBody + "reply 0 1b5b306e\nreply 1 1b5b313b3252\n"
+
 const records = "v5\ndim 2 1\nscreen alternate\ntitle 6162\ndirectory 2f\ncontinuation 1b5b\n" +
 	"modes a4 d7 d25 d47 d1000 d1006\nsaved-modes d25\ndefault-modes d7\ninput normal sgr 1 false pointer 1\n" +
 	"core main 65 last 0 block 1\nmargins 0 0 0 1\ntabs 01\ncolors - #000000 -\npalette 1:#ffaa00\n" +
@@ -59,6 +69,72 @@ func TestParseRejectsMalformedRecords(t *testing.T) {
 			}
 		}
 		checkFailure(Parse(input))
+	}
+}
+
+func TestParseRejectsMalformedScriptCounters(t *testing.T) {
+	parseScript := func(text string) (Dump, error) {
+		p := parser{rest: text, script: true}
+		return p.parse()
+	}
+	if _, err := parseScript(scriptRecords); err != nil {
+		t.Fatalf("valid script records: %v", err)
+	}
+	attacks := [][2]string{
+		{"trim 0", "trim"}, {"trim 0", "trim 00"}, {"trim 0", "trims 0"}, {"epoch 0", "epoch 1 0"}, {"epoch 0", "epoch x"}, {"pruned 0", "pruned"}, {"pruned 0", "pruned 2"}, {"screen alternate", "screen alternate\npruned 0"},
+	}
+	for _, attack := range attacks {
+		input := strings.Replace(scriptRecords, attack[0], attack[1], 1)
+		checkFailure := func(d Dump, err error) {
+			failure, ok := errors.AsType[*ParseError](err)
+			if !ok || failure.Line < 1 || errors.Unwrap(failure) == nil {
+				t.Errorf("replacing %q with %q: want a located parse error, got %v", attack[0], attack[1], err)
+			}
+			if Compare(Dump{}, d) != "" || d.Rows != nil || d.Other.Rows != nil || d.Modes != nil || d.SavedModes != nil || d.DefaultModes != nil || d.Replies != nil {
+				t.Errorf("replacing %q with %q leaked a partial dump: %+v", attack[0], attack[1], d)
+			}
+		}
+		checkFailure(parseScript(input))
+	}
+}
+
+func TestScriptCellRunsStayWithinTheirRow(t *testing.T) {
+	const plain = " - narrow - - - --------u0 - 0 output 0\n"
+	const colored = " U+0041 narrow p2 - - B-------u0 - 1 output 0\n"
+	const row = "row 0 wrap=0 cont=0 none\n"
+	const prefix = row + "c 0" + colored + "c 1" + plain
+	const run = "repeat-cells 1 3\n"
+	read := func(text string, script bool) (Row, error) {
+		p := parser{rest: text, script: script, cellBudget: 4}
+		var cells []Cell
+		if !script {
+			cells = make([]Cell, 4)
+		}
+		return p.row(nil, cells, 4, false)
+	}
+	got, err := read(prefix+run, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := read(prefix+"c 2"+plain+"c 3"+plain, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for x, cell := range want.Cells {
+		if got.Cells[x] != cell {
+			t.Errorf("column %d: compact %+v, expanded %+v", x, got.Cells[x], cell)
+		}
+	}
+	if _, err := read(prefix+run, false); err == nil {
+		t.Error("standalone dump accepted a script cell run")
+	}
+	for _, tail := range []string{"0 3", "1 0", "1 1", "1 4", "1 03", "1 3 extra", "1 99999999999999999999999"} {
+		if _, err := read(prefix+"repeat-cells "+tail+"\n", true); err == nil {
+			t.Errorf("accepted run %q at column one of four", tail)
+		}
+	}
+	if _, err := read(row+"c 0"+strings.Replace(colored, "narrow", "wide", 1)+"repeat-cells 0 4\n", true); err == nil {
+		t.Error("repeated a wide head without its tail")
 	}
 }
 

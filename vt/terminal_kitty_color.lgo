@@ -1,0 +1,137 @@
+package vt
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/gosuda/drher/screen"
+)
+
+// kittyColorLimit is the most items one OSC 21 list may hold: each palette
+// index and each of the eight special keys may appear as a set, a reset, and a
+// query. A list that reaches the limit before its last segment is discarded
+// whole.
+const kittyColorLimit = 2 * (255 + 8)
+
+var kittySpecialNames = [...]string{"foreground", "background", "cursor"}
+
+// kittyColors runs one OSC 21 list. Slots 0 to 255 are the palette, and slots
+// 256 to 258 are the foreground, background and cursor colors. Other special
+// keys are accepted and ignored, as the reference ignores them.
+func (e *emulator) kittyColors(payload string, end Terminator) {
+	if !kittyListFits(payload) {
+		return
+	}
+	var reply []byte
+	for segment := range strings.SplitSeq(payload, ";") {
+		slot, value, ok := kittyItem(segment)
+		if !ok || slot < 0 {
+			continue
+		}
+		switch value {
+		case "":
+			e.palette[slot] = screen.Color{}
+		case "?":
+			if len(reply) == 0 {
+				reply = append(reply, "\x1b]21"...)
+			}
+			reply = e.appendKittyQuery(reply, slot)
+		default:
+			e.palette[slot] = parseColor(value)
+		}
+	}
+	if len(reply) == 0 {
+		return
+	}
+	if end == BEL {
+		reply = append(reply, '\a')
+	} else {
+		reply = append(reply, '\x1b', '\\')
+	}
+	e.writeReply(reply)
+}
+
+func (e *emulator) appendKittyQuery(dst []byte, slot int) []byte {
+	dst = append(dst, ';')
+	dst = appendKittyKey(dst, slot)
+	dst = append(dst, '=')
+	c := e.palette[slot]
+	if slot < 256 {
+		c = e.paletteColor(slot)
+	}
+	if c.Kind == screen.RGB {
+		dst = appendRGB8(dst, c)
+	}
+	return dst
+}
+
+func kittyListFits(payload string) bool {
+	count := 0
+	for segment := range strings.SplitSeq(payload, ";") {
+		if count >= kittyColorLimit {
+			return false
+		}
+		if _, _, ok := kittyItem(segment); ok {
+			count++
+		}
+	}
+	return true
+}
+
+// kittyItem reads one key=value segment. It reports the slot (-1 for a special
+// key the terminal does not store), the trimmed value, and whether the segment
+// is an item the reference accepts. A segment without "=" is a reset.
+func kittyItem(segment string) (int, string, bool) {
+	key, rest, _ := strings.Cut(segment, "=")
+	if key == "" {
+		return 0, "", false
+	}
+	slot, known := kittySlot(key)
+	if !known {
+		return 0, "", false
+	}
+	value := strings.Trim(rest, " ")
+	if value == "" || value == "?" {
+		return slot, value, true
+	}
+	if parseColor(value).Kind != screen.RGB {
+		return 0, "", false
+	}
+	return slot, value, true
+}
+
+func kittySlot(key string) (int, bool) {
+	switch key {
+	case "foreground":
+		return 256, true
+	case "background":
+		return 257, true
+	case "cursor":
+		return 258, true
+	case "selection_foreground", "selection_background", "cursor_text", "visual_bell", "second_transparent_background":
+		return -1, true
+	}
+	n, err := strconv.ParseUint(key, 10, 8)
+	return int(n), err == nil
+}
+
+func appendKittyKey(dst []byte, slot int) []byte {
+	if slot < 256 {
+		return strconv.AppendInt(dst, int64(slot), 10)
+	}
+	return append(dst, kittySpecialNames[slot-256]...)
+}
+
+func appendRGB8(dst []byte, c screen.Color) []byte {
+	dst = append(dst, "rgb:"...)
+	dst = appendByteHex(dst, c.RedOrIndex)
+	dst = append(dst, '/')
+	dst = appendByteHex(dst, c.Green)
+	dst = append(dst, '/')
+	return appendByteHex(dst, c.Blue)
+}
+
+func appendByteHex(dst []byte, v byte) []byte {
+	const digits = "0123456789abcdef"
+	return append(dst, digits[v>>4], digits[v&15])
+}

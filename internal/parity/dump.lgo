@@ -8,8 +8,10 @@ import (
 )
 
 type Dump struct {
-	Cols   int
-	Buffer string
+	Cols        int
+	Buffer      string
+	Trim, Epoch int
+	Pruned      bool
 	Core
 	Modes        []string
 	SavedModes   []string
@@ -52,6 +54,27 @@ type Screen struct {
 	Cursor Cursor
 	Registers
 	History, Rows []Row
+	Pages         []Page
+}
+
+// Page is one Ghostty backing page: the rows in use, the rows it holds, the
+// width it was made for, the capacity of its tables (styles, grapheme bytes,
+// string bytes, hyperlink bytes, linked cells), what the tables hold, and
+// the dead styles and hyperlinks its sets have not deleted.
+// Script mode reports the pages as a generator witness; Compare does not
+// compare them.
+type Page struct {
+	Rows, Capacity, Cols int
+	Tables, Usage        [5]int
+	DeadStyles, DeadLinks int
+}
+
+// standardTables is Ghostty's std_capacity tables (G/page.zig:2167-2174).
+var standardTables = [5]int{128, 8192, 2048, 192, 64}
+
+// Standard reports a page with the standard tables.
+func (p Page) Standard() bool {
+	return p.Tables == standardTables
 }
 
 type Cursor struct {
@@ -159,11 +182,11 @@ func screenDiff(prefix string, want, got Screen) string {
 		return fieldDiff(prefix+"screen", want.Registers, regs)
 	}
 	order := linkOrder{make(linkNames), make(linkNames)}
-	if diff := order.rowsDiff("history ", want.History, got.History); diff != "" {
-		return prefix + diff
+	if diff := order.rowsDiff(prefix+"history ", want.History, got.History); diff != "" {
+		return diff
 	}
-	if diff := order.rowsDiff("", want.Rows, got.Rows); diff != "" {
-		return prefix + diff
+	if diff := order.rowsDiff(prefix, want.Rows, got.Rows); diff != "" {
+		return diff
 	}
 	if diff := order.linkDiff(want.Link, got.Link); diff != "" {
 		return prefix + "screen Link" + diff
@@ -210,12 +233,23 @@ func (order linkOrder) linkDiff(want, got string) string {
 	return ""
 }
 
+func repeatsCells(cells, previous []Cell) bool {
+	return len(cells) != 0 && len(cells) == len(previous) && &cells[0] == &previous[0]
+}
+
 func (order linkOrder) rowsDiff(prefix string, want, got []Row) string {
 	if len(want) != len(got) {
 		return $"{prefix}rows: want {len(want)}, got {len(got)}"
 	}
 	for y, row := range want {
-		if diff := order.rowDiff(y, row, got[y]); diff != "" {
+		actual := got[y]
+		if y > 0 && repeatsCells(row.Cells, want[y-1].Cells) && repeatsCells(actual.Cells, got[y-1].Cells) {
+			row.Cells, actual.Cells = nil, nil
+		}
+		if diff := order.rowDiff(y, row, actual); diff != "" {
+			if prefix == "" {
+				return diff
+			}
 			return prefix + diff
 		}
 	}

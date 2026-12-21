@@ -1,0 +1,109 @@
+package parity
+
+import "testing"
+
+func TestStandaloneV5DoesNotRequireScriptCounters(t *testing.T) {
+	got, err := Parse(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := Compare(sample(), got); diff != "" {
+		t.Fatal(diff)
+	}
+}
+
+func sameCellsAfter(t *testing.T, first string) (Row, Row, *parser, error) {
+	t.Helper()
+	const blankCell = " - narrow - - - --------u0 - 0 output 0\n"
+	p := parser{
+		rest:       "row 0 wrap=0 cont=0 none\nc 0" + first + "c 1" + blankCell + "row 1 wrap=0 cont=1 none\nsame-cells\n",
+		script:     true,
+		cellBudget: 2,
+	}
+	row, err := p.row(nil, nil, 2, false)
+	if err != nil {
+		t.Fatalf("first row: %v", err)
+	}
+	other, err := p.row([]Row{row}, nil, 2, false)
+	return row, other, &p, err
+}
+
+func TestScriptReferencesRequireSelfContainedCells(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		first   string
+		wantErr bool
+	}{
+		{"linked cell", " U+0041 narrow - - - --------u0 i0:61 0 output 0\n", true},
+		{"grapheme cell", " U+0065,U+0301 narrow - - - --------u0 - 0 output 1\n", true},
+		{"blank cells", " - narrow - - - --------u0 - 0 output 0\n", false},
+	} {
+		row, other, _, err := sameCellsAfter(t, tc.first)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("%s: accepted same-cells after a linked or grapheme payload", tc.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: same-cells after blank cells: %v", tc.name, err)
+		}
+		if !other.Continuation || other.Cells[1] != row.Cells[1] {
+			t.Errorf("%s: wrong flags or data on shared row", tc.name)
+		}
+	}
+}
+
+func TestScriptSameCellsChainRemainsBlank(t *testing.T) {
+	row, other, p, err := sameCellsAfter(t, " - narrow - - - --------u0 - 0 output 0\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.rest = "row 2 wrap=0 cont=1 none\nsame-cells\n"
+	chained, err := p.row([]Row{row, other}, nil, 2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !chained.Continuation || chained.Cells[1] != row.Cells[1] {
+		t.Error("wrong flags or data on chained shared row")
+	}
+}
+
+func TestPageCounterWidths(t *testing.T) {
+	pages := func(tuple string) error {
+		p := parser{rest: "pages " + tuple + "\n", script: true}
+		_, err := p.pages(1)
+		return err
+	}
+	if err := pages("1/45/1024/128/8192/2048/192/64/0/0/0/0/0/0/0"); err != nil {
+		t.Fatalf("valid page tuple: %v", err)
+	}
+	overflows := []struct {
+		field int
+		tuple string
+	}{
+		{0, "65536/45/1024/128/8192/2048/192/64/0/0/0/0/0/0/0"},
+		{1, "1/65536/1024/128/8192/2048/192/64/0/0/0/0/0/0/0"},
+		{2, "1/45/65536/128/8192/2048/192/64/0/0/0/0/0/0/0"},
+		{3, "1/45/1024/65536/8192/2048/192/64/0/0/0/0/0/0/0"},
+		{6, "1/45/1024/128/8192/2048/65536/64/0/0/0/0/0/0/0"},
+		{7, "1/45/1024/128/8192/2048/192/65536/0/0/0/0/0/0/0"},
+	}
+	for _, tc := range overflows {
+		if err := pages(tc.tuple); err == nil {
+			t.Errorf("accepted overflow of u16 page field %d", tc.field)
+		}
+	}
+	for _, tuple := range []string{
+		"1/45/1024/128/65536/2048/192/64/0/0/0/0/0/0/0",
+		"1/45/1024/128/8192/65536/192/64/0/0/0/0/0/0/0",
+		"1/45/1024/128/8192/2048/192/64/4294967296/0/0/0/0/0/0",
+	} {
+		if err := pages(tuple); err != nil {
+			t.Errorf("rejected wide page counter in %q: %v", tuple, err)
+		}
+	}
+	if err := pages("1/45/1024/128/8192/2048/192/64/0/0/0/0/0/0/0/0"); err == nil {
+		t.Error("accepted a page tuple with a sixteenth field")
+	}
+}

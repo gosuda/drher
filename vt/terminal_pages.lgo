@@ -1,0 +1,410 @@
+package vt
+
+import "slices"
+
+// same reports that two optional pointers point at the same value.
+func same[T any](a, b *T?) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a == b
+}
+
+func samePage(a, b *span?) bool {
+	return same(a, b)
+}
+
+// Ghostty keeps the rows of a screen in backing pages. A page is made for one
+// width and holds a fixed number of rows of that width. A fixed-width resize
+// that widens the screen keeps a page in place when the page is wide enough
+// and no row of the page holds a spacer head at the old right edge; any other
+// page is cloned to the new width, and a clone starts from fresh rows, so its
+// rows lose the wrap and continuation flags and its spacer heads become
+// blanks (G/PageList.zig:3249-3480 resizeWithoutReflowGrowCols, G/page.zig
+// clonePartialRowFromMode). The decision is made for each page: a spacer head
+// in one page does not change the rows of another page. vt keeps the same
+// pages, with the same tables (terminal_tables.lgo), so that it keeps exactly
+// the flags that Ghostty keeps.
+//
+// Invariant: the pages cover the screen, oldest row first: their rows sum to
+// the history rows plus the active rows, plus the evicted rows that the pages
+// still count until the action that evicted them ends. Each row of the screen
+// points at the page that holds it.
+
+// span is one backing page: the rows it uses, its capacity and what its
+// tables hold.
+type span struct {
+	rows     int
+	capacity capacity
+	usage    usage
+	// released is what the rows evicted by the current action hold. The
+	// page gives it back when the action ends, as Ghostty trims then.
+	released usage
+	styles     pageSet[ink, struct{}]
+	links      linkIndex
+	cursorLink *link?
+	// resizeLink is the link this page holds for a resize, until released.
+	resizeLink *link?
+	// resizeStyle is the style this page holds for a resize, until released.
+	resizeStyle ink
+	// host is the terminal whose screen holds this page, set by bind.
+	host *emulator?
+	glyphs     chunkIndex
+	retired    []occupiedChunks
+}
+
+// backing is the page list of one screen.
+type backing struct {
+	spans []*span
+	// evicted counts history rows that the ring dropped during the current
+	// action. Ghostty appends every row of an action before the history is
+	// trimmed, so the pages drop these rows only when the action ends.
+	evicted int
+	// recount says that the rows a resize laid out are evicted without their
+	// usage: the first page that keeps rows counts them again.
+	recount bool
+	hints   hintRing
+}
+
+// newBacking is the page list Ghostty makes for a new screen: standard pages,
+// with no grow hints (G/PageList.zig:648-720 init).
+func newBacking(cols, rows int) backing {
+	var b backing
+	for rows > 0 {
+		s := &span{capacity: initialCapacity(cols)}
+		s.rows = min(rows, s.capacity.rows)
+		rows -= s.rows
+		b.spans = append(b.spans, s)
+	}
+	return b
+}
+
+func (b *backing) last() *span {
+	return b.spans[len(b.spans)-1]
+}
+
+// spanOf returns the page of active row y of screen p.
+func (p *page) spanOf(y int) *span? {
+	b := &p.backing
+	g := b.evicted + p.history.count + y
+	end := g - y + len(p.rows)
+	for i := len(b.spans) - 1; i >= 0; i-- {
+		end -= b.spans[i].rows
+		if g >= end {
+			return b.spans[i]
+		}
+	}
+	return nil
+}
+
+// backingLine returns the line at backing row g, oldest first. The rows
+// evicted by the current action still count in the backing, before the
+// screen's rows, and no longer have lines; rows outside the screen also
+// return nil.
+func (p *page) backingLine(g int) *line? {
+	b := &p.backing
+	y := g - b.evicted
+	if y < 0 || y >= p.history.count+len(p.rows) {
+		return nil
+	}
+	return p.screenRow(y)
+}
+
+// bind points each page of the backing at e, as its host.
+func (p *page) bind(e *emulator?) {
+	p.host = e
+	for _, s := range p.backing.spans {
+		s.host = e
+	}
+}
+
+// releaseResize gives back the link and style holds a resize placed on the
+// pages, and clears them.
+func (p *page) releaseResize() {
+	for _, s := range p.backing.spans {
+		if s.resizeStyle != (ink{}) {
+			s.releaseStyle(s.resizeStyle, 1)
+		}
+		if l := s.resizeLink; l != nil {
+			s.releaseLink(l, 1)
+		}
+		s.resizeLink = nil
+		s.resizeStyle = ink{}
+	}
+}
+
+// holds reports whether s is one of the backing pages.
+func (b *backing) holds(s *span) bool {
+	for _, x := range b.spans {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// placeRows points active rows [from, to) at the pages that hold them; a row
+// that changed pages takes its content to its new page, as Ghostty copies a
+// row that moves between pages (G/PageList.zig:6060-6160 eraseRow,
+// G/Screen.zig:760-850 clonePartialRowGrowCapacity).
+func (e *emulator) placeRows(from, to int) {
+	e.placeRowsWithoutTrack(from, to)
+	e.track()
+}
+
+// placeRowsWithoutTrack is placeRows without tracking the placed rows.
+func (e *emulator) placeRowsWithoutTrack(from, to int) {
+	for y := from; y < to; y++ {
+		if r, s := e.row(y), e.spanOf(y); !samePage(r.page, s) {
+			r.moveTo(s)
+		}
+	}
+}
+
+func (e *emulator) splitLinkPage() bool {
+	s := e.held.page
+	if s == nil || s.rows <= 1 || s.capacity.linkBytes != maxCount {
+		return false
+	}
+	if a := s.amount(linkTable); a.used+1 < a.room && canReserve(&s.links.pageSet, 0, a.used) {
+		return false
+	}
+	b := &e.backing
+	end := len(e.rows)
+	i := len(b.spans) - 1
+	for b.spans[i] != s {
+		end -= b.spans[i].rows
+		i--
+	}
+	from := max(e.y, end-s.rows+1)
+	next := &span{rows: end - from, capacity: s.capacity, host: e}
+	s.rows -= next.rows
+	b.spans = slices.Insert(b.spans, i+1, next)
+	e.placeRowsWithoutTrack(from, end)
+	e.page.hold(inked(e.pen, nil).ink)
+	return true
+}
+
+// grow appends n rows at the bottom: the last page takes what it holds, then
+// pages with the capacity growCapacity gives follow (G/PageList.zig:4347-4528).
+func (b *backing) grow(n, cols int) {
+	for n > 0 {
+		if b.last().rows == b.last().capacity.rows {
+			c, h := b.hints.capacityFor(b.last(), cols)
+			b.spans = append(b.spans, &span{capacity: c})
+			b.hints.push(h)
+		}
+		last := b.last()
+		k := min(n, last.capacity.rows-last.rows)
+		last.rows += k
+		n -= k
+	}
+}
+
+// settle drops the rows evicted by the action that has ended and gives back
+// what they held. After a resize the first page that keeps rows counts them
+// again, with the cursor's references when the cursor is on it.
+func (p *page) settle() {
+	b := &p.backing
+	if b.evicted == 0 {
+		b.recount = false
+		return
+	}
+	partial := b.drop(b.evicted)
+	b.evicted = 0
+	first := b.spans[0]
+	first.give(&first.released)
+	for _, part := range first.retired {
+		first.glyphs.release(part.at, int(part.n))
+	}
+	first.retired = first.retired[:0]
+	first.released = usage{}
+	if b.recount && partial {
+		p.recount(first)
+	}
+	b.recount = false
+}
+
+// recount counts the rows of the first page again.
+func (p *page) recount(first *span) {
+	oldStyles := first.usage.styles
+	old := first.usage.links
+	first.usage = usage{}
+	first.glyphs = chunkIndex{}
+	for y := range first.rows {
+		r := p.screenRow(y)
+		r.tally(&first.usage)
+		r.restoreChunks(first)
+	}
+	if h := &p.held; samePage(h.page, first) {
+		if h.style != (ink{}) {
+			first.usage.takeStyle(h.style)
+		}
+		if l := first.cursorLink; l != nil {
+			first.usage.takeLink(l)
+		}
+	}
+	for k := range oldStyles {
+		if (first.usage.styles[k] ?? 0) == 0 {
+			first.styles.items[first.styles.id(k, styleHash(k))].dead = true
+		}
+	}
+	for l := range old {
+		if (first.usage.links[l] ?? 0) == 0 {
+			first.links.retire(&l)
+		}
+	}
+}
+
+// drop removes the n oldest rows. A page left empty is removed; a page that
+// keeps some rows keeps its size. It reports that the first page lost rows.
+func (b *backing) drop(n int) bool {
+	i := 0
+	for n > 0 && n >= b.spans[i].rows {
+		n -= b.spans[i].rows
+		i++
+	}
+	if n > 0 {
+		b.spans[i].rows -= n
+	}
+	b.spans = slices.Delete(b.spans, 0, i)
+	return n > 0
+}
+
+// trimTail removes the n newest rows, as a row shrink trims trailing blanks.
+func (b *backing) trimTail(n int) {
+	for n > 0 {
+		last := b.last()
+		k := min(n, last.rows)
+		last.rows -= k
+		n -= k
+		if last.rows == 0 {
+			b.spans = b.spans[:len(b.spans)-1]
+		}
+	}
+}
+
+// open appends one row of a reflow: a full page is followed by a page with
+// the capacity of the page that holds the source row, at the new width
+// (G/PageList.zig:1838-1846, 2062-2080, 3006-3030).
+func (b *backing) open(from *span, cols int) {
+	if last := b.last(); last.rows < last.capacity.rows {
+		last.rows++
+		return
+	}
+	c := from.capacity.resized(cols, min(from.rows, standardCapacity.rows))
+	b.spans = append(b.spans, &span{rows: 1, capacity: c})
+}
+
+// fresh replaces the pages with empty pages of the same rows and capacity: a
+// resize counts what they hold as it copies the rows.
+func (b *backing) fresh() {
+	for i, s := range b.spans {
+		b.spans[i] = &span{rows: s.rows, capacity: s.capacity}
+	}
+}
+
+// widen applies a fixed-width growth to cols columns and reports, for each
+// old page, whether its rows keep their flags, and the index of the
+// surviving new page for a kept page (-1 for a cloned page). row(i) returns
+// row i of the screen, oldest first. A kept page keeps its pages; a cloned page first
+// fills the spare rows of the page before it with the rows its tables take,
+// then pages with its tables at the new width take the rest.
+func (b *backing) widen(cols, oldCols int, row func(int) *line) ([]bool, []int) {
+	old := b.spans
+	kept := make([]bool, len(old))
+	survive := make([]int, len(old))
+	for i := range survive {
+		survive[i] = -1
+	}
+	b.spans = make([]*span, 0, len(old))
+	y := 0
+	for i, s := range old {
+		kept[i] = s.capacity.cols >= cols
+		for r := y; kept[i] && r < y+s.rows; r++ {
+			kept[i] = !row(r).cells[oldCols-1].spacer
+		}
+		if kept[i] {
+			b.spans = append(b.spans, &span{rows: s.rows, capacity: s.capacity})
+			survive[i] = len(b.spans) - 1
+		} else {
+			if i > 0 && kept[i-1] && b.last().rows < b.last().capacity.rows {
+				b.last().seedBackfill(old[i-1])
+			}
+			b.clone(s, cols, y, row)
+		}
+		y += s.rows
+	}
+	for _, s := range b.spans {
+		*s = span{rows: s.rows, capacity: s.capacity}
+	}
+	return kept, survive
+}
+
+func (b *backing) clone(s *span, cols, y int, row func(int) *line) {
+	fresh := cloneFresh{src: s, row: row, at: y, left: s.rows, capacity: s.capacity.resized(cols, s.rows)}
+	if len(b.spans) > 0 && b.last().rows < b.last().capacity.rows {
+		prev := b.last()
+		state := newClonePage(prev)
+		state.glyphs, state.strings = prev.glyphs, prev.links.strings
+		fresh.fillPrevious(prev, state)
+		prev.glyphs, prev.links.strings = state.glyphs, state.strings
+	}
+	for fresh.left > 0 {
+		b.spans = append(b.spans, fresh.nextPage())
+	}
+}
+
+func (w *cloneFresh) fillPrevious(prev *span, state *clonePage) {
+	for prev.rows < prev.capacity.rows && w.left > 0 {
+		if ok, _ := state.tryRow(w.row(w.at)); !ok {
+			break
+		}
+		prev.rows++
+		w.at++
+		w.left--
+	}
+}
+
+// cloneFresh makes the fresh pages of a clone, one at a time. Growth of the
+// capacity carries across the fresh pages.
+type cloneFresh struct {
+	src      *span
+	row      func(int) *line
+	at       int
+	left     int
+	capacity capacity
+}
+
+// nextPage makes the next fresh page, taking rows one by one until it is
+// full or a row does not fit; a first row that does not fit grows the
+// capacity in the dimension that ran out (G/PageList.zig:3444-3470).
+func (w *cloneFresh) nextPage() *span {
+	page := &span{capacity: w.capacity}
+	holder := &span{capacity: w.capacity}
+	state := newClonePage(holder)
+	for page.rows < w.capacity.rows && w.left > 0 {
+		if ok, dim := state.tryRow(w.row(w.at)); ok {
+			page.rows++
+			w.at++
+			w.left--
+			continue
+		} else if page.rows > 0 {
+			break
+		} else if next, grown := w.src.grownCapacity(w.capacity, dim); grown {
+			w.capacity = next
+			page.capacity = w.capacity
+			holder.capacity = w.capacity
+			// The page is empty, so discard the failed trial made under the
+			// old capacity and reinitialize it from the grown capacity,
+			// reusing no bitmap words from the old limits.
+			state = newClonePage(holder)
+		} else {
+			panic("vt: page capacity cannot hold cloned row")
+		}
+	}
+	if w.left == 0 && page.rows < page.capacity.rows {
+		page.usage, page.glyphs, page.links.strings = holder.usage, state.glyphs, state.strings
+	}
+	return page
+}

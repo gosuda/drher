@@ -1,0 +1,141 @@
+package vt
+
+import "github.com/gosuda/drher/screen"
+
+const setAttribute = [54]screen.Attributes{
+	1: screen.Bold, 2: screen.Faint, 3: screen.Italic, 5: screen.Blink, 6: screen.Blink,
+	7: screen.Inverse, 8: screen.Invisible, 9: screen.Strikethrough, 53: screen.Overline,
+}
+
+const clearAttribute = [56]screen.Attributes{
+	22: screen.Bold | screen.Faint, 23: screen.Italic, 25: screen.Blink, 27: screen.Inverse,
+	28: screen.Invisible, 29: screen.Strikethrough, 55: screen.Overline,
+}
+
+func (e *emulator) sgr(s BorrowedSequence) {
+	if len(s.Params) == 0 {
+		e.pen = screen.Style{}
+	}
+	for i := 0; i < len(s.Params); {
+		end := i+1
+		for end < len(s.Params) && s.ColonAfter & (1 << (end-1)) != 0 {
+			end++
+		}
+		i = e.styleGroup(s, i, end)
+	}
+}
+
+func (e *emulator) styleGroup(s BorrowedSequence, i, end int) int {
+	n := param(s, i)
+	switch n {
+	case 38, 48, 58:
+		end = e.colorGroup(s, i, end)
+	case 4:
+		e.underline(s, i, end)
+	default:
+		if end == i+1 && s.ColonAfter & (1 << i) == 0 {
+			e.attribute(n)
+		}
+	}
+	return end
+}
+
+func (e *emulator) underline(s BorrowedSequence, i, end int) {
+	if end == i+1 && s.ColonAfter & (1 << i) == 0 {
+		e.pen.Underline = screen.SingleUnderline
+	}
+	if end != i+2 || s.ColonAfter & (1 << (i+1)) != 0 {
+		return
+	}
+	style := param(s, i+1)
+	if style > int(screen.DashedUnderline) {
+		style = int(screen.SingleUnderline)
+	}
+	e.pen.Underline = screen.Underline(style)
+}
+
+func (e *emulator) attribute(n int) {
+	if n < len(setAttribute) {
+		e.pen.Attributes |= setAttribute[n]
+	}
+	if n < len(clearAttribute) {
+		e.pen.Attributes &^= clearAttribute[n]
+	}
+	switch n {
+	case 0:
+		e.pen = screen.Style{}
+	case 21:
+		e.pen.Underline = screen.DoubleUnderline
+	case 24:
+		e.pen.Underline = screen.NoUnderline
+	case 39:
+		e.pen.Foreground = screen.Color{}
+	case 49:
+		e.pen.Background = screen.Color{}
+	case 59:
+		e.pen.UnderlineColor = screen.Color{}
+	default:
+		e.basicColor(n)
+	}
+}
+
+func (e *emulator) basicColor(n int) {
+	switch {
+	case n >= 30 && n <= 37:
+		e.pen.Foreground = screen.Color{Kind: screen.Palette, RedOrIndex: byte(n-30)}
+	case n >= 40 && n <= 47:
+		e.pen.Background = screen.Color{Kind: screen.Palette, RedOrIndex: byte(n-40)}
+	case n >= 90 && n <= 97:
+		e.pen.Foreground = screen.Color{Kind: screen.Palette, RedOrIndex: byte(n-82)}
+	case n >= 100 && n <= 107:
+		e.pen.Background = screen.Color{Kind: screen.Palette, RedOrIndex: byte(n-92)}
+	}
+}
+
+func (e *emulator) colorGroup(s BorrowedSequence, i, end int) int {
+	var color screen.Color
+	switch param(s, i+1) {
+	case 5:
+		if i+3 > len(s.Params) {
+			return i+1
+		}
+		color = screen.Color{Kind: screen.Palette, RedOrIndex: byte(param(s, i+2))}
+		end = i+3
+	case 2:
+		end, color = directColor(s, i, end)
+		if color.Kind != screen.RGB {
+			return end
+		}
+	default:
+		return i+1
+	}
+	e.setColor(param(s, i), color)
+	return end
+}
+
+func directColor(s BorrowedSequence, i, end int) (int, screen.Color) {
+	if i+5 > len(s.Params) {
+		return i+1, screen.Color{}
+	}
+	if end == i+1 {
+		end = i+5
+	}
+	if end-i < 5 || end-i > 6 {
+		return end, screen.Color{}
+	}
+	return end, screen.Color{
+		Kind: screen.RGB, RedOrIndex: byte(param(s, end-3)),
+		Green: byte(param(s, end-2)), Blue: byte(param(s, end-1)),
+	}
+}
+
+func (e *emulator) setColor(channel int, color screen.Color) {
+	switch channel {
+	case 38:
+		e.pen.Foreground = color
+	case 48:
+		e.pen.Background = color
+	case 58:
+		e.pen.UnderlineColor = color
+	}
+}

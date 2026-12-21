@@ -1,0 +1,106 @@
+package vt_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func TestTerminalInputModesFollowActivePage(t *testing.T) {
+	term := newTerm(t, 12, 3)
+	for _, step := range []struct {
+		input string
+		flags vt.KittyFlags
+		modify byte
+		custom bool
+	}{
+		{"", 0, 1, false},
+		{"\x1b[?1;66;67h\x1b[?1035;1036l\x1b[>4;2m\x1b[>5u", 5, 2, true},
+		{"\x1b[?1049h\x1b[>9u", 9, 2, true},
+		{"\x1b[?1049l\x1b[>4m", 5, 1, true},
+		{"\x1bc", 0, 1, false},
+	} {
+		term.Feed([]byte(step.input))
+		m := term.InputModes()
+		if m.KittyFlags != step.flags || m.ModifyOtherKeys != step.modify || m.Backarrow != step.custom || m.IgnoreKeypadWithNumLock == step.custom || m.AltSendsEscape == step.custom {
+			t.Fatalf("keyboard sample after %q: %+v", step.input, m)
+		}
+		if m.ApplicationCursorKeys != step.custom || m.ApplicationKeypad != step.custom || m.Size != (screen.Size{Columns: 12, Rows: 3}) {
+			t.Fatalf("grid sample after %q: %+v", step.input, m)
+		}
+	}
+}
+
+func TestTerminalFeedRepliesPreservesCompleteAnswers(t *testing.T) {
+	input := []byte("\x1b[5n\x1b[5n\x1bc\x1b]21;foreground=?;cursor=?\a\x1b[6n")
+	want := []string{"\x1b[0n", "\x1b[0n", "\x1b]21;foreground=;cursor=\a", "\x1b[1;1R"}
+	for split := range len(input)+1 {
+		term := newTerm(t, 8, 2)
+		var got []string
+		emit := func(reply []byte) { got = append(got, string(reply)) }
+		term.FeedReplies(input[:split], emit)
+		term.FeedReplies(input[split:], emit)
+		if !slices.Equal(got, want) {
+			t.Fatalf("split %d: got %q, want %q", split, got, want)
+		}
+	}
+	term := newTerm(t, 8, 2)
+	large := "\x1b]21;2=rgb:aa/bb/cc" + strings.Repeat(";2=?", 400) + "\a"
+	var replies []string
+	term.FeedReplies([]byte(large), func(reply []byte) { replies = append(replies, string(reply)) })
+	if len(replies) != 1 || replies[0] != "\x1b]21"+strings.Repeat(";2=rgb:aa/bb/cc", 400)+"\a" {
+		t.Fatalf("large OSC was not delivered as one answer: %d fragments", len(replies))
+	}
+}
+
+func TestTerminalHistoryBytesKeepLongestSuffix(t *testing.T) {
+	for _, budget := range []int{0, 72, 73, 74, 75, 76, 148, 151, 223, 500} {
+		size := screen.Size{Columns: 4, Rows: 2}
+		term, err := vt.NewTerminal(size, vt.WithHistory(5, 16), vt.WithHistoryBytes(budget))
+		if err != nil {
+			t.Fatal(err)
+		}
+		full := newTerm(t, 4, 2)
+		for _, text := range []string{"a\u0308", "aa", "界", "bbb", "", "dddd", "c", "é", "a", "", "b"} {
+			data := []byte(text+"\r\n")
+			term.Feed(data)
+			full.Feed(data)
+			checkByteSuffix(t, term, inspect(t, full).History, budget)
+		}
+		term.Feed([]byte("\x1b[3J\x1b[Habcdefgh\r\nijk\r\n"))
+		full = newTerm(t, 4, 2)
+		full.Feed([]byte("abcdefgh\r\nijk\r\n"))
+		if err := term.Resize(screen.Size{Columns: 6, Rows: 2}); err != nil {
+			t.Fatal(err)
+		}
+		if err := full.Resize(screen.Size{Columns: 6, Rows: 2}); err != nil {
+			t.Fatal(err)
+		}
+		if budget >= 150 {
+			checkByteSuffix(t, term, inspect(t, full).History, budget)
+		}
+	}
+}
+
+func checkByteSuffix(t *testing.T, term *vt.Terminal, rows []vt.HistoryRow, budget int) {
+	t.Helper()
+	first, cells, remaining := len(rows), 16, budget
+	for i := len(rows)-1; i >= 0 && len(rows)-i <= 5; i-- {
+		n := 3
+		for _, cell := range rows[i].Cells {
+			n += 17 + len(cell.Cluster)
+		}
+		if n > remaining || len(rows[i].Cells) > cells {
+			break
+		}
+		remaining -= n
+		cells -= len(rows[i].Cells)
+		first = i
+	}
+	if got := inspect(t, term).History; !sameHistory(got, rows[first:]) {
+		t.Fatalf("budget %d: retained %d rows, want the newest %d", budget, len(got), len(rows)-first)
+	}
+}

@@ -1,0 +1,115 @@
+package vt_test
+
+import "testing"
+
+func TestTerminalRepliesPreserveOrderAndOrigin(t *testing.T) {
+	term := newTerm(t, 12, 6)
+	replies := term.Feed([]byte("\x1b[c\x1b[>c\x1b[5n한\x1b[6n\x1b[?69h\x1b[3;10s\x1b[2;5r\x1b[?6h\x1b[2;3H\x1b[?6n"))
+	second := term.Feed([]byte("\x1b[>q\x1b[>17u\x1b[?u\x1b[>4;2m\x1b[?4m\x1bZ"))
+	if string(replies) != "\x1b[?62;22c\x1b[>1;0;0c\x1b[0n\x1b[1;3R\x1b[?2;3;1R" {
+		t.Fatalf("DA, status and CPR: %q", replies)
+	}
+	if string(second) != "\x1bP>|drher\x1b\\\x1b[?17u\x1b[>4;2m\x1b[?62;22c" {
+		t.Fatalf("version and keyboard queries: %q", second)
+	}
+	if stale := term.Feed(nil); len(stale) != 0 {
+		t.Fatalf("replayed replies: %q", stale)
+	}
+}
+
+func TestTerminalModeReportsDisambiguateFamilies(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	got := term.Feed([]byte("\x1b[4h\x1b[4$p\x1b[?4$p\x1b[?7$p\x1b[7$p\x1b[?117$p\x1b[?9999$p\x1b[?5522$p\x1b[?2026h\x1b[?2026$p"))
+	if string(got) != "\x1b[4;1$y\x1b[?4;2$y\x1b[?7;1$y\x1b[7;4$y\x1b[?117;4$y\x1b[?9999;0$y\x1b[?5522;0$y\x1b[?2026;1$y" {
+		t.Fatalf("DECRPM: %q", got)
+	}
+}
+
+func TestTerminalPaletteResetAndQueryTerminators(t *testing.T) {
+	term := newTerm(t, 5, 2)
+	got := term.Feed([]byte("\x1b]4;1;#123456;1;?;196;?\x07\x1b]104\x1b\\\x1b]4;1;?\x1b\\"))
+	if string(got) != "\x1b]4;1;rgb:1212/3434/5656\x07\x1b]4;196;rgb:ffff/0000/0000\x07\x1b]4;1;rgb:cccc/6666/6666\x1b\\" {
+		t.Fatalf("indexed palette report: %q", got)
+	}
+	got = term.Feed([]byte("\x1b]10;?\x07\x1b]10;rgb:f/80/0000\x07\x1b]12;?\x07\x1b]110\x07\x1b]10;?\x07"))
+	if string(got) != "\x1b]12;rgb:ffff/8080/0000\x07" {
+		t.Fatalf("unset dynamic color or cursor fallback: %q", got)
+	}
+	got = term.Feed([]byte("\x1b]10;#123456;#234567;#345678\x07\x1b]111\x07\x1b]112\x07\x1b]11;?;?\x1b\\"))
+	if string(got) != "\x1b]12;rgb:1212/3434/5656\x1b\\" {
+		t.Fatalf("background or cursor reset: %q", got)
+	}
+}
+
+func TestTerminalVisibilityReports(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	got := term.Feed([]byte("\x1b[?2033h\x1b[?998n\x1b[?2033$p"))
+	if string(got) != "\x1b[?999;1n\x1b[?999;1n\x1b[?2033;1$y" {
+		t.Fatalf("visibility reports: %q", got)
+	}
+	if got := term.Feed([]byte("\x1b[?2033h")); string(got) != "\x1b[?999;1n" {
+		t.Fatalf("repeated enable: %q", got)
+	}
+}
+
+func TestTerminalDynamicColorsSurviveRIS(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	got := term.Feed([]byte("\x1b]10;#123456\x07\x1bc\x1b]10;?\x07"))
+	if string(got) != "\x1b]10;rgb:1212/3434/5656\x07" {
+		t.Fatalf("RIS cleared dynamic foreground: %q", got)
+	}
+}
+
+func TestTerminalColorPrecisionAndNames(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	got := term.Feed([]byte("\x1b]4;1;rgb:8000/800/ff;1;?\x07"))
+	if string(got) != "\x1b]4;1;rgb:7f7f/7f7f/ffff\x07" {
+		t.Errorf("scaled RGB: %q", got)
+	}
+	for _, value := range []string{"red", "ff0000", "rgbi:1/0/0", " #ff0000 "} {
+		term = newTerm(t, 8, 3)
+		got := term.Feed([]byte("\x1b]12;" + value + "\x07\x1b]12;?\x07"))
+		if string(got) != "\x1b]12;rgb:ffff/0000/0000\x07" {
+			t.Errorf("cursor %q: %q", value, got)
+		}
+	}
+	got = term.Feed([]byte("\x1b]4;7;LiGhT sKy BlUe;7;?\x07"))
+	if string(got) != "\x1b]4;7;rgb:8787/cece/fafa\x07" {
+		t.Errorf("mixed-case X11 name: %q", got)
+	}
+}
+
+func TestTerminalColorListsStopAtFirstInvalidSpec(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	if got := term.Feed([]byte("\x1b]4;1;!;2;?\x07")); len(got) != 0 {
+		t.Errorf("indexed suffix ran: %q", got)
+	}
+	got := term.Feed([]byte("\x1b]10;#123456;!;?\x07\x1b]10;?\x07"))
+	if string(got) != "\x1b]10;rgb:1212/3434/5656\x07" {
+		t.Errorf("dynamic prefix did not stop correctly: %q", got)
+	}
+}
+
+func TestTerminalColorListsSkipEmptyFields(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	got := term.Feed([]byte("\x1b]10;;#123456\x07\x1b]10;?\x07"))
+	if string(got) != "\x1b]10;rgb:1212/3434/5656\x07" {
+		t.Errorf("empty spec advanced foreground: %q", got)
+	}
+	got = term.Feed([]byte("\x1b]4;;1;;#123456;1;?\x07\x1b]104;;\x07\x1b]4;1;?\x07"))
+	if string(got) != "\x1b]4;1;rgb:1212/3434/5656\x07\x1b]4;1;rgb:cccc/6666/6666\x07" {
+		t.Errorf("indexed empty fields or reset: %q", got)
+	}
+}
+
+func TestTerminalSpecialColorTargetIsNotDynamic(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	got := term.Feed([]byte("\x1b]4;256;?;1;?\x07"))
+	if string(got) != "\x1b]4;1;rgb:cccc/6666/6666\x07" {
+		t.Fatalf("special index blocked valid query: %q", got)
+	}
+	got = term.Feed([]byte("\x1b]4;256;#123456;261;?;1;?\x07\x1b]10;?\x07"))
+	if len(got) != 0 {
+		t.Fatalf("unsupported target changed foreground or invalid index continued: %q", got)
+	}
+}

@@ -1,0 +1,365 @@
+//go:build parity
+
+package parity
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+type step struct {
+	text string
+	size screen.Size
+}
+
+func feed(text string) step {
+	return step{text: text}
+}
+
+func resize(cols, rows int) step {
+	return step{size: screen.Size{Columns: cols, Rows: rows}}
+}
+
+type script struct {
+	name       string
+	cols, rows int
+	steps      []step
+}
+
+// familyCheck is a state a generator family promises at one checkpoint. The
+// probe's records decide it, so a program that misses it earns its family no
+// credit; vt never decides a precondition.
+type familyCheck struct {
+	step    int
+	family  family
+	reached func(before, at *Dump) bool
+}
+
+func (s script) String() string {
+	var b strings.Builder
+	b.WriteString($"{s.cols}x{s.rows}")
+	for _, op := range s.steps {
+		if op.text != "" {
+			b.WriteString(fmt.Sprintf(" %q", op.text))
+		} else {
+			b.WriteString($" {op.size.Columns}x{op.size.Rows}")
+		}
+	}
+	return b.String()
+}
+
+func (op step) encode(buf []byte) []byte {
+	if op.text != "" {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(op.text)))
+		return append(buf, op.text...)
+	}
+	if op.size.Columns == 0 {
+		return binary.LittleEndian.AppendUint32(buf, 0)
+	}
+	buf = binary.LittleEndian.AppendUint32(buf, ^uint32(0))
+	buf = binary.LittleEndian.AppendUint16(buf, uint16(op.size.Columns))
+	return binary.LittleEndian.AppendUint16(buf, uint16(op.size.Rows))
+}
+
+// historyCap is the history both terminals keep: the newest min(rows, cells/cols)
+// rows. The probe receives the same numbers, so one cap bounds the reference
+// and vt. The zero value leaves the probe to native Ghostty.
+type historyCap struct {
+	rows, cells int
+}
+
+var (
+	// smallCap makes every generated program evict inside a line.
+	smallCap = historyCap{rows: 48, cells: 1024}
+	// productCap is what a user gets: the vt package constants.
+	productCap = historyCap{rows: vt.MaxHistoryRows, cells: vt.MaxHistoryCells}
+)
+
+// errPruned reports a step that Ghostty decided by its own page policy. The
+// reference then holds no exact eviction, so the program is outside the oracle
+// domain.
+var errPruned = errors.New("Ghostty pruned a page by its own policy")
+
+// mark is what the probe reports for one step.
+type mark struct {
+	cols, trim, epoch int
+}
+
+type scripts struct {
+	probe  *ScriptProbe
+	buf    []byte
+	cancel context.CancelFunc
+	caps   historyCap
+	marks  []mark
+	reached, missed familySet
+}
+
+func startScripts(t *testing.T, timeout time.Duration, caps historyCap) *scripts {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	probe, err := OpenScript(ctx, caps.rows, caps.cells)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	return &scripts{probe: probe, cancel: cancel, caps: caps}
+}
+
+func (p *scripts) close(t *testing.T) {
+	defer p.cancel()
+	if err := p.probe.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
+func (p *scripts) checkpoint(op step, grids []scriptGrid) (Dump, error) {
+	p.buf = op.encode(p.buf)
+	p.probe.Send(p.buf)?
+	p.buf = p.buf[:0]
+	text := p.probe.Record()?
+	record := parser{rest: text, script: true, grids: grids}
+	return record.parse()
+}
+
+// runProbeOnly replays a script through the reference alone and returns the
+// last checkpoint. It serves oracle-side questions: whether a control has an
+// observable effect and whether an excluded family stays inert.
+func (p *scripts) runProbeOnly(s script) (Dump, error) {
+	p.buf = binary.LittleEndian.AppendUint16(p.buf[:0], uint16(s.cols))
+	p.buf = binary.LittleEndian.AppendUint16(p.buf, uint16(s.rows))
+	steps := s.steps
+	if len(steps) == 0 {
+		steps = []step{feed("\x00")}
+	}
+	defer p.finish()?
+	var last Dump
+	for _, op := range steps {
+		var err error
+		last, err = p.checkpoint(op, nil)
+		if err != nil {
+			return Dump{}, err
+		}
+	}
+	return last, nil
+}
+
+type playback struct {
+	term    *vt.Terminal
+	stepBuf bytes.Buffer
+	rows    rowMatches
+	grids   [2]scriptGrid
+}
+
+func (b *playback) advance(op step, want screen.Size) (Dump, error) {
+	b.stepBuf.Reset()
+	switch {
+	case op.size.Columns != 0:
+		b.term.Resize(op.size)?
+	case op.text != "":
+		b.term.FeedTo([]byte(op.text), &b.stepBuf)?
+	}
+	return b.inspect(want)
+}
+
+func (b *playback) inspect(want screen.Size) (Dump, error) {
+	view := b.term.InspectShared()?
+	if size := view.State.Size(); size != want {
+		return Dump{}, fmt.Errorf("snapshot is %dx%d, probe recorded %dx%d", size.Columns, size.Rows, want.Columns, want.Rows)
+	}
+	return terminalDump(&view, b.stepBuf.String(), &b.rows)
+}
+
+func (b *playback) advanceBytes(op step, want screen.Size) (Dump, error) {
+	if len(op.text) <= 1 {
+		return b.advance(op, want)
+	}
+	b.stepBuf.Reset()
+	for i := range len(op.text) {
+		b.term.FeedTo([]byte(op.text[i:i+1]), &b.stepBuf)?
+	}
+	return b.inspect(want)
+}
+
+// start opens a case on both terminals.
+func (p *scripts) start(s script) (*playback, error) {
+	run := p.playback(s)?
+	p.buf = binary.LittleEndian.AppendUint16(p.buf[:0], uint16(s.cols))
+	p.buf = binary.LittleEndian.AppendUint16(p.buf, uint16(s.rows))
+	p.marks = p.marks[:0]
+	return run, nil
+}
+
+func (p *scripts) playback(s script) (*playback, error) {
+	term := vt.NewTerminal(screen.Size{Columns: s.cols, Rows: s.rows}, vt.WithHistory(p.caps.rows, p.caps.cells))?
+	return &playback{term: term}, nil
+}
+
+func (p *scripts) finish() error {
+	return p.probe.Send(binary.LittleEndian.AppendUint32(p.buf[:0], 0))
+}
+
+// both advances both terminals by one step and returns their checkpoints.
+func (p *scripts) both(run *playback, op step) (Dump, Dump, error) {
+	want, err := p.checkpoint(op, run.grids[:])
+	if err != nil {
+		return Dump{}, Dump{}, err
+	}
+	p.marks = append(p.marks, mark{cols: want.Cols, trim: want.Trim, epoch: want.Epoch})
+	if want.Pruned {
+		return Dump{}, Dump{}, fmt.Errorf("%w (trim %d epoch %d)", errPruned, want.Trim, want.Epoch)
+	}
+	got, err := run.advance(op, screen.Size{Columns: want.Cols, Rows: len(want.Rows)})
+	return want, got, err
+}
+
+func (p *scripts) difference(s script) (string, error) {
+	return p.checked(s, nil)
+}
+
+func (p *scripts) checked(s script, checks []familyCheck) (string, error) {
+	run, err := p.start(s)
+	if err != nil {
+		return "", err
+	}
+	if len(s.steps) == 0 {
+		// The initial record ends the probe's step loop: no terminator follows.
+		return p.compareStep(run, step{})
+	}
+	defer p.finish()?
+	return p.compareSteps(run, s.steps, checks)
+}
+
+// final replays a script and returns the last checkpoint of each terminal, with
+// replies dropped: callers compare one terminal against itself.
+func (p *scripts) final(s script) (Dump, Dump, error) {
+	run, err := p.start(s)
+	if err != nil {
+		return Dump{}, Dump{}, err
+	}
+	steps := s.steps
+	// A synthetic empty step already emits the initial snapshot and ends
+	// the probe, so a terminator would be a second termination.
+	if len(steps) == 0 {
+		steps = []step{step{}}
+	} else {
+		defer p.finish()?
+	}
+	var want, got Dump
+	for _, op := range steps {
+		want, got, err = p.both(run, op)
+		if err != nil {
+			return Dump{}, Dump{}, err
+		}
+	}
+	project(&want, &got)
+	want.Replies, got.Replies = nil, nil
+	return want, got, nil
+}
+
+// compareSteps compares every checkpoint and decides each family check on the
+// probe's record of its step, before the comparison projects the record.
+func (p *scripts) compareSteps(run *playback, steps []step, checks []familyCheck) (string, error) {
+	p.reached, p.missed = 0, 0
+	var before Dump
+	for i, op := range steps {
+		want, got, err := p.both(run, op)
+		if err != nil {
+			return "", fmt.Errorf("step %d: %w", i+1, err)
+		}
+		for _, c := range checks {
+			if c.step == i && !c.reached(&before, &want) {
+				p.missed |= c.family.set()
+			}
+		}
+		if diff := compareDumps(&want, &got); diff != "" {
+			return fmt.Sprintf("step %d %s", i+1, diff), nil
+		}
+		before = want
+	}
+	for _, c := range checks {
+		p.reached |= c.family.set()
+	}
+	p.reached &^= p.missed
+	return "", nil
+}
+
+// compareStep compares one checkpoint exactly: every history row, cell, flag
+// and link of both pages. Trim and epoch come from the probe header alone.
+func (p *scripts) compareStep(run *playback, op step) (string, error) {
+	want, got, err := p.both(run, op)
+	if err != nil {
+		return "", err
+	}
+	return compareDumps(&want, &got), nil
+}
+
+func compareDumps(want, got *Dump) string {
+	project(want, got)
+	if diff := Compare(*want, *got); diff != "" {
+		return fmt.Sprintf("trim %d epoch %d: %s", want.Trim, want.Epoch, diff)
+	}
+	return ""
+}
+
+func (p *scripts) compareSeedStep(run, split *playback, op step) (string, error) {
+	want, got := p.both(run, op)?
+	fragmented := split.advanceBytes(op, screen.Size{Columns: want.Cols, Rows: len(want.Rows)})?
+	if diff := Compare(got, fragmented); diff != "" {
+		return "split: " + diff, nil
+	}
+	return compareDumps(&want, &got), nil
+}
+
+func (p *scripts) requireSeed(t *testing.T, label string, s script) {
+	t.Helper()
+	run, err := p.start(s)
+	if err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+	split, err := p.playback(s)
+	if err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+	if len(s.steps) == 0 {
+		diff, err := p.compareSeedStep(run, split, step{})
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if diff != "" {
+			t.Fatalf("%s: %s", label, diff)
+		}
+		return
+	}
+	for i, op := range s.steps {
+		diff, err := p.compareSeedStep(run, split, op)
+		if err != nil {
+			t.Fatalf("%s: step %d: %v", label, i+1, err)
+		}
+		if diff != "" {
+			t.Fatalf("%s: step %d: %s", label, i+1, diff)
+		}
+	}
+	if err := p.finish(); err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+}
+
+func (p *scripts) require(t *testing.T, label string, s script) {
+	t.Helper()
+	diff, err := p.difference(s)
+	if err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+	if diff != "" {
+		t.Fatalf("%s: %s", label, diff)
+	}
+}

@@ -1,0 +1,192 @@
+package vt
+
+func styleHash(k ink) uint64 {
+	const mix = 0xbea225f9eb34556d
+	const faint = uint64(1) << 33
+	const italic = uint64(1) << 34
+	marks := k[1]&^(faint|italic|erasedInk) | (k[1]&faint)<<1 | (k[1]&italic)>>1
+	x := k[0] ^ marks*0x9e3779b97f4a7c15
+	x = (x ^ x>>32) * mix
+	x = (x ^ x>>29) * mix
+	x = (x ^ x>>32) * mix
+	return x ^ x>>29
+}
+
+type pageSet[K comparable, V any] struct {
+	buckets []uint32
+	items   []setItem[K, V]
+	limit   int
+	free    int
+}
+
+type setItem[K comparable, V any] struct {
+	key     K
+	hash    uint64
+	bucket  int
+	dead    bool
+	storage V
+}
+
+func (e *setItem[K, V]) live() bool {
+	var empty K
+	return !e.dead && e.key != empty
+}
+
+func (x *pageSet[K, V]) init(count int) {
+	slots := ceilPow2(count)
+	if len(x.buckets) != slots {
+		x.buckets = make([]uint32, slots)
+	} else {
+		clear(x.buckets)
+	}
+	x.limit = slots * 13 / 16
+	if len(x.items) == 0 {
+		x.items = append(x.items, setItem[K, V]{})
+	} else {
+		x.items = x.items[:1]
+	}
+	x.free = 1
+}
+
+func (x *pageSet[K, V]) id(key K, hash uint64) int {
+	if len(x.buckets) == 0 {
+		return 0
+	}
+	mask := len(x.buckets)-1
+	dead := 0
+	for pos := int(hash)&mask; x.buckets[pos] != 0; pos = (pos+1)&mask {
+		id := int(x.buckets[pos])
+		e := &x.items[id]
+		if e.key == key {
+			if !e.dead {
+				return id
+			}
+			dead = id
+		}
+	}
+	return dead
+}
+
+func (x *pageSet[K, V]) place(pos, id int) {
+	x.buckets[pos] = uint32(id)
+	x.items[id].bucket = pos
+}
+
+func (x *pageSet[K, V]) forget(id int, drop func(*setItem[K, V])) {
+	if drop != nil {
+		drop(&x.items[id])
+	}
+	x.items[id] = setItem[K, V]{}
+}
+
+func (x *pageSet[K, V]) remove(id int, drop func(*setItem[K, V])) {
+	pos := x.items[id].bucket
+	if int(x.buckets[pos]) != id {
+		return
+	}
+	x.forget(id, drop)
+	mask := len(x.buckets)-1
+	for {
+		next := (pos+1)&mask
+		move := int(x.buckets[next])
+		if move == 0 || int(x.items[move].hash)&mask == next {
+			x.buckets[pos] = 0
+			return
+		}
+		x.place(pos, move)
+		pos = next
+	}
+}
+
+func (x *pageSet[K, V]) trim(drop func(*setItem[K, V])) {
+	for len(x.items) > 1 {
+		id := len(x.items)-1
+		if x.items[id].live() {
+			return
+		}
+		x.remove(id, drop)
+		x.items = x.items[:id]
+	}
+}
+
+func (x *pageSet[K, V]) reserve(pref, living int, drop func(*setItem[K, V])) int {
+	if pref > 0 && pref < len(x.items) && !x.items[pref].live() {
+		x.remove(pref, drop)
+		return pref
+	}
+	x.trim(drop)
+	if len(x.items) < x.limit {
+		x.items = append(x.items, setItem[K, V]{})
+		return len(x.items)-1
+	}
+	if living >= x.limit*9/10 {
+		return 0
+	}
+	for {
+		if x.free >= len(x.items) {
+			x.free = 1
+		}
+		id := x.free
+		x.free++
+		if !x.items[id].live() {
+			x.remove(id, drop)
+			return id
+		}
+	}
+}
+
+func (x *pageSet[K, V]) reuse(id, old int, drop func(*setItem[K, V])) {
+	x.forget(old, drop)
+	if old > id {
+		return
+	}
+	x.items[old] = x.items[id]
+	x.place(x.items[old].bucket, old)
+	x.items[id] = setItem[K, V]{}
+	if id == len(x.items)-1 {
+		x.items = x.items[:id]
+	} else {
+		x.free = id
+	}
+}
+
+func (x *pageSet[K, V]) insert(id int, e setItem[K, V], refs map[K]int32, drop func(*setItem[K, V])) {
+	x.items[id] = e
+	mask := len(x.buckets)-1
+	held := id
+	for pos := int(e.hash)&mask; ; pos = (pos+1)&mask {
+		old := int(x.buckets[pos])
+		if old == 0 {
+			x.place(pos, held)
+			return
+		}
+		a, b := &x.items[held], &x.items[old]
+		distance := (pos-int(a.hash))&mask
+		other := (pos-int(b.hash))&mask
+		if distance < other {
+			continue
+		}
+		if b.dead {
+			x.place(pos, held)
+			x.reuse(id, old, drop)
+			return
+		}
+		if distance > other || held != id && (refs[a.key] ?? 0) > (refs[b.key] ?? 0) {
+			x.place(pos, held)
+			held = old
+		}
+	}
+}
+
+func (x *pageSet[K, V]) rebuild(count int, refs map[K]int32) {
+	old := x.items
+	x.init(count)
+	for _, e := range old[1:] {
+		if e.live() {
+			id := len(x.items)
+			x.items = append(x.items, setItem[K, V]{})
+			x.insert(id, e, refs, nil)
+		}
+	}
+	clear(old[len(x.items):])
+}

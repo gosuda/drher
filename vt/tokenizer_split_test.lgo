@@ -17,7 +17,7 @@ func TestChunkingPreservesEveryCallback(t *testing.T) {
 		"\x1b[38:2::9:0:123m", "\x1b[?25h", "\x1b[7?1m", "\x1b[1:2H", "\x1b[!12", "\x1b(0",
 		"\x1bP$qm\x1b\\", "\x1bP1:2q", "\x1bP+q", "\x1b]2;메시지\a", "\x1b]52;c;", "\x1bX",
 		"\x1b_abc\x9b", "\x1b^abc\x1b\\", "\x1b\\", "\x18", "\x1a", "\x07", "\x00", "\x9c", "\xc3\x9c",
-		"\x1b[" + strings.Repeat("1;", 25) + "m", "\x1b]2;" + strings.Repeat("a", 2049) + "\a",
+		"\x1b[" + strings.Repeat("1;", 31) + "m", "\x1b]2;" + strings.Repeat("a", 2049) + "\a",
 	}
 	for trial := range 300 {
 		input := []byte(strings.Repeat("a", 4092 + trial%9) + "한\U0001f601")
@@ -93,6 +93,7 @@ func FuzzBoundedSplitInvariant(f *testing.F) {
 		"\x1bP+q\xc3\x9c\x1b\\", "\x1b]2;\xc3\x9c\x07", "\x1b_abc\x9b31m", "\x1b^\x18\x1bX\x9c",
 		strings.Repeat("p", 4095) + "원", "\x1b]2;" + strings.Repeat("X", 2050) + "\x07",
 		"\x1bP$qabcd\x1b\\", "\x1b^Gabc", "\x1b_25a1;abc", "\x1b_Gabc",
+		"\x1b[" + strings.Repeat("1;", 24) + "1m",
 	} {
 		f.Add([]byte(input))
 	}
@@ -190,7 +191,7 @@ func (b *streamBounds) put(t *testing.T, item token) {
 
 func checkSequence(t *testing.T, item token) {
 	t.Helper()
-	if len(item.data) > 4 || strings.Count(item.params, ";") >= 24 || item.colons >> 24 != 0 {
+	if len(item.data) > 4 || strings.Count(item.params, ";") >= vt.MaxParams || item.colons >> vt.MaxParams != 0 {
 		t.Fatalf("unbounded command: %+v", item)
 	}
 }

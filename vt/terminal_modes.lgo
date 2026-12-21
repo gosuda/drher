@@ -1,0 +1,221 @@
+package vt
+
+import "github.com/gosuda/drher/screen"
+
+const knownDEC = [9002]bool{
+	1: true, 3: true, 4: true, 5: true, 6: true, 7: true, 8: true, 9: true, 12: true,
+	25: true, 40: true, 45: true, 47: true, 66: true, 67: true, 69: true,
+	1000: true, 1002: true, 1003: true, 1004: true, 1005: true, 1006: true, 1007: true,
+	1015: true, 1016: true, 1035: true, 1036: true, 1039: true, 1045: true, 1047: true,
+	1048: true, 1049: true, 2004: true, 2026: true, 2027: true, 2031: true, 2033: true,
+	2048: true, 5522: true, 9001: true,
+}
+
+const knownANSI = [21]bool{2: true, 4: true, 12: true, 20: true}
+
+func (e *emulator) changeModes(s BorrowedSequence) {
+	for i := range s.Params {
+		n := param(s, i)
+		if s.Private == 0 {
+			if n < len(knownANSI) && knownANSI[n] {
+				e.ansi[n] = s.Final == 'h'
+			}
+			continue
+		}
+		if n >= len(knownDEC) || knownDEC[n] == false {
+			continue
+		}
+		e.changeDEC(n, s.Final)
+	}
+}
+
+func (e *emulator) changeDEC(n int, action byte) {
+	switch action {
+	case 's':
+		e.savedModes[n] = e.dec[n]
+		return
+	case 'r':
+		e.dec[n] = e.savedModes[n]
+	case 'l', 'h':
+		e.dec[n] = action == 'h'
+	}
+	if n == 2033 && e.dec[n] {
+		e.writeReplyString(visibilityReport)
+	}
+	e.applyDEC(n)
+}
+
+func (e *emulator) applyDEC(n int) {
+	switch n {
+	case 3:
+		e.columnMode()
+	case 6:
+		e.position(1, 1)
+	case 69:
+		if !e.dec[69] {
+			e.left, e.right = 0, e.cols-1
+		}
+	case 47, 1047, 1049:
+		e.selectBuffer(n)
+	case 1048:
+		e.cursorSlot()
+	case 9, 1000, 1002, 1003, 1005, 1006, 1015, 1016:
+		e.changeMouse(n)
+	}
+}
+
+func (e *emulator) cursorSlot() {
+	if e.dec[1048] {
+		e.saveCursor()
+	} else {
+		e.restoreCursor()
+	}
+}
+
+const mouseModes = [1004]screen.MouseReporting{
+	9: screen.MouseX10, 1000: screen.MouseNormal, 1002: screen.MouseButtonMotion, 1003: screen.MouseAnyMotion,
+}
+
+const mouseFormats = [1017]screen.MouseEncoding{
+	1005: screen.EncodingUTF8, 1006: screen.EncodingSGR, 1015: screen.EncodingURXVT, 1016: screen.EncodingSGRPixels,
+}
+
+func (e *emulator) changeMouse(n int) {
+	if n < len(mouseModes) {
+		e.mouse = screen.MouseOff
+		if e.dec[n] {
+			e.mouse = mouseModes[n]
+		}
+		return
+	}
+	e.encoding = screen.EncodingX10
+	if e.dec[n] {
+		e.encoding = mouseFormats[n]
+	}
+}
+
+func (e *emulator) keypad(s BorrowedSequence) {
+	e.dec[66] = s.Final == '='
+}
+
+func (e *emulator) selectBuffer(n int) {
+	e.bufferMode = n
+	enter := e.dec[n]
+	if n == 1049 && enter {
+		e.saveCursor()
+	}
+	if n == 1047 && !enter && e.alternate {
+		e.eraseDisplay(BorrowedSequence{Params: []uint16{2}})
+	}
+	changed := enter != e.alternate
+	if changed {
+		// A partial transfer must not finish on a different screen.
+		e.graphicsInput = imageInput{}
+		// Ghostty ends the hyperlink of the screen it leaves
+		// (G/Terminal.zig:5780).
+		e.held.setLink(nil)
+		e.track()
+		if len(e.other.rows) == 0 {
+			e.other = newPage(e.other.picture)
+		}
+		e.page, e.other = e.other, e.page
+		e.alternate = enter
+	}
+	if n == 1049 && !enter {
+		e.restoreCursor()
+		return
+	}
+	if n == 1049 {
+		e.eraseDisplay(BorrowedSequence{Params: []uint16{2}})
+	}
+	if changed {
+		e.cursorState, e.shape = e.other.cursorState, e.other.shape
+		e.nextLink, e.input = e.other.nextLink, e.other.input
+	}
+}
+
+func (e *emulator) softReset(s BorrowedSequence) {
+	for _, n := range []int{1, 6, 7, 12, 25, 45, 66, 69, 1045} {
+		e.dec[n] = defaultDEC[n]
+	}
+	e.ansi[2], e.ansi[4] = false, false
+	e.top, e.bottom, e.left, e.right = 0, e.height-1, 0, e.cols-1
+	e.cursorState = cursorState{x: e.x, y: e.y, pending: e.pending, gr: 2}
+	e.hasSaved = false
+	e.styledCursor = false
+	e.statusLine = false
+	e.shape, e.protection, e.modifyKeys = screen.CursorBlock, Unprotected, 1
+	clear(e.palette[:256])
+}
+
+func (e *emulator) fullReset(s BorrowedSequence) {
+	base, err := screen.New(screen.Size{Columns: e.cols, Rows: e.height})
+	if err != nil {
+		return
+	}
+	dynamic := [3]screen.Color(e.palette[256:])
+	shape := e.mouseShape
+	e.reset(base, e.limit)
+	copy(e.palette[256:], dynamic[:])
+	e.mouseShape = shape
+}
+
+func (e *emulator) kittyCommand(s BorrowedSequence) {
+	stack := &e.kitty
+	n := param(s, 0)
+	if s.Private == '<' {
+		if len(s.Params) != 1 {
+			n = 1
+		}
+		stack.pop(n)
+		return
+	}
+	if s.Private == '>' && len(s.Params) != 1 {
+		n = 0
+	}
+	if n > 31 {
+		return
+	}
+	if s.Private == '>' {
+		stack.Index = (stack.Index + 1) % 8
+		stack.Flags[stack.Index] = byte(n)
+		return
+	}
+	stack.set(s, byte(n))
+}
+
+func (stack *KittyStack) set(s BorrowedSequence, flags byte) {
+	mode := 1
+	if len(s.Params) >= 2 {
+		mode = param(s, 1)
+	}
+	switch mode {
+	case 1:
+		stack.Flags[stack.Index] = flags
+	case 2:
+		stack.Flags[stack.Index] |= flags
+	case 3:
+		stack.Flags[stack.Index] &^= flags
+	}
+}
+
+func (stack *KittyStack) pop(n int) {
+	if n >= len(stack.Flags) {
+		*stack = KittyStack{}
+		return
+	}
+	for range n {
+		stack.Flags[stack.Index] = 0
+		stack.Index = (stack.Index+7)%8
+	}
+}
+
+func (e *emulator) modifyOtherKeys(s BorrowedSequence) {
+	n := param(s, 0)
+	switch {
+	case s.Final == 'm' && n == 4 && param(s, 1) == 2:
+		e.modifyKeys = 2
+	case s.Final == 'n' || n <= 2 || n == 4:
+		e.modifyKeys = 1
+	}
+}

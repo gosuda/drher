@@ -1,0 +1,96 @@
+package vt
+
+import "github.com/gosuda/drher/screen"
+
+func (t *Terminal) Resize(size screen.Size) error {
+	base := screen.New(size)?
+	t.term.act()
+	t.term.resize(base)
+	return nil
+}
+
+// columnMode is one action: the rows its erase captures join the rows its
+// resize moved before the history is trimmed.
+func (e *emulator) columnMode() {
+	if !e.dec[40] {
+		e.dec[3] = false
+		return
+	}
+	cols := 80
+	if e.dec[3] {
+		cols = 132
+	}
+	base, err := screen.New(screen.Size{Columns: cols, Rows: e.height})
+	if err != nil {
+		return
+	}
+	defer e.endRows(e.beginRows())
+	e.resize(base)
+	e.eraseDisplay(BorrowedSequence{Params: []uint16{2}})
+	e.position(1, 1)
+}
+
+// resize follows Ghostty's Screen.resize. The cursors give their page
+// references back, the primary screen reflows and the alternate screen keeps
+// fixed rows; the row step moves rows between history and the active area,
+// the resize erases the alternate history, and only then do the cursor and
+// the saved cursor take their fate and their references again. A row that
+// leaves the active area is gone: nothing records the evicted prefix.
+func (e *emulator) resize(base screen.State) {
+	e.dec[2026] = false
+	size := base.Size()
+	if size.Columns == e.cols && size.Rows == e.height {
+		return
+	}
+	active := e.held.hyperlink()
+	if active != nil && active.implicit != 0 {
+		e.nextLink++
+		active = &link{uri: active.uri, implicit: e.nextLink}
+	}
+	primary, alternate := &e.page, &e.other
+	if e.alternate {
+		primary, alternate = alternate, primary
+	}
+	primary.held.keepForResize()
+	alternate.held.keepForResize()
+	primary.held.release()
+	alternate.held.release()
+	flow := layout{cols: size.Columns, wrap: e.dec[7] && e.cols != size.Columns, limit: e.limit, displaced: pinForgotten, capture: true, host: e}
+	flow.redraw = primary.redrawRows(&primary.history, e.redraw, flow.wrap)
+	flow.resizePage(primary, base, &primary.history)
+	if len(alternate.rows) == 0 {
+		alternate.picture = base
+	} else {
+		// The alternate screen keeps fixed rows and loses its history on
+		// every resize, like Ghostty's no-scrollback screen.
+		fixed := layout{cols: size.Columns, limit: e.limit, displaced: pinHome, host: e}
+		fixed.resizePage(alternate, base, &alternate.history)
+	}
+	if e.cols != size.Columns {
+		e.cols = size.Columns
+		e.defaultTabs()
+	}
+	e.height = size.Rows
+	e.top, e.bottom, e.left, e.right = 0, e.height-1, 0, e.cols-1
+	e.track()
+	e.held.setLink(active)
+	e.other.hold(inked(e.other.pen, nil).ink)
+	primary.releaseResize()
+	alternate.releaseResize()
+}
+
+func (l *layout) finishResize(p *page, history *scrollback, offset, activeStart int) {
+	p.cursorState = l.pin(l.cursor, offset, pinHome)
+	if p.hasSaved {
+		p.saved = l.pin(l.saved, offset, l.displaced)
+	}
+	*history = l.history
+	l.settle(p)
+	if l.wrap {
+		p.graphics.clipReflow(l.cols, len(p.rows), offset-activeStart, l.imageMapped)
+	} else {
+		p.graphics.clip(l.cols, len(p.rows), offset-activeStart)
+	}
+	p.bind(l.host)
+	l.transfer(p)
+}

@@ -1,7 +1,9 @@
 package vt
 
 const (
-	MaxParams         = 24
+	// MaxParams covers the fullest SGR status reply: the initial reset,
+	// three direct colors, a styled underline, and every attribute need 29 parameters.
+	MaxParams         = 30
 	MaxParamValue     = 65535
 	MaxIntermediates  = 4
 	MaxTextBytes      = 4096
@@ -53,11 +55,14 @@ type TokenSink interface {
 }
 
 type Tokenizer struct {
-	state      parserState
-	sequence   command
-	stream     controlString
-	osc        oscCommand
-	text       textRun
+	state        parserState
+	requireAPCST bool
+	apcEscape    bool
+	graphicsAPC  bool
+	sequence     command
+	stream       controlString
+	osc          oscCommand
+	text         textRun
 }
 
 type command struct {
@@ -75,7 +80,10 @@ func (p *Tokenizer) Feed(input []byte, sink TokenSink) {
 	for i := 0; i < len(input); {
 		c := input[i]
 		move := transitions[p.state][c]
-		if move.leave {
+		if p.state == sosPmApc && p.requireAPCST && p.stream.kind == APC {
+			move = p.apcMove(c, move)
+		}
+		if move.leave || p.apcEscape {
 			p.leave(c, sink)
 		}
 		p.state = move.next
@@ -91,6 +99,22 @@ func (p *Tokenizer) Feed(input []byte, sink TokenSink) {
 		}
 		i += n
 	}
+}
+
+func (p *Tokenizer) apcMove(c byte, move transition) transition {
+	if p.stream.matched == 0 {
+		// An ignored first byte must not promote a later G to the prefix.
+		p.graphicsAPC = c == 'G'
+		if !move.leave {
+			move.op = payload
+		}
+	}
+	// Only ST has meaning above ASCII in a graphics packet. Let the
+	// decoder reject other bytes instead of dropping or executing them.
+	if p.graphicsAPC && c >= 0x80 && c != 0x9c {
+		return transition{next: sosPmApc, op: payload}
+	}
+	return move
 }
 
 func (p *Tokenizer) act(op operation, input []byte, sink TokenSink) int {
@@ -159,7 +183,24 @@ func (p *Tokenizer) leave(c byte, sink TokenSink) {
 	case dcsPassthrough:
 		sink.DCSUnhook(p.stream.end(c))
 	case sosPmApc:
-		sink.StringEnd(p.stream.end(c))
+		// Raw token sinks see ST at ESC. The terminal must wait for
+		// the second byte before committing an APC or replying to it.
+		end := p.stream.end(c)
+		if p.requireAPCST && p.stream.kind == APC && c == 0x1b && end == ST {
+			p.apcEscape = true
+			return
+		}
+		sink.StringEnd(end)
+	case escape:
+		if !p.apcEscape {
+			return
+		}
+		p.apcEscape = false
+		end := Aborted
+		if c == '\\' {
+			end = ST
+		}
+		sink.StringEnd(end)
 	}
 }
 

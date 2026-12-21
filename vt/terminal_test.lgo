@@ -1,0 +1,123 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func newTerm(t testing.TB, cols, rows int) *vt.Terminal {
+	t.Helper()
+	term, err := vt.NewTerminal(screen.Size{Columns: cols, Rows: rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return term
+}
+
+func picture(t testing.TB, term *vt.Terminal) screen.State {
+	t.Helper()
+	state, err := term.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func inspect(t testing.TB, term *vt.Terminal) vt.Inspection {
+	t.Helper()
+	view, err := term.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+func expectRow(t testing.TB, state screen.State, y int, text string) {
+	t.Helper()
+	var got string
+	for _, c := range state.Row(y) {
+		if c.Cluster == "" && c.Width != screen.WideTail {
+			got += " "
+		} else {
+			got += c.Cluster
+		}
+	}
+	if got != text {
+		t.Fatalf("row %d: %q want %q", y, got, text)
+	}
+}
+
+func TestTerminalCursorBoundsAndDelayedWrap(t *testing.T) {
+	term := newTerm(t, 5, 3)
+	term.Feed([]byte("abcde"))
+	first := inspect(t, term)
+	if !first.PendingWrap || first.State.Wrapped(0) || first.State.Metadata().Cursor.Column != 4 {
+		t.Fatal("wrap must wait for the next graphic")
+	}
+	term.Feed([]byte("f\x1b[65535C!\x1b[999B\x1b[999Dg\x1b[2;2Hh\x1b[1A\x1b[1Ci"))
+	view := inspect(t, term)
+	if !view.State.Wrapped(0) || !view.Rows[1].Continuation || view.PendingWrap {
+		t.Fatal("wrap or continuation lost on movement")
+	}
+	expectRow(t, view.State, 0, "abcie")
+	expectRow(t, view.State, 1, "fh  !")
+	expectRow(t, view.State, 2, "g    ")
+	expectRow(t, first.State, 0, "abcde")
+}
+
+func TestTerminalSnapshotsCopyOnlyTouchedRows(t *testing.T) {
+	term := newTerm(t, 30, 40)
+	term.Feed([]byte("a\x1b[10;1Hb\x1b[20;1Hc"))
+	before := picture(t, term)
+	term.Feed([]byte("\x1b[10;2Hhello\x1b[15;3Hworld"))
+	after := picture(t, term)
+	for y := range 40 {
+		changed := &before.Row(y)[0] != &after.Row(y)[0]
+		if changed != (y == 9 || y == 14) {
+			t.Fatalf("snapshot replaced wrong row: %d", y)
+		}
+	}
+	term.Feed([]byte("\x1b[40H\n"))
+	shifted := picture(t, term)
+	for y := range 39 {
+		if &after.Row(y+1)[0] != &shifted.Row(y)[0] {
+			t.Fatalf("scroll copied surviving row %d", y)
+		}
+	}
+	if before.Row(9)[1].Cluster != "" || after.Row(9)[1].Cluster != "h" {
+		t.Fatal("later writes escaped into a previous picture")
+	}
+}
+
+func TestTerminalRestoredRowsKeepSnapshotStorage(t *testing.T) {
+	term := newTerm(t, 1024, 512)
+	before := picture(t, term)
+	for _, input := range []string{"\x1b[2J", "X\r\x1b[K"} {
+		term.Feed([]byte(input))
+		after := picture(t, term)
+		for y := range 512 {
+			if &before.Row(y)[0] != &after.Row(y)[0] {
+				t.Errorf("replaced unchanged row %d after %q", y, input)
+				break
+			}
+		}
+	}
+}
+
+func TestTerminalCursorAliasesAndStops(t *testing.T) {
+	term := newTerm(t, 20, 4)
+	term.Feed([]byte("\tA\x1b[2ZB\x1b[3g\x1b[5G\x1bH\r\x1b[IC\b\x1b[g\r\tD"))
+	expectRow(t, picture(t, term), 0, "B   C   A          D")
+	term.Feed([]byte("\x1b[?5W\x1b[EE\x1b[2e\x1b[3aF\x1b[F\x1b[2`G\x1b[k\x1b[2CH\x1b[jI"))
+	term.Feed([]byte("\x1b[4d\x1b[1;2fJ\bK\x1b[2W\x1b[5W\x1b[7G\x1b[W\r\tL"))
+	state := picture(t, term)
+	expectRow(t, state, 0, "BK  C L A          D")
+	expectRow(t, state, 1, "E   I               ")
+	expectRow(t, state, 2, " G                  ")
+	expectRow(t, state, 3, "    F               ")
+	term = newTerm(t, 20, 4)
+	term.Feed([]byte("\x1b[3g\x1b[?5W\tA\b\x1b[2W\r\tB"))
+	expectRow(t, picture(t, term), 0, "        A       B   ")
+}

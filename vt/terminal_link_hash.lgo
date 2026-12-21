@@ -1,0 +1,93 @@
+package vt
+
+import (
+	"encoding/binary"
+	"math/bits"
+)
+
+const (
+	wy0 = 0xa0761d6478bd642f
+	wy1 = 0xe7037ed1a0b428db
+	wy2 = 0x8ebc6af09c88c6e3
+	wy3 = 0x589965cc75374cc3
+)
+
+type linkHasher struct {
+	block [48]byte
+	lanes [3]uint64
+	n, total int
+}
+
+func linkHash(l *link) uint64 {
+	seed := wyMix(wy0, wy1)
+	h := linkHasher{lanes: [3]uint64{seed, seed, seed}}
+	if l.id == "" {
+		h.block[0] = 1
+		binary.LittleEndian.PutUint32(h.block[1:], uint32(l.implicit-1))
+		h.n = 5
+	} else {
+		h.n = 1
+		h.field(l.id)
+	}
+	h.field(l.uri)
+	return h.sum()
+}
+
+func wyMix(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	return hi ^ lo
+}
+
+func (h *linkHasher) advance() {
+	if h.n != len(h.block) {
+		return
+	}
+	for i, key := range [...]uint64{wy1, wy2, wy3} {
+		p := h.block[i*16:]
+		h.lanes[i] = wyMix(binary.LittleEndian.Uint64(p)^key, binary.LittleEndian.Uint64(p[8:])^h.lanes[i])
+	}
+	h.total += h.n
+	h.n = 0
+}
+
+func (h *linkHasher) field(s string) {
+	length := uint64(len(s))
+	for len(s) > 0 {
+		h.advance()
+		n := copy(h.block[h.n:], s)
+		h.n += n
+		s = s[n:]
+	}
+	for range 8 {
+		h.advance()
+		h.block[h.n] = byte(length)
+		h.n++
+		length >>= 8
+	}
+}
+
+func (h *linkHasher) sum() uint64 {
+	length := h.total + h.n
+	seed := h.lanes[0] ^ h.lanes[1] ^ h.lanes[2]
+	var a, b uint64
+	if length <= 16 {
+		u32 := binary.LittleEndian.Uint32
+		end, stride := length-4, length/8*4
+		a = uint64(u32(h.block[:]))<<32 | uint64(u32(h.block[stride:]))
+		b = uint64(u32(h.block[end:]))<<32 | uint64(u32(h.block[end-stride:]))
+	} else {
+		if h.n < 16 {
+			left := 16-h.n
+			copy(h.block[left:16], h.block[:h.n])
+			copy(h.block[:left], h.block[len(h.block)-left:])
+			h.n = 16
+		}
+		u64 := binary.LittleEndian.Uint64
+		for i := 0; i+16 < h.n; i += 16 {
+			seed = wyMix(u64(h.block[i:])^wy1, u64(h.block[i+8:])^seed)
+		}
+		a, b = u64(h.block[h.n-16:]), u64(h.block[h.n-8:])
+	}
+	hi, lo := bits.Mul64(a^wy1, b^seed)
+	return wyMix(lo^wy0^uint64(length), hi^wy1)
+}

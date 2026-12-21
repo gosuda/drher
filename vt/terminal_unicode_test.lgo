@@ -1,0 +1,199 @@
+package vt_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func TestTerminalClustersFollowModeAndPresentation(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		first string
+		cols  int
+	}{
+		{"한글e\u0301", "한", 5},
+		{"\x1b[?2027h\u00a9\ufe0f", "\u00a9\ufe0f", 2},
+		{"\u1100\u1161\u11a8", "각", 2},
+		{"\u2764\ufe0f", "\u2764\ufe0f", 1},
+		{"\x1b[?2027h\u2764\ufe0f", "\u2764\ufe0f", 2},
+		{"\x1b[?2027h\u231a\ufe0e", "\u231a\ufe0e", 1},
+		{"\x1b[?2027ha\ufe0f", "a", 1},
+		{"\x1b[?2027h\U0001F1F0\U0001F1F7\U0001F1EF", "\U0001F1F0\U0001F1F7", 4},
+		{"\x1b[?2027h\U0001F469\u200d\U0001F4BB", "\U0001F469\u200d\U0001F4BB", 2},
+		{"\x1b[?2027h\U0001F44D\U0001F3FB", "\U0001F44D\U0001F3FB", 2},
+		{"\x1b[?2027ha\U0001F3FB", "a", 3},
+		{"\x1b[?2027h\u0915\u094d\u0915", "\u0915\u094d\u0915", 2},
+		{"\x1b[?2027h#\ufe0f\u20e3", "#\ufe0f\u20e3", 2},
+	} {
+		term := newTerm(t, 12, 2)
+		for _, b := range []byte(tc.input) {
+			term.Feed([]byte{b})
+		}
+		state := picture(t, term)
+		if state.Metadata().Cursor.Column != tc.cols || state.Row(0)[0].Cluster != tc.first {
+			t.Errorf("%q: cursor=%d first=%q; want %d and %q", tc.input, state.Metadata().Cursor.Column, state.Row(0)[0].Cluster, tc.cols, tc.first)
+		}
+	}
+}
+
+func TestTerminalDropsWholeOverflowSuffixUntilNextCluster(t *testing.T) {
+	for _, prefix := range []string{"", "\x1b[?2027h"} {
+		term := newTerm(t, 6, 2)
+		fit := "A" + strings.Repeat("\u0301", 30)
+		term.Feed([]byte(prefix + fit + "\U000E0100"))
+		before := picture(t, term)
+		term.Feed([]byte(strings.Repeat("\u0308", 2049) + "B\u0308"))
+		after := picture(t, term)
+		if before.Row(0)[0].Cluster != fit || after.Row(0)[0].Cluster != fit || after.Row(0)[1].Cluster != "B\u0308" {
+			t.Fatal("partial scalar, post-overflow mark, or loss of next cluster")
+		}
+	}
+	term := newTerm(t, 3, 2)
+	exact := "\u00e9" + strings.Repeat("\u0308", 31)
+	term.Feed([]byte(exact + "\u0301Z"))
+	expectRow(t, picture(t, term), 0, exact+"Z ")
+}
+
+func TestTerminalOverflowSelectorNarrowsPair(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	fit := strings.Repeat("\u2614\u200d", 10) + "\u2614"
+	term.Feed([]byte("\x1b[?2027h" + fit))
+	before := picture(t, term)
+	term.Feed([]byte("\ufe0eX"))
+	after := picture(t, term)
+	row := after.Row(0)
+	if before.Row(0)[0].Width != screen.WideHead || row[0].Cluster != fit || row[0].Width != screen.Narrow {
+		t.Fatal("overflowing text selector did not narrow the retained cluster")
+	}
+	if row[1].Width != screen.Narrow || row[1].Cluster != "X" || after.Metadata().Cursor.Column != 2 {
+		t.Fatal("text selector did not free the tail for the next character")
+	}
+}
+
+func TestTerminalOverflowJoinPromotesPair(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	fit := "\u2764" + strings.Repeat("\u0301", 30)
+	term.Feed([]byte("\x1b[?2027h" + fit + "\u200d"))
+	before := picture(t, term)
+	term.Feed([]byte("\u2614"))
+	wide := picture(t, term)
+	if before.Row(0)[0].Width != screen.Narrow || wide.Row(0)[0].Cluster != fit || wide.Row(0)[0].Width != screen.WideHead ||
+		wide.Row(0)[1].Width != screen.WideTail || wide.Metadata().Cursor.Column != 2 {
+		t.Fatal("a joined pictograph beyond the byte limit must widen the retained cluster")
+	}
+	term.Feed([]byte("\ufe0e"))
+	narrow := picture(t, term)
+	if narrow.Row(0)[0].Cluster != fit || narrow.Row(0)[0].Width != screen.Narrow ||
+		narrow.Row(0)[1].Width != screen.Narrow || narrow.Metadata().Cursor.Column != 1 {
+		t.Fatal("selector ignored the last logical pictograph or left a stale tail")
+	}
+}
+
+func TestTerminalOverflowJoinAtRightEdge(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	fit := "\u2764" + strings.Repeat("\u0301", 30)
+	term.Feed([]byte("\x1b[?2027h\x1b[?7labc" + fit + "\u200d\u2614"))
+	blocked := picture(t, term)
+	expectRow(t, blocked, 0, "abc"+fit)
+	if blocked.Wrapped(0) || blocked.Row(0)[3].Width != screen.Narrow || blocked.Metadata().Cursor.Column != 3 {
+		t.Fatal("no-wrap promotion changed the occupied margin")
+	}
+	term.Feed([]byte("\x1b[?7h\u2614"))
+	wrapped := picture(t, term)
+	expectRow(t, wrapped, 0, "abc ")
+	expectRow(t, wrapped, 1, fit+"  ")
+	if !wrapped.Wrapped(0) || wrapped.Row(1)[0].Width != screen.WideHead || wrapped.Row(1)[1].Width != screen.WideTail {
+		t.Fatal("retry did not move the retained cluster as a wide pair")
+	}
+	if c := wrapped.Metadata().Cursor; c.Row != 1 || c.Column != 2 {
+		t.Fatalf("rewrapped cluster cursor: %+v", c)
+	}
+}
+
+func TestTerminalSelectorUsesPrecedingScalar(t *testing.T) {
+	term := newTerm(t, 5, 5)
+	const flag = "\U0001f3f4\u200d\u2620\ufe0f"
+	term.Feed([]byte("\x1b[?2027h" + flag))
+	if got := picture(t, term).Row(0)[0].Cluster; got != flag {
+		t.Fatalf("selector on final scalar: %q", got)
+	}
+}
+
+func TestTerminalLegacySelectorExcludesModifierBases(t *testing.T) {
+	term := newTerm(t, 5, 2)
+	term.Feed([]byte("\u270c\ufe0f"))
+	expectRow(t, picture(t, term), 0, "\u270c    ")
+}
+
+func TestTerminalWidthChangesAcrossRightEdge(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("\x1b[?2027habc\u2764\ufe0fX한"))
+	state := picture(t, term)
+	expectRow(t, state, 0, "abc ")
+	expectRow(t, state, 1, "\u2764\ufe0fX ")
+	expectRow(t, state, 2, "한  ")
+	if !state.Wrapped(0) || !state.Wrapped(1) || state.Row(1)[1].Width != screen.WideTail {
+		t.Fatal("width promotion did not mark both soft wraps")
+	}
+	term.Feed([]byte("\x1b[?7l\x1b[4G한"))
+	if picture(t, term).Row(2)[3].Cluster != "" {
+		t.Fatal("a wide head cannot occupy the only remaining cell without wrap")
+	}
+}
+
+func TestTerminalOverflowEndsBrokenEmojiJoin(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	term.Feed([]byte("\x1b[?2027h\U0001f469" + strings.Repeat("\u200d", 21) + "\U0001f467"))
+	state := picture(t, term)
+	if state.Metadata().Cursor.Column != 4 || state.Row(0)[2].Cluster != "\U0001f467" {
+		t.Fatal("dangling joiner swallowed a separate pictograph")
+	}
+}
+
+func TestTerminalNarrowAtOccupiedMargin(t *testing.T) {
+	term := newTerm(t, 5, 5)
+	term.Feed([]byte("\x1b[?2027h\x1b[?7l\x1b[4G\u2614\x1b[?69h\x1b[1;4s\x1b[4G\ufe0e"))
+	v := inspect(t, term)
+	row := v.State.Row(0)
+	if row[3].Cluster != "\u2614\ufe0e" || row[3].Width != screen.Narrow || row[4].Width != screen.Narrow {
+		t.Fatal("occupied edge did not narrow")
+	}
+	if v.PendingWrap || v.State.Metadata().Cursor.Column != 3 {
+		t.Fatal("narrowing moved beyond the right margin")
+	}
+}
+
+func TestTerminalRejectedSelectorCanRetry(t *testing.T) {
+	term := newTerm(t, 3, 2)
+	term.Feed([]byte("\x1b[?2027h\x1b[?7lab\u2764\ufe0f\x1b[?7h\ufe0f"))
+	state := picture(t, term)
+	expectRow(t, state, 1, "\u2764\ufe0f ")
+	if c := state.Metadata().Cursor; c.Column != 2 || c.Row != 1 {
+		t.Fatalf("retry cursor: %+v", c)
+	}
+}
+
+func TestTerminalPromotionUsesOriginalRightLimit(t *testing.T) {
+	term := newTerm(t, 6, 2)
+	term.Feed([]byte("\x1b[?69;2027h\x1b[1;4s\x1b[4G\u2764\x1b[5G\ufe0f"))
+	state := picture(t, term)
+	if c := state.Metadata().Cursor; c.Column != 5 || c.Row != 0 || state.Row(0)[4].Width != screen.WideTail {
+		t.Fatalf("promotion wrapped into scrolling region: %+v", c)
+	}
+}
+
+func TestTerminalSelectorChangesOnlyNewPaint(t *testing.T) {
+	term := newTerm(t, 5, 2)
+	term.Feed([]byte("\x1b[?2027h\x1b[31m\u2614\ufe0e"))
+	if g := picture(t, term).Row(0)[1]; g.Style.Foreground.RedOrIndex != 1 || g.Width != screen.Narrow {
+		t.Error("narrowing stripped the old tail paint")
+	}
+	term = newTerm(t, 5, 2)
+	term.Feed([]byte("\x1b[?2027h\x1b[31m\u2764\x1b[32m\ufe0f"))
+	row := picture(t, term).Row(0)
+	if row[0].Style.Foreground.RedOrIndex != 1 || row[1].Style.Foreground.RedOrIndex != 2 {
+		t.Error("promotion did not use the active pen on only the new tail")
+	}
+}

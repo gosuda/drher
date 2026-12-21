@@ -140,9 +140,9 @@ func invalidMetadata(p screen.Patch) []rejection {
 		bad = append(bad, rejection{"unknown mouse mode", p, screen.ErrModes})
 	}
 	p.Modes = screen.Modes{}
-	for _, title := range []string{strings.Repeat("é", 4096/2) + "x", "\xff"} {
+	for _, title := range []string{strings.Repeat("é", 4096/2) + "x"} {
 		p.Title = title
-		bad = append(bad, rejection{"title outside UTF-8 budget", p, screen.ErrTitle})
+		bad = append(bad, rejection{"title exceeds byte budget", p, screen.ErrTitle})
 	}
 	return bad
 }

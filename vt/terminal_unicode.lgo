@@ -1,0 +1,241 @@
+package vt
+
+import (
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+)
+
+const (
+	breakMask = 15
+	extendMark = 1
+	joiner = 2
+	regional = 3
+	prependMark = 4
+	spacingMark = 5
+	hangulL = 6
+	hangulV = 7
+	hangulT = 8
+	hangulLV = 9
+	hangulLVT = 10
+	pictographic = 16
+	modifierBase = 32
+	indicMask = 192
+	indicExtend = 64
+	indicConsonant = 128
+	indicLinker = 192
+	variationBase = 256
+	wideEastAsian = 512
+	zeroWidth = 1024
+)
+
+const func widthRun(raw uint32) uint32 {
+	kind := raw & breakMask
+	width := uint32(1)
+	if raw & zeroWidth != 0 || kind == hangulV || kind == hangulT {
+		width = 0
+	} else if raw & wideEastAsian != 0 || kind == regional {
+		width = 2
+	}
+	return raw &^ (zeroWidth | wideEastAsian) | width << 9
+}
+
+func properties(cp rune) uint16 {
+	if cp < utf8.RuneSelf || cp == 0xad {
+		if cp == '#' || cp == '*' || cp >= '0' && cp <= '9' {
+			return 1<<9 | variationBase
+		}
+		return 1<<9
+	}
+	if cp == 0x2e3a || cp == 0x2e3b {
+		return 2 << 9
+	}
+	page := int(unicodePages[cp>>8])
+	return uint16(unicodeFlags[int(unicodeBlocks[page<<8 | int(cp & 255)])])
+}
+
+type clusterState struct {
+	last      uint16
+	linked    bool
+	emoji     bool
+	paired    bool
+	overflow  bool
+}
+
+func (s *clusterState) accepts(next uint16) bool {
+	a, b := s.last & breakMask, next & breakMask
+	if a == prependMark {
+		return true
+	}
+	switch b {
+	case extendMark:
+		return next & modifierBase == 0 || s.last & (modifierBase | breakMask) == modifierBase
+	case joiner, spacingMark:
+		return true
+	case regional:
+		return a == regional && !s.paired
+	}
+	return hangulJoin(a, b) || s.linked && next & indicMask == indicConsonant ||
+		a == joiner && s.emoji && next & pictographic != 0
+}
+
+func hangulJoin(a, b uint16) bool {
+	switch b {
+	case hangulL, hangulLV, hangulLVT:
+		return a == hangulL
+	case hangulV:
+		return a == hangulL || a == hangulLV || a == hangulV
+	case hangulT:
+		return a == hangulLV || a == hangulV || a == hangulLVT || a == hangulT
+	}
+	return false
+}
+
+func (s *clusterState) advance(next uint16) {
+	kind := next & breakMask
+	s.paired = kind == regional && s.last & breakMask == regional && !s.paired
+	s.linked = next & indicMask == indicLinker || s.linked && next & indicMask == indicExtend
+	s.emoji = next & (pictographic | breakMask) == pictographic || s.emoji && s.last & breakMask != joiner && (kind == extendMark || kind == joiner)
+	s.last = next
+}
+
+func (r *line) accepts(x int, props uint16) bool {
+	g := &r.cells[x]
+	if g.extended {
+		return r.marks[x].accepts(props)
+	}
+	var state clusterState
+	state.advance(properties(g.scalar))
+	return state.accepts(props)
+}
+
+func (e *emulator) previousCell(r *line) int {
+	x := e.x-1
+	if e.pending && e.dec[7] || e.dec[2027] && !e.dec[7] && e.x == e.rightEdge() && r.cells[e.x].scalar != 0 {
+		x++
+	}
+	if x < 0 || e.dec[2027] && e.x == 0 {
+		return -1
+	}
+	if r.cells[x].width == screen.WideTail {
+		x--
+	}
+	return x
+}
+
+func (e *emulator) combine(cp rune, props uint16) bool {
+	cluster := e.dec[2027]
+	r := e.row(e.y)
+	x := e.previousCell(r)
+	if x < 0 {
+		return false
+	}
+	g := &r.cells[x]
+	if g.scalar == 0 || cluster && !r.accepts(x, props) {
+		return false
+	}
+	if cp == 0xfe0e || cp == 0xfe0f {
+		e.presentation(x, cp, props)
+		return true
+	}
+	width := g.width
+	if cluster && props >> 9 != 0 && props & breakMask != prependMark {
+		width = screen.WideHead
+	}
+	e.extend(x, cp, props, width)
+	return true
+}
+
+func (e *emulator) presentation(x int, cp rune, props uint16) {
+	g := &e.row(e.y).cells[x]
+	width := g.width
+	if e.dec[2027] {
+		prev := properties(g.scalar)
+		if g.extended {
+			prev = e.row(e.y).marks[x].last
+		}
+		if prev & variationBase == 0 {
+			return
+		}
+		width = screen.Narrow
+		if cp == 0xfe0f {
+			width = screen.WideHead
+		}
+	} else if properties(g.scalar) & (pictographic | modifierBase | breakMask) != pictographic {
+		return
+	}
+	e.extend(x, cp, props, width)
+}
+
+func (r *line) appendMark(x int, cp rune, props uint16) (int, bool) {
+	scalar := r.cells[x].scalar
+	held := 0
+	if r.cells[x].extended {
+		held = r.codepoints(x)
+	} else {
+		*r.mark(x) = extension{}
+		r.marks[x].advance(properties(scalar))
+		r.cells[x].extended = true
+	}
+	m := &r.marks[x]
+	m.advance(props)
+	if held < graphemeMaxCodepoints {
+		m.points++
+	}
+	if m.overflow || utf8.RuneLen(scalar)+int(m.length)+utf8.RuneLen(cp) > screen.MaxClusterBytes {
+		m.overflow = true
+		return held, false
+	}
+	m.length += byte(utf8.EncodeRune(m.suffix[m.length:], cp))
+	return held, true
+}
+
+func (e *emulator) extend(x int, cp rune, props uint16, width screen.Width) {
+	r := e.row(e.y)
+	oldWidth := r.cells[x].width
+	right := e.rightEdge()
+	promote := width == screen.WideHead && oldWidth == screen.Narrow
+	if promote && x == right && !e.dec[7] {
+		return
+	}
+	held, retained := r.appendMark(x, cp, props)
+	rewrap := promote && x >= right
+	if s := r.page; s != nil && !rewrap && held < graphemeMaxCodepoints {
+		s.appendCodepoint(&r.marks[x], held)
+	}
+	if !retained && width == oldWidth {
+		return
+	}
+	r.blank = false
+	r.changed(x, x+1)
+	if rewrap {
+		wide, mark := r.cells[x], r.marks[x]
+		wide.width, wide.stamp = screen.WideHead, e.cellStamp()
+		if s := r.page; s != nil && held > 0 {
+			s.releaseCluster(&r.marks[x], held)
+		}
+		r.cells[x].extended = false
+		e.x, e.pending = x, false
+		e.place(wide, right, &mark)
+		return
+	}
+	if width == oldWidth {
+		return
+	}
+	if width == screen.Narrow {
+		r.cells[x].width = screen.Narrow
+		r.cells[x+1].width = screen.Narrow
+		e.x, e.pending = min(x+1, right), false
+		return
+	}
+	if x == 0 && r.cells[1].width == screen.WideHead {
+		e.retireSpacer()
+	}
+	r.cells[x].width = screen.WideHead
+	r.split(x+2, e.blank())
+	r.unmark(x+1, x+2)
+	r.cells[x+1] = glyph{width: screen.WideTail, stamp: e.cellStamp()}
+	r.color(x+1, x+2, inked(e.pen, e.held.hyperlink()))
+	r.changed(x, x+2)
+	e.x, e.pending = min(x+2, right), x+1 == right
+}

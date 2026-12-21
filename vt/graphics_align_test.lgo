@@ -1,0 +1,164 @@
+package vt_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func compositeScrollImage(t *testing.T, base screen.State, pics []screen.Placement) screen.State {
+	t.Helper()
+	if len(pics) != 1 || pics[0].Image.RGBA == "" {
+		t.Fatalf("expected one image with pixels, got %+v", pics)
+	}
+	state, err := screen.Composite(base, pics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func TestGraphicsRightClipPreservesFiveColumnSamples(t *testing.T) {
+	red := screen.Color{Kind: screen.RGB, RedOrIndex: 255}
+	blue := screen.Color{Kind: screen.RGB, Blue: 255}
+	// Clipping RRRBB at placement or resize must not rescale it to RRBB.
+	for _, width := range []int{4, 5} {
+		term := newTerm(t, width, 2)
+		term.Feed([]byte(strings.Replace(scrollHorizontalPair, "c=2", "c=5", 1)))
+		if width == 5 {
+			if err := term.Resize(screen.Size{Columns: 4, Rows: 2}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		row := compositeScrollImage(t, picture(t, term), term.Placements()).Row(0)
+		for x, want := range []screen.Color{red, red, red, blue} {
+			cell := row[x]
+			if cell.Cluster != "▀" || cell.Style.Foreground != want || cell.Style.Background != want {
+				t.Errorf("initial width %d, column %d: want both halves %v, got %+v", width, x, want, cell)
+			}
+		}
+	}
+}
+
+func TestGraphicsTopScrollPreservesHalfCellSamples(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	// The three rows are RR, RB, BB. Scrolling off RR must keep the split row.
+	term.Feed([]byte(strings.Replace(scrollVerticalPair, "r=2", "r=3", 1) + "\x1b[S"))
+	state := compositeScrollImage(t, picture(t, term), term.Placements())
+	red := screen.Color{Kind: screen.RGB, RedOrIndex: 255}
+	blue := screen.Color{Kind: screen.RGB, Blue: 255}
+	for y, top := range []screen.Color{red, blue} {
+		cell := state.Row(y)[0]
+		if cell.Cluster != "▀" || cell.Style.Foreground != top || cell.Style.Background != blue {
+			t.Errorf("row %d: want top %v and bottom blue, got %+v", y, top, cell)
+		}
+	}
+}
+
+func TestGraphicsWidthReflowKeepsWrappedTextAndImageTogether(t *testing.T) {
+	term := newTerm(t, 8, 4)
+	term.Feed([]byte("abcdef\r\nX" + "\x1b_Ga=T,f=32,s=1,v=1,c=1,r=1,C=1,i=33,q=2;/wAA/w==\x1b\\"))
+	before := term.Placements()
+	if len(before) != 1 || before[0].Column != 1 || before[0].Row != 1 {
+		t.Fatalf("unexpected initial placement: %+v", before)
+	}
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 4}); err != nil {
+		t.Fatal(err)
+	}
+	state := picture(t, term)
+	expectRow(t, state, 0, "abcd")
+	expectRow(t, state, 1, "ef  ")
+	expectRow(t, state, 2, "X   ")
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Column != 1 || pics[0].Row != 2 || pics[0].ID != before[0].ID {
+		t.Fatalf("width reflow detached the image from its marker: %+v", pics)
+	}
+}
+
+func TestGraphicsResizeKeepsBottomMarkerAndImageTogether(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("\x1b[3H" + scrollHorizontalPair + "\x1b[2CX"))
+	before := term.Placements()
+	expectScrollPairAt(t, before, 0, 2)
+	for _, rows := range []int{2, 3} {
+		if err := term.Resize(screen.Size{Columns: 4, Rows: rows}); err != nil {
+			t.Fatal(err)
+		}
+		pics := term.Placements()
+		expectScrollPairAt(t, pics, 0, rows-1)
+		if pics[0].ID != before[0].ID || picture(t, term).Row(rows-1)[2].Cluster != "X" {
+			t.Fatalf("resize to %d rows separated the image from its marker or changed its ID", rows)
+		}
+		expectScrollPairAt(t, before, 0, 2)
+	}
+}
+
+func TestGraphicsResizeClipsOnlyRowsLostFromTheActivePage(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	// H is already in history. Shrinking sends just the red row after it.
+	term.Feed([]byte("H\x1b[S\x1b[H" + scrollVerticalPair + "\x1b[3HX"))
+	before := term.Placements()
+	expectScrollPairAt(t, before, 0, 0)
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Row != 0 || pics[0].ID != before[0].ID {
+		t.Fatalf("the blue row should survive at the top: %+v", pics)
+	}
+	expectScrollPixel(t, pics[0], scrollBluePixel)
+	expectScrollPairAt(t, before, 0, 0)
+}
+
+func TestGraphicsMarginScrollDistinguishesNewAndExistingOverflow(t *testing.T) {
+	for _, margins := range []string{"\x1b[2;4r", "\x1b[?69h\x1b[2;5s\x1b[2;4r"} {
+		term := newTerm(t, 6, 5)
+		term.Feed([]byte(margins + "\x1b[4;2H" + scrollVerticalPair + "\x1b[4;3H" + scrollHorizontalPair + "\x1b[4;5HX"))
+		before := term.Placements()
+		if len(before) != 2 {
+			t.Fatalf("missing initial placements: %+v", before)
+		}
+		// The first placement straddles the bottom margin. A new put of
+		// the same pixels at the same anchor must scroll in with X.
+		term.Feed([]byte("\x1b[4;2H\x1b_Ga=p,i=31,p=7,c=1,r=2;\x1b\\"))
+		pics := term.Placements()
+		if len(pics) != 3 || pics[0] != before[0] || pics[0].Row != 3 || pics[0].Rows != 2 {
+			t.Fatalf("scroll disturbed the prior straddling placement: %+v", pics)
+		}
+		expectScrollPairAt(t, pics[2:], 1, 2)
+		if pics[2].Rows != 2 || pics[1].Row != 2 || pics[1].ID != before[1].ID || before[1].Row != 3 {
+			t.Fatalf("wrong displacement, ID or held view: before=%+v after=%+v", before, pics)
+		}
+		state := picture(t, term)
+		if state.Row(2)[4].Cluster != "X" || state.Metadata().Cursor.Row != 3 {
+			t.Fatal("the image and text did not scroll together at the margin")
+		}
+	}
+}
+
+func TestGraphicsMarginScrollCropsAfterFullIncomingDisplacement(t *testing.T) {
+	term := newTerm(t, 5, 5)
+	// Four rows scroll up three positions in a two-row region. Only the
+	// blue half remains, even though existing rows can scroll out just once.
+	term.Feed([]byte("\x1b[2;3r\x1b[3;2H\x1b_Ga=T,i=31,s=1,v=2,c=1,r=4;/wAA/wAA//8=\x1b\\"))
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Row != 1 || pics[0].Rows != 2 || pics[0].Image.RGBA != scrollBluePixel {
+		t.Fatalf("expected only the blue half within the margins: %+v", pics)
+	}
+}
+
+func TestGraphicsMarginScrollCannotSpendStraddlingPlacements(t *testing.T) {
+	term := newTerm(t, 6, 5)
+	const put = "\x1b_Ga=p,i=31,c=1,r=2,C=1,q=2;\x1b\\"
+	term.Feed([]byte("\x1b[2;4r\x1b[1;2H" + scrollVerticalPair + strings.Repeat(put, 255) + "\x1b[4;2HX\x1b[4;2H"))
+	before := term.Placements()
+	reply := term.Feed([]byte("\x1b_Ga=p,i=31,c=1,r=2;\x1b\\"))
+	if string(reply) != "\x1b_Gi=31;ENOSPC\x1b\\" || picture(t, term).Row(3)[1].Cluster != "X" {
+		t.Fatalf("full region accepted a put or scrolled on rejection: %q", reply)
+	}
+	pics := term.Placements()
+	if len(pics) != 256 || len(before) != 256 || pics[0] != before[0] || pics[255] != before[255] {
+		t.Fatal("rejection changed the retained placements")
+	}
+}

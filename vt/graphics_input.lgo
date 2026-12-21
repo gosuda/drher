@@ -1,0 +1,219 @@
+package vt
+
+import (
+	"bytes"
+	"strconv"
+	"strings"
+)
+
+// A field holds a key, '=', at most ten decimal digits and a comma.
+const maxImageHeader = MaxParams * 13
+
+type imageCommand struct {
+	Action, Delete       byte
+	ImageID, PlacementID uint32
+	Columns, Rows, Quiet int
+	KeepCursor           bool
+}
+
+type imageTransfer struct {
+	imageCommand
+	format, width, height int
+	size                  int
+	compressed, more      bool
+	data                  []byte
+}
+
+type imageInput struct {
+	active, overflow bool
+	packet           []byte
+	pending          imageTransfer
+}
+
+func (in *imageInput) start(kind StringKind) {
+	in.active = kind == APC
+	in.overflow = false
+	in.packet = in.packet[:0]
+}
+
+func (in *imageInput) put(b byte) {
+	if !in.active {
+		return
+	}
+	if len(in.packet) == 0 && b != 'G' {
+		in.active = false
+		return
+	}
+	if len(in.packet) == 1+maxImageHeader+1+MaxTextBytes {
+		in.overflow = true
+		in.active = false
+		return
+	}
+	in.packet = append(in.packet, b)
+}
+
+func (in *imageInput) end(e *emulator, end Terminator) {
+	if len(in.packet) == 0 {
+		return
+	}
+	// Only a valid nonfinal chunk can carry state into the next APC.
+	saved, tr := in.pending, in.pending
+	in.pending = imageTransfer{}
+	if end != ST {
+		return
+	}
+	header, payload, _ := bytes.Cut(in.packet[1:], []byte(";"))
+	headerOK := tr.readHeader(string(header)) && len(header) <= maxImageHeader
+	// A query never replaces a pending transfer.
+	if tr.Action == 'q' {
+		in.pending = saved
+	}
+	if !headerOK || in.overflow || !tr.validChunk(payload) {
+		e.graphicsReply(tr.imageCommand, "EINVAL")
+		return
+	}
+	img, err := tr.receive(payload)
+	if err != nil {
+		e.graphicsReply(tr.imageCommand, "EINVAL")
+		return
+	}
+	if tr.more {
+		in.pending = tr
+		return
+	}
+	e.graphicsCommand(tr.imageCommand, img)
+}
+
+func (tr *imageTransfer) validChunk(payload []byte) bool {
+	if len(payload) == 0 {
+		return tr.Action == 'p' || tr.Action == 'd'
+	}
+	// Padding ends the base64 stream, not an intermediate chunk.
+	return len(payload) <= MaxTextBytes && (!tr.more || payload[len(payload)-1] != '=')
+}
+
+func (tr *imageTransfer) readHeader(header string) bool {
+	// Parse independently: a delete or query can follow any prefix and its action
+	// need not precede its selectors. Never inherit selectors from the upload.
+	var packet imageTransfer
+	packet.Action, packet.format = 't', 32
+	var seen [256]bool
+	valid, chunk := true, true
+	for field := range strings.SplitSeq(header, ",") {
+		// Keep reading after an invalid field: i and q may follow it.
+		if len(field) < 3 || field[1] != '=' || seen[field[0]] || !packet.setField(field[0], field[2:]) {
+			valid = false
+			continue
+		}
+		key := field[0]
+		seen[key] = true
+		if key != 'm' && key != 'q' {
+			chunk = false
+		}
+	}
+	if !tr.more || seen['a'] && (packet.Action == 'd' || packet.Action == 'q') {
+		*tr = packet
+		if tr.Action == 'q' {
+			tr.more = false
+		}
+		return valid && tr.validAction(&seen)
+	}
+	if seen['q'] {
+		tr.Quiet = packet.Quiet
+	}
+	tr.more = packet.more
+	return valid && chunk && seen['m']
+}
+
+func (tr *imageTransfer) validAction(seen *[256]bool) bool {
+	if tr.Action != 'd' && seen['d'] {
+		return false
+	}
+	if tr.Action == 'd' {
+		if tr.Delete == 0 {
+			tr.Delete = 'a'
+		}
+		if (tr.Delete == 'i' || tr.Delete == 'I') && tr.ImageID == 0 {
+			return false
+		}
+		if seen['c'] || seen['r'] || seen['C'] {
+			return false
+		}
+	}
+	if tr.Action == 'p' || tr.Action == 'd' {
+		return !seen['t'] && !seen['f'] && !seen['s'] && !seen['v'] && !seen['S'] && !seen['o'] && !seen['m']
+	}
+	return true
+}
+
+func (tr *imageTransfer) setField(key byte, value string) bool {
+	switch key {
+	case 'a':
+		tr.Action = value[0]
+		return len(value) == 1 && strings.IndexByte("tTqpd", tr.Action) >= 0
+	case 'd':
+		tr.Delete = value[0]
+		return len(value) == 1 && strings.IndexByte("aAiI", tr.Delete) >= 0
+	case 't':
+		return value == "d"
+	case 'o':
+		tr.compressed = value == "z"
+		return tr.compressed
+	case 'm':
+		tr.more = value == "1"
+		return tr.more || value == "0"
+	case 'C':
+		tr.KeepCursor = value == "1"
+		return tr.KeepCursor || value == "0"
+	case 'q':
+		if value == "0" || value == "1" || value == "2" {
+			tr.Quiet = int(value[0] - '0')
+			return true
+		}
+		return false
+	}
+	n, err := strconv.ParseUint(value, 10, 32)
+	if err != nil || len(value) > 10 {
+		return false
+	}
+	return tr.setNumber(key, uint32(n))
+}
+
+func (tr *imageTransfer) setNumber(key byte, n uint32) bool {
+	switch key {
+	case 'i':
+		tr.ImageID = n
+	case 'p':
+		tr.PlacementID = n
+	case 'f':
+		tr.format = int(n)
+		return n == 24 || n == 32 || n == 100
+	case 's':
+		tr.width = int(n)
+	case 'v':
+		tr.height = int(n)
+	case 'S':
+		tr.size = int(n)
+		return n <= maxImageBytes
+	case 'c':
+		tr.Columns = int(n)
+		return n <= MaxParamValue
+	case 'r':
+		tr.Rows = int(n)
+		return n <= MaxParamValue
+	default:
+		return false
+	}
+	return true
+}
+
+func (e *emulator) graphicsReply(c imageCommand, message string) {
+	if c.ImageID == 0 || c.Action == 'd' || c.Quiet == 2 || c.Quiet == 1 && message == "OK" {
+		return
+	}
+	if c.PlacementID != 0 {
+		e.writeReplyString($"\x1b_Gi={c.ImageID},p={c.PlacementID};{message}\x1b\\")
+		return
+	}
+	e.writeReplyString($"\x1b_Gi={c.ImageID};{message}\x1b\\")
+}

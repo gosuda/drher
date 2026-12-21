@@ -1,0 +1,322 @@
+package vt_test
+
+import (
+	"image"
+	"testing"
+)
+
+// A query is judged on the packet it arrives in, even when m=1 says
+// more chunks follow. It never waits for a continuation and never
+// stores the image.
+func TestGraphicsQueryMoreChunksRepliesImmediatelyWithoutStorage(t *testing.T) {
+	const ok = "\x1b_Gi=51;OK\x1b\\"
+	const invalid = "\x1b_Gi=51;EINVAL\x1b\\"
+	for _, tc := range []struct{ packet, want string }{
+		{"\x1b_Ga=q,i=51,f=24,s=1,v=1,m=1;AQID\x1b\\", ok},
+		{"\x1b_Ga=q,i=51,f=32,s=2,v=1,m=1;AQIDBAUGBwg=\x1b\\", ok},
+		{"\x1b_Ga=q,i=51,f=32,s=1,v=1,m=0;AQIDBA==\x1b\\", ok},
+		{"\x1b_Ga=q,i=51,f=32,s=1,v=1,m=1;AQID\x1b\\", invalid},
+		{"\x1b_Ga=q,i=51,f=32,s=2,v=1,m=1;AQIDBAUG\x1b\\", invalid},
+		{"\x1b_Ga=q,i=51,f=32,s=2,v=1,m=1;/wAA/w==\x1b\\", invalid},
+	} {
+		term := newTerm(t, 8, 3)
+		reply := term.Feed([]byte(tc.packet))
+		if string(reply) != tc.want || len(term.Placements()) != 0 {
+			t.Fatalf("query %q replied %q, want %q, with %d placements", tc.packet, reply, tc.want, len(term.Placements()))
+		}
+		if reply := term.Feed([]byte("\x1b_Gm=0;Bwg=\x1b\\")); len(reply) != 0 || len(term.Placements()) != 0 {
+			t.Fatalf("query %q left a transfer a stray continuation completed: %q", tc.packet, reply)
+		}
+		if reply := term.Feed([]byte("\x1b_Ga=p,i=51;\x1b\\")); string(reply) != "\x1b_Gi=51;ENOENT\x1b\\" {
+			t.Fatalf("query %q stored image 51: %q", tc.packet, reply)
+		}
+	}
+}
+
+func TestGraphicsQueryQuietModesWithMoreChunks(t *testing.T) {
+	const ok = "\x1b_Gi=52;OK\x1b\\"
+	const invalid = "\x1b_Gi=52;EINVAL\x1b\\"
+	const complete = "f=32,s=1,v=1,m=1;AQIDBA=="
+	const incomplete = "f=32,s=2,v=1,m=1;AQIDBAUG"
+	for _, tc := range []struct{ packet, want string }{
+		{"\x1b_Ga=q,i=52,q=0," + complete + "\x1b\\", ok},
+		{"\x1b_Ga=q,i=52,q=1," + complete + "\x1b\\", ""},
+		{"\x1b_Ga=q,i=52,q=2," + complete + "\x1b\\", ""},
+		{"\x1b_Ga=q,i=52,q=0," + incomplete + "\x1b\\", invalid},
+		{"\x1b_Ga=q,i=52,q=1," + incomplete + "\x1b\\", invalid},
+		{"\x1b_Ga=q,i=52,q=2," + incomplete + "\x1b\\", ""},
+	} {
+		term := newTerm(t, 8, 3)
+		reply := term.Feed([]byte(tc.packet))
+		if string(reply) != tc.want || len(term.Placements()) != 0 {
+			t.Fatalf("query %q replied %q, want %q, with %d placements", tc.packet, reply, tc.want, len(term.Placements()))
+		}
+		if reply := term.Feed([]byte("\x1b_Ga=p,i=52;\x1b\\")); string(reply) != "\x1b_Gi=52;ENOENT\x1b\\" {
+			t.Fatalf("quiet query %q stored image 52: %q", tc.packet, reply)
+		}
+	}
+}
+
+// Queries arriving between chunks of an independent transfer answer
+// at once and leave that transfer, including its quiet mode, intact.
+func TestGraphicsQueryPreservesPendingTransfer(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	if reply := term.Feed([]byte("\x1b_Ga=T,i=71,p=3,s=2,v=1,m=1;AQID\x1b\\")); len(reply) != 0 {
+		t.Fatalf("first chunk replied %q", reply)
+	}
+	reply := term.Feed([]byte("\x1b_Ga=q,i=72,q=1,f=32,s=2,v=1,m=1;BAUG\x1b\\"))
+	if string(reply) != "\x1b_Gi=72;EINVAL\x1b\\" {
+		t.Fatalf("incomplete query between chunks replied %q", reply)
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=q,i=73,q=1,f=32,s=1,v=1,m=1;AQIDBA==\x1b\\")); len(reply) != 0 {
+		t.Fatalf("quiet complete query between chunks replied %q", reply)
+	}
+	if len(term.Placements()) != 0 {
+		t.Fatal("queries between chunks displayed an image")
+	}
+	reply = term.Feed([]byte("\x1b_Gm=0;BAUGBwg=\x1b\\"))
+	pics := term.Placements()
+	if string(reply) != "\x1b_Gi=71,p=3;OK\x1b\\" || len(pics) != 1 {
+		t.Fatalf("pending transfer after queries replied %q, %d placements", reply, len(pics))
+	}
+	img := pics[0].Image
+	if img.Width != 2 || img.Height != 1 || img.RGBA != "\x01\x02\x03\x04\x05\x06\x07\x08" {
+		t.Fatalf("pending transfer pixels changed across queries: %dx%d, %q", img.Width, img.Height, img.RGBA)
+	}
+	for _, id := range []int{72, 73} {
+		if reply := term.Feed([]byte($"\x1b_Ga=p,i={id};\x1b\\")); string(reply) != $"\x1b_Gi={id};ENOENT\x1b\\" {
+			t.Fatalf("query stored image %d: %q", id, reply)
+		}
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=71,C=1;\x1b\\")); string(reply) != "\x1b_Gi=71;OK\x1b\\" {
+		t.Fatalf("pending transfer did not store image 71: %q", reply)
+	}
+}
+
+// A query whose header exceeds the header cap still replies under
+// its own ID and quiet mode, and leaves a pending transfer intact.
+func TestOversizedQueryKeepsPendingTransfer(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	if reply := term.Feed([]byte("\x1b_Ga=T,i=74,p=3,s=2,v=1,m=1;AQID\x1b\\")); len(reply) != 0 {
+		t.Fatalf("first chunk of upload 74 replied %q, want silence", reply)
+	}
+	padding := ""
+	for range 30 {
+		padding += "x=1111111111,"
+	}
+	if len(padding) <= 312 {
+		t.Fatalf("oversized query padding is %d bytes, want more than the 312 byte header cap", len(padding))
+	}
+	reply := term.Feed([]byte($"\x1b_G{padding}a=q,i=75,q=1,f=32,s=2,v=1,m=1;BAUG\x1b\\"))
+	if string(reply) != "\x1b_Gi=75;EINVAL\x1b\\" {
+		t.Fatalf("oversized query between chunks replied %q, want %q under query ID 75, not pending upload 74", reply, "\x1b_Gi=75;EINVAL\x1b\\")
+	}
+	if reply := term.Feed([]byte($"\x1b_G{padding}a=q,i=76,q=2,f=32,s=2,v=1,m=1;BAUG\x1b\\")); len(reply) != 0 {
+		t.Fatalf("oversized q=2 query between chunks replied %q, want silence under query ID 76", reply)
+	}
+	if len(term.Placements()) != 0 {
+		t.Fatalf("oversized queries between chunks displayed %d images, want 0 placements", len(term.Placements()))
+	}
+	reply = term.Feed([]byte("\x1b_Gm=0;BAUGBwg=\x1b\\"))
+	pics := term.Placements()
+	if string(reply) != "\x1b_Gi=74,p=3;OK\x1b\\" || len(pics) != 1 {
+		t.Fatalf("pending transfer after oversized queries replied %q, want %q for upload 74, with %d placements, want 1 placement", reply, "\x1b_Gi=74,p=3;OK\x1b\\", len(pics))
+	}
+	img := pics[0].Image
+	if img.Width != 2 || img.Height != 1 || img.RGBA != "\x01\x02\x03\x04\x05\x06\x07\x08" {
+		t.Fatalf("pending transfer pixels changed across oversized queries: %dx%d, %q, want 2x1, %q, for upload 74", img.Width, img.Height, img.RGBA, "\x01\x02\x03\x04\x05\x06\x07\x08")
+	}
+	for _, id := range []int{75, 76} {
+		if reply := term.Feed([]byte($"\x1b_Ga=p,i={id};\x1b\\")); string(reply) != $"\x1b_Gi={id};ENOENT\x1b\\" {
+			t.Fatalf("oversized query stored image %d: %q, want ENOENT under %d", id, reply, id)
+		}
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=74,C=1;\x1b\\")); string(reply) != "\x1b_Gi=74;OK\x1b\\" {
+		t.Fatalf("pending transfer did not store image 74: %q, want OK under 74", reply)
+	}
+}
+
+// PNG s and v are hints only. The decoded dimensions and pixels win
+// for queries, which store nothing, and for displayed images.
+func TestGraphicsPNGMismatchedHintsUseDecodedSize(t *testing.T) {
+	const rgba = "\xfe\x07\x63\x11\x10\x20\x30\x00"
+	src := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	copy(src.Pix, rgba)
+	data := kittyPNG(t, src)
+
+	term := newTerm(t, 8, 3)
+	reply := term.Feed([]byte($"\x1b_Ga=q,i=81,f=100,s=999,v=999;{data}\x1b\\"))
+	if string(reply) != "\x1b_Gi=81;OK\x1b\\" || len(term.Placements()) != 0 {
+		t.Fatalf("query with mismatched PNG hints replied %q, %d placements", reply, len(term.Placements()))
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=81;\x1b\\")); string(reply) != "\x1b_Gi=81;ENOENT\x1b\\" {
+		t.Fatalf("PNG query stored image 81: %q", reply)
+	}
+
+	term = newTerm(t, 8, 3)
+	reply = term.Feed([]byte($"\x1b_Ga=q,i=83,q=1,f=100,s=999,v=999;{data}\x1b\\"))
+	if len(reply) != 0 || len(term.Placements()) != 0 {
+		t.Fatalf("quiet PNG query replied %q or displayed", reply)
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=83;\x1b\\")); string(reply) != "\x1b_Gi=83;ENOENT\x1b\\" {
+		t.Fatalf("quiet PNG query stored image 83: %q", reply)
+	}
+
+	for _, hints := range []struct{ width, height int }{{999, 1}, {2, 999}, {999, 999}} {
+		term = newTerm(t, 8, 3)
+		firstData := data[:12]
+		firstChunk := $"\x1b_Ga=T,i=82,p=5,C=1,f=100,s={hints.width},v={hints.height},c=2,r=1,m=1;{firstData}\x1b\\"
+		if reply := term.Feed([]byte(firstChunk)); len(reply) != 0 || len(term.Placements()) != 0 {
+			t.Fatalf("hints %dx%d first chunk replied %q, %d placements", hints.width, hints.height, reply, len(term.Placements()))
+		}
+		if reply := term.Feed([]byte("\x1b_Ga=q,i=84,q=1,f=32,s=1,v=1,m=1;AQIDBA==\x1b\\")); len(reply) != 0 || len(term.Placements()) != 0 {
+			t.Fatalf("hints %dx%d interrupting query replied %q, %d placements", hints.width, hints.height, reply, len(term.Placements()))
+		}
+		finalData := data[12:]
+		finalChunk := $"\x1b_Gm=0;{finalData}\x1b\\"
+		reply := term.Feed([]byte(finalChunk))
+		pics := term.Placements()
+		if string(reply) != "\x1b_Gi=82,p=5;OK\x1b\\" || len(pics) != 1 {
+			t.Fatalf("hints %dx%d replied %q, %d placements", hints.width, hints.height, reply, len(pics))
+		}
+		img := pics[0].Image
+		if img.Width != 2 || img.Height != 1 || img.RGBA != rgba {
+			t.Fatalf("hints %dx%d decoded as %dx%d, %q, want 2x1, %q", hints.width, hints.height, img.Width, img.Height, img.RGBA, rgba)
+		}
+		if reply := term.Feed([]byte("\x1b_Ga=p,i=84;\x1b\\")); string(reply) != "\x1b_Gi=84;ENOENT\x1b\\" {
+			t.Fatalf("hints %dx%d interrupting query stored image 84: %q", hints.width, hints.height, reply)
+		}
+	}
+}
+
+// PNG s and v above 4096 are still hints only, whether f=100 comes
+// before them or after them. A query judges the complete packet at once.
+func TestGraphicsPNGAboveCapHintsQueryBothOrders(t *testing.T) {
+	const rgba = "\xfe\x07\x63\x11\x10\x20\x30\x00"
+	src := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	copy(src.Pix, rgba)
+	data := kittyPNG(t, src)
+	for _, tc := range []struct{ packet, want, probe, wantProbe string }{
+		{$"\x1b_Ga=q,i=91,f=100,s=4097,v=1,m=1;{data}\x1b\\", "\x1b_Gi=91;OK\x1b\\", "\x1b_Ga=p,i=91;\x1b\\", "\x1b_Gi=91;ENOENT\x1b\\"},
+		{$"\x1b_Ga=q,i=92,f=100,s=1,v=4097,m=1;{data}\x1b\\", "\x1b_Gi=92;OK\x1b\\", "\x1b_Ga=p,i=92;\x1b\\", "\x1b_Gi=92;ENOENT\x1b\\"},
+		{$"\x1b_Ga=q,i=93,s=4097,v=8192,f=100,m=1;{data}\x1b\\", "\x1b_Gi=93;OK\x1b\\", "\x1b_Ga=p,i=93;\x1b\\", "\x1b_Gi=93;ENOENT\x1b\\"},
+		{$"\x1b_Ga=q,i=94,s=8192,v=4097,f=100,m=1;{data}\x1b\\", "\x1b_Gi=94;OK\x1b\\", "\x1b_Ga=p,i=94;\x1b\\", "\x1b_Gi=94;ENOENT\x1b\\"},
+	} {
+		term := newTerm(t, 8, 3)
+		reply := term.Feed([]byte(tc.packet))
+		if string(reply) != tc.want || len(term.Placements()) != 0 {
+			t.Fatalf("above-cap PNG query %q replied %q, want %q, with %d placements", tc.packet, reply, tc.want, len(term.Placements()))
+		}
+		if reply := term.Feed([]byte("\x1b_Gm=0;Bwg=\x1b\\")); len(reply) != 0 || len(term.Placements()) != 0 {
+			t.Fatalf("above-cap PNG query left a transfer a stray continuation completed: %q", reply)
+		}
+		if reply := term.Feed([]byte(tc.probe)); string(reply) != tc.wantProbe {
+			t.Fatalf("above-cap PNG query stored an image: %q", reply)
+		}
+	}
+}
+
+// The same hints in a chunked display must not reject the first chunk.
+// Only the decoded 2x1 pixels are installed.
+func TestGraphicsPNGAboveCapHintsChunkedDisplayBothOrders(t *testing.T) {
+	const rgba = "\xfe\x07\x63\x11\x10\x20\x30\x00"
+	src := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	copy(src.Pix, rgba)
+	data := kittyPNG(t, src)
+	firstData := data[:12]
+	finalData := data[12:]
+	for _, tc := range []struct{ first, want string }{
+		{$"\x1b_Ga=T,i=95,p=6,C=1,f=100,s=4097,v=8192,m=1;{firstData}\x1b\\", "\x1b_Gi=95,p=6;OK\x1b\\"},
+		{$"\x1b_Ga=T,i=96,p=6,C=1,s=8192,v=4097,f=100,m=1;{firstData}\x1b\\", "\x1b_Gi=96,p=6;OK\x1b\\"},
+		{$"\x1b_Ga=T,i=97,p=6,C=1,s=1,v=4097,f=100,m=1;{firstData}\x1b\\", "\x1b_Gi=97,p=6;OK\x1b\\"},
+		{$"\x1b_Ga=T,i=98,p=6,C=1,f=100,s=4097,v=1,m=1;{firstData}\x1b\\", "\x1b_Gi=98,p=6;OK\x1b\\"},
+	} {
+		term := newTerm(t, 8, 3)
+		if reply := term.Feed([]byte(tc.first)); len(reply) != 0 || len(term.Placements()) != 0 {
+			t.Fatalf("above-cap PNG first chunk %q replied %q, %d placements", tc.first, reply, len(term.Placements()))
+		}
+		reply := term.Feed([]byte($"\x1b_Gm=0;{finalData}\x1b\\"))
+		pics := term.Placements()
+		if string(reply) != tc.want || len(pics) != 1 {
+			t.Fatalf("above-cap PNG display %q replied %q, want %q, %d placements", tc.first, reply, tc.want, len(pics))
+		}
+		img := pics[0].Image
+		if img.Width != 2 || img.Height != 1 || img.RGBA != rgba {
+			t.Fatalf("above-cap PNG display decoded as %dx%d, %q, want 2x1, %q", img.Width, img.Height, img.RGBA, rgba)
+		}
+	}
+}
+
+// Exempting PNG hints does not exempt decoded PNG dimensions: 4097
+// wide or tall still fails, and exactly 4096 wide still passes a query.
+func TestGraphicsPNGDecodedDimensionCapStillBinds(t *testing.T) {
+	wide := kittyPNG(t, image.NewGray(image.Rect(0, 0, 4097, 1)))
+	tall := kittyPNG(t, image.NewGray(image.Rect(0, 0, 1, 4097)))
+	atLimit := kittyPNG(t, image.NewGray(image.Rect(0, 0, 4096, 1)))
+	wideFirst := wide[:12]
+	wideRest := wide[12:]
+	tallFirst := tall[:12]
+	tallRest := tall[12:]
+	for _, tc := range []struct{ packet, want, probe, wantProbe string }{
+		{$"\x1b_Ga=q,i=101,f=100,s=1,v=1;{wide}\x1b\\", "\x1b_Gi=101;EINVAL\x1b\\", "\x1b_Ga=p,i=101;\x1b\\", "\x1b_Gi=101;ENOENT\x1b\\"},
+		{$"\x1b_Ga=q,i=102,s=4097,v=1,f=100;{tall}\x1b\\", "\x1b_Gi=102;EINVAL\x1b\\", "\x1b_Ga=p,i=102;\x1b\\", "\x1b_Gi=102;ENOENT\x1b\\"},
+		{$"\x1b_Ga=q,i=103,f=100,s=9999,v=9999;{atLimit}\x1b\\", "\x1b_Gi=103;OK\x1b\\", "\x1b_Ga=p,i=103;\x1b\\", "\x1b_Gi=103;ENOENT\x1b\\"},
+	} {
+		term := newTerm(t, 8, 3)
+		reply := term.Feed([]byte(tc.packet))
+		if string(reply) != tc.want || len(term.Placements()) != 0 {
+			t.Fatalf("decoded-bound PNG query replied %q, want %q, with %d placements", reply, tc.want, len(term.Placements()))
+		}
+		if reply := term.Feed([]byte(tc.probe)); string(reply) != tc.wantProbe {
+			t.Fatalf("decoded-bound PNG query stored an image: %q, want %q", reply, tc.wantProbe)
+		}
+	}
+	for _, tc := range []struct{ first, rest, want string }{
+		{$"\x1b_Ga=T,i=104,p=6,C=1,f=100,s=1,v=1,m=1;{wideFirst}\x1b\\", wideRest, "\x1b_Gi=104,p=6;EINVAL\x1b\\"},
+		{$"\x1b_Ga=T,i=105,p=6,C=1,s=1,v=4097,f=100,m=1;{tallFirst}\x1b\\", tallRest, "\x1b_Gi=105,p=6;EINVAL\x1b\\"},
+	} {
+		term := newTerm(t, 8, 3)
+		if reply := term.Feed([]byte(tc.first)); len(reply) != 0 || len(term.Placements()) != 0 {
+			t.Fatalf("oversize decoded PNG first chunk replied %q, %d placements", reply, len(term.Placements()))
+		}
+		reply := term.Feed([]byte($"\x1b_Gm=0;{tc.rest}\x1b\\"))
+		if string(reply) != tc.want || len(term.Placements()) != 0 {
+			t.Fatalf("oversize decoded PNG display replied %q, want %q, %d placements", reply, tc.want, len(term.Placements()))
+		}
+	}
+}
+
+// Raw formats have no decoded header to override s and v, so their
+// dimensions, including the pixel cap and zero, still fail at once.
+func TestGraphicsRawInvalidDimensionsStillFail(t *testing.T) {
+	for _, tc := range []struct{ packet, want, probe, wantProbe string }{
+		{"\x1b_Ga=q,i=111,f=32,s=4097,v=1;AQIDBA==\x1b\\", "\x1b_Gi=111;EINVAL\x1b\\", "\x1b_Ga=p,i=111;\x1b\\", "\x1b_Gi=111;ENOENT\x1b\\"},
+		{"\x1b_Ga=q,i=112,f=32,s=1,v=4097;AQIDBA==\x1b\\", "\x1b_Gi=112;EINVAL\x1b\\", "\x1b_Ga=p,i=112;\x1b\\", "\x1b_Gi=112;ENOENT\x1b\\"},
+		{"\x1b_Ga=q,i=113,s=4097,v=1,f=24;AAAA\x1b\\", "\x1b_Gi=113;EINVAL\x1b\\", "\x1b_Ga=p,i=113;\x1b\\", "\x1b_Gi=113;ENOENT\x1b\\"},
+		{"\x1b_Ga=q,i=114,f=32,s=2048,v=2049;AQIDBA==\x1b\\", "\x1b_Gi=114;EINVAL\x1b\\", "\x1b_Ga=p,i=114;\x1b\\", "\x1b_Gi=114;ENOENT\x1b\\"},
+		{"\x1b_Ga=q,i=115,f=32,s=0,v=1;AQIDBA==\x1b\\", "\x1b_Gi=115;EINVAL\x1b\\", "\x1b_Ga=p,i=115;\x1b\\", "\x1b_Gi=115;ENOENT\x1b\\"},
+		{"\x1b_Ga=q,i=116,f=32,s=1,v=0;AQIDBA==\x1b\\", "\x1b_Gi=116;EINVAL\x1b\\", "\x1b_Ga=p,i=116;\x1b\\", "\x1b_Gi=116;ENOENT\x1b\\"},
+	} {
+		term := newTerm(t, 8, 3)
+		reply := term.Feed([]byte(tc.packet))
+		if string(reply) != tc.want || len(term.Placements()) != 0 {
+			t.Fatalf("raw invalid-dimension query %q replied %q, want %q, with %d placements", tc.packet, reply, tc.want, len(term.Placements()))
+		}
+		if reply := term.Feed([]byte(tc.probe)); string(reply) != tc.wantProbe {
+			t.Fatalf("raw invalid-dimension query %q stored an image: %q", tc.packet, reply)
+		}
+	}
+	for _, tc := range []struct{ first, want string }{
+		{"\x1b_Ga=T,i=117,p=6,C=1,f=32,s=4097,v=1,m=1;AQID\x1b\\", "\x1b_Gi=117,p=6;EINVAL\x1b\\"},
+		{"\x1b_Ga=T,i=118,p=6,C=1,s=1,v=4097,f=32,m=1;AQID\x1b\\", "\x1b_Gi=118,p=6;EINVAL\x1b\\"},
+		{"\x1b_Ga=T,i=119,p=6,C=1,f=32,s=2048,v=2049,m=1;AQID\x1b\\", "\x1b_Gi=119,p=6;EINVAL\x1b\\"},
+	} {
+		term := newTerm(t, 8, 3)
+		if reply := term.Feed([]byte(tc.first)); string(reply) != tc.want || len(term.Placements()) != 0 {
+			t.Fatalf("raw invalid-dimension first chunk %q replied %q, want %q, %d placements", tc.first, reply, len(term.Placements()))
+		}
+		if reply := term.Feed([]byte("\x1b_Gm=0;BAUGBwg=\x1b\\")); len(reply) != 0 || len(term.Placements()) != 0 {
+			t.Fatalf("rejected raw transfer %q completed on continuation: %q, %d placements", tc.first, reply, len(term.Placements()))
+		}
+	}
+}
