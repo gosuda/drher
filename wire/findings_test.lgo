@@ -170,7 +170,7 @@ func TestSessionFailure(t *testing.T) {
 		name string
 		req  uint64
 		code Code
-	}{{"F2", 0, Unsupported}, {"F3", 5, Invalid}} {
+	}{{"F3", 5, Invalid}} {
 		req, code, err := DecodeFailure(findingVector(t, tc.name), sel, Host)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
@@ -179,6 +179,10 @@ func TestSessionFailure(t *testing.T) {
 			t.Fatalf("%s: request %d code %v", tc.name, req, code)
 		}
 	}
+	trailing := headerBytes(Header{Length: 24, Version: 1, Op: 19, Epoch: 1, Request: 1})
+	checkF2Header(t, sel, findingVector(t, "F2")[:HeaderSize], trailing)
+	checkStaleFailureDiscarded(t, sel)
+	checkFullUnnumberedFailure(t, sel)
 	unknown := append(headerBytes(Header{Length: 30, Version: 1, Op: 3, Epoch: 1}), 14, 0, 0, 0, 0, 0)
 	if _, _, err := DecodeFailure(unknown, sel, Host); !errors.Is(err, Invalid) {
 		t.Fatalf("unknown Failure code: %v, want Invalid", err)
@@ -188,6 +192,55 @@ func TestSessionFailure(t *testing.T) {
 	}
 	if err := CheckRequestOrder(^uint64(0), 0); !errors.Is(err, Invalid) {
 		t.Fatalf("request counter wrap: %v, want Invalid", err)
+	}
+}
+
+// checkStaleFailureDiscarded: an other-epoch Failure is discarded whole by
+// its checked length and never reaches the peer-failure barrier.
+func checkStaleFailureDiscarded(t *testing.T, sel Selected) {
+	t.Helper()
+	trailing := headerBytes(Header{Length: 24, Version: 1, Op: 19, Epoch: 1, Request: 1})
+	stale := append(headerBytes(Header{Length: 30, Version: 1, Op: 3, Epoch: 2}), 1, 2, 3, 4, 5, 6)
+	r := NewReader(bytes.NewReader(append(stale, trailing...)))
+	if _, _, err := r.Next(sel, Client); !errors.Is(err, ErrEpoch) {
+		t.Fatalf("stale Failure: %v, want ErrEpoch", err)
+	}
+	_, got, err := r.Next(sel, Client)
+	if err != nil {
+		t.Fatalf("frame after stale Failure: %v", err)
+	}
+	if string(got) != string(trailing) {
+		t.Fatalf("frame after stale Failure: %x, want %x", string(got), string(trailing))
+	}
+}
+
+// checkFullUnnumberedFailure: the complete unnumbered Failure record that
+// F2 abbreviates, built with AppendFailure and checked against the known
+// Unsupported payload instead of the truncated fixture.
+func checkFullUnnumberedFailure(t *testing.T, sel Selected) {
+	t.Helper()
+	wantHeader := Header{Length: 62, Version: 1, Op: 3, Epoch: 1}
+	full, err := AppendFailure(nil, sel, 0, Unsupported)
+	if err != nil {
+		t.Fatalf("encode unnumbered Failure: %v", err)
+	}
+	h, err := DecodeHeader(full, sel, Host)
+	if err != nil {
+		t.Fatalf("encoded unnumbered Failure header: %v", err)
+	}
+	if h != wantHeader {
+		t.Fatalf("encoded unnumbered Failure header: %+v, want %+v", h, wantHeader)
+	}
+	payload := append([]byte{2, 0, 32, 0, 0, 0}, []byte("This operation is not supported.")...)
+	if string(full[HeaderSize:]) != string(payload) {
+		t.Fatalf("encoded unnumbered Failure payload: %x, want %x", string(full[HeaderSize:]), string(payload))
+	}
+	req, code, err := DecodeFailure(full, sel, Host)
+	if err != nil {
+		t.Fatalf("decode unnumbered Failure: %v", err)
+	}
+	if req != 0 || code != Unsupported {
+		t.Fatalf("decode unnumbered Failure: request %d code %v", req, code)
 	}
 }
 

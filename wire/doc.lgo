@@ -3,15 +3,20 @@
 // call to Next or NextHello. Copy data that must outlive the frame.
 //
 // Reader validates the 4-byte length, 24-byte header, and (in NextHello) the
-// 44-byte Hello prefix before reserving or reading the rest of a frame, and
-// discards stale-epoch bodies without allocating full-frame storage.
+// 44-byte Hello prefix before reading the rest of a frame, and each 6-byte
+// section header before reading its payload. It discards stale-epoch bodies
+// without allocating full-frame storage.
 //
 // Use the zero Selected and NegotiationLimit until Welcome passes Check.
 // Select does not assign identities. The host supplies the accepted epoch
 // when it registers or resumes the peer at the start of Welcome.
 //
-// Discard ErrEpoch without replying. A read error, including ErrLength, ends
-// the stream without a reply. A Code from header or record decoding ends the
+// Discard ErrEpoch without replying. In a session, Reader.Next returns the
+// latched sentinel ErrPeerFailure after the header of a current-epoch Failure
+// (operation 3) from Client or with request 0, without reading its body; do
+// not reply. A Failure from Host with a nonzero request is a numbered result
+// and is returned normally. A read error, including ErrLength, ends the
+// stream without a reply. A Code from header or record decoding ends the
 // stream after one unnumbered Failure if possible; check Reader.Header().Op so
 // a Failure (operation 3) is never answered. Check*Args functions enforce
 // ordered command argument admission after complete wire decoding.

@@ -14,8 +14,9 @@ const (
 )
 
 var (
-	ErrLength = errors.New("wire: invalid frame length")
-	ErrEpoch  = errors.New("wire: frame belongs to another epoch")
+	ErrLength      = errors.New("wire: invalid frame length")
+	ErrEpoch       = errors.New("wire: frame belongs to another epoch")
+	ErrPeerFailure = errors.New("wire: peer sent a terminal failure")
 )
 
 type Op uint16
@@ -37,7 +38,7 @@ const (
 
 type Reader struct {
 	input io.Reader
-	head  [HelloPrefixSize]byte
+	head  [HelloFixedSize]byte
 	skip  [1024]byte
 	buf   []byte
 	last  Header
@@ -125,6 +126,10 @@ func (r *Reader) Next(s Selected, from Sender) (Header, const []byte, error) {
 		}
 		return Header{}, nil, ErrEpoch
 	}
+	if s.Epoch != 0 && h.Op == 3 && (from == Client || from == Host && h.Request == 0) {
+		r.err = ErrPeerFailure
+		return Header{}, nil, ErrPeerFailure
+	}
 	if err := h.validate(s, from); err != nil {
 		r.err = err
 		return Header{}, nil, err
@@ -160,15 +165,78 @@ func (r *Reader) NextHello(host Offer) (const []byte, error) {
 		r.err = err
 		return nil, err
 	}
-	if h.Length < HelloFixedSize {
+	if helloLengthInvalid(h.Length) {
 		r.err = Invalid
 		return nil, Invalid
 	}
-	if h.Length-HelloFixedSize > optionalBudget {
-		r.err = Invalid
-		return nil, Invalid
+	if err := readExact(r.input, r.head[HelloPrefixSize:HelloFixedSize]); err != nil {
+		r.err = err
+		return nil, err
 	}
-	return r.readBody(HelloPrefixSize, h.Length)
+	low := little16(r.head[40:42])
+	high := little16(r.head[42:44])
+	frame := r.helloStorage(h.Length)
+	if err := r.readHelloSections(frame, h.Length, low, high); err != nil {
+		r.err = err
+		return nil, err
+	}
+	return frame[:h.Length:h.Length], nil
+}
+
+func helloLengthInvalid(length uint32) bool {
+	if length < HelloFixedSize {
+		return true
+	}
+	tail := length - HelloFixedSize
+	return tail > optionalBudget || (tail != 0 && tail < 6)
+}
+
+func (sec optionalHeader) fits(last, low, high uint16, rem uint32) bool {
+	if rem < 6 {
+		return false
+	}
+	if sec.tag == 0 || sec.tag <= last || sec.tag < low || sec.tag > high {
+		return false
+	}
+	if uint64(sec.length) > uint64(rem-6) {
+		return false
+	}
+	left := rem - 6 - sec.length
+	return left == 0 || left >= 6
+}
+
+func (r *Reader) helloStorage(total uint32) []byte {
+	if int(total) > cap(r.buf) {
+		r.buf = make([]byte, total)
+	}
+	r.buf = r.buf[:total]
+	copy(r.buf[:HelloFixedSize], r.head[:HelloFixedSize])
+	return r.buf
+}
+
+func (r *Reader) readHelloSections(frame []byte, total uint32, low, high uint16) error {
+	off := uint32(HelloFixedSize)
+	var last uint16
+	for off < total {
+		var hdr [6]byte
+		if err := readExact(r.input, hdr[:]); err != nil {
+			return err
+		}
+		sec := optionalHeader{tag: little16(hdr[0:2]), length: little32(hdr[2:6])}
+		if !sec.fits(last, low, high, total-off) {
+			return Invalid
+		}
+		copy(frame[off:off+6], hdr[:])
+		next := off + 6 + sec.length
+		if sec.length != 0 {
+			if err := readExact(r.input, frame[off+6:next]); err != nil {
+				return err
+			}
+		}
+		last = sec.tag
+		off = next
+	}
+	return nil
 }
 
 func (s Selected) frameLimit() uint32 {
