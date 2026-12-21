@@ -133,6 +133,7 @@ func (e *emulator) appendSGR(dst []byte) []byte {
 	dst = appendFlag(dst, p.Attributes&screen.Faint != 0, "2")
 	dst = appendFlag(dst, p.Attributes&screen.Italic != 0, "3")
 	dst = appendUnderline(dst, p.Underline)
+	dst = appendUnderlineColor(dst, p.UnderlineColor)
 	dst = appendFlag(dst, p.Attributes&screen.Overline != 0, "53")
 	dst = appendFlag(dst, p.Attributes&screen.Blink != 0, "5")
 	dst = appendFlag(dst, p.Attributes&screen.Inverse != 0, "7")
@@ -159,6 +160,22 @@ func appendUnderline(dst []byte, u screen.Underline) []byte {
 	}
 	dst = append(dst, ";4:"...)
 	return strconv.AppendUint(dst, uint64(u), 10)
+}
+
+func appendUnderlineColor(dst []byte, c screen.Color) []byte {
+	switch c.Kind {
+	case screen.Palette:
+		dst = append(dst, ";58:5:"...)
+		return strconv.AppendInt(dst, int64(c.RedOrIndex), 10)
+	case screen.RGB:
+		dst = append(dst, ";58:2::"...)
+		dst = strconv.AppendInt(dst, int64(c.RedOrIndex), 10)
+		dst = append(dst, ':')
+		dst = strconv.AppendInt(dst, int64(c.Green), 10)
+		dst = append(dst, ':')
+		return strconv.AppendInt(dst, int64(c.Blue), 10)
+	}
+	return dst
 }
 
 func appendColor(dst []byte, c screen.Color, layer byte, bright string) []byte {

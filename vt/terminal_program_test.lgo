@@ -1,8 +1,10 @@
 package vt_test
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/gosuda/drher/screen"
 	"github.com/gosuda/drher/vt"
 )
 
@@ -24,6 +26,41 @@ func TestDECRQSSReportsEachDeclaredSetting(t *testing.T) {
 		"\x1bP0$r\x1b\\"
 	if string(got) != want {
 		t.Fatalf("DECRQSS replies:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestDECRQSSSGRReplyRestoresUnderlineColor(t *testing.T) {
+	cases := []struct {
+		name  string
+		sgr   string
+		color screen.Color
+	}{
+		{"low palette uses extended form", "4;58:5:1", screen.Color{Kind: screen.Palette, RedOrIndex: 1}},
+		{"bright palette uses extended form", "4;58:5:9", screen.Color{Kind: screen.Palette, RedOrIndex: 9}},
+		{"extended palette index survives", "4;58:5:16", screen.Color{Kind: screen.Palette, RedOrIndex: 16}},
+		{"direct color survives", "4;58:2:4:5:6", screen.Color{Kind: screen.RGB, RedOrIndex: 4, Green: 5, Blue: 6}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			term := newTerm(t, 8, 2)
+			got := term.Feed([]byte("\x1b[" + tc.sgr + "m\x1bP$qm\x1b\\"))
+			prefix := []byte("\x1bP1$r")
+			suffix := []byte("\x1b\\")
+			if !bytes.HasPrefix(got, prefix) || !bytes.HasSuffix(got, suffix) {
+				t.Fatalf("SGR status reply envelope: %q", got)
+			}
+			payload := got[len(prefix):len(got)-len(suffix)]
+			if !bytes.HasSuffix(payload, []byte("m")) {
+				t.Fatalf("SGR status reply is not an SGR sequence: %q", payload)
+			}
+			replay := newTerm(t, 8, 2)
+			input := append([]byte("\x1b["), payload...)
+			replay.Feed(append(input, 'A'))
+			style := screen.Style(picture(t, replay).Row(0)[0].Style)
+			if style.Underline != screen.SingleUnderline || style.UnderlineColor != tc.color {
+				t.Fatalf("replayed underline color: %+v want underline %v color %+v", style, screen.SingleUnderline, tc.color)
+			}
+		})
 	}
 }
 
