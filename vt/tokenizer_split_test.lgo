@@ -93,6 +93,7 @@ func FuzzBoundedSplitInvariant(f *testing.F) {
 		"\x1bP+q\xc3\x9c\x1b\\", "\x1b]2;\xc3\x9c\x07", "\x1b_abc\x9b31m", "\x1b^\x18\x1bX\x9c",
 		strings.Repeat("p", 4095) + "원", "\x1b]2;" + strings.Repeat("X", 2050) + "\x07",
 		"\x1bP$qabcd\x1b\\", "\x1b^Gabc", "\x1b_25a1;abc", "\x1b_Gabc",
+		"\x1b[" + strings.Repeat("1;", 24) + "1m",
 	} {
 		f.Add([]byte(input))
 	}
@@ -190,7 +191,7 @@ func (b *streamBounds) put(t *testing.T, item token) {
 
 func checkSequence(t *testing.T, item token) {
 	t.Helper()
-	if len(item.data) > 4 || strings.Count(item.params, ";") >= 24 || item.colons >> 24 != 0 {
+	if len(item.data) > 4 || strings.Count(item.params, ";") >= vt.MaxParams || item.colons >> vt.MaxParams != 0 {
 		t.Fatalf("unbounded command: %+v", item)
 	}
 }
