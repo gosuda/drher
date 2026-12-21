@@ -33,3 +33,11 @@ It also checks history result start, park, restore, retirement, exit, eviction, 
 
 Each `Name.witness` file lists reachability checks for `Name.tla`. They are defined in `NameWitness.tla`, or in `Name.tla` if that module does not exist.
 Each check excludes a required state or transition trace. TLC MUST report each check violated.
+
+## Running the models
+
+`just model` runs all positive cfgs then each witness check separately. `just model Ingress Receiver` scopes by basename. Unknown or ambiguous names are rejected. No demanded check is skipped. A missing cfg or witness pair fails, and an unscoped run fails on a witness file with no cfg.
+
+The generated cfg for a witness check is the witness prelude plus one `INVARIANT` or `PROPERTY` line. The prelude may contain `SPECIFICATION`, `CONSTANT` on one line or a `CONSTANTS` block, and `VIEW`. An unsupported or malformed prelude or check declaration fails before TLC runs. The check runs against `NameWitness.tla`, or `Name.tla` if that module is absent (`Start`).
+
+A check passes only with the exit code and the one exact diagnostic for its class. TLC 2.19 exits 12 for an invariant violation and 13 for an action property violation. An `INVARIANT` check needs exit 12 and exactly one `Error: Invariant NAME is violated.` line, or the `Error: Invariant NAME is violated by the initial state:` line. A `PROPERTY` check needs exit 13 and exactly one `Error: Action property NAME is violated.` line. Exit 0, any other exit code, a violation of another name or class, duplicate violation lines, a parser error, or the 600s timeout fails.
