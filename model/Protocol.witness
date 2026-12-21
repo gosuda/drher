@@ -1,0 +1,32 @@
+SPECIFICATION Spec
+CONSTANTS
+    LastRevision = 3
+    LastEpoch = 2
+    Faulty = FALSE
+    Cap = 2
+INVARIANT ReachTransmittedBase
+INVARIANT ReachTransmittedBaseFallback
+INVARIANT ReachAppliedWidth
+INVARIANT ReachFreshSubscription
+PROPERTY ReachMismatchedAnswerInert
+PROPERTY ReachRejectReturnsCredit
+PROPERTY ReachStaleEpochIgnored
+PROPERTY ReachStaleWatchIgnored
+PROPERTY ReachFreshOnResume
+PROPERTY ReachPatchOnCorrectBase
+PROPERTY ReachWrongBaseNeedsFull
+PROPERTY ReachCreditAfterApply
+PROPERTY ReachAckReturnsCredit
+PROPERTY ReachFullAppliesWithoutBase
+PROPERTY ReachCurrentUntilChange
+INVARIANT ReachResponsiveConverges
+INVARIANT ReachWatchRecovery
+INVARIANT ReachCreditReturned
+INVARIANT ReachZeroAcceptStart
+INVARIANT ReachCancelKeepsWriter
+PROPERTY ReachObsoleteDiscarded
+PROPERTY ReachReadinessOnFullAck
+PROPERTY ReachFatalLatched
+INVARIANT ReachFatalReplyDelivered
+INVARIANT ReachFatalAborted
+INVARIANT ReachHonestInputApplied
