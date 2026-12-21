@@ -49,16 +49,21 @@ FirstFrameBytes(sample) ==
     IN IF fault = 0 THEN base ELSE [base EXCEPT ![fault] = IF @ = 0 THEN 1 ELSE 0]
 
 PrefixSamples == {
-    <<23, 3, <<1,1>>>>, <<23, 4, <<1,1>>>>, <<70, 3, <<2,2>>>>, <<70, 24, <<2,2>>>>,
-    <<43, 24, <<2,2>>>>, <<70, 44, <<2,2>>>>, <<70, 44, <<1,1>>>>,
-    <<70, 44, <<0,1>>>>, <<69, 44, <<1,1>>>>, <<70, 45, <<2,2>>>>,
-    <<4167, 44, <<1,1>>>>}
+    <<23, 3, <<1,1>>, <<>>>>, <<23, 4, <<1,1>>, <<>>>>, <<70, 3, <<2,2>>, <<>>>>, <<70, 24, <<2,2>>, <<>>>>,
+    <<43, 24, <<2,2>>, <<>>>>, <<70, 44, <<2,2>>, <<>>>>, <<70, 44, <<1,1>>, <<>>>>,
+    <<70, 44, <<0,1>>, <<>>>>, <<69, 44, <<1,1>>, <<>>>>, <<70, 45, <<2,2>>, <<>>>>,
+    <<4167, 44, <<1,1>>, <<>>>>, <<71,44,<<1,1>>,<<1>>>>, <<71,44,<<2,2>>,<<1>>>>,
+    <<77,76,<<1,1>>,<<1,0,2,0,0,0>>>>, <<77,76,<<1,1>>,<<1,0,1,0,0,0>>>>,
+    <<80,76,<<1,1>>,<<1,0,1,0,0,0>>>>, <<77,76,<<1,1>>,<<2,0,0,0,0,0>>>>,
+    <<76,76,<<1,1>>,<<0,0,0,0,0,0>>>>, <<85,83,<<1,2>>,<<1,0,1,0,0,0,42,2,0,3,0,0,0>>>>,
+    <<83,83,<<1,2>>,<<1,0,1,0,0,0,42,1,0,0,0,0,0>>>>}
 PrefixBytes(sample) ==
     LET decl == sample[1]
         avail == sample[2]
         iv == sample[3]
+        sec == sample[4]
         full == Header(decl) \o ZeroTail(16) \o U16(iv[1]) \o U16(iv[2]) \o
-                <<1,0,0,0,0,0,0,0>> \o Limits \o <<1>>
+                <<1,0,0,0,0,0,0,0>> \o Limits \o <<1>> \o sec
     IN SubSeq(full, 1, avail)
 
 HelloBytes(interval, sample, fault) ==
@@ -78,28 +83,29 @@ HelloBytes(interval, sample, fault) ==
 
 Read16(data, at) == data[at] + 256 * data[at+1]
 Read32(data, at) == Read16(data, at) + 65536 * Read16(data, at+2)
-RECURSIVE Sections(_, _, _, _)
-Sections(data, at, prior, versions) ==
-    IF at = Len(data) + 1 THEN TRUE
-    ELSE IF at + 5 > Len(data) THEN FALSE
+RECURSIVE TailWalk(_, _, _, _, _)
+TailWalk(data, at, prior, versions, declared) ==
+    IF at = declared + 1 THEN "Valid"
+    ELSE IF declared - at + 1 \in 1..5 THEN "Invalid"
+    ELSE IF Len(data) < at + 5 THEN "Wait"
     ELSE LET tag == Read16(data, at)
              size == Read32(data, at + 2)
-         IN tag \in versions /\ tag > prior /\ size <= Len(data) - at - 5 /\
-            Sections(data, at + 6 + size, tag, versions)
+         IN IF tag = 0 \/ tag \notin versions \/ tag <= prior \/ size > declared - at - 5 THEN "Invalid"
+            ELSE TailWalk(data, at + 6 + size, tag, versions, declared)
 
-NegotiateBody(data, versions, policy, capacity) ==
-    IF ~Sections(data, 71, 0, versions) THEN "Invalid"
+NegotiateBody(data, declared, versions, policy, capacity) ==
+    IF TailWalk(data, 71, 0, versions, declared) # "Valid" THEN "Invalid"
     ELSE IF data[70] > 1 \/ ((data[70] = 1) # (\A i \in 25..40 : data[i] = 0)) THEN "Invalid"
     ELSE IF ~policy THEN "Denied"
     ELSE IF Read32(data, 53) < 2097152 \/ ~capacity THEN "Limit"
     ELSE "Welcome"
 
 NegotiateLength(data, declared, versions, policy, capacity) ==
-    IF declared < 70 THEN "Invalid"
     (* The known aggregate excess is checked after version selection and before waiting for the body. *)
-    ELSE IF declared - 70 > 4096 THEN "Invalid"
+    IF declared < 70 \/ declared - 70 > 4096 \/ declared - 70 \in 1..5 THEN "Invalid"
+    ELSE IF Len(data) < declared /\ TailWalk(data, 71, 0, versions, declared) = "Invalid" THEN "Invalid"
     ELSE IF Len(data) < declared THEN "Wait"
-    ELSE NegotiateBody(data, versions, policy, capacity)
+    ELSE NegotiateBody(data, declared, versions, policy, capacity)
 
 NegotiateVersion(data, declared, policy, capacity) ==
     LET low == Read16(data, 41)
@@ -281,27 +287,31 @@ ResultFollowsPrefix ==
                      ELSE IF args[1] \in {<<2,2>>, <<256,256>>} THEN "Version"
                      ELSE ExpectedHelloBody(n, fault, validSection, validMode)
 
-ExpectedPrefixVersion(decl, iv) ==
-    IF iv = <<0, 1>> THEN "Invalid"
-    ELSE IF iv = <<2, 2>> THEN "Version"
-    ELSE IF decl < 70 THEN "Invalid"
-    ELSE IF decl - 70 > 4096 THEN "Invalid"
-    ELSE "Wait"
-
-ExpectedPrefixHeader(decl, avail, iv) ==
-    IF decl < 44 THEN "Invalid"
-    ELSE IF avail < 44 THEN "Wait"
-    ELSE ExpectedPrefixVersion(decl, iv)
-
 PrefixDecisionOrder ==
     kind = "prefix" =>
-        LET decl == args[1]
-            avail == args[2]
-            iv == args[3]
-        IN outcome = IF avail < 4 THEN "Wait"
-                     ELSE IF decl < 24 THEN "Close"
-                     ELSE IF avail < 24 THEN "Wait"
-                     ELSE ExpectedPrefixHeader(decl, avail, iv)
+        /\ (outcome = "Wait") = (args \in {
+                <<23, 3, <<1,1>>, <<>>>>,
+                <<70, 3, <<2,2>>, <<>>>>,
+                <<70, 24, <<2,2>>, <<>>>>,
+                <<70, 44, <<1,1>>, <<>>>>,
+                <<77,76,<<1,1>>,<<1,0,1,0,0,0>>>>})
+        /\ (outcome = "Close") = (args \in {<<23, 4, <<1,1>>, <<>>>>})
+        /\ (outcome = "Version") = (args \in {
+                <<70, 44, <<2,2>>, <<>>>>,
+                <<70, 45, <<2,2>>, <<>>>>,
+                <<71,44,<<2,2>>,<<1>>>>})
+        /\ (outcome = "Invalid") = (args \in {
+                <<43, 24, <<2,2>>, <<>>>>,
+                <<70, 44, <<0,1>>, <<>>>>,
+                <<69, 44, <<1,1>>, <<>>>>,
+                <<4167, 44, <<1,1>>, <<>>>>,
+                <<71,44,<<1,1>>,<<1>>>>,
+                <<77,76,<<1,1>>,<<1,0,2,0,0,0>>>>,
+                <<80,76,<<1,1>>,<<1,0,1,0,0,0>>>>,
+                <<77,76,<<1,1>>,<<2,0,0,0,0,0>>>>,
+                <<76,76,<<1,1>>,<<0,0,0,0,0,0>>>>,
+                <<85,83,<<1,2>>,<<1,0,1,0,0,0,42,2,0,3,0,0,0>>>>,
+                <<83,83,<<1,2>>,<<1,0,1,0,0,0,42,1,0,0,0,0,0>>>>})
 
 FirstOpRule ==
     kind = "firstop" => outcome = IF args[2] = 3 THEN "Close" ELSE "Invalid"
