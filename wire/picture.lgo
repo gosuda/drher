@@ -1,0 +1,495 @@
+package wire
+
+import "iter"
+
+type SpanEnc struct {
+	Row     uint16
+	Column  uint16
+	Wrapped bool
+	Cells   []CellEnc
+}
+
+type PictureHead struct {
+	Pane     uint64
+	Watch    uint64
+	Base     uint64
+	Target   uint64
+	From     SourceSize
+	To       Size
+	Cursor   Cursor
+	Modes    Modes
+	Title    const []byte
+	Moves    uint16
+	Spans    uint16
+	MovesRaw const []byte
+	SpansRaw const []byte
+	cluster  uint8
+}
+
+type PictureEnc struct {
+	Head  PictureHead
+	Moves []MoveRows
+	Spans []SpanEnc
+}
+
+type SpanView struct {
+	Row      uint16
+	Column   uint16
+	Count    uint16
+	Wrapped  bool
+	cellsRaw const []byte
+	cluster  uint8
+}
+
+func checkSpanHead(row, column uint16, count uint16, to Size) error {
+	if row >= to.Rows || column >= to.Columns {
+		return Invalid
+	}
+	if uint32(column)+uint32(count) > uint32(to.Columns) {
+		return Invalid
+	}
+	return nil
+}
+
+func checkPictureHead(s Selected, h PictureHead) error {
+	if !validHandle(h.Pane) || !validPlain(h.Watch) || !validPlain(h.Target) {
+		return Invalid
+	}
+	if h.Base != 0 && h.Target <= h.Base {
+		return Invalid
+	}
+	if h.Base == 0 {
+		if h.From.Columns != 0 || h.From.Rows != 0 {
+			return Invalid
+		}
+	} else {
+		if h.From.Columns == 0 || h.From.Rows == 0 {
+			return Invalid
+		}
+		if h.From.Columns > s.Limits.Columns || h.From.Rows > s.Limits.Rows {
+			return Invalid
+		}
+	}
+	checkSize(h.To, s.Limits)?
+	checkCursor(h.Cursor, h.To)?
+	checkModes(h.Modes)?
+	if uint64(len(h.Title)) > uint64(s.Limits.Title) || !validUTF8(h.Title) {
+		return Invalid
+	}
+	return nil
+}
+
+func checkEncMoves(moves []MoveRows, from SourceSize, to Size) error {
+	for _, m := range moves {
+		checkMove(m, from, to)?
+	}
+	return checkMoveOverlap(moves)
+}
+
+func checkEncSized(enc PictureEnc, sized bool) error {
+	if enc.Head.Moves != 0 && uint64(enc.Head.Moves) != uint64(len(enc.Moves)) {
+		return Invalid
+	}
+	if enc.Head.Spans != 0 && uint64(enc.Head.Spans) != uint64(len(enc.Spans)) {
+		return Invalid
+	}
+	if len(enc.Moves) > int(enc.Head.To.Rows) || len(enc.Spans) > int(enc.Head.To.Rows) {
+		return Invalid
+	}
+	if sized {
+		if len(enc.Moves) != 0 || len(enc.Spans) != int(enc.Head.To.Rows) {
+			return Invalid
+		}
+	}
+	return nil
+}
+
+func checkPictureEnc(s Selected, enc PictureEnc) error {
+	checkPictureHead(s, enc.Head)?
+	sized := enc.Head.Base == 0 || enc.Head.From.Columns != enc.Head.To.Columns || enc.Head.From.Rows != enc.Head.To.Rows
+	checkEncSized(enc, sized)?
+	checkEncMoves(enc.Moves, enc.Head.From, enc.Head.To)?
+	return checkSpans(enc.Spans, enc.Head.To, s.Limits, sized)
+}
+
+func AppendPicture(dst []byte, s Selected, enc PictureEnc) ([]byte, error) {
+	if err := checkPictureEnc(s, enc); err != nil {
+		return dst, err
+	}
+	if err := checkSessionOut(s, 30, 0); err != nil {
+		return dst, err
+	}
+	sized := enc.Head.Base == 0 || enc.Head.From.Columns != enc.Head.To.Columns || enc.Head.From.Rows != enc.Head.To.Rows
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, enc.Head.Pane)?
+	dst = appendFixed[uint64](dst, enc.Head.Watch)
+	dst = appendFixed[uint64](dst, enc.Head.Base)
+	dst = plainID.appendID(dst, enc.Head.Target)?
+	dst = appendFixed[SourceSize](dst, enc.Head.From)
+	dst = appendFixed[Size](dst, enc.Head.To)
+	dst = appendFixed[Cursor](dst, enc.Head.Cursor)
+	dst = appendFixed[Modes](dst, enc.Head.Modes)
+	dst = appendText(dst, enc.Head.Title, uint32(s.Limits.Title))?
+	dst = appendListCount(dst, len(enc.Moves), enc.Head.To.Rows)?
+	for _, m := range enc.Moves {
+		dst = appendFixed[MoveRows](dst, m)
+	}
+	dst = appendListCount(dst, len(enc.Spans), enc.Head.To.Rows)?
+	for _, sp := range enc.Spans {
+		dst = appendFixed[uint16](dst, sp.Row)
+		dst = appendFixed[uint16](dst, sp.Column)
+		dst = appendFixed[bool](dst, sp.Wrapped)
+		dst = appendListCount(dst, len(sp.Cells), enc.Head.To.Columns)?
+		pol := spanAdjPolicy(sp.Column, uint16(len(sp.Cells)), enc.Head.To.Columns, sized)
+		dst = appendCells(dst, sp.Cells, s.Limits.Cluster, pol)?
+	}
+	out, err := finishHeader(dst, n, s, Header{Op: 30, Request: 0})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func checkMoveOverlap(moves []MoveRows) error {
+	for i, a := range moves {
+		aEnd := uint32(a.Destination) + uint32(a.Count)
+		for _, b := range moves[:i] {
+			bEnd := uint32(b.Destination) + uint32(b.Count)
+			if uint32(a.Destination) < bEnd && uint32(b.Destination) < aEnd {
+				return Invalid
+			}
+		}
+	}
+	return nil
+}
+
+func checkOneSpan(sp SpanEnc, to Size, lim Limits, sized bool) error {
+	if uint64(len(sp.Cells)) > uint64(to.Columns) {
+		return Invalid
+	}
+	count := uint16(len(sp.Cells))
+	checkSpanHead(sp.Row, sp.Column, count, to)?
+	for _, c := range sp.Cells {
+		checkCellBasic(c, lim.Cluster)?
+	}
+	pol := spanAdjPolicy(sp.Column, count, to.Columns, sized)
+	checkCellsAdj(sp.Cells, pol)?
+	if sized {
+		if sp.Column != 0 || count != to.Columns {
+			return Invalid
+		}
+	}
+	return nil
+}
+
+func checkSpans(spans []SpanEnc, to Size, lim Limits, sized bool) error {
+	var seen [8]uint64
+	for _, sp := range spans {
+		checkOneSpan(sp, to, lim, sized)?
+		if sp.Row >= 512 {
+			return Invalid
+		}
+		bit := uint64(1) << (sp.Row % 64)
+		if seen[sp.Row/64]&bit != 0 {
+			return Invalid
+		}
+		seen[sp.Row/64] |= bit
+	}
+	if sized {
+		if uint64(len(spans)) != uint64(to.Rows) {
+			return Invalid
+		}
+		return checkSpanCover(seen, to)
+	}
+	return nil
+}
+
+func checkSpanCover(seen [8]uint64, to Size) error {
+	for r := range to.Rows {
+		if r >= 512 {
+			return Invalid
+		}
+		if seen[r/64]&(uint64(1)<<(r%64)) == 0 {
+			return Invalid
+		}
+	}
+	return nil
+}
+
+func readPictureMoves(f *fields, from SourceSize, to Size, nmoves uint16) error {
+	var seenMoves [8]uint64
+	for range nmoves {
+		var m MoveRows
+		readFixed[MoveRows](f, &m)?
+		checkMove(m, from, to)?
+		for r := uint32(m.Destination); r < uint32(m.Destination)+uint32(m.Count); r++ {
+			if r >= 512 {
+				return Invalid
+			}
+			bit := uint64(1) << (r % 64)
+			if seenMoves[r/64]&bit != 0 {
+				return Invalid
+			}
+			seenMoves[r/64] |= bit
+		}
+	}
+	return nil
+}
+
+type spanCtx struct {
+	to    Size
+	lim   Limits
+	sized bool
+}
+
+func readOneSpan(f *fields, ctx spanCtx, seen *[8]uint64) error {
+	var row, column, count uint16
+	readFixed[uint16](f, &row)?
+	readFixed[uint16](f, &column)?
+	var wrapped bool
+	readFixed[bool](f, &wrapped)?
+	readFixed[uint16](f, &count)?
+	checkSpanHead(row, column, count, ctx.to)?
+	if count > ctx.lim.Columns || row >= 512 {
+		return Invalid
+	}
+	bit := uint64(1) << (row % 64)
+	if seen[row/64]&bit != 0 {
+		return Invalid
+	}
+	seen[row/64] |= bit
+	pol := spanAdjPolicy(column, count, ctx.to.Columns, ctx.sized)
+	validateCells(f, count, ctx.lim.Cluster, pol)?
+	if ctx.sized {
+		if column != 0 || count != ctx.to.Columns {
+			return Invalid
+		}
+	}
+	_ = wrapped
+	return nil
+}
+
+func readPictureSpans(f *fields, ctx spanCtx, nspans uint16) error {
+	var seenSpans [8]uint64
+	for range nspans {
+		readOneSpan(f, ctx, &seenSpans)?
+	}
+	if ctx.sized {
+		return checkSpanCover(seenSpans, ctx.to)
+	}
+	return nil
+}
+
+func readPictureMeta(f *fields, s Selected, p *PictureHead) error {
+	p.Pane = scopeHandle.readID(f)?
+	p.Watch = plainID.readID(f)?
+	readFixed[uint64](f, &p.Base)?
+	p.Target = plainID.readID(f)?
+	if p.Base != 0 && p.Target <= p.Base {
+		return Invalid
+	}
+	readFixed[SourceSize](f, &p.From)?
+	readFixed[Size](f, &p.To)?
+	if p.Base == 0 {
+		if p.From.Columns != 0 || p.From.Rows != 0 {
+			return Invalid
+		}
+	} else {
+		if p.From.Columns == 0 || p.From.Rows == 0 {
+			return Invalid
+		}
+		if p.From.Columns > s.Limits.Columns || p.From.Rows > s.Limits.Rows {
+			return Invalid
+		}
+	}
+	checkSize(p.To, s.Limits)?
+	readFixed[Cursor](f, &p.Cursor)?
+	checkCursor(p.Cursor, p.To)?
+	readFixed[Modes](f, &p.Modes)?
+	checkModes(p.Modes)?
+	p.Title = f.text(uint32(s.Limits.Title))?
+	return nil
+}
+
+func DecodePicture(frame const []byte, s Selected) (PictureHead, error) {
+	f, err := decodeSession(frame, s, Host, 30)
+	if err != nil {
+		return PictureHead{}, err
+	}
+	var p PictureHead
+	readPictureMeta(&f, s, &p)?
+	nmoves := f.listCount(p.To.Rows, 6)?
+	p.Moves = nmoves
+	movesStart := len(frame) - len(f.rest)
+	readPictureMoves(&f, p.From, p.To, nmoves)?
+	movesEnd := len(frame) - len(f.rest)
+	p.MovesRaw = frame[movesStart:movesEnd:movesEnd]
+	nspans := f.listCount(p.To.Rows, 7)?
+	p.Spans = nspans
+	sized := p.Base == 0 || p.From.Columns != p.To.Columns || p.From.Rows != p.To.Rows
+	if sized {
+		if nmoves != 0 || nspans != p.To.Rows {
+			return PictureHead{}, Invalid
+		}
+	}
+	spansStart := len(frame) - len(f.rest)
+	readPictureSpans(&f, spanCtx{to: p.To, lim: s.Limits, sized: sized}, nspans)?
+	spansEnd := len(frame) - len(f.rest)
+	p.SpansRaw = frame[spansStart:spansEnd:spansEnd]
+	p.cluster = s.Limits.Cluster
+	f.skipOptions()?
+	return p, nil
+}
+
+func (h PictureHead) AllMoves() iter.Seq[MoveRows] {
+	f := fields{rest: h.MovesRaw}
+	for range h.Moves {
+		var m MoveRows
+		if err := readFixed[MoveRows](&f, &m); err != nil {
+			return
+		}
+		yield m
+	}
+}
+
+func (h PictureHead) MoveAt(index int) (MoveRows, error) {
+	if index < 0 || index >= int(h.Moves) {
+		return MoveRows{}, Invalid
+	}
+	off := index * 6
+	if off+6 > len(h.MovesRaw) {
+		return MoveRows{}, Invalid
+	}
+	f := fields{rest: h.MovesRaw[off : off+6]}
+	var m MoveRows
+	readFixed[MoveRows](&f, &m)?
+	return m, nil
+}
+
+func readSpanView(f *fields, cluster uint8) (SpanView, error) {
+	var sv SpanView
+	readFixed[uint16](f, &sv.Row)?
+	readFixed[uint16](f, &sv.Column)?
+	readFixed[bool](f, &sv.Wrapped)?
+	readFixed[uint16](f, &sv.Count)?
+	cellsStart := f.rest
+	rest := skipCells(cellsStart, sv.Count)?
+	cellsLen := len(cellsStart) - len(rest)
+	sv.cellsRaw = cellsStart[:cellsLen:cellsLen]
+	sv.cluster = cluster
+	f.rest = rest
+	return sv, nil
+}
+
+func (h PictureHead) AllSpans() iter.Seq[SpanView] {
+	f := fields{rest: h.SpansRaw}
+	for range h.Spans {
+		sv, err := readSpanView(&f, h.cluster)
+		if err != nil {
+			return
+		}
+		yield sv
+	}
+}
+
+func (h PictureHead) SpanAt(index int) (SpanView, error) {
+	if index < 0 || index >= int(h.Spans) {
+		return SpanView{}, Invalid
+	}
+	f := fields{rest: h.SpansRaw}
+	for i := range index + 1 {
+		sv := readSpanView(&f, h.cluster)?
+		if i == index {
+			return sv, nil
+		}
+	}
+	return SpanView{}, Invalid
+}
+
+func (sv SpanView) AllCells() iter.Seq[CellEnc] {
+	f := fields{rest: sv.cellsRaw}
+	for range sv.Count {
+		var c CellEnc
+		if err := readCell(&f, &c, sv.cluster); err != nil {
+			return
+		}
+		yield c
+	}
+}
+
+func (sv SpanView) CellAt(index int) (CellEnc, error) {
+	return cellAtRaw(sv.cellsRaw, sv.Count, index, sv.cluster)
+}
+
+type AckReq struct {
+	Pane   uint64
+	Watch  uint64
+	Base   uint64
+	Target uint64
+}
+
+func AppendAck(dst []byte, s Selected, a AckReq) ([]byte, error) {
+	if !validHandle(a.Pane) || !validPlain(a.Watch) || !validPlain(a.Target) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 31, 0); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, a.Pane)?
+	dst = appendFixed[uint64](dst, a.Watch)
+	dst = appendFixed[uint64](dst, a.Base)
+	dst = plainID.appendID(dst, a.Target)?
+	return finishHeader(dst, n, s, Header{Op: 31, Request: 0})
+}
+
+func DecodeAck(frame const []byte, s Selected) (uint64, uint64, uint64, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 31)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	pane := scopeHandle.readID(&f)?
+	watch := plainID.readID(&f)?
+	var base uint64
+	readFixed[uint64](&f, &base)?
+	target := plainID.readID(&f)?
+	f.skipOptions()?
+	return pane, watch, base, target, nil
+}
+
+type RejectReq struct {
+	Pane   uint64
+	Watch  uint64
+	Base   uint64
+	Target uint64
+}
+
+func AppendReject(dst []byte, s Selected, r RejectReq) ([]byte, error) {
+	if !validHandle(r.Pane) || !validPlain(r.Watch) || !validPlain(r.Target) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 32, 0); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, r.Pane)?
+	dst = appendFixed[uint64](dst, r.Watch)
+	dst = appendFixed[uint64](dst, r.Base)
+	dst = plainID.appendID(dst, r.Target)?
+	return finishHeader(dst, n, s, Header{Op: 32, Request: 0})
+}
+
+func DecodeReject(frame const []byte, s Selected) (uint64, uint64, uint64, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 32)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	pane := scopeHandle.readID(&f)?
+	watch := plainID.readID(&f)?
+	var base uint64
+	readFixed[uint64](&f, &base)?
+	target := plainID.readID(&f)?
+	f.skipOptions()?
+	return pane, watch, base, target, nil
+}

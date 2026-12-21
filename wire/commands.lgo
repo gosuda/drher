@@ -1,0 +1,418 @@
+package wire
+
+import "encoding/binary"
+
+func reserveHeader(dst []byte) ([]byte, int) {
+	n := len(dst)
+	for range HeaderSize {
+		dst = append(dst, 0)
+	}
+	return dst, n
+}
+
+func senderFor(op Op) Sender {
+	switch op {
+	case 2, 4, 5, 30, 33, 34, 35, 36:
+		return Host
+	default:
+		return Client
+	}
+}
+
+func checkSessionOut(s Selected, op Op, req uint64) error {
+	h := Header{Length: HeaderSize, Version: s.Version, Op: op, Epoch: s.Epoch, Request: req}
+	return h.validate(s, senderFor(op))
+}
+
+func finishHeader(dst []byte, n int, s Selected, h Header) ([]byte, error) {
+	span := uint64(len(dst) - n)
+	if span < HeaderSize || span > uint64(s.frameLimit()) {
+		return dst[:n], Limit
+	}
+	h.Length = uint32(span)
+	h.Version = s.Version
+	h.Epoch = s.Epoch
+	if err := h.validate(s, senderFor(h.Op)); err != nil {
+		return dst[:n], err
+	}
+	binary.LittleEndian.PutUint32(dst[n:], h.Length)
+	binary.LittleEndian.PutUint16(dst[n+4:], h.Version)
+	binary.LittleEndian.PutUint16(dst[n+6:], uint16(h.Op))
+	binary.LittleEndian.PutUint64(dst[n+8:], h.Epoch)
+	binary.LittleEndian.PutUint64(dst[n+16:], h.Request)
+	return dst, nil
+}
+
+func decodeSession(frame const []byte, s Selected, from Sender, op Op) (fields, error) {
+	h := DecodeHeader(frame, s, from)?
+	if h.Op != op {
+		return fields{}, Invalid
+	}
+	return fields{rest: frame[HeaderSize:]}, nil
+}
+
+type OK struct {
+	ID uint64
+}
+
+func AppendOK(dst []byte, s Selected, req uint64, id uint64) ([]byte, error) {
+	if err := checkSessionOut(s, 4, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = appendFixed[uint64](dst, id)
+	return finishHeader(dst, n, s, Header{Op: 4, Request: req})
+}
+
+func DecodeOK(frame const []byte, s Selected) (uint64, uint64, error) {
+	f, err := decodeSession(frame, s, Host, 4)
+	if err != nil {
+		return 0, 0, err
+	}
+	var id uint64
+	readFixed[uint64](&f, &id)?
+	f.skipOptions()?
+	return id, requestNo(frame), nil
+}
+
+func AppendDetach(dst []byte, s Selected, req uint64) ([]byte, error) {
+	if err := checkSessionOut(s, 19, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	return finishHeader(dst, n, s, Header{Op: 19, Request: req})
+}
+
+func DecodeDetach(frame const []byte, s Selected) (uint64, error) {
+	f, err := decodeSession(frame, s, Client, 19)
+	if err != nil {
+		return 0, err
+	}
+	f.skipOptions()?
+	return requestNo(frame), nil
+}
+
+type WatchReq struct {
+	Pane uint64
+}
+
+func AppendWatch(dst []byte, s Selected, req uint64, pane uint64) ([]byte, error) {
+	if !validHandle(pane) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 20, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, pane)?
+	return finishHeader(dst, n, s, Header{Op: 20, Request: req})
+}
+
+func DecodeWatch(frame const []byte, s Selected) (uint64, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 20)
+	if err != nil {
+		return 0, 0, err
+	}
+	pane := scopeHandle.readID(&f)?
+	f.skipOptions()?
+	return pane, requestNo(frame), nil
+}
+
+type UnwatchReq struct {
+	Pane  uint64
+	Watch uint64
+}
+
+func AppendUnwatch(dst []byte, s Selected, req uint64, v UnwatchReq) ([]byte, error) {
+	if !validHandle(v.Pane) || !validPlain(v.Watch) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 21, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = appendFixed[uint64](dst, v.Watch)
+	return finishHeader(dst, n, s, Header{Op: 21, Request: req})
+}
+
+func DecodeUnwatch(frame const []byte, s Selected) (uint64, uint64, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 21)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	pane := scopeHandle.readID(&f)?
+	watch := plainID.readID(&f)?
+	f.skipOptions()?
+	return pane, watch, requestNo(frame), nil
+}
+
+type AcquireReq struct {
+	Pane uint64
+}
+
+func AppendAcquire(dst []byte, s Selected, req uint64, pane uint64) ([]byte, error) {
+	if !validHandle(pane) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 25, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, pane)?
+	return finishHeader(dst, n, s, Header{Op: 25, Request: req})
+}
+
+func DecodeAcquire(frame const []byte, s Selected) (uint64, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 25)
+	if err != nil {
+		return 0, 0, err
+	}
+	pane := scopeHandle.readID(&f)?
+	f.skipOptions()?
+	return pane, requestNo(frame), nil
+}
+
+type ResizeReq struct {
+	Pane  uint64
+	Lease uint64
+	Size  Size
+}
+
+func AppendResize(dst []byte, s Selected, req uint64, v ResizeReq) ([]byte, error) {
+	if !validHandle(v.Pane) || !validPlain(v.Lease) {
+		return dst, Invalid
+	}
+	if err := checkSize(v.Size, s.Limits); err != nil {
+		return dst, err
+	}
+	if err := checkSessionOut(s, 26, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = appendFixed[uint64](dst, v.Lease)
+	dst = appendFixed[Size](dst, v.Size)
+	return finishHeader(dst, n, s, Header{Op: 26, Request: req})
+}
+
+func DecodeResize(frame const []byte, s Selected) (ResizeReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 26)
+	if err != nil {
+		return ResizeReq{}, 0, err
+	}
+	var v ResizeReq
+	v.Pane = scopeHandle.readID(&f)?
+	v.Lease = plainID.readID(&f)?
+	readFixed[Size](&f, &v.Size)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+type ReleaseReq struct {
+	Pane  uint64
+	Lease uint64
+}
+
+func AppendRelease(dst []byte, s Selected, req uint64, v ReleaseReq) ([]byte, error) {
+	if !validHandle(v.Pane) || !validPlain(v.Lease) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 27, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = appendFixed[uint64](dst, v.Lease)
+	return finishHeader(dst, n, s, Header{Op: 27, Request: req})
+}
+
+func DecodeRelease(frame const []byte, s Selected) (ReleaseReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 27)
+	if err != nil {
+		return ReleaseReq{}, 0, err
+	}
+	var v ReleaseReq
+	v.Pane = scopeHandle.readID(&f)?
+	v.Lease = plainID.readID(&f)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+type ReplyReq struct {
+	Pane   uint64
+	Watch  uint64
+	Run    uint64
+	Prompt uint64
+	Kind   uint8
+	Action uint8
+	Text   const []byte
+}
+
+func AppendReply(dst []byte, s Selected, req uint64, r ReplyReq) ([]byte, error) {
+	if !validHandle(r.Pane) || !validPlain(r.Watch) || !validPlain(r.Run) || !validPlain(r.Prompt) {
+		return dst, Invalid
+	}
+	if r.Kind > 2 || r.Action > 2 {
+		return dst, Invalid
+	}
+	if err := checkReplyText(r.Text, s.Limits.Input); err != nil {
+		return dst, err
+	}
+	if err := checkSessionOut(s, 28, req); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, r.Pane)?
+	dst = appendFixed[uint64](dst, r.Watch)
+	dst = appendFixed[uint64](dst, r.Run)
+	dst = appendFixed[uint64](dst, r.Prompt)
+	dst = append(dst, r.Kind, r.Action)
+	dst = appendText(dst, r.Text, s.Limits.Input)?
+	out, err := finishHeader(dst, n, s, Header{Op: 28, Request: req})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func DecodeReply(frame const []byte, s Selected) (ReplyReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 28)
+	if err != nil {
+		return ReplyReq{}, 0, err
+	}
+	var r ReplyReq
+	r.Pane = scopeHandle.readID(&f)?
+	r.Watch = plainID.readID(&f)?
+	r.Run = plainID.readID(&f)?
+	r.Prompt = plainID.readID(&f)?
+	readFixed[uint8](&f, &r.Kind)?
+	readFixed[uint8](&f, &r.Action)?
+	r.Text = f.text(s.Limits.Input)?
+	f.skipOptions()?
+	return r, requestNo(frame), nil
+}
+
+func CheckReplyArgs(r ReplyReq) error {
+	if r.Kind == 2 && len(r.Text) != 0 {
+		return Invalid
+	}
+	if r.Kind > 2 || r.Action > 2 {
+		return Invalid
+	}
+	if !forbidControls(r.Text) {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckResizeArgs(v ResizeReq, lim Limits) error {
+	return checkSize(v.Size, lim)
+}
+
+type SeenReq struct {
+	Pane       uint64
+	Run        uint64
+	Completion uint64
+}
+
+func AppendSeen(dst []byte, s Selected, req uint64, v SeenReq) ([]byte, error) {
+	if !validHandle(v.Pane) || !validPlain(v.Run) || !validPlain(v.Completion) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 29, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = appendFixed[uint64](dst, v.Run)
+	dst = appendFixed[uint64](dst, v.Completion)
+	return finishHeader(dst, n, s, Header{Op: 29, Request: req})
+}
+
+func DecodeSeen(frame const []byte, s Selected) (SeenReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 29)
+	if err != nil {
+		return SeenReq{}, 0, err
+	}
+	var v SeenReq
+	v.Pane = scopeHandle.readID(&f)?
+	v.Run = plainID.readID(&f)?
+	v.Completion = plainID.readID(&f)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+type LeaseGrant struct {
+	Pane     uint64
+	Lease    uint64
+	Duration uint32
+}
+
+func AppendLease(dst []byte, s Selected, req uint64, v LeaseGrant) ([]byte, error) {
+	if !validHandle(v.Pane) || !validPlain(v.Lease) || v.Lease != req {
+		return dst, Invalid
+	}
+	if v.Duration < 1 || v.Duration > 30000 {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 35, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = appendFixed[uint64](dst, v.Lease)
+	dst = appendFixed[uint32](dst, v.Duration)
+	return finishHeader(dst, n, s, Header{Op: 35, Request: req})
+}
+
+func DecodeLease(frame const []byte, s Selected) (LeaseGrant, uint64, error) {
+	f, err := decodeSession(frame, s, Host, 35)
+	if err != nil {
+		return LeaseGrant{}, 0, err
+	}
+	var v LeaseGrant
+	v.Pane = scopeHandle.readID(&f)?
+	v.Lease = plainID.readID(&f)?
+	req := requestNo(frame)
+	if v.Lease != req {
+		return LeaseGrant{}, 0, Invalid
+	}
+	readFixed[uint32](&f, &v.Duration)?
+	if v.Duration < 1 || v.Duration > 30000 {
+		return LeaseGrant{}, 0, Invalid
+	}
+	f.skipOptions()?
+	return v, req, nil
+}
+
+type LeaseEndedNt struct {
+	Pane  uint64
+	Lease uint64
+}
+
+func AppendLeaseEnded(dst []byte, s Selected, v LeaseEndedNt) ([]byte, error) {
+	if !validHandle(v.Pane) || !validPlain(v.Lease) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 36, 0); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Pane)?
+	dst = appendFixed[uint64](dst, v.Lease)
+	return finishHeader(dst, n, s, Header{Op: 36, Request: 0})
+}
+
+func DecodeLeaseEnded(frame const []byte, s Selected) (LeaseEndedNt, error) {
+	f, err := decodeSession(frame, s, Host, 36)
+	if err != nil {
+		return LeaseEndedNt{}, err
+	}
+	var v LeaseEndedNt
+	v.Pane = scopeHandle.readID(&f)?
+	v.Lease = plainID.readID(&f)?
+	f.skipOptions()?
+	return v, nil
+}

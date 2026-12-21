@@ -1,0 +1,316 @@
+package wire
+
+type Key struct {
+	Action    uint8
+	Key       const []byte
+	Mods      uint16
+	Consumed  uint16
+	Composing bool
+	Text      const []byte
+	Unshifted uint32
+}
+
+type Pointer struct {
+	Action uint8
+	Button uint8
+	Mods   uint16
+	X      float32
+	Y      float32
+}
+
+type Event struct {
+	Tag     uint8
+	Key     Key
+	Pointer Pointer
+	Paste   const []byte
+	Commit  const []byte
+}
+
+type Input struct {
+	Pane  uint64
+	Watch uint64
+	Event Event
+}
+
+func checkKeyMods(mods, consumed uint16) error {
+	if mods &^ 0x03ff != 0 || consumed &^ 0x03ff != 0 {
+		return Invalid
+	}
+	if consumed &^ mods != 0 {
+		return Invalid
+	}
+	return nil
+}
+
+func checkKey(k Key) error {
+	if k.Action > 2 {
+		return Invalid
+	}
+	if uint64(len(k.Key)) > 32 || !validUTF8(k.Key) {
+		return Invalid
+	}
+	checkKeyMods(k.Mods, k.Consumed)?
+	if uint64(len(k.Text)) > 64 || !validUTF8(k.Text) {
+		return Invalid
+	}
+	if !forbidControls(k.Text) {
+		return Invalid
+	}
+	if len(k.Text) != 0 && (k.Action == 0 || k.Composing) {
+		return Invalid
+	}
+	checkUnshifted(k.Unshifted)?
+	return nil
+}
+
+func checkPointer(p const *Pointer) error {
+	if p.Action > 2 || p.Button > 12 {
+		return Invalid
+	}
+	if p.Mods &^ 0x03ff != 0 {
+		return Invalid
+	}
+	checkPointerFloat(p.X)?
+	checkPointerFloat(p.Y)?
+	return nil
+}
+
+func checkPaste(text const []byte, lim uint32) error {
+	if uint64(len(text)) > uint64(lim) {
+		return Limit
+	}
+	if !validUTF8(text) || !forbidControlsPaste(text) {
+		return Invalid
+	}
+	return nil
+}
+
+func checkCommit(text const []byte, lim uint32) error {
+	if uint64(len(text)) > uint64(lim) {
+		return Limit
+	}
+	if !validUTF8(text) || !forbidControls(text) {
+		return Invalid
+	}
+	return nil
+}
+
+func checkEvent(e Event, lim uint32) error {
+	if e.Tag > 3 {
+		return Invalid
+	}
+	if e.Tag == 0 {
+		return checkKey(e.Key)
+	}
+	if e.Tag == 1 {
+		return checkPointer(&e.Pointer)
+	}
+	if e.Tag == 2 {
+		return checkPaste(e.Paste, lim)
+	}
+	return checkCommit(e.Commit, lim)
+}
+
+func checkKeyModsWire(mods, consumed uint16) error {
+	if mods &^ 0x03ff != 0 || consumed &^ 0x03ff != 0 {
+		return Invalid
+	}
+	return nil
+}
+
+func checkKeyWire(k Key) error {
+	if uint64(len(k.Key)) > 32 || !validUTF8(k.Key) {
+		return Invalid
+	}
+	checkKeyModsWire(k.Mods, k.Consumed)?
+	if uint64(len(k.Text)) > 64 || !validUTF8(k.Text) {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckKeyArgs(k Key) error {
+	if k.Action > 2 {
+		return Invalid
+	}
+	if k.Consumed &^ k.Mods != 0 {
+		return Invalid
+	}
+	if !forbidControls(k.Text) {
+		return Invalid
+	}
+	if len(k.Text) != 0 && (k.Action == 0 || k.Composing) {
+		return Invalid
+	}
+	checkUnshifted(k.Unshifted)?
+	return nil
+}
+
+func checkPointerWire(p const *Pointer) error {
+	if p.Mods &^ 0x03ff != 0 {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckPointerArgs(p const *Pointer) error {
+	if p.Action > 2 || p.Button > 12 {
+		return Invalid
+	}
+	checkPointerFloat(p.X)?
+	checkPointerFloat(p.Y)?
+	return nil
+}
+
+func CheckPasteArgs(text const []byte, lim uint32) error {
+	if uint64(len(text)) > uint64(lim) {
+		return Limit
+	}
+	if !forbidControlsPaste(text) {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckCommitArgs(text const []byte, lim uint32) error {
+	if uint64(len(text)) > uint64(lim) {
+		return Limit
+	}
+	if !forbidControls(text) {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckEventArgs(e Event, lim uint32) error {
+	if e.Tag > 3 {
+		return Invalid
+	}
+	if e.Tag == 0 {
+		return CheckKeyArgs(e.Key)
+	}
+	if e.Tag == 1 {
+		return CheckPointerArgs(&e.Pointer)
+	}
+	if e.Tag == 2 {
+		return CheckPasteArgs(e.Paste, lim)
+	}
+	return CheckCommitArgs(e.Commit, lim)
+}
+
+func CheckInputArgs(in Input, lim uint32) error {
+	if !validHandle(in.Pane) || !validPlain(in.Watch) {
+		return Invalid
+	}
+	return CheckEventArgs(in.Event, lim)
+}
+
+func appendKey(dst []byte, k Key) ([]byte, error) {
+	if err := checkKey(k); err != nil {
+		return dst, err
+	}
+	dst = append(dst, k.Action)
+	dst = appendText(dst, k.Key, 32)?
+	dst = appendFixed[uint16](dst, k.Mods)
+	dst = appendFixed[uint16](dst, k.Consumed)
+	dst = appendFixed[bool](dst, k.Composing)
+	dst = appendText(dst, k.Text, 64)?
+	return appendFixed[uint32](dst, k.Unshifted), nil
+}
+
+func readKey(f *fields, k *Key) error {
+	readFixed[uint8](f, &k.Action)?
+	k.Key = f.text(32)?
+	readFixed[uint16](f, &k.Mods)?
+	readFixed[uint16](f, &k.Consumed)?
+	readFixed[bool](f, &k.Composing)?
+	k.Text = f.text(64)?
+	readFixed[uint32](f, &k.Unshifted)?
+	return checkKeyWire(*k)
+}
+
+func appendEvent(dst []byte, e Event, lim uint32) ([]byte, error) {
+	if e.Tag > 3 {
+		return dst, Invalid
+	}
+	dst = append(dst, e.Tag)
+	if e.Tag == 0 {
+		return appendKey(dst, e.Key)
+	}
+	if e.Tag == 1 {
+		if err := checkPointer(&e.Pointer); err != nil {
+			return dst, err
+		}
+		return appendFixed[Pointer](dst, e.Pointer), nil
+	}
+	if e.Tag == 2 {
+		if err := checkPaste(e.Paste, lim); err != nil {
+			return dst, err
+		}
+		return appendText(dst, e.Paste, lim)
+	}
+	if err := checkCommit(e.Commit, lim); err != nil {
+		return dst, err
+	}
+	return appendText(dst, e.Commit, lim)
+}
+
+func readEvent(f *fields, e *Event, lim uint32) error {
+	readFixed[uint8](f, &e.Tag)?
+	if e.Tag > 3 {
+		return Invalid
+	}
+	if e.Tag == 0 {
+		return readKey(f, &e.Key)
+	}
+	if e.Tag == 1 {
+		readFixed[Pointer](f, &e.Pointer)?
+		return checkPointerWire(&e.Pointer)
+	}
+	if e.Tag == 2 {
+		e.Paste = f.text(lim)?
+		return nil
+	}
+	e.Commit = f.text(lim)?
+	return nil
+}
+
+func AppendInput(dst []byte, s Selected, req uint64, in Input) ([]byte, error) {
+	if !validHandle(in.Pane) || !validPlain(in.Watch) {
+		return dst, Invalid
+	}
+	if err := checkEvent(in.Event, s.Limits.Input); err != nil {
+		return dst, err
+	}
+	if err := checkSessionOut(s, 22, req); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = appendFixed[uint64](dst, in.Pane)
+	dst = appendFixed[uint64](dst, in.Watch)
+	tmp, err := appendEvent(dst, in.Event, s.Limits.Input)
+	if err != nil {
+		return dst[:keep], err
+	}
+	out, err := finishHeader(tmp, n, s, Header{Op: 22, Request: req})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func DecodeInput(frame const []byte, s Selected) (Input, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 22)
+	if err != nil {
+		return Input{}, 0, err
+	}
+	var in Input
+	in.Pane = scopeHandle.readID(&f)?
+	in.Watch = plainID.readID(&f)?
+	if err := readEvent(&f, &in.Event, s.Limits.Input); err != nil {
+		return Input{}, 0, err
+	}
+	f.skipOptions()?
+	return in, requestNo(frame), nil
+}

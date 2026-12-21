@@ -1,0 +1,18 @@
+// Package wire frames the ordered byte stream between a drher client and host.
+// A Reader lends its frame, including every decoded byte view, until the next
+// call to Next or NextHello. Copy data that must outlive the frame.
+//
+// Reader validates the 4-byte length, 24-byte header, and (in NextHello) the
+// 44-byte Hello prefix before reserving or reading the rest of a frame, and
+// discards stale-epoch bodies without allocating full-frame storage.
+//
+// Use the zero Selected and NegotiationLimit until Welcome passes Check.
+// Select does not assign identities. The host supplies the accepted epoch
+// when it registers or resumes the peer at the start of Welcome.
+//
+// Discard ErrEpoch without replying. A read error, including ErrLength, ends
+// the stream without a reply. A Code from header or record decoding ends the
+// stream after one unnumbered Failure if possible; check Reader.Header().Op so
+// a Failure (operation 3) is never answered. Check*Args functions enforce
+// ordered command argument admission after complete wire decoding.
+package wire

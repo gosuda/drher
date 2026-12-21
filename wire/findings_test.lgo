@@ -1,0 +1,369 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math/rand/v2"
+	"testing"
+)
+
+// Each test below is the red test of one finding of the round-one protocol
+// review. Its bytes come from docs/protocol/vectors.md or from an encoder
+// written here with encoding/binary, never from the product's own tables.
+
+func findingVector(t *testing.T, name string) []byte {
+	t.Helper()
+	vectors := loadVectors(t)
+	vec, ok := vectors[name]
+	if !ok {
+		t.Fatalf("missing vector %s", name)
+	}
+	return vec.raw
+}
+
+func withOption(t *testing.T, frame []byte, option []byte) []byte {
+	t.Helper()
+	out := append(append([]byte(nil), frame...), option...)
+	binary.LittleEndian.PutUint32(out, uint32(len(out)))
+	return out
+}
+
+// Critical, Welcome of a command stream: W1 has a nonzero Host instance,
+// Peer 17 and epoch 1. The zero-token rule holds for Hello.client only.
+func TestCommandStreamHandshake(t *testing.T) {
+	h, err := DecodeHello(findingVector(t, "H1"), hostOffer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, code, err := DecodeAnswer(findingVector(t, "W1"))
+	if err != nil {
+		t.Fatalf("W1: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("W1: %v", code)
+	}
+	if err := Check(&h, &w); err != nil {
+		t.Fatalf("H1 must accept W1: %v", err)
+	}
+	if !validInstance(w.Instance) {
+		t.Fatal("W1 instance must be nonzero")
+	}
+}
+
+// High, header order: a wrong version wins over an unknown operation and
+// over every later check, in the session and in the first frame.
+func TestVersionBeforeOperation(t *testing.T) {
+	sel := sessionSel()
+	_, _, err := NewReader(&replay{data: findingVector(t, "S5")}).Next(sel, Client)
+	if err != Invalid {
+		t.Fatalf("S5: %v, want Invalid before operation 30", err)
+	}
+	stale := append([]byte(nil), findingVector(t, "S2")...)
+	binary.LittleEndian.PutUint64(stale[8:16], 1)
+	_, err = DecodeHeader(stale, sel, Host)
+	if err != Invalid {
+		t.Fatalf("S2 in the current epoch: %v, want Invalid", err)
+	}
+	first := append(headerBytes(Header{Length: 25, Op: 37}), 0)
+	_, err = DecodeHello(first, hostOffer())
+	if err != Invalid {
+		t.Fatalf("operation 37 as first frame: %v, want Invalid", err)
+	}
+	_, err = DecodeHeaderPrefix(first, Selected{}, Client)
+	if err != Invalid {
+		t.Fatalf("operation 37 as first header: %v, want Invalid", err)
+	}
+}
+
+// High, handshake order: the version interval is decided at byte 44, before
+// the trailing Hello checks, and before any offer limit.
+func TestVersionIntervalBeforeTrailingChecks(t *testing.T) {
+	padded := append(append([]byte(nil), findingVector(t, "H3")...), make([]byte, 70-44)...)
+	_, err := DecodeHello(padded, hostOffer())
+	if err != Version {
+		t.Fatalf("H3 with 26 zero bytes: %v, want Version", err)
+	}
+	if _, err := DecodeHello(padded, Offer{Low: 2, High: 2, Limits: MaxLimits}); err != Invalid {
+		t.Fatalf("H3 for a 2..2 host: %v, want Invalid for the zero token", err)
+	}
+	zeroToken := Hello{Offer: Offer{Low: 2, High: 2, Limits: Limits{Frame: 1, ..minLimits}}}
+	if _, code := Select(&zeroToken, hostOffer()); code != Version {
+		t.Fatalf("Select with bad limits and no common version: %v, want Version", code)
+	}
+}
+
+// High, optional fields: every session record skips an unknown option of
+// increasing nonzero tag. Failure keeps its strict form.
+func TestSessionRecordsSkipUnknownOptions(t *testing.T) {
+	sel := sessionSel()
+	vectors := loadVectors(t)
+	for _, vec := range vectors {
+		raw := vec.raw
+		if len(raw) < HeaderSize || binary.LittleEndian.Uint16(raw[4:6]) != 1 || binary.LittleEndian.Uint16(raw[6:8]) == 3 {
+			continue
+		}
+		if _, _, err := decodeRecord(raw, sel, opOf(raw), requestOf(raw)); err != nil {
+			continue
+		}
+		extended := withOption(t, raw, []byte{7, 0, 1, 0, 0, 0, 42})
+		if _, _, err := decodeRecord(extended, sel, opOf(raw), requestOf(raw)); err != nil {
+			t.Fatalf("%s with an unknown option: %v", vec.name, err)
+		}
+	}
+	if _, _, err := decodeRecord(withOption(t, findingVector(t, "F3"), []byte{7, 0, 1, 0, 0, 0, 42}), sel, 3, 5); err == nil {
+		t.Fatal("Failure accepted an optional field")
+	}
+}
+
+// High, decode before admission: a decodable record keeps its request number
+// and arguments. Ordered admission gives the numbered failure.
+func TestDecodeThenAdmit(t *testing.T) {
+	sel := sessionSel()
+	r, req, err := DecodeReply(findingVector(t, "A2"), sel)
+	if err != nil {
+		t.Fatalf("A2: %v", err)
+	}
+	if req != 15 {
+		t.Fatalf("A2: request %d", req)
+	}
+	if err := CheckReplyArgs(r); !errors.Is(err, Invalid) {
+		t.Fatalf("A2 admission: %v, want Invalid", err)
+	}
+	if err := CheckDivideArgs(DivideReq{Axis: 9, Size: Size{2000, 24}}, MaxLimits); !errors.Is(err, Limit) {
+		t.Fatalf("step 9 before step 10: %v, want Limit", err)
+	}
+	if err := CheckDivideArgs(DivideReq{Axis: 9, Size: Size{80, 24}}, MaxLimits); !errors.Is(err, Invalid) {
+		t.Fatalf("step 10: %v, want Invalid", err)
+	}
+	if err := CheckRangeArgs(RangeReq{Count: 0}, 256); !errors.Is(err, Invalid) {
+		t.Fatalf("zero count: %v, want Invalid", err)
+	}
+	if err := CheckRangeArgs(RangeReq{Count: 300}, 256); !errors.Is(err, Limit) {
+		t.Fatalf("count over the line limit: %v, want Limit", err)
+	}
+	folder := findingVector(t, "C1")
+	folder[36] = 1
+	o, _, err := DecodeOpen(folder, sel)
+	if err != nil {
+		t.Fatalf("a control byte in the folder must stay decodable: %v", err)
+	}
+	if err := CheckOpenArgs(o, sel.Limits); !errors.Is(err, Invalid) {
+		t.Fatalf("control byte in the folder: %v, want Invalid", err)
+	}
+}
+
+// High, session Failure: a numbered Failure of the selected version resolves
+// its request, a zero request is fatal, and an unknown code is malformed.
+func TestSessionFailure(t *testing.T) {
+	sel := sessionSel()
+	for _, tc := range []struct {
+		name string
+		req  uint64
+		code Code
+	}{{"F2", 0, Unsupported}, {"F3", 5, Invalid}} {
+		req, code, err := DecodeFailure(findingVector(t, tc.name), sel, Host)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if req != tc.req || code != tc.code {
+			t.Fatalf("%s: request %d code %v", tc.name, req, code)
+		}
+	}
+	unknown := append(headerBytes(Header{Length: 30, Version: 1, Op: 3, Epoch: 1}), 14, 0, 0, 0, 0, 0)
+	if _, _, err := DecodeFailure(unknown, sel, Host); !errors.Is(err, Invalid) {
+		t.Fatalf("unknown Failure code: %v, want Invalid", err)
+	}
+	if _, err := DecodeHeader(findingVector(t, "F3"), sel, Client); !errors.Is(err, Invalid) {
+		t.Fatalf("a client must not send a numbered Failure: %v", err)
+	}
+	if err := CheckRequestOrder(^uint64(0), 0); !errors.Is(err, Invalid) {
+		t.Fatalf("request counter wrap: %v, want Invalid", err)
+	}
+}
+
+// High, picture views: the decoded head lends every move, span and cell.
+func TestPictureLendsPayload(t *testing.T) {
+	sel := sessionSel()
+	p, err := DecodePicture(findingVector(t, "P3"), sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := p.MoveAt(0)
+	if err != nil {
+		t.Fatalf("P3 move: %v", err)
+	}
+	if m != (MoveRows{Source: 1, Destination: 0, Count: 1}) {
+		t.Fatalf("P3 move: %+v", m)
+	}
+	sp, err := p.SpanAt(0)
+	if err != nil {
+		t.Fatalf("P3 span: %v", err)
+	}
+	if sp.Row != 1 || sp.Column != 0 || sp.Count != 1 {
+		t.Fatalf("P3 span: %+v", sp)
+	}
+	c, err := sp.CellAt(0)
+	if err != nil {
+		t.Fatalf("P3 cell: %v", err)
+	}
+	if string(c.Cluster) != "b" {
+		t.Fatalf("P3 cell: %+v", c)
+	}
+}
+
+// High, partial wide pairs: an equal-size patch may change only the head's
+// cluster or only the tail of a wide pair at a span boundary.
+func TestPatchBoundaryHalfPairs(t *testing.T) {
+	sel := sessionSel()
+	head := CellEnc{Width: 1, Cluster: []byte("한")}
+	tail := CellEnc{Width: 2}
+	blank := CellEnc{Width: 0}
+	for _, tc := range []struct {
+		what   string
+		column uint16
+		cells  []CellEnc
+		refuse bool
+	}{
+		{"head cluster at column 0", 0, []CellEnc{head}, false},
+		{"tail at column 1", 1, []CellEnc{tail}, false},
+		{"head as last cell", 1, []CellEnc{head}, true},
+		{"tail at column 0", 0, []CellEnc{tail}, true},
+		{"two tails", 0, []CellEnc{tail, tail}, true},
+		{"blank row", 0, []CellEnc{blank, blank}, false},
+	} {
+		enc := PictureEnc{
+			Head: PictureHead{Pane: 3, Watch: 2, Base: 1, Target: 2, From: SourceSize{2, 1}, To: Size{2, 1}, Cursor: Cursor{Visible: true}, Spans: 1},
+			Spans: []SpanEnc{{Column: tc.column, Cells: tc.cells}},
+		}
+		frame, err := AppendPicture(nil, sel, enc)
+		if tc.refuse {
+			if !errors.Is(err, Invalid) {
+				t.Fatalf("%s: encode %v, want Invalid", tc.what, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: encode %v", tc.what, err)
+		}
+		if _, err := DecodePicture(frame, sel); err != nil {
+			t.Fatalf("%s: decode %v", tc.what, err)
+		}
+	}
+}
+
+// High, scope and session shares: each listed object costs one slot of its
+// scope's share and of the session maximum.
+func TestTreeSharesAreBudgets(t *testing.T) {
+	sel := sessionSel()
+	zeroShare := append([]byte(nil), findingVector(t, "T2")...)
+	binary.LittleEndian.PutUint16(zeroShare[38:], 0)
+	if _, err := DecodeTree(zeroShare, sel); !errors.Is(err, Invalid) {
+		t.Fatalf("pane listed with a zero pane share: %v, want Invalid", err)
+	}
+	whole := Counts{64, 128, 512, 512}
+	for _, shares := range [][2]Counts{{whole, whole}, {{33, 0, 0, 0}, {32, 0, 0, 0}}} {
+		scopes := []ScopeEnc{{Layout: 1, Limits: shares[0]}, {Layout: 1<<58 | 1, Limits: shares[1]}}
+		if _, err := AppendTree(nil, sel, scopes); err == nil {
+			t.Fatalf("shares %+v over the session budget: encode accepted", shares)
+		}
+		first, err := AppendTree(nil, sel, scopes[:1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := AppendTree(nil, sel, scopes[1:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame := append(headerBytes(Header{Version: 1, Op: 5, Epoch: 1}), 2, 0)
+		frame = append(frame, first[26:]...)
+		frame = append(frame, second[26:]...)
+		binary.LittleEndian.PutUint32(frame, uint32(len(frame)))
+		if _, err := DecodeTree(frame, sel); !errors.Is(err, Invalid) {
+			t.Fatalf("shares %+v over the session budget: decode %v, want Invalid", shares, err)
+		}
+	}
+	fit, err := AppendTree(nil, sel, []ScopeEnc{{Layout: 1, Limits: Counts{32, 64, 256, 256}}, {Layout: 1<<58 | 1, Limits: Counts{32, 64, 256, 256}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeTree(fit, sel); err != nil {
+		t.Fatalf("shares that fit the session budget: %v", err)
+	}
+}
+
+func treePanes(tv TreeView) []PaneEnc {
+	var panes []PaneEnc
+	for sv := range tv.AllScopes() {
+		for pv := range sv.AllProjects() {
+			for pn := range pv.AllPanes() {
+				panes = append(panes, pn)
+			}
+		}
+	}
+	return panes
+}
+
+// High, agent status: a nonzero prompt needs authentication and Needs you.
+func TestPromptNeedsAuthentication(t *testing.T) {
+	sel := sessionSel()
+	t3 := findingVector(t, "T3")
+	labelAt := bytes.Index(t3, []byte("agent")) + 5
+	for _, at := range []int{-3, labelAt - len(t3)} {
+		bad := append([]byte(nil), t3...)
+		if at == -3 {
+			bad[len(bad)+at] = 0
+		} else {
+			bad[len(bad)+at] = 5
+		}
+		if _, err := DecodeTree(bad, sel); !errors.Is(err, Invalid) {
+			t.Fatalf("T3 with byte %d cleared: %v, want Invalid", at, err)
+		}
+	}
+	tv, err := DecodeTree(findingVector(t, "T3"), sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	panes := treePanes(tv)
+	if len(panes) != 1 || !panes[0].Agent.Authenticated || panes[0].Agent.Prompt.Serial != 1 {
+		t.Fatalf("T3 panes: %+v", panes)
+	}
+}
+
+// Medium, move overlap: destinations are compared as 32-bit ranges.
+func TestMoveOverlapDoesNotWrap(t *testing.T) {
+	if err := checkMoveOverlap([]MoveRows{{Destination: 1, Count: 65535}, {Destination: 2, Count: 1}}); !errors.Is(err, Invalid) {
+		t.Fatalf("wrapped destination range: %v, want Invalid", err)
+	}
+	rng := rand.New(rand.NewPCG(3, 77))
+	for range 2000 {
+		moves := []MoveRows{{Destination: uint16(rng.IntN(700)), Count: uint16(1 + rng.IntN(700))}, {Destination: uint16(rng.IntN(700)), Count: uint16(1 + rng.IntN(700))}}
+		a0, a1 := uint64(moves[0].Destination), uint64(moves[0].Destination)+uint64(moves[0].Count)
+		b0, b1 := uint64(moves[1].Destination), uint64(moves[1].Destination)+uint64(moves[1].Count)
+		want := a0 < b1 && b0 < a1
+		if got := checkMoveOverlap(moves) != nil; got != want {
+			t.Fatalf("moves %+v: overlap %v, want %v", moves, got, want)
+		}
+	}
+}
+
+// Medium, lease: the lease ID is the Acquire number and the duration is
+// 1..30000 ms, in both directions.
+func TestLeaseIDAndDuration(t *testing.T) {
+	sel := sessionSel()
+	for _, tc := range []struct {
+		what string
+		set  func([]byte)
+	}{{"lease ID", func(b []byte) { binary.LittleEndian.PutUint64(b[32:], 12) }}, {"duration zero", func(b []byte) { binary.LittleEndian.PutUint32(b[40:], 0) }}, {"duration 30001", func(b []byte) { binary.LittleEndian.PutUint32(b[40:], 30001) }}} {
+		bad := append([]byte(nil), findingVector(t, "LH1")...)
+		tc.set(bad)
+		if _, _, err := DecodeLease(bad, sel); !errors.Is(err, Invalid) {
+			t.Fatalf("LH1 with %s: %v, want Invalid", tc.what, err)
+		}
+	}
+	for _, grant := range []LeaseGrant{{Pane: 3, Lease: 11, Duration: 0}, {Pane: 3, Lease: 11, Duration: 30001}, {Pane: 3, Lease: 12, Duration: 5}} {
+		if _, err := AppendLease(nil, sel, 11, grant); !errors.Is(err, Invalid) {
+			t.Fatalf("encoded lease %+v: want Invalid", grant)
+		}
+	}
+}
