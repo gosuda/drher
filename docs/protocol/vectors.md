@@ -1,6 +1,6 @@
 # drher protocol: Test vectors
 
-This appendix gives byte-exact wire examples. `tools/protogen` checks each fixture against the declaration that generates the [record catalog](records.md).
+This appendix gives byte-exact wire examples. Maintain the examples and the [record catalog](records.md) by hand together: when a record, limit, or code changes, update both the catalog entry and every fixture that uses it.
 All values are hexadecimal octets separated by single spaces. Unless noted, examples assume version 1, epoch 1, writable streams, no expired deadline, a Host that offers version 1 alone, and the hard maxima of [Limits](records.md#limits) as the selected limits.
 
 ## Fixture captions
@@ -17,12 +17,10 @@ Prose follows the record. The final parentheses give the header values by field 
 - `N` is the number of bytes of the frame that the receiver reads before it decides. The block ends at byte `N`.
 - `by S at F` names the stage `S` of the check that decides and the field `F` that it refuses. Stage `wire` checks the frame length, the header and the record. Stage `negotiation` checks the version and epoch of a session header and the values that negotiation selects. Stage `admission` checks the arguments of a command. Acceptance and a close after a valid `Failure` refuse no field.
 - `after L` puts the bytes of fixture `L` first. The receiver accepts `L`, then reads this frame, and `N` counts from the start of this frame.
-- The state part follows `passes` and only `passes`. `E` is `accepts`, `ignores`, `closes` or `fails with C`, and the link quotes the chapter sentence that decides it. `tools/protogen` checks that the sentence occurs in the linked section. It does not check the outcome.
+- The state part follows `passes` and only `passes`. `E` is `accepts`, `ignores`, `closes` or `fails with C`, and the link quotes the chapter sentence that decides it. The linked sentence must occur in the linked section; stating it does not prove the outcome.
 - A fixture whose prose names a failure cannot state `accepts`: the words are `Invalid`, `fatal`, `close`, `Denied`, `ignored` and `Reject`, in any case and with the endings `s`, `d` or `ed`. Such a fixture states a failure, or `passes` with the outcome of the state rules.
 
-`tools/protogen` computes the decision of the declaration from the declaration and the bytes alone, in protocol order, and requires the stated one.
-
-A `text` block is also a codec vector: the tests of package `wire` decode it. A `hex` block is checked against the declaration only.
+Only a `text` block that holds exactly one complete frame is a codec vector for a conforming codec. Other `text` blocks, and every `hex` block, are not codec vectors.
 
 Each fixture below is independent unless it states a prior state. A command fixture with request number N assumes only that requests 1 through N-1 were already admitted in the same epoch, not that other fixtures of this appendix ran before it, unless specific commands are named. A numbered result assumes its command is outstanding. Each Input or Reply fixture assumes an open stream with watch 2 live and full-state acknowledged on Pane 3, a valid grant, and, for Reply, prompt delivery as stated. C10 assumes park 6 from C9 binds target View 2.
 For aborted writes (case 1, 2, or 3 of [Connection end](framing.md#connection-end)), a peer can observe any byte prefix from zero bytes to the full frame length.
@@ -75,10 +73,10 @@ For aborted writes (case 1, 2, or 3 of [Connection end](framing.md#connection-en
 39 00 00 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 1b 00 00 00 4e 6f 20 63 6f 6d 6d 6f 6e 20 70 72 6f 74 6f 63 6f 6c 20 76 65 72 73 69 6f 6e 2e
 ```
 
-- F2: Failure(code=2, message='This operation is not supported.') Fatal session Unsupported failure; receiver closes without reply (length=62, version=1, operation=3, epoch=1, request=0; Host in session closes at byte 62).
+- F2: 24-byte prefix of a frame declaring length 62, with version 1, operation 3, epoch 1 and request 0; current-epoch request-zero Failure header received by the Host, which closes without a reply at the header (length=62, version=1, operation=3, epoch=1, request=0; Host in session closes at byte 24).
 
 ```text
-3e 00 00 00 01 00 03 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 20 00 00 00 54 68 69 73 20 6f 70 65 72 61 74 69 6f 6e 20 69 73 20 6e 6f 74 20 73 75 70 70 6f 72 74 65 64 2e
+3e 00 00 00 01 00 03 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 ```
 
 - F3: Failure(code=3, message='The message is invalid.') Numbered command Invalid failure; with 5 outstanding the connection stays open; with nothing outstanding the receiver closes without a reply (length=53, version=1, operation=3, epoch=1, request=5; Client in session passes at byte 53; state, not checked here: accepts per [a valid current-epoch version-1 `Failure` whose nonzero request number matches an outstanding command resolves that command](framing.md#session-header-order)).
@@ -466,7 +464,7 @@ Client-to-Host continuation: `00x4090` (4120 bytes total on Client-to-Host). Hos
 
 ### Impossible optional tail prefixes
 
-These prefixes use `hex` blocks: the codec of package `wire` does not decide them yet.
+These prefixes use `hex` blocks, not complete-record codec vectors.
 
 - TAIL1: Hello(client=hex"00*16", low=1, high=1) Impossible 1-byte optional tail (71-70=1 in 1..5); cannot hold a 6-byte section header; Host returns Invalid at byte 44 without waiting for bytes 45..71 (length=71, version=0, operation=1, epoch=0, request=0; Host in negotiation fails with Invalid at byte 44 by wire at header.length).
 

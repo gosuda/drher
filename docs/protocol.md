@@ -6,7 +6,7 @@ A Peer identifies one Client at the Host. MUST, MUST NOT, and MAY have the meani
 ## Topics
 
 - [Framing](protocol/framing.md): transport, frame header, and record notation.
-- [Records](protocol/records.md): generated frame header, byte limits, operation layouts, failure codes, and field types.
+- [Records](protocol/records.md): frame header, byte limits, operation layouts, failure codes, and field types.
 - [Negotiation](protocol/negotiation.md): Hello, Welcome, version, features, and negotiated limits.
 - [Limits](protocol/limits.md): shared numeric limits, scope shares, and field bounds.
 - [Registry and admission](protocol/registry-and-admission.md): connection admission, identities, Peer registration, and request order.
@@ -20,7 +20,7 @@ A Peer identifies one Client at the Host. MUST, MUST NOT, and MAY have the meani
 - [Authority and visibility](protocol/authority-and-visibility.md): equal frames, grants, and disclosure checks.
 - [Models](protocol/models.md): what each finite model checks.
 - [Images](protocol/images.md): the reserved image feature.
-- [Test vectors](protocol/vectors.md): byte-exact wire and stream examples, checked against the record catalog.
+- [Test vectors](protocol/vectors.md): byte-exact wire and stream examples.
 
 ## Authority and failures
 

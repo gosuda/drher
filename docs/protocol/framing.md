@@ -96,7 +96,7 @@ The Client MUST close without a reply if it has not accepted a complete `Welcome
 
 ### Record notation
 
-The [notation](records.md#notation) in Records gives the bytes of every type. Records generates it from the declaration.
+The [notation](records.md#notation) in Records gives the bytes of every type.
 
 Only the outer record can have [optional fields](records.md#optional-fields), within the frame optional budget in [Records](records.md#byte-limits).
 The sender MUST use nonzero tags in strictly increasing order within the operation.
@@ -111,7 +111,7 @@ This specification defines exact wire syntax and decoding rules, not one canonic
 Optional fields, signed binary32 zeros, and the order of distinct row spans in a `Picture` MAY vary across valid encodings of the same semantic message.
 Receivers MUST accept all valid encodings without requiring canonical normalization.
 
-The closed declaration for version 1 lives in `internal/protospec` and generates [Records](records.md).
+Version 1 has one closed declaration, defined by [Records](records.md).
 The codec generator MUST use one closed declaration per record or choice at compile time.
 Each declaration MUST specify the field order, widths, bounds, and choice tags in this specification.
 The generator MUST generate both codecs from that declaration without reflection or native structure layout.
