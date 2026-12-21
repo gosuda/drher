@@ -63,7 +63,7 @@ func (in *imageInput) end(e *emulator, end Terminator) {
 		return
 	}
 	header, payload, _ := bytes.Cut(in.packet[1:], []byte(";"))
-	headerOK := len(header) <= maxImageHeader && tr.readHeader(string(header))
+	headerOK := tr.readHeader(string(header)) && len(header) <= maxImageHeader
 	// A query never replaces a pending transfer.
 	if tr.Action == 'q' {
 		in.pending = saved

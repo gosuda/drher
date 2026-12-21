@@ -93,6 +93,49 @@ func TestGraphicsQueryPreservesPendingTransfer(t *testing.T) {
 	}
 }
 
+// A query whose header exceeds the header cap still replies under
+// its own ID and quiet mode, and leaves a pending transfer intact.
+func TestOversizedQueryKeepsPendingTransfer(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	if reply := term.Feed([]byte("\x1b_Ga=T,i=74,p=3,s=2,v=1,m=1;AQID\x1b\\")); len(reply) != 0 {
+		t.Fatalf("first chunk of upload 74 replied %q, want silence", reply)
+	}
+	padding := ""
+	for range 30 {
+		padding += "x=1111111111,"
+	}
+	if len(padding) <= 312 {
+		t.Fatalf("oversized query padding is %d bytes, want more than the 312 byte header cap", len(padding))
+	}
+	reply := term.Feed([]byte($"\x1b_G{padding}a=q,i=75,q=1,f=32,s=2,v=1,m=1;BAUG\x1b\\"))
+	if string(reply) != "\x1b_Gi=75;EINVAL\x1b\\" {
+		t.Fatalf("oversized query between chunks replied %q, want %q under query ID 75, not pending upload 74", reply, "\x1b_Gi=75;EINVAL\x1b\\")
+	}
+	if reply := term.Feed([]byte($"\x1b_G{padding}a=q,i=76,q=2,f=32,s=2,v=1,m=1;BAUG\x1b\\")); len(reply) != 0 {
+		t.Fatalf("oversized q=2 query between chunks replied %q, want silence under query ID 76", reply)
+	}
+	if len(term.Placements()) != 0 {
+		t.Fatalf("oversized queries between chunks displayed %d images, want 0 placements", len(term.Placements()))
+	}
+	reply = term.Feed([]byte("\x1b_Gm=0;BAUGBwg=\x1b\\"))
+	pics := term.Placements()
+	if string(reply) != "\x1b_Gi=74,p=3;OK\x1b\\" || len(pics) != 1 {
+		t.Fatalf("pending transfer after oversized queries replied %q, want %q for upload 74, with %d placements, want 1 placement", reply, "\x1b_Gi=74,p=3;OK\x1b\\", len(pics))
+	}
+	img := pics[0].Image
+	if img.Width != 2 || img.Height != 1 || img.RGBA != "\x01\x02\x03\x04\x05\x06\x07\x08" {
+		t.Fatalf("pending transfer pixels changed across oversized queries: %dx%d, %q, want 2x1, %q, for upload 74", img.Width, img.Height, img.RGBA, "\x01\x02\x03\x04\x05\x06\x07\x08")
+	}
+	for _, id := range []int{75, 76} {
+		if reply := term.Feed([]byte($"\x1b_Ga=p,i={id};\x1b\\")); string(reply) != $"\x1b_Gi={id};ENOENT\x1b\\" {
+			t.Fatalf("oversized query stored image %d: %q, want ENOENT under %d", id, reply, id)
+		}
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=74,C=1;\x1b\\")); string(reply) != "\x1b_Gi=74;OK\x1b\\" {
+		t.Fatalf("pending transfer did not store image 74: %q, want OK under 74", reply)
+	}
+}
+
 // PNG s and v are hints only. The decoded dimensions and pixels win
 // for queries, which store nothing, and for displayed images.
 func TestGraphicsPNGMismatchedHintsUseDecodedSize(t *testing.T) {
