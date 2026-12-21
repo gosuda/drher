@@ -91,7 +91,7 @@ parity: drivers
         export DRHER_LOGOS="$driver"
         "$driver" build -o "$launcher" ./internal/sigexec
         "$driver" test -exec "$exec_launcher" -tags parity -count=1 -skip '^TestNumericRoute' ./internal/parity ./internal/sigexec
-        "$driver" test -exec "$exec_launcher" -tags parity -count=1 -skip '^TestNumericRoute' -run '^TestEncodeParityWithGhostty$' ./vt ./internal/sigexec
+        "$driver" test -exec "$exec_launcher" -tags parity -count=1 -skip '^TestNumericRoute' ./vt ./internal/sigexec
     done
 
 install-hooks:
