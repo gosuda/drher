@@ -1,0 +1,186 @@
+package wire
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+	"testing"
+)
+
+// stopReader serves data only up to barrier bytes, then reports EOF. The
+// reader under test must decide by the barrier without reading past it.
+type stopReader struct {
+	data    []byte
+	barrier int
+	off     int
+}
+
+func (s *stopReader) Read(p []byte) (int, error) {
+	if s.off >= s.barrier {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[s.off:s.barrier])
+	s.off += n
+	return n, nil
+}
+
+func prefixHelloFrame(length uint32, low, high uint16, size int) []byte {
+	b := make([]byte, size)
+	copy(b, headerBytes(Header{Length: length, Op: 1}))
+	if size >= HelloPrefixSize {
+		binary.LittleEndian.PutUint16(b[40:42], low)
+		binary.LittleEndian.PutUint16(b[42:44], high)
+	}
+	return b
+}
+
+func putHelloSection(b []byte, off int, tag uint16, length uint32) {
+	binary.LittleEndian.PutUint16(b[off:off+2], tag)
+	binary.LittleEndian.PutUint32(b[off+2:off+6], length)
+}
+
+// TestHelloTailRejectedAt44: a declared length below the fixed Hello or with
+// a 1..5 byte optional tail is Invalid as soon as byte 44 decides the common
+// version, even when no further input ever arrives.
+func TestHelloTailRejectedAt44(t *testing.T) {
+	host := Offer{Low: 1, High: 1, Limits: MaxLimits}
+	for _, length := range []uint32{44, 50, 69, 71, 72, 73, 74, 75} {
+		data := prefixHelloFrame(length, 1, 2, 76)
+		input := &stopReader{data: data, barrier: HelloPrefixSize}
+		r := NewReader(input)
+		if _, err := r.NextHello(host); err != Invalid {
+			t.Fatalf("declared length %d: %v, want Invalid at byte 44", length, err)
+		}
+		if input.off != HelloPrefixSize {
+			t.Fatalf("declared length %d: read %d bytes, want no read past 44", length, input.off)
+		}
+		if _, err := r.NextHello(host); err != Invalid || input.off != HelloPrefixSize {
+			t.Fatalf("declared length %d: repeated %v after %d bytes, want latched Invalid", length, err, input.off)
+		}
+	}
+}
+
+// TestHelloVersionPriorityAt44: no common version is Version at byte 44 even
+// when the declared tail could not hold the fixed Hello or a section header.
+func TestHelloVersionPriorityAt44(t *testing.T) {
+	host := Offer{Low: 1, High: 1, Limits: MaxLimits}
+	for _, length := range []uint32{65, 71, 82} {
+		data := prefixHelloFrame(length, 2, 2, 82)
+		input := &stopReader{data: data, barrier: HelloPrefixSize}
+		if _, err := NewReader(input).NextHello(host); err != Version {
+			t.Fatalf("declared length %d without a common version: %v, want Version at byte 44", length, err)
+		}
+		if input.off != HelloPrefixSize {
+			t.Fatalf("declared length %d: read %d bytes, want no read past 44", length, input.off)
+		}
+	}
+}
+
+// TestHelloTruncatedValidPrefix: a length that can still be valid and a
+// matching version ask for the next bytes; stopping is UnexpectedEOF, not
+// Invalid, and the read error stays latched.
+func TestHelloTruncatedValidPrefix(t *testing.T) {
+	host := Offer{Low: 1, High: 1, Limits: MaxLimits}
+	for _, tc := range []struct {
+		length  uint32
+		barrier int
+	}{
+		{length: 70, barrier: HelloPrefixSize},
+		{length: 76, barrier: HelloPrefixSize},
+		{length: 76, barrier: HelloFixedSize},
+	} {
+		data := prefixHelloFrame(tc.length, 1, 2, int(tc.length))
+		input := &stopReader{data: data, barrier: tc.barrier}
+		r := NewReader(input)
+		if _, err := r.NextHello(host); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("declared length %d stopped at %d: %v, want ErrUnexpectedEOF", tc.length, tc.barrier, err)
+		}
+		if input.off != tc.barrier {
+			t.Fatalf("declared length %d: read %d bytes, want %d", tc.length, input.off, tc.barrier)
+		}
+		if _, err := r.NextHello(host); !errors.Is(err, io.ErrUnexpectedEOF) || input.off != tc.barrier {
+			t.Fatalf("declared length %d: repeated %v after %d bytes, want latched ErrUnexpectedEOF", tc.length, err, input.off)
+		}
+	}
+}
+
+// TestHelloBadSectionHeaderAt76: each section header is judged when its six
+// bytes arrive, before any payload byte is read.
+func TestHelloBadSectionHeaderAt76(t *testing.T) {
+	host11 := Offer{Low: 1, High: 1, Limits: MaxLimits}
+	host22 := Offer{Low: 2, High: 2, Limits: MaxLimits}
+	for _, tc := range []struct {
+		name       string
+		host       Offer
+		low, high  uint16
+		length     uint32
+		tag        uint16
+		sectionLen uint32
+	}{
+		{name: "zero tag", host: host11, low: 1, high: 2, length: 82, tag: 0, sectionLen: 6},
+		{name: "tag above offered range", host: host11, low: 1, high: 2, length: 82, tag: 3, sectionLen: 6},
+		{name: "tag below offered range", host: host22, low: 2, high: 3, length: 76, tag: 1, sectionLen: 0},
+		{name: "section overruns frame", host: host11, low: 1, high: 2, length: 82, tag: 1, sectionLen: 7},
+		{name: "one byte left after section", host: host11, low: 1, high: 2, length: 82, tag: 1, sectionLen: 5},
+		{name: "tail too small after section", host: host11, low: 1, high: 2, length: 79, tag: 1, sectionLen: 0},
+	} {
+		data := prefixHelloFrame(tc.length, tc.low, tc.high, int(tc.length))
+		putHelloSection(data, HelloFixedSize, tc.tag, tc.sectionLen)
+		input := &stopReader{data: data, barrier: HelloFixedSize + 6}
+		if _, err := NewReader(input).NextHello(tc.host); err != Invalid {
+			t.Fatalf("%s: %v, want Invalid at byte 76", tc.name, err)
+		}
+		if input.off != HelloFixedSize+6 {
+			t.Fatalf("%s: read %d bytes, want no payload read past 76", tc.name, input.off)
+		}
+	}
+}
+
+// TestHelloNonIncreasingSection: a repeated tag is Invalid when the second
+// header arrives, after the first empty section consumed no payload.
+func TestHelloNonIncreasingSection(t *testing.T) {
+	data := prefixHelloFrame(82, 1, 3, 82)
+	putHelloSection(data, HelloFixedSize, 2, 0)
+	putHelloSection(data, HelloFixedSize+6, 2, 0)
+	input := &stopReader{data: data, barrier: 82}
+	host := Offer{Low: 1, High: 1, Limits: MaxLimits}
+	if _, err := NewReader(input).NextHello(host); err != Invalid {
+		t.Fatalf("repeated tag: %v, want Invalid at byte 82", err)
+	}
+	if input.off != 82 {
+		t.Fatalf("repeated tag: read %d bytes, want 82", input.off)
+	}
+}
+
+// TestHelloValidSectionsPass: valid tails and sections return the whole
+// frame byte for byte and stop exactly at the declared end.
+func TestHelloValidSectionsPass(t *testing.T) {
+	host := Offer{Low: 1, High: 1, Limits: MaxLimits}
+	empty := prefixHelloFrame(76, 1, 2, 76)
+	putHelloSection(empty, HelloFixedSize, 2, 0)
+	two := prefixHelloFrame(89, 1, 2, 89)
+	putHelloSection(two, HelloFixedSize, 1, 6)
+	copy(two[76:], "params")
+	putHelloSection(two, 82, 2, 1)
+	two[88] = 'x'
+	for _, tc := range []struct {
+		name  string
+		frame []byte
+	}{
+		{name: "no sections", frame: prefixHelloFrame(70, 1, 2, 70)},
+		{name: "one empty section", frame: empty},
+		{name: "two sections with payloads", frame: two},
+	} {
+		input := &stopReader{data: tc.frame, barrier: len(tc.frame)}
+		got, err := NewReader(input).NextHello(host)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if string(got) != string(tc.frame) || cap(got) != len(tc.frame) {
+			t.Fatalf("%s: got %q cap %d, want the %d declared bytes", tc.name, string(got), cap(got), len(tc.frame))
+		}
+		if input.off != len(tc.frame) {
+			t.Fatalf("%s: read %d bytes, want exactly %d", tc.name, input.off, len(tc.frame))
+		}
+	}
+}

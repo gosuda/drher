@@ -1,0 +1,20 @@
+SPECIFICATION Spec
+CONSTANTS
+    Slots = 2
+    Creations = 3
+    MaxLayout = 7
+INVARIANT ReachHiddenItemsUnobservable
+INVARIANT ReachParkChargesMatch
+INVARIANT ReachGlobalExpiryOrder
+INVARIANT ReachNoOpUsesNoRevision
+INVARIANT ReachNamespaceIsolationRevoked
+INVARIANT ReachNamespaceIsolationBound
+PROPERTY ReachExpiryRequiresPark
+PROPERTY ReachCloseAppendsToExpiryOrder
+PROPERTY ReachGrantChangeEndsMembers
+PROPERTY ReachSurvivingBindings
+PROPERTY ReachNewDisclosureUsesFreshHandle
+PROPERTY ReachRetirementKeepsHandleSerial
+PROPERTY ReachPrivateRefusalsAreInert
+PROPERTY ReachRestoreViewReturnsView
+PROPERTY ReachRestoreProjectReturnsProject

@@ -1,0 +1,287 @@
+package wire
+
+import (
+	"encoding/binary"
+	"errors"
+	"testing"
+)
+
+var layoutTestSize = Size{Columns: 80, Rows: 24}
+
+type layoutEncode func(s Selected, layout uint64, id uint64) ([]byte, error)
+
+type layoutDecode func(s Selected, frame []byte) (uint64, uint64, error)
+
+type layoutCase struct {
+	name     string
+	plainAt  int
+	plainAt2 int
+	encode   layoutEncode
+	decode   layoutDecode
+}
+
+var layoutCases = []layoutCase{
+	{"NewView", 32, 0,
+		func(s Selected, layout uint64, id uint64) ([]byte, error) {
+			return AppendNewView(nil, s, 41, NewViewReq{Layout: layout, Project: id, Size: layoutTestSize})
+		},
+		func(s Selected, frame []byte) (uint64, uint64, error) {
+			v, q, err := DecodeNewView(frame, s)
+			if err != nil {
+				return 0, 0, err
+			}
+			return v.Project, q, nil
+		}},
+	{"Divide", 32, 0,
+		func(s Selected, layout uint64, id uint64) ([]byte, error) {
+			return AppendDivide(nil, s, 41, DivideReq{Layout: layout, Pane: id, Size: layoutTestSize})
+		},
+		func(s Selected, frame []byte) (uint64, uint64, error) {
+			v, q, err := DecodeDivide(frame, s)
+			if err != nil {
+				return 0, 0, err
+			}
+			return v.Pane, q, nil
+		}},
+	{"Move", 32, 40,
+		func(s Selected, layout uint64, id uint64) ([]byte, error) {
+			return AppendMove(nil, s, 41, MoveReq{Layout: layout, Pane: id, Beside: id})
+		},
+		func(s Selected, frame []byte) (uint64, uint64, error) {
+			v, q, err := DecodeMove(frame, s)
+			if err != nil {
+				return 0, 0, err
+			}
+			return v.Pane, q, nil
+		}},
+	{"Swap", 32, 40,
+		func(s Selected, layout uint64, id uint64) ([]byte, error) {
+			return AppendSwap(nil, s, 41, SwapReq{Layout: layout, Pane: id, Other: id})
+		},
+		func(s Selected, frame []byte) (uint64, uint64, error) {
+			v, q, err := DecodeSwap(frame, s)
+			if err != nil {
+				return 0, 0, err
+			}
+			return v.Pane, q, nil
+		}},
+	{"Proportion", 32, 40,
+		func(s Selected, layout uint64, id uint64) ([]byte, error) {
+			return AppendProportion(nil, s, 41, ProportionReq{Layout: layout, First: id, Second: id, Ratio: 100})
+		},
+		func(s Selected, frame []byte) (uint64, uint64, error) {
+			v, q, err := DecodeProportion(frame, s)
+			if err != nil {
+				return 0, 0, err
+			}
+			return v.First, q, nil
+		}},
+	{"Close", 33, 0,
+		func(s Selected, layout uint64, id uint64) ([]byte, error) {
+			return AppendClose(nil, s, 41, CloseReq{Layout: layout, Target: id})
+		},
+		func(s Selected, frame []byte) (uint64, uint64, error) {
+			v, q, err := DecodeClose(frame, s)
+			if err != nil {
+				return 0, 0, err
+			}
+			return v.Target, q, nil
+		}},
+	{"Restore", 32, 0,
+		func(s Selected, layout uint64, id uint64) ([]byte, error) {
+			return AppendRestore(nil, s, 41, RestoreReq{Layout: layout, Park: id})
+		},
+		func(s Selected, frame []byte) (uint64, uint64, error) {
+			v, q, err := DecodeRestore(frame, s)
+			if err != nil {
+				return 0, 0, err
+			}
+			return v.Park, q, nil
+		}},
+}
+
+func TestLayoutPlainIDAcceptsZeroSerial(t *testing.T) {
+	sel := sessionSel()
+	for _, c := range layoutCases {
+		frame, err := c.encode(sel, 1, 1<<58)
+		if err != nil {
+			t.Fatalf("%s encode 1<<58: %v", c.name, err)
+		}
+		id, q, err := c.decode(sel, frame)
+		if err != nil {
+			t.Fatalf("%s decode 1<<58: %v", c.name, err)
+		}
+		if id != 1<<58 || q != 41 {
+			t.Fatalf("%s: id %d request %d, want %d and 41", c.name, id, q, uint64(1<<58))
+		}
+	}
+}
+
+func TestLayoutPlainIDRejectsZero(t *testing.T) {
+	sel := sessionSel()
+	for _, c := range layoutCases {
+		if _, err := c.encode(sel, 1, 0); !errors.Is(err, Invalid) {
+			t.Fatalf("%s encode zero: %v, want Invalid", c.name, err)
+		}
+		frame, err := c.encode(sel, 1, 1)
+		if err != nil {
+			t.Fatalf("%s control encode: %v", c.name, err)
+		}
+		patched := append([]byte(nil), frame...)
+		binary.LittleEndian.PutUint64(patched[c.plainAt:c.plainAt+8], 0)
+		if _, _, err := c.decode(sel, patched); !errors.Is(err, Invalid) {
+			t.Fatalf("%s decode zero: %v, want Invalid", c.name, err)
+		}
+		if c.plainAt2 > 0 {
+			patched = append([]byte(nil), frame...)
+			binary.LittleEndian.PutUint64(patched[c.plainAt2:c.plainAt2+8], 0)
+			if _, _, err := c.decode(sel, patched); !errors.Is(err, Invalid) {
+				t.Fatalf("%s decode second zero: %v, want Invalid", c.name, err)
+			}
+		}
+	}
+}
+
+func TestLayoutHandleBoundsHeld(t *testing.T) {
+	sel := sessionSel()
+	for _, c := range layoutCases {
+		if _, err := c.encode(sel, 1<<58, 1<<58); !errors.Is(err, Invalid) {
+			t.Fatalf("%s encode layout 1<<58: %v, want Invalid", c.name, err)
+		}
+		if _, err := c.encode(sel, 0, 1<<58); !errors.Is(err, Invalid) {
+			t.Fatalf("%s encode layout zero: %v, want Invalid", c.name, err)
+		}
+		frame, err := c.encode(sel, 1, 1<<58)
+		if err != nil {
+			t.Fatalf("%s control encode: %v", c.name, err)
+		}
+		for _, bad := range []uint64{0, 1 << 58} {
+			patched := append([]byte(nil), frame...)
+			binary.LittleEndian.PutUint64(patched[24:32], bad)
+			if _, _, err := c.decode(sel, patched); !errors.Is(err, Invalid) {
+				t.Fatalf("%s decode layout %d: %v, want Invalid", c.name, bad, err)
+			}
+		}
+	}
+	checkOpenLayoutBounds(t, sel)
+}
+
+func checkOpenLayoutBounds(t *testing.T, sel Selected) {
+	open := layoutOpenReq([]byte("/work"))
+	frame, err := AppendOpen(nil, sel, 41, open)
+	if err != nil {
+		t.Fatalf("Open layout zero encode: %v", err)
+	}
+	got, _, err := DecodeOpen(frame, sel)
+	if err != nil {
+		t.Fatalf("Open layout zero decode: %v", err)
+	}
+	if got.Layout != 0 {
+		t.Fatalf("Open layout zero decode: layout %d", got.Layout)
+	}
+	open.Layout = 1 << 58
+	if _, err := AppendOpen(nil, sel, 41, open); !errors.Is(err, Invalid) {
+		t.Fatalf("Open encode layout 1<<58: %v, want Invalid", err)
+	}
+	patched := append([]byte(nil), frame...)
+	binary.LittleEndian.PutUint64(patched[24:32], 1<<58)
+	if _, _, err := DecodeOpen(patched, sel); !errors.Is(err, Invalid) {
+		t.Fatalf("Open decode layout 1<<58: %v, want Invalid", err)
+	}
+}
+
+func layoutOpenReq(folder []byte) OpenReq {
+	return OpenReq{Folder: folder, Size: layoutTestSize}
+}
+
+func layoutFolderBytes(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = 'a'
+	}
+	if len(b) > 0 {
+		b[0] = '/'
+	}
+	return b
+}
+
+func TestLayoutFolderTabAccepted(t *testing.T) {
+	sel := sessionSel()
+	req := layoutOpenReq([]byte("/work\t2026"))
+	frame, err := AppendOpen(nil, sel, 41, req)
+	if err != nil {
+		t.Fatalf("tab folder encode: %v", err)
+	}
+	got, q, err := DecodeOpen(frame, sel)
+	if err != nil {
+		t.Fatalf("tab folder decode: %v", err)
+	}
+	if q != 41 || string(got.Folder) != "/work\t2026" {
+		t.Fatalf("tab folder decode: request %d folder %q", q, string(got.Folder))
+	}
+	if err := CheckOpenArgs(req, sel.Limits); err != nil {
+		t.Fatalf("tab folder admission: %v", err)
+	}
+}
+
+func TestLayoutFolderInvalidUTF8Rejected(t *testing.T) {
+	sel := sessionSel()
+	req := layoutOpenReq([]byte{'/', 0xff, 'w'})
+	if _, err := AppendOpen(nil, sel, 41, req); !errors.Is(err, Invalid) {
+		t.Fatalf("invalid UTF-8 encode: %v, want Invalid", err)
+	}
+	if err := CheckOpenArgs(req, sel.Limits); !errors.Is(err, Invalid) {
+		t.Fatalf("invalid UTF-8 admission: %v, want Invalid", err)
+	}
+	frame, err := AppendOpen(nil, sel, 41, layoutOpenReq([]byte("/work")))
+	if err != nil {
+		t.Fatalf("control encode: %v", err)
+	}
+	patched := append([]byte(nil), frame...)
+	patched[36] = 0xff
+	if _, _, err := DecodeOpen(patched, sel); !errors.Is(err, Invalid) {
+		t.Fatalf("invalid UTF-8 decode: %v, want Invalid", err)
+	}
+}
+
+func TestLayoutFolderNULRejected(t *testing.T) {
+	sel := sessionSel()
+	req := layoutOpenReq([]byte("/wo\x00rk"))
+	if _, err := AppendOpen(nil, sel, 41, req); !errors.Is(err, Invalid) {
+		t.Fatalf("NUL encode: %v, want Invalid", err)
+	}
+	if err := CheckOpenArgs(req, sel.Limits); !errors.Is(err, Invalid) {
+		t.Fatalf("NUL admission: %v, want Invalid", err)
+	}
+	frame, err := AppendOpen(nil, sel, 41, layoutOpenReq([]byte("/work")))
+	if err != nil {
+		t.Fatalf("control encode: %v", err)
+	}
+	patched := append([]byte(nil), frame...)
+	patched[38] = 0
+	got, _, err := DecodeOpen(patched, sel)
+	if err != nil {
+		t.Fatalf("NUL folder must stay decodable: %v", err)
+	}
+	if err := CheckOpenArgs(got, sel.Limits); !errors.Is(err, Invalid) {
+		t.Fatalf("NUL decode-then-admit: %v, want Invalid", err)
+	}
+}
+
+func TestLayoutFolderOversizeRejected(t *testing.T) {
+	sel := sessionSel()
+	exact := layoutOpenReq(layoutFolderBytes(4096))
+	if _, err := AppendOpen(nil, sel, 41, exact); err != nil {
+		t.Fatalf("4096 byte folder encode: %v", err)
+	}
+	if err := CheckOpenArgs(exact, sel.Limits); err != nil {
+		t.Fatalf("4096 byte folder admission: %v", err)
+	}
+	over := layoutOpenReq(layoutFolderBytes(4097))
+	if _, err := AppendOpen(nil, sel, 41, over); !errors.Is(err, Invalid) {
+		t.Fatalf("4097 byte folder encode: %v, want Invalid", err)
+	}
+	if err := CheckOpenArgs(over, sel.Limits); !errors.Is(err, Invalid) {
+		t.Fatalf("4097 byte folder admission: %v, want Invalid", err)
+	}
+}

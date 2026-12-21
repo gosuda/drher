@@ -1,0 +1,284 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math/rand/v2"
+	"testing"
+	"unicode/utf8"
+)
+
+type scalars struct {
+	A uint8
+	B uint16
+	C uint32
+	D uint64
+	Flag bool
+	Key Token
+}
+
+func scalarBytes(v scalars) []byte {
+	b := []byte{v.A}
+	for i, n := range []uint64{uint64(v.B), uint64(v.C), v.D} {
+		for range 2 << i {
+			b = append(b, byte(n))
+			n >>= 8
+		}
+	}
+	b = append(b, 0)
+	if v.Flag {
+		b[15] = 1
+	}
+	return append(b, v.Key[:]...)
+}
+
+func TestPrimitiveLayout(t *testing.T) {
+	rng := rand.New(rand.NewPCG(71, 152))
+	for range 512 {
+		v := scalars{A: byte(rng.Uint32()), B: uint16(rng.Uint32()), C: rng.Uint32(), D: rng.Uint64(), Flag: rng.IntN(2) == 1}
+		for i := range v.Key {
+			v.Key[i] = byte(rng.Uint32())
+		}
+		b := appendFixed[scalars](nil, v)
+		if !bytes.Equal(b, scalarBytes(v)) {
+			t.Fatalf("%+v encoded as %x", v, b)
+		}
+		f := fields{rest: b}
+		var got scalars
+		if err := readFixed[scalars](&f, &got); err != nil {
+			t.Fatalf("decoded %x: %v", b, err)
+		}
+		if got != v || len(f.rest) != 0 {
+			t.Fatalf("decoded %x as %+v", b, got)
+		}
+		checkID(t, plainID, rng.Uint64() | 1)
+		checkID(t, scopeHandle, rng.Uint64() | 1)
+	}
+}
+
+func checkID(t *testing.T, kind idKind, value uint64) {
+	t.Helper()
+	encoded, err := kind.appendID(nil, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := fields{rest: encoded}
+	id, err := kind.readID(&reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != value || binary.LittleEndian.Uint64(encoded) != value || len(reader.rest) != 0 {
+		t.Fatalf("id %d encoded as %x, read %d", value, encoded, id)
+	}
+}
+
+func TestCountedLayout(t *testing.T) {
+	rng := rand.New(rand.NewPCG(575, 2))
+	for range 256 {
+		text := bytes.Repeat([]byte("A한界\x00\U00010437"), rng.IntN(64))
+		b, err := appendText([]byte{4}, text, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := rng.IntN(129)
+		b, err = appendListCount(b, n, 128)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := binary.LittleEndian.AppendUint32([]byte{4}, uint32(len(text)))
+		want = binary.LittleEndian.AppendUint16(append(want, text...), uint16(n))
+		for range n {
+			v := uint16(rng.Uint32())
+			b = appendFixed[uint16](b, v)
+			want = append(want, byte(v), byte(v >> 8))
+		}
+		var options optionalFields
+		for tag := uint16(1); tag < 4; tag++ {
+			v := text[:rng.IntN(len(text)+1)]
+			b, err = options.append(b, tag, v, 4096 - uint32(len(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, byte(tag), 0, byte(len(v)), byte(len(v) >> 8), 0, 0)
+			want = append(want, v...)
+		}
+		if !bytes.Equal(b, want) {
+			t.Fatalf("text/list/options: got %x, want %x", b, want)
+		}
+		checkCounted(t, b[1:], text, n)
+	}
+}
+
+func checkCounted(t *testing.T, b, want []byte, count int) {
+	t.Helper()
+	f := fields{rest: b}
+	text, err := f.text(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(text) != string(want) || cap(text) != len(want) {
+		t.Fatalf("text %q, capacity %d, want %q", string(text), cap(text), want)
+	}
+	if len(text) != 0 {
+		b[4] ^= 1
+		if text[0] != b[4] {
+			t.Fatal("text does not borrow the frame")
+		}
+	}
+	n, err := f.listCount(128, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(n) != count {
+		t.Fatalf("read %d elements, want %d", n, count)
+	}
+	for i := range count {
+		var v uint16
+		if err := readFixed[uint16](&f, &v); err != nil {
+			t.Fatalf("element %d: %v", i, err)
+		}
+		if v != binary.LittleEndian.Uint16(b[6+len(want)+i*2:]) {
+			t.Fatalf("element %d: %d", i, v)
+		}
+	}
+	if err := f.skipOptions(); err != nil {
+		t.Fatalf("options: %d bytes left, %v", len(f.rest), err)
+	}
+	if len(f.rest) != 0 {
+		t.Fatalf("options: %d bytes left", len(f.rest))
+	}
+}
+
+func TestPrimitiveRejectionIsAtomic(t *testing.T) {
+	storage := bytes.Repeat([]byte{93}, 8192)
+	dst := storage[:3]
+	check := func(_ []byte, err error) {
+		t.Helper()
+		if err != Invalid && err != Limit {
+			t.Fatalf("wanted typed refusal, got %v", err)
+		}
+		if bytes.Count(storage, []byte{93}) != len(storage) {
+			t.Fatal("refused field wrote into caller storage")
+		}
+	}
+	check(appendText(dst, []byte{0xc0, 0x80}, 2))
+	check(appendText(dst, []byte("한"), 2))
+	check(appendListCount(dst, 65536, 65535))
+	check(appendListCount(dst, 3, 2))
+	check(appendListCount(dst, -1, 3))
+	check(plainID.appendID(dst, 0))
+	check(scopeHandle.appendID(dst, 7 << 58))
+	var opt optionalFields
+	check(opt.append(dst, 0, nil, 6))
+	check(opt.append(dst, 1, nil, 5))
+	if _, err := opt.append(nil, 3, make([]byte, 4084), 4090); err != nil {
+		t.Fatal(err)
+	}
+	check(opt.append(dst, 2, nil, 7))
+	check(opt.append(dst, 3, nil, 7))
+	check(opt.append(dst, 4, []byte{1}, 7))
+	if _, err := opt.append(nil, 4, nil, 6); err != nil {
+		t.Fatalf("failed append consumed optional budget: %v", err)
+	}
+}
+
+func TestMalformedFields(t *testing.T) {
+	for _, data := range [][]byte{
+		{0, 0, 0, 0, 0, 0}, {1, 0, 1, 0, 0}, {1, 0, 255, 255, 255, 255},
+		{1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0}, {2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0},
+		append([]byte{1, 0, 251, 15, 0, 0}, make([]byte, 4091)...),
+	} {
+		f := fields{rest: data}
+		if err := f.skipOptions(); err != Invalid {
+			t.Fatalf("accepted malformed options of length %d: %v", len(data), err)
+		}
+	}
+	for _, data := range [][]byte{{0, 1, 0, 0, 0}, {1, 0, 0}, {255, 255}} {
+		f := fields{rest: data}
+		if _, err := f.listCount(1, 2); err != Invalid {
+			t.Fatalf("accepted bad list %x: %v", data, err)
+		}
+	}
+	for _, tc := range []struct { kind idKind; serial uint64 }{{plainID, 0}, {scopeHandle, 63 << 58}} {
+		f := fields{rest: binary.LittleEndian.AppendUint64(nil, tc.serial)}
+		if _, err := tc.kind.readID(&f); err != Invalid {
+			t.Fatalf("accepted zero serial %x: %v", tc.serial, err)
+		}
+	}
+}
+
+func FuzzFields(f *testing.F) {
+	for _, b := range [][]byte{
+		nil, {2}, {0xff, 0xff, 0xff, 0xff}, {0, 0, 0, 0}, {1, 0, 0, 0, 0xff},
+		{3, 0, 0, 0, 0xed, 0xa0, 0x80}, {1, 0, 1, 0, 0, 0, 0xff}, {1, 0, 1, 0, 0, 0},
+		{1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0}, make([]byte, 32),
+		append([]byte{4, 0, 0, 0}, []byte("\U00010437")...),
+		append(make([]byte, 15), 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16),
+		append(headerBytes(Header{Length: 70, Op: 1}), make([]byte, 46)...),
+		append(headerBytes(Header{Length: 84, Op: 2}), make([]byte, 60)...),
+		append(headerBytes(Header{Length: 30, Op: 3}), 1, 0, 255, 255, 255, 255),
+	} {
+		f.Add(b)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		f := fields{rest: b}
+		_, err := f.text(1024)
+		if (err == nil) != validCountedText(b) || validUTF8(b) != utf8.Valid(b) {
+			t.Fatalf("UTF-8/count: %x, got %v", b, err)
+		}
+		f = fields{rest: b}
+		var all scalars
+		err = readFixed[scalars](&f, &all)
+		if (err == nil) != (len(b) >= 32 && b[15] <= 1) {
+			t.Fatalf("fixed fields: %x, got %v", b, err)
+		}
+		f = fields{rest: b}
+		_, err = f.listCount(64, 17)
+		if (err == nil) != validCellCount(b) {
+			t.Fatalf("list: %x, got %v", b, err)
+		}
+		f = fields{rest: b}
+		if err := f.skipOptions(); (err == nil) != validExtensions(b) {
+			t.Fatalf("optional fields: %x, got %v", b, err)
+		}
+		if _, err := DecodeHello(b, Offer{Low: 1, High: 65535, Limits: MaxLimits}); err != nil && err != ErrLength && err != Invalid && err != Unsupported && err != Limit {
+			t.Fatalf("unexpected Hello failure: %v", err)
+		}
+		if _, _, err := DecodeAnswer(b); err != nil && err != ErrLength && err != Invalid && err != Unsupported && err != Limit {
+			t.Fatalf("unexpected answer failure: %v", err)
+		}
+	})
+}
+
+func validCountedText(b []byte) bool {
+	if len(b) < 4 {
+		return false
+	}
+	n := binary.LittleEndian.Uint32(b)
+	return n <= 1024 && len(b)-4 >= int(n) && utf8.Valid(b[4:4+n])
+}
+
+func validCellCount(b []byte) bool {
+	if len(b) < 2 {
+		return false
+	}
+	n := int(binary.LittleEndian.Uint16(b))
+	return n <= 64 && n <= (len(b)-2)/17
+}
+
+func validExtensions(b []byte) bool {
+	if len(b) > 4096 {
+		return false
+	}
+	prev := uint16(0)
+	for len(b) >= 6 {
+		tag := binary.LittleEndian.Uint16(b)
+		end := 6 + uint64(binary.LittleEndian.Uint32(b[2:]))
+		if tag <= prev || end > uint64(len(b)) {
+			return false
+		}
+		b = b[end:]
+		prev = tag
+	}
+	return len(b) == 0
+}

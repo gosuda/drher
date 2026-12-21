@@ -1,0 +1,400 @@
+package wire
+
+func checkStart(program const []byte, size Size, lim Limits) error {
+	if uint64(len(program)) > 255 || !validUTF8(program) {
+		return Invalid
+	}
+	if !forbidControls(program) {
+		return Invalid
+	}
+	return checkSize(size, lim)
+}
+
+func checkStartArgs(program const []byte, size Size, lim Limits) error {
+	checkPositiveSizeLimit(size, lim)?
+	if size.Columns == 0 || size.Rows == 0 || !forbidControls(program) {
+		return Invalid
+	}
+	return nil
+}
+
+func appendStart(dst []byte, program const []byte, size Size, lim Limits) ([]byte, error) {
+	if err := checkStart(program, size, lim); err != nil {
+		return dst, err
+	}
+	dst = appendText(dst, program, 255)?
+	dst = appendFixed[Size](dst, size)
+	return dst, nil
+}
+
+func readStart(f *fields) (const []byte, Size, error) {
+	t := f.text(255)?
+	var size Size
+	readFixed[Size](f, &size)?
+	return t, size, nil
+}
+
+type OpenReq struct {
+	Layout  uint64
+	Folder  const []byte
+	Program const []byte
+	Size    Size
+}
+
+func checkFolder(folder const []byte) error {
+	if uint64(len(folder)) > 4096 || !validUTF8(folder) {
+		return Invalid
+	}
+	for _, b := range folder {
+		if b == 0 {
+			return Invalid
+		}
+	}
+	return nil
+}
+
+func AppendOpen(dst []byte, s Selected, req uint64, o OpenReq) ([]byte, error) {
+	if o.Layout != 0 && !validHandle(o.Layout) {
+		return dst, Invalid
+	}
+	if err := checkFolder(o.Folder); err != nil {
+		return dst, err
+	}
+	if err := checkStart(o.Program, o.Size, s.Limits); err != nil {
+		return dst, err
+	}
+	if err := checkSessionOut(s, 10, req); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = appendFixed[uint64](dst, o.Layout)
+	dst = appendText(dst, o.Folder, 4096)?
+	dst = appendStart(dst, o.Program, o.Size, s.Limits)?
+	out, err := finishHeader(dst, n, s, Header{Op: 10, Request: req})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func DecodeOpen(frame const []byte, s Selected) (OpenReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 10)
+	if err != nil {
+		return OpenReq{}, 0, err
+	}
+	var o OpenReq
+	readFixed[uint64](&f, &o.Layout)?
+	if o.Layout != 0 && !validHandle(o.Layout) {
+		return OpenReq{}, 0, Invalid
+	}
+	o.Folder = f.text(4096)?
+	o.Program, o.Size = readStart(&f)?
+	f.skipOptions()?
+	return o, requestNo(frame), nil
+}
+
+type NewViewReq struct {
+	Layout  uint64
+	Project uint64
+	Program const []byte
+	Size    Size
+}
+
+func AppendNewView(dst []byte, s Selected, req uint64, v NewViewReq) ([]byte, error) {
+	if !validHandle(v.Layout) || !validPlain(v.Project) {
+		return dst, Invalid
+	}
+	if err := checkStart(v.Program, v.Size, s.Limits); err != nil {
+		return dst, err
+	}
+	if err := checkSessionOut(s, 11, req); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Layout)?
+	dst = plainID.appendID(dst, v.Project)?
+	dst = appendStart(dst, v.Program, v.Size, s.Limits)?
+	out, err := finishHeader(dst, n, s, Header{Op: 11, Request: req})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func DecodeNewView(frame const []byte, s Selected) (NewViewReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 11)
+	if err != nil {
+		return NewViewReq{}, 0, err
+	}
+	var v NewViewReq
+	v.Layout = scopeHandle.readID(&f)?
+	v.Project = plainID.readID(&f)?
+	v.Program, v.Size = readStart(&f)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+type DivideReq struct {
+	Layout  uint64
+	Pane    uint64
+	Axis    uint8
+	Program const []byte
+	Size    Size
+}
+
+func AppendDivide(dst []byte, s Selected, req uint64, d DivideReq) ([]byte, error) {
+	if !validHandle(d.Layout) || !validPlain(d.Pane) || d.Axis > 1 {
+		return dst, Invalid
+	}
+	if err := checkStart(d.Program, d.Size, s.Limits); err != nil {
+		return dst, err
+	}
+	if err := checkSessionOut(s, 12, req); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, d.Layout)?
+	dst = plainID.appendID(dst, d.Pane)?
+	dst = append(dst, d.Axis)
+	dst = appendStart(dst, d.Program, d.Size, s.Limits)?
+	out, err := finishHeader(dst, n, s, Header{Op: 12, Request: req})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func DecodeDivide(frame const []byte, s Selected) (DivideReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 12)
+	if err != nil {
+		return DivideReq{}, 0, err
+	}
+	var d DivideReq
+	d.Layout = scopeHandle.readID(&f)?
+	d.Pane = plainID.readID(&f)?
+	readFixed[uint8](&f, &d.Axis)?
+	d.Program, d.Size = readStart(&f)?
+	f.skipOptions()?
+	return d, requestNo(frame), nil
+}
+
+type MoveReq struct {
+	Layout uint64
+	Pane   uint64
+	Beside uint64
+	Edge   uint8
+}
+
+func AppendMove(dst []byte, s Selected, req uint64, m MoveReq) ([]byte, error) {
+	if !validHandle(m.Layout) || !validPlain(m.Pane) || !validPlain(m.Beside) || m.Edge > 3 {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 13, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, m.Layout)?
+	dst = plainID.appendID(dst, m.Pane)?
+	dst = plainID.appendID(dst, m.Beside)?
+	dst = append(dst, m.Edge)
+	return finishHeader(dst, n, s, Header{Op: 13, Request: req})
+}
+
+func DecodeMove(frame const []byte, s Selected) (MoveReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 13)
+	if err != nil {
+		return MoveReq{}, 0, err
+	}
+	var m MoveReq
+	m.Layout = scopeHandle.readID(&f)?
+	m.Pane = plainID.readID(&f)?
+	m.Beside = plainID.readID(&f)?
+	readFixed[uint8](&f, &m.Edge)?
+	f.skipOptions()?
+	return m, requestNo(frame), nil
+}
+
+type SwapReq struct {
+	Layout uint64
+	Pane   uint64
+	Other  uint64
+}
+
+func AppendSwap(dst []byte, s Selected, req uint64, v SwapReq) ([]byte, error) {
+	if !validHandle(v.Layout) || !validPlain(v.Pane) || !validPlain(v.Other) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 14, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Layout)?
+	dst = plainID.appendID(dst, v.Pane)?
+	dst = plainID.appendID(dst, v.Other)?
+	return finishHeader(dst, n, s, Header{Op: 14, Request: req})
+}
+
+func DecodeSwap(frame const []byte, s Selected) (SwapReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 14)
+	if err != nil {
+		return SwapReq{}, 0, err
+	}
+	var v SwapReq
+	v.Layout = scopeHandle.readID(&f)?
+	v.Pane = plainID.readID(&f)?
+	v.Other = plainID.readID(&f)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+type ProportionReq struct {
+	Layout uint64
+	First  uint64
+	Second uint64
+	Ratio  uint16
+}
+
+func AppendProportion(dst []byte, s Selected, req uint64, v ProportionReq) ([]byte, error) {
+	if !validHandle(v.Layout) || !validPlain(v.First) || !validPlain(v.Second) {
+		return dst, Invalid
+	}
+	if v.Ratio < 1 || v.Ratio > 9999 {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 15, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Layout)?
+	dst = plainID.appendID(dst, v.First)?
+	dst = plainID.appendID(dst, v.Second)?
+	dst = appendFixed[uint16](dst, v.Ratio)
+	return finishHeader(dst, n, s, Header{Op: 15, Request: req})
+}
+
+func DecodeProportion(frame const []byte, s Selected) (ProportionReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 15)
+	if err != nil {
+		return ProportionReq{}, 0, err
+	}
+	var v ProportionReq
+	v.Layout = scopeHandle.readID(&f)?
+	v.First = plainID.readID(&f)?
+	v.Second = plainID.readID(&f)?
+	readFixed[uint16](&f, &v.Ratio)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+type CloseReq struct {
+	Layout uint64
+	Kind   uint8
+	Target uint64
+}
+
+func AppendClose(dst []byte, s Selected, req uint64, v CloseReq) ([]byte, error) {
+	if !validHandle(v.Layout) || !validPlain(v.Target) || v.Kind > 2 {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 17, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Layout)?
+	dst = append(dst, v.Kind)
+	dst = plainID.appendID(dst, v.Target)?
+	return finishHeader(dst, n, s, Header{Op: 17, Request: req})
+}
+
+func DecodeClose(frame const []byte, s Selected) (CloseReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 17)
+	if err != nil {
+		return CloseReq{}, 0, err
+	}
+	var v CloseReq
+	v.Layout = scopeHandle.readID(&f)?
+	readFixed[uint8](&f, &v.Kind)?
+	v.Target = plainID.readID(&f)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+type RestoreReq struct {
+	Layout uint64
+	Park   uint64
+}
+
+func AppendRestore(dst []byte, s Selected, req uint64, v RestoreReq) ([]byte, error) {
+	if !validHandle(v.Layout) || !validPlain(v.Park) {
+		return dst, Invalid
+	}
+	if err := checkSessionOut(s, 18, req); err != nil {
+		return dst, err
+	}
+	dst, n := reserveHeader(dst)
+	dst = scopeHandle.appendID(dst, v.Layout)?
+	dst = plainID.appendID(dst, v.Park)?
+	return finishHeader(dst, n, s, Header{Op: 18, Request: req})
+}
+
+func DecodeRestore(frame const []byte, s Selected) (RestoreReq, uint64, error) {
+	f, err := decodeSession(frame, s, Client, 18)
+	if err != nil {
+		return RestoreReq{}, 0, err
+	}
+	var v RestoreReq
+	v.Layout = scopeHandle.readID(&f)?
+	v.Park = plainID.readID(&f)?
+	f.skipOptions()?
+	return v, requestNo(frame), nil
+}
+
+func CheckDivideArgs(d DivideReq, lim Limits) error {
+	checkPositiveSizeLimit(d.Size, lim)?
+	if d.Size.Columns == 0 || d.Size.Rows == 0 || d.Axis > 1 || !forbidControls(d.Program) {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckMoveArgs(m MoveReq) error {
+	if m.Edge > 3 || m.Pane == m.Beside {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckSwapArgs(v SwapReq) error {
+	if v.Pane == v.Other {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckProportionArgs(v ProportionReq) error {
+	if v.Ratio < 1 || v.Ratio > 9999 || v.First == v.Second {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckCloseArgs(v CloseReq) error {
+	if v.Kind > 2 {
+		return Invalid
+	}
+	return nil
+}
+
+func CheckOpenArgs(o OpenReq, lim Limits) error {
+	if err := checkFolder(o.Folder); err != nil {
+		return err
+	}
+	return checkStartArgs(o.Program, o.Size, lim)
+}
+
+func CheckNewViewArgs(v NewViewReq, lim Limits) error {
+	return checkStartArgs(v.Program, v.Size, lim)
+}

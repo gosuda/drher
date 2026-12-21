@@ -1,0 +1,281 @@
+package protospec
+
+import "fmt"
+
+// The scalar kinds that start a variable value.
+const (
+	TextCount = U32 // the byte count of a Text
+	ListCount = U16 // the element count of a List
+	ChoiceTag = U8  // the tag of a Choice
+)
+
+// Width gives the byte count of a fixed scalar. Another kind has no width.
+func (k Kind) Width() int {
+	switch k {
+	case U8, Bool:
+		return 1
+	case U16:
+		return 2
+	case U32, F32:
+		return 4
+	case U64, ID, Handle, OptionalHandle:
+		return 8
+	case Token:
+		return 16
+	}
+	return 0
+}
+
+// Integer reports whether a kind holds an unsigned integer of its full width at most.
+func (k Kind) Integer() bool {
+	switch k {
+	case U8, U16, U32, U64, ID, Handle, OptionalHandle:
+		return true
+	}
+	return false
+}
+
+// MaxUint gives the largest value an integer kind can hold.
+func (k Kind) MaxUint() uint64 {
+	if !k.Integer() {
+		return 0
+	}
+	return ^uint64(0) >> (64 - 8*k.Width())
+}
+
+// Notation gives the catalog name of a scalar kind. Another kind has no name.
+func (k Kind) Notation() string {
+	switch k {
+	case U8:
+		return "u8"
+	case U16:
+		return "u16"
+	case U32:
+		return "u32"
+	case U64:
+		return "u64"
+	case F32:
+		return "f32"
+	case Bool:
+		return "bool"
+	case Token:
+		return "Token"
+	case ID:
+		return "ID"
+	case Handle, OptionalHandle:
+		return "Handle"
+	}
+	return ""
+}
+
+// Encoding states the bytes of one kind.
+func (k Kind) Encoding() string {
+	switch k {
+	case U8, U16, U32, U64:
+		bits := 8 * k.Width()
+		return $"unsigned integer of {bits} bits, least significant byte first"
+	case F32:
+		return "IEEE 754 binary32, least significant byte first"
+	case Bool:
+		return "one byte: 0 for false, 1 for true"
+	case Token:
+		return "16 opaque bytes"
+	case ID:
+		return "a nonzero `u64`; a field that permits zero has the type `u64`"
+	case Handle, OptionalHandle:
+		scope := 64 - SerialBits
+		return $"a layout reference: a `u64` with a scope number in the high {scope} bits and a nonzero serial in the low {SerialBits} bits; a `layout` field whose wire bound permits zero holds zero or a `Handle`"
+	}
+	return k.variableEncoding()
+}
+
+func (k Kind) variableEncoding() string {
+	switch k {
+	case Text:
+		return "a `" + TextCount.Notation() + "` byte count, then that many bytes of UTF-8, at most the bound of the field"
+	case List:
+		return "a `" + ListCount.Notation() + "` element count, then that many elements, at most the bound of the field"
+	case Array:
+		return "as many elements as the earlier count field states, without a count of its own"
+	case Struct:
+		return "the fields of the named record type in table order, without names, tags or padding"
+	case Choice:
+		return "a `" + ChoiceTag.Notation() + "` tag, then the fields of the record that the tag selects"
+	}
+	return ""
+}
+
+// Scalar gives the scalar kind of one scalar type name of the record notation.
+func Scalar(name string) (Kind, bool) {
+	for k := U8; k <= Handle; k++ {
+		if k.Notation() == name {
+			return k, true
+		}
+	}
+	return 0, false
+}
+
+// Rule reports whether a field states a rule that its layout notation does not
+// show: a range or limit of a scalar, a Unicode scalar, UTF-8 bytes, an empty-text
+// condition, or a stage other than record validation. Such a field cites its rule.
+func (f Field) Rule() bool {
+	scalar := f.Kind.Integer() || f.Kind == F32
+	return scalar && (f.Min != 0 || f.Max != 0 || f.Limit != NoLimit) || f.UnicodeScalar || f.UTF8 || f.EmptyWhen.Field != "" || f.Check != WireBound
+}
+
+// Refers reports whether a field of a list holds the named type in place.
+func Refers(fields []Field, name string) bool {
+	for _, f := range fields {
+		if f.Ref == name {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordByOp gives the record of one operation number.
+func RecordByOp(op uint16) (Record, bool) {
+	for _, r := range Records {
+		if r.Op == op {
+			return r, true
+		}
+	}
+	return Record{}, false
+}
+
+// TypeByName gives one named field type.
+func TypeByName(name string) (TypeDef, bool) {
+	for _, t := range Types {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return TypeDef{}, false
+}
+
+// FieldsOf gives the record fields of one named type. A choice has no fields.
+func FieldsOf(name string) ([]Field, error) {
+	t, ok := TypeByName(name)
+	if !ok {
+		return nil, fmt.Errorf("protospec: unknown type %s", name)
+	}
+	if len(t.Fields) == 0 {
+		return nil, fmt.Errorf("protospec: type %s is not a record", name)
+	}
+	return t.Fields, nil
+}
+
+// Bounds gives the inclusive range of one negotiated limit.
+func (l Limit) Bounds() (uint64, uint64, error) {
+	limits, ok := TypeByName("Limits")
+	if !ok {
+		return 0, 0, fmt.Errorf("protospec: Limits is not declared")
+	}
+	for _, f := range limits.Fields {
+		if f.Limit == l {
+			return f.Min, f.Max, nil
+		}
+	}
+	return 0, 0, fmt.Errorf("protospec: unknown limit %d", uint8(l))
+}
+
+// MaxBound gives the largest value of an integer field: its limit, its maximum, or its full width.
+func (f Field) MaxBound() (uint64, error) {
+	if f.Limit != NoLimit {
+		_, maxVal := f.Limit.Bounds()?
+		return maxVal, nil
+	}
+	if f.Max != 0 {
+		return f.Max, nil
+	}
+	return f.Kind.MaxUint(), nil
+}
+
+// Capacity gives the largest count or byte count of a Text or List field.
+func (f Field) Capacity() (uint64, error) {
+	if f.Limit != NoLimit {
+		_, maxVal := f.Limit.Bounds()?
+		return maxVal, nil
+	}
+	return f.Max, nil
+}
+
+// TagFields names the record fields that hold the first and the last permitted section tag.
+// A tail of plain optional fields permits every nonzero tag.
+func (t Tail) TagFields() (string, string) {
+	switch t {
+	case OfferedSections:
+		return "low", "high"
+	case SelectedSection:
+		return "version", "version"
+	}
+	return "", ""
+}
+
+// Fixed gives the bytes the fields take before their variable parts, and whether any part varies.
+func Fixed(fields []Field) (int, bool, error) {
+	total := 0
+	variable := false
+	for _, f := range fields {
+		n, v, err := fixedField(f)
+		if err != nil {
+			return 0, false, fmt.Errorf("protospec: field %s: %w", f.Name, err)
+		}
+		total += n
+		variable = variable || v
+	}
+	return total, variable, nil
+}
+
+// TypeFixed is Fixed for one named record type.
+func TypeFixed(name string) (int, bool, error) {
+	fields := FieldsOf(name)?
+	return Fixed(fields)
+}
+
+func fixedField(f Field) (int, bool, error) {
+	switch f.Kind {
+	case Text:
+		return TextCount.Width(), true, nil
+	case List:
+		return ListCount.Width(), true, nil
+	case Array:
+		return 0, true, nil
+	case Choice:
+		return ChoiceTag.Width(), true, nil
+	case Struct:
+		return TypeFixed(f.Ref)
+	}
+	return f.Kind.Width(), false, nil
+}
+
+// Lengths gives the total frame lengths of a record whose fields are all fixed:
+// the length without a tail, then the length with one optional field, and the
+// greatest length a tail may take.
+func (r Record) Lengths() (uint32, uint32, uint32, error) {
+	n, variable := Fixed(r.Fields)?
+	if variable {
+		return 0, 0, 0, fmt.Errorf("protospec: %s has a variable field", r.Name)
+	}
+	option, _ := TypeFixed("OptionalField")?
+	whole := uint32(HeaderSize + n)
+	return whole, whole + uint32(option), whole + OptionalBudget, nil
+}
+
+type PictureLayout struct {
+	Columns, Rows            uint64
+	ClusterBytes, TitleBytes uint64
+}
+
+// FullPictureBytes gives the bytes of a full-state Picture without optional fields.
+func FullPictureBytes(layout PictureLayout) (uint64, error) {
+	picture, ok := RecordByOp(PictureOp)
+	if !ok {
+		return 0, fmt.Errorf("protospec: operation %d is not declared", PictureOp)
+	}
+	head, _ := Fixed(picture.Fields)?
+	span, _ := TypeFixed("Span")?
+	cell, _ := TypeFixed("Cell")?
+	perRow := uint64(span) + layout.Columns*(uint64(cell)+layout.ClusterBytes)
+	return uint64(HeaderSize+head) + layout.TitleBytes + layout.Rows*perRow, nil
+}

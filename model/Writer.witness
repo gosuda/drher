@@ -1,0 +1,39 @@
+SPECIFICATION Spec
+VIEW State
+CONSTANTS
+    Bound = 3
+    MaxItems = 3
+INVARIANT ReachWriteOrder
+INVARIANT ReachWholeItems
+INVARIANT ReachPartialReply
+INVARIANT ReachNothingLost
+INVARIANT ReachReplyBacklogBounded
+PROPERTY ReachOnlyNewestDropped
+INVARIANT ReachWriterProgress
+PROPERTY ReachOutputIndependent
+PROPERTY ReachFullAcceptsQuery
+INVARIANT ReachCommitUsesCurrentSize
+PROPERTY ReachBlockedCancellation
+INVARIANT ReachSkippedNeverWritten
+PROPERTY ReachExitDiscardsPartial
+PROPERTY ReachClosurePermanent
+PROPERTY ReachFinalDrain
+INVARIANT ReachConfirmationOrder
+INVARIANT ReachConfirmationProgress
+PROPERTY ReachExactFitAfterPartial
+INVARIANT ReachPasteAfterResize
+PROPERTY ReachClosedEmptyAttempt
+PROPERTY ReachClosedPasteAttempt
+PROPERTY ReachAfterExitAttempt
+INVARIANT ReachDrainProgress
+PROPERTY ReachExitAfterFailure
+PROPERTY ReachExitedAfterFailureInput
+PROPERTY ReachExitIsFinal
+INVARIANT ReachBlockedReplyBeforeEmpty
+PROPERTY ReachReplyThenEmpty
+PROPERTY ReachNonEntryKeepsDrops
+INVARIANT ReachFailureDispositionsPreserved
+INVARIANT ReachExitDispositions
+PROPERTY ReachNonemptyFailurePreservesChild
+PROPERTY ReachNonemptyFailureLateInput
+PROPERTY ReachEmptyCommitWhileBlocked

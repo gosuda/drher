@@ -1,0 +1,173 @@
+package wire
+
+type CellEnc struct {
+	Width      uint8
+	Link       bool
+	Foreground Color
+	Background Color
+	LineColor  Color
+	Attributes uint8
+	Underline  uint8
+	Cluster    const []byte
+}
+
+type adjPolicy struct {
+	leadTail  bool
+	trailHead bool
+}
+
+func spanAdjPolicy(column, count, cols uint16, sized bool) adjPolicy {
+	if sized {
+		return adjPolicy{}
+	}
+	return adjPolicy{
+		leadTail:  column > 0,
+		trailHead: uint32(column)+uint32(count) < uint32(cols),
+	}
+}
+
+func checkCellBasic(c CellEnc, maxCluster uint8) error {
+	if c.Width > 2 || c.Underline > 5 {
+		return Invalid
+	}
+	checkColor(c.Foreground)?
+	checkColor(c.Background)?
+	checkColor(c.LineColor)?
+	if uint64(len(c.Cluster)) > uint64(maxCluster) || !validUTF8(c.Cluster) {
+		return Invalid
+	}
+	if c.Width == 1 && len(c.Cluster) == 0 {
+		return Invalid
+	}
+	if c.Width == 2 && len(c.Cluster) != 0 {
+		return Invalid
+	}
+	return nil
+}
+
+type adjState struct {
+	pending bool
+	first   bool
+	pol     adjPolicy
+}
+
+func adjStep(width uint8, st *adjState) error {
+	if width == 1 {
+		if st.pending {
+			return Invalid
+		}
+		st.pending = true
+		return nil
+	}
+	if width == 2 {
+		if !st.pending {
+			if st.first && st.pol.leadTail {
+				return nil
+			}
+			return Invalid
+		}
+		st.pending = false
+		return nil
+	}
+	if st.pending {
+		return Invalid
+	}
+	return nil
+}
+
+func checkCellsAdj(cells []CellEnc, pol adjPolicy) error {
+	st := adjState{first: true, pol: pol}
+	for _, c := range cells {
+		adjStep(c.Width, &st)?
+		st.first = false
+	}
+	if st.pending && !pol.trailHead {
+		return Invalid
+	}
+	return nil
+}
+
+func appendCell(dst []byte, c CellEnc, maxCluster uint8) ([]byte, error) {
+	if err := checkCellBasic(c, maxCluster); err != nil {
+		return dst, err
+	}
+	dst = append(dst, c.Width)
+	dst = appendFixed[bool](dst, c.Link)
+	dst = appendFixed[Color](dst, c.Foreground)
+	dst = appendFixed[Color](dst, c.Background)
+	dst = appendFixed[Color](dst, c.LineColor)
+	dst = append(dst, c.Attributes, c.Underline, byte(len(c.Cluster)))
+	return append(dst, c.Cluster...), nil
+}
+
+func readCell(f *fields, c *CellEnc, maxCluster uint8) error {
+	readFixed[uint8](f, &c.Width)?
+	readFixed[bool](f, &c.Link)?
+	readFixed[Color](f, &c.Foreground)?
+	readFixed[Color](f, &c.Background)?
+	readFixed[Color](f, &c.LineColor)?
+	readFixed[uint8](f, &c.Attributes)?
+	readFixed[uint8](f, &c.Underline)?
+	var n uint8
+	readFixed[uint8](f, &n)?
+	if n > maxCluster {
+		return Invalid
+	}
+	c.Cluster = f.take(uint32(n))?
+	return checkCellBasic(*c, maxCluster)
+}
+
+func validateCells(f *fields, count uint16, maxCluster uint8, pol adjPolicy) error {
+	st := adjState{first: true, pol: pol}
+	for range count {
+		var c CellEnc
+		readCell(f, &c, maxCluster)?
+		adjStep(c.Width, &st)?
+		st.first = false
+	}
+	if st.pending && !pol.trailHead {
+		return Invalid
+	}
+	return nil
+}
+
+func appendCells(dst []byte, cells []CellEnc, maxCluster uint8, pol adjPolicy) ([]byte, error) {
+	for _, c := range cells {
+		if err := checkCellBasic(c, maxCluster); err != nil {
+			return dst, err
+		}
+	}
+	if err := checkCellsAdj(cells, pol); err != nil {
+		return dst, err
+	}
+	for _, c := range cells {
+		dst = appendCell(dst, c, maxCluster)?
+	}
+	return dst, nil
+}
+
+func skipCells(raw const []byte, count uint16) (const []byte, error) {
+	rest := raw
+	for range count {
+		if len(rest) < 17 {
+			return nil, Invalid
+		}
+		n := uint32(rest[16])
+		if uint64(len(rest)) < uint64(17+n) {
+			return nil, Invalid
+		}
+		rest = rest[17+n:]
+	}
+	return rest, nil
+}
+
+func cellAtRaw(cellsRaw const []byte, count uint16, index int, maxCluster uint8) (CellEnc, error) {
+	if index < 0 || uint64(index) >= uint64(count) {
+		return CellEnc{}, Invalid
+	}
+	rest := skipCells(cellsRaw, uint16(index))?
+	f := fields{rest: rest}
+	var c CellEnc
+	readCell(&f, &c, maxCluster)?
+	return c, nil
+}

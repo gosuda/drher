@@ -1,0 +1,65 @@
+package protospec
+
+// HeaderState is the outcome of the session header checks that precede the
+// record: the header is current, its epoch is stale, or its version differs.
+type HeaderState uint8
+
+const (
+	CurrentHeader HeaderState = iota // epoch and version both current
+	StaleEpoch                       // the epoch differs: skip the frame
+	WrongVersion                     // the version differs: fail with Invalid
+)
+
+// MalformedAction is the action of the receiver of a malformed record.
+type MalformedAction uint8
+
+const (
+	ReplyInvalid MalformedAction = iota // fail the record with Invalid
+	SilentClose                         // close without a reply
+	SkipFrame                           // skip the frame without replying or closing
+)
+
+// MalformedRule marks one Route of a record on which the receiver closes
+// silently on a malformed record, instead of failing it with Invalid. Cites
+// names the approved sentences that state the silent close.
+type MalformedRule struct {
+	Route Route
+	Cites []Cite
+}
+
+// MalformedOutcome gives the action of the receiver of a malformed record on
+// route under header: SkipFrame for a session route in a stale epoch,
+// ReplyInvalid for a session route with a wrong version other than Failure,
+// SilentClose for a route with a malformed rule and for a current-epoch
+// session Failure whatever its request number, and ReplyInvalid otherwise. A
+// valid Failure is not malformed: a numbered Failure that matches an
+// outstanding command resolves it without closing.
+func (r Record) MalformedOutcome(route Route, header HeaderState) MalformedAction {
+	if route.Phase == Session && header == StaleEpoch {
+		return SkipFrame
+	}
+	if route.Phase == Session && header == WrongVersion && r.Op != FailureOp {
+		return ReplyInvalid
+	}
+	for _, rule := range r.Malformed {
+		if rule.Route == route {
+			return SilentClose
+		}
+	}
+	if r.Op == FailureOp && route.Phase == Session {
+		return SilentClose
+	}
+	return ReplyInvalid
+}
+
+// Approved sentences that state the malformed-record actions.
+var (
+	StaleEpochSkipCite  = Cite{"framing.md", "If the epoch differs, skip the entire frame without a reply."} // universal session header rule: stale epoch
+	VersionMismatchCite = Cite{"framing.md", "2. If the version differs, fail with `Invalid`."}              // universal session header rule: version mismatch
+	failureCloseCite    = Cite{"framing.md", "For any other current-epoch frame whose header operation field is 3 (Failure), including request zero, an unknown request number, a wrong version, or a malformed record, both ends MUST apply case 3 without a reply."}
+	failureEpochCite    = Cite{"framing.md", "The Failure close rules below apply only after the epoch check in step 1 succeeds."}
+	validFailureCite    = Cite{"framing.md", "a valid current-epoch version-1 `Failure` whose nonzero request number matches an outstanding command resolves that command without closing the connection"}
+	welcomeAnswerCite   = Cite{"negotiation.md", "The Client MUST accept only a `Welcome` or `Failure` with the negotiation header and a valid record."}
+	welcomeCloseCite    = Cite{"negotiation.md", "On any invalid answer or `Failure`, the Client MUST close without replying."}
+	pictureCloseCite    = Cite{"framing.md", "After step 2 succeeds, the Client MUST apply case 3 without a reply on an unexpected result or an invalid `Picture`."}
+)

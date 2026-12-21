@@ -47,24 +47,9 @@ test-numeric-route: drivers
 slop:
     sloplint check
 
-model:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    shopt -s globstar nullglob dotglob
-    configs=(model/**/*.cfg)
-    ((${#configs[@]})) || { echo "no model configuration under model/" >&2; exit 1; }
-    scratch="$(mktemp -d -p "$(realpath -- "${TMPDIR:-/tmp}")")"
-    trap 'chmod -R u+rwX -- "${scratch:?}" || true; rm -rf -- "${scratch:?}"' EXIT
-    export JAVA_TOOL_OPTIONS="-Xmx1g -XX:ActiveProcessorCount=2 -Djava.io.tmpdir=."
-    cp -R model "$scratch/model"
-    cd "$scratch"
-    for index in "${!configs[@]}"; do
-        config="${configs[index]}"
-        spec="${config%.cfg}.tla"
-        [ -f "$scratch/$spec" ] || { echo "$config has no $spec" >&2; exit 1; }
-        mkdir "$scratch/meta-$index"
-        tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$scratch/meta-$index" -config "$scratch/$config" "$scratch/$spec"
-    done
+[positional-arguments]
+model *args:
+    bash tools/model.bash "$@"
 
 parity: drivers
     #!/usr/bin/env bash

@@ -1,0 +1,243 @@
+package wire
+
+import (
+	"bytes"
+	"testing"
+)
+
+func encodeHelloFixture() Hello {
+	h := Hello{Offer: Offer{Low: 2, High: 4, Limits: Limits{Frame: 2097152, Columns: 1, Rows: 1, Cluster: 1, Input: 1, Lines: 1}}}
+	h.Client[0] = 1
+	return h
+}
+
+func encodeWelcomeFixture() Welcome {
+	w := Welcome{Peer: 1, Epoch: 9, Version: 3, Limits: Limits{Frame: 2097152, Columns: 1, Rows: 1, Cluster: 1, Input: 1, Lines: 1}}
+	w.Instance[0] = 1
+	return w
+}
+
+func sectionPatternBytes(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(1 + i%251)
+	}
+	return b
+}
+
+func sectionOption(tag uint16, value []byte) Option {
+	return Option{Tag: tag, Value: value}
+}
+
+func helloOptionsOf(frame []byte) []Option {
+	var out []Option
+	for o := range HelloSections(frame) {
+		out = append(out, o)
+	}
+	return out
+}
+
+func welcomeOptionsOf(frame []byte) []Option {
+	var out []Option
+	for o := range WelcomeSections(frame) {
+		out = append(out, o)
+	}
+	return out
+}
+
+func requirePrefixIntact(t *testing.T, got, want []byte) {
+	t.Helper()
+	if len(got) != len(want) || !bytes.Equal(got, want) {
+		t.Fatalf("caller prefix changed: got %d bytes, want %d", len(got), len(want))
+	}
+}
+
+func requireSections(t *testing.T, got, want []Option) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("sections: got %d, want %d", len(got), len(want))
+	}
+	for i, sec := range want {
+		if got[i].Tag != sec.Tag || !bytes.Equal(got[i].Value, sec.Value) {
+			t.Fatalf("section %d: got tag %d %d bytes, want tag %d %d bytes", i, got[i].Tag, len(got[i].Value), sec.Tag, len(sec.Value))
+		}
+	}
+}
+
+func requireHelloRoundTrip(t *testing.T, frame []byte, want Hello, sections []Option) {
+	t.Helper()
+	got, err := DecodeHello(frame, Offer{Low: 2, High: 4, Limits: MaxLimits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("decoded Hello %+v, want %+v", got, want)
+	}
+	requireSections(t, helloOptionsOf(frame), sections)
+}
+
+func requireWelcomeRoundTrip(t *testing.T, frame []byte, want Welcome, sections []Option) {
+	t.Helper()
+	got, code, err := DecodeAnswer(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 0 || got != want {
+		t.Fatalf("decoded Welcome %+v (%v), want %+v", got, code, want)
+	}
+	requireSections(t, welcomeOptionsOf(frame), sections)
+}
+
+func TestAppendHelloRejectsSectionTagsOutsideOffer(t *testing.T) {
+	h := encodeHelloFixture()
+	valid := []Option{sectionOption(h.Low, sectionPatternBytes(1)), sectionOption(h.High, sectionPatternBytes(2))}
+	out, err := AppendHello(nil, &h, valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireHelloRoundTrip(t, out, h, valid)
+	bad := []struct {
+		name     string
+		sections []Option
+	}{
+		{"zero tag", []Option{sectionOption(0, sectionPatternBytes(1))}},
+		{"below offer", []Option{sectionOption(h.Low - 1, sectionPatternBytes(1))}},
+		{"above offer", []Option{sectionOption(h.High + 1, sectionPatternBytes(1))}},
+		{"duplicate tag", []Option{sectionOption(2, sectionPatternBytes(1)), sectionOption(2, sectionPatternBytes(1))}},
+		{"descending tags", []Option{sectionOption(3, sectionPatternBytes(1)), sectionOption(2, sectionPatternBytes(1))}},
+	}
+	for _, tc := range bad {
+		prefix := sectionPatternBytes(17)
+		want := bytes.Clone(prefix)
+		if _, err := AppendHello(prefix, &h, tc.sections); err != Invalid {
+			t.Fatalf("%s: got %v, want Invalid", tc.name, err)
+		}
+		requirePrefixIntact(t, prefix, want)
+	}
+}
+
+func TestAppendWelcomeRejectsSectionTagsNotSelected(t *testing.T) {
+	w := encodeWelcomeFixture()
+	valid := []Option{sectionOption(w.Version, sectionPatternBytes(3))}
+	out, err := AppendWelcome(nil, &w, valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireWelcomeRoundTrip(t, out, w, valid)
+	bad := []struct {
+		name     string
+		sections []Option
+	}{
+		{"zero tag", []Option{sectionOption(0, sectionPatternBytes(1))}},
+		{"below selected", []Option{sectionOption(w.Version - 1, sectionPatternBytes(1))}},
+		{"above selected", []Option{sectionOption(w.Version + 1, sectionPatternBytes(1))}},
+		{"duplicate selected tag", []Option{sectionOption(w.Version, sectionPatternBytes(1)), sectionOption(w.Version, sectionPatternBytes(1))}},
+		{"second section", []Option{sectionOption(w.Version, sectionPatternBytes(1)), sectionOption(w.Version + 1, sectionPatternBytes(1))}},
+	}
+	for _, tc := range bad {
+		prefix := sectionPatternBytes(17)
+		want := bytes.Clone(prefix)
+		if _, err := AppendWelcome(prefix, &w, tc.sections); err != Invalid {
+			t.Fatalf("%s: got %v, want Invalid", tc.name, err)
+		}
+		requirePrefixIntact(t, prefix, want)
+	}
+}
+
+func TestAppendHelloIgnoresCallerPrefixForSectionBudget(t *testing.T) {
+	h := encodeHelloFixture()
+	cases := []struct {
+		prefixLen int
+		valueLen  int
+	}{
+		{8100, 24},
+		{8120, 1},
+		{9000, 1},
+	}
+	for _, tc := range cases {
+		prefix := sectionPatternBytes(tc.prefixLen)
+		want := bytes.Clone(prefix)
+		sections := []Option{sectionOption(h.Low, sectionPatternBytes(tc.valueLen))}
+		out, err := AppendHello(prefix, &h, sections)
+		if err != nil {
+			t.Fatalf("prefix %d value %d: %v", tc.prefixLen, tc.valueLen, err)
+		}
+		if len(out) != tc.prefixLen+HelloFixedSize+6+tc.valueLen {
+			t.Fatalf("prefix %d value %d: got %d bytes", tc.prefixLen, tc.valueLen, len(out))
+		}
+		requirePrefixIntact(t, out[:tc.prefixLen], want)
+		requireHelloRoundTrip(t, out[tc.prefixLen:], h, sections)
+	}
+}
+
+func TestAppendWelcomeIgnoresCallerPrefixForSectionBudget(t *testing.T) {
+	w := encodeWelcomeFixture()
+	cases := []struct {
+		prefixLen int
+		valueLen  int
+	}{
+		{8100, 24},
+		{8120, 1},
+		{9000, 1},
+	}
+	for _, tc := range cases {
+		prefix := sectionPatternBytes(tc.prefixLen)
+		want := bytes.Clone(prefix)
+		sections := []Option{sectionOption(w.Version, sectionPatternBytes(tc.valueLen))}
+		out, err := AppendWelcome(prefix, &w, sections)
+		if err != nil {
+			t.Fatalf("prefix %d value %d: %v", tc.prefixLen, tc.valueLen, err)
+		}
+		if len(out) != tc.prefixLen+WelcomeFixedSize+6+tc.valueLen {
+			t.Fatalf("prefix %d value %d: got %d bytes", tc.prefixLen, tc.valueLen, len(out))
+		}
+		requirePrefixIntact(t, out[:tc.prefixLen], want)
+		requireWelcomeRoundTrip(t, out[tc.prefixLen:], w, sections)
+	}
+}
+
+func TestAppendHelloSectionBudgetBoundary(t *testing.T) {
+	h := encodeHelloFixture()
+	prefix := sectionPatternBytes(9000)
+	want := bytes.Clone(prefix)
+	sections := []Option{sectionOption(h.Low, sectionPatternBytes(optionalBudget-6))}
+	out, err := AppendHello(prefix, &h, sections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 9000+HelloFixedSize+optionalBudget {
+		t.Fatalf("boundary Hello: got %d bytes", len(out))
+	}
+	requirePrefixIntact(t, out[:9000], want)
+	requireHelloRoundTrip(t, out[9000:], h, sections)
+	prefix = sectionPatternBytes(9000)
+	want = bytes.Clone(prefix)
+	oversize := []Option{sectionOption(h.Low, sectionPatternBytes(optionalBudget - 5))}
+	if _, err := AppendHello(prefix, &h, oversize); err != Limit {
+		t.Fatalf("oversize Hello: got %v, want Limit", err)
+	}
+	requirePrefixIntact(t, prefix, want)
+}
+
+func TestAppendWelcomeSectionBudgetBoundary(t *testing.T) {
+	w := encodeWelcomeFixture()
+	prefix := sectionPatternBytes(9000)
+	want := bytes.Clone(prefix)
+	sections := []Option{sectionOption(w.Version, sectionPatternBytes(optionalBudget-6))}
+	out, err := AppendWelcome(prefix, &w, sections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 9000+WelcomeFixedSize+optionalBudget {
+		t.Fatalf("boundary Welcome: got %d bytes", len(out))
+	}
+	requirePrefixIntact(t, out[:9000], want)
+	requireWelcomeRoundTrip(t, out[9000:], w, sections)
+	prefix = sectionPatternBytes(9000)
+	want = bytes.Clone(prefix)
+	oversize := []Option{sectionOption(w.Version, sectionPatternBytes(optionalBudget - 5))}
+	if _, err := AppendWelcome(prefix, &w, oversize); err != Limit {
+		t.Fatalf("oversize Welcome: got %v, want Limit", err)
+	}
+	requirePrefixIntact(t, prefix, want)
+}

@@ -1,0 +1,47 @@
+package wire
+
+func forbidControls(b const []byte) bool {
+	return rejectControls(b, false)
+}
+
+func forbidControlsPaste(b const []byte) bool {
+	return rejectControls(b, true)
+}
+
+func asciiForbidden(c byte, allowBreaks bool) bool {
+	if allowBreaks && (c == 0x09 || c == 0x0a || c == 0x0d) {
+		return false
+	}
+	return c < 0x20 || c == 0x7f
+}
+
+func c1TrailForbidden(b const []byte, i int, n int) bool {
+	if n != 2 || b[i] != 0xc2 {
+		return false
+	}
+	t := b[i+1]
+	return t >= 0x80 && t <= 0x9f
+}
+
+func rejectControls(b const []byte, allowBreaks bool) bool {
+	i := 0
+	for i < len(b) {
+		c := b[i]
+		if c < 0x80 {
+			if asciiForbidden(c, allowBreaks) {
+				return false
+			}
+			i++
+			continue
+		}
+		n := scalarWidth(b[i:])
+		if n == 0 {
+			return false
+		}
+		if c1TrailForbidden(b, i, n) {
+			return false
+		}
+		i += n
+	}
+	return true
+}

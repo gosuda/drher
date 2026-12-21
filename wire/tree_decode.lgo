@@ -1,0 +1,382 @@
+package wire
+
+import "iter"
+
+func readPrompt(f *fields, p *PromptEnc) error {
+	readFixed[uint64](f, &p.Serial)?
+	readFixed[uint8](f, &p.Kind)?
+	readFixed[uint8](f, &p.Actions)?
+	p.Question = f.text(1024)?
+	return checkPrompt(*p)
+}
+
+func readAgent(f *fields, a *AgentEnc, status uint8) error {
+	readFixed[uint64](f, &a.Run)?
+	a.Name = f.text(255)?
+	readFixed[uint8](f, &a.Label)?
+	readFixed[uint64](f, &a.Completion)?
+	readPrompt(f, &a.Prompt)?
+	readFixed[bool](f, &a.Authenticated)?
+	return checkAgent(*a, status)
+}
+
+func validateNode(f *fields, depth int, scope uint8, leaves *idSet) error {
+	if depth > 32 {
+		return Invalid
+	}
+	var tag uint8
+	readFixed[uint8](f, &tag)?
+	if tag > 1 {
+		return Invalid
+	}
+	if tag == 0 {
+		pane := scopeHandle.readID(f)?
+		if scopeOf(pane) != scope {
+			return Invalid
+		}
+		return leaves.add(pane)
+	}
+	var axis uint8
+	readFixed[uint8](f, &axis)?
+	if axis > 1 {
+		return Invalid
+	}
+	var ratio uint16
+	readFixed[uint16](f, &ratio)?
+	if ratio < 1 || ratio > 9999 {
+		return Invalid
+	}
+	validateNode(f, depth+1, scope, leaves)?
+	return validateNode(f, depth+1, scope, leaves)
+}
+
+func readPaneRaw(f *fields, p *PaneEnc) error {
+	p.ID = scopeHandle.readID(f)?
+	readFixed[uint8](f, &p.Status)?
+	if p.Status > 1 {
+		return Invalid
+	}
+	readFixed[uint64](f, &p.Watch)?
+	readFixed[bool](f, &p.Fits)?
+	readFixed[uint64](f, &p.Dropped)?
+	return readAgent(f, &p.Agent, p.Status)
+}
+
+func readParkRaw(f *fields, p *ParkEnc) error {
+	p.ID = scopeHandle.readID(f)?
+	p.Project = scopeHandle.readID(f)?
+	readFixed[uint8](f, &p.Kind)?
+	if p.Kind > 2 {
+		return Invalid
+	}
+	p.Target = scopeHandle.readID(f)?
+	readFixed[uint16](f, &p.RemainingMs)?
+	if p.RemainingMs < 1 || p.RemainingMs > 8000 {
+		return Invalid
+	}
+	readFixed[Counts](f, &p.Charge)?
+	return checkCounts(p.Charge)
+}
+
+// DecodeTree validates the whole Tree and lends its scopes. Raw holds the
+// scope list; AllScopes walks it without a copy.
+func DecodeTree(frame const []byte, s Selected) (TreeView, error) {
+	f, err := decodeSession(frame, s, Host, 5)
+	if err != nil {
+		return TreeView{}, err
+	}
+	count := f.listCount(64, 20)?
+	rawStart := len(frame) - len(f.rest)
+	shareRem := Counts{64, 128, 512, 512}
+	prevScope := uint8(0)
+	for i := range count {
+		layout := validateScope(&f, &shareRem)?
+		if i > 0 && scopeOf(layout) <= prevScope {
+			return TreeView{}, Invalid
+		}
+		prevScope = scopeOf(layout)
+	}
+	rawEnd := len(frame) - len(f.rest)
+	f.skipOptions()?
+	return TreeView{Count: count, Raw: frame[rawStart:rawEnd:rawEnd]}, nil
+}
+
+// scopeState carries one scope's shares, the budget the scope has left, and
+// the ID lists for the scope being read. proj, view, pane, and park are
+// scope-wide for the scope being read; leaf is reset per project in
+// validateProject for the exact leaf-to-pane check.
+type scopeState struct {
+	scope uint8
+	share Counts
+	rem   Counts
+	proj  idSet
+	view  idSet
+	pane  idSet
+	leaf  idSet
+	park  idSet
+}
+
+func validateScope(f *fields, shareRem *Counts) (uint64, error) {
+	layout := scopeHandle.readID(f)?
+	st := scopeState{scope: scopeOf(layout), proj: idSet{max: 64}, view: idSet{max: 128}, pane: idSet{max: 512}, leaf: idSet{max: 512}, park: idSet{max: 512}}
+	readFixed[Counts](f, &st.share)?
+	checkCounts(st.share)?
+	deductCounts(shareRem, st.share)?
+	st.rem = st.share
+	nproj := f.listCount(64, 16)?
+	if nproj > st.rem.Projects {
+		return 0, Invalid
+	}
+	st.rem.Projects -= nproj
+	for range nproj {
+		validateProject(f, &st)?
+	}
+	nparks := f.listCount(512, 35)?
+	if nparks > st.rem.Parks {
+		return 0, Invalid
+	}
+	st.rem.Parks -= nparks
+	for range nparks {
+		var pk ParkEnc
+		readParkRaw(f, &pk)?
+		checkParkEnc(pk, st.scope, st.share)?
+		st.park.add(pk.ID)?
+	}
+	return layout, nil
+}
+
+func validateProject(f *fields, st *scopeState) error {
+	id := scopeHandle.readID(f)?
+	if scopeOf(id) != st.scope {
+		return Invalid
+	}
+	st.proj.add(id)?
+	name := f.text(255)?
+	if !validProjectName(name) {
+		return Invalid
+	}
+	st.leaf = idSet{max: 512}
+	nviews := f.listCount(128, 21)?
+	if nviews > st.rem.Views {
+		return Invalid
+	}
+	st.rem.Views -= nviews
+	for range nviews {
+		validateView(f, st)?
+	}
+	npanes := f.listCount(512, 62)?
+	if npanes > st.rem.Panes || int(npanes) != st.leaf.n {
+		return Invalid
+	}
+	st.rem.Panes -= npanes
+	for range npanes {
+		var pn PaneEnc
+		readPaneRaw(f, &pn)?
+		if scopeOf(pn.ID) != st.scope {
+			return Invalid
+		}
+		st.pane.add(pn.ID)?
+		st.leaf.match(pn.ID)?
+	}
+	return nil
+}
+
+func validateView(f *fields, st *scopeState) error {
+	id := scopeHandle.readID(f)?
+	if scopeOf(id) != st.scope {
+		return Invalid
+	}
+	st.view.add(id)?
+	name := f.text(255)?
+	if !forbidControls(name) {
+		return Invalid
+	}
+	return validateNode(f, 0, st.scope, &st.leaf)
+}
+
+func skipNode(f *fields) error {
+	var tag uint8
+	readFixed[uint8](f, &tag)?
+	if tag == 0 {
+		_ = f.take(8)?
+		return nil
+	}
+	if tag != 1 {
+		return Invalid
+	}
+	_ = f.take(3)?
+	skipNode(f)?
+	return skipNode(f)
+}
+
+func skipProject(f *fields) error {
+	_ = f.take(8)?
+	if _, err := f.text(255); err != nil {
+		return err
+	}
+	nviews, err := f.listCount(128, 21)
+	if err != nil {
+		return err
+	}
+	for range nviews {
+		_ = f.take(8)?
+		if _, err := f.text(255); err != nil {
+			return err
+		}
+		skipNode(f)?
+	}
+	npanes, err := f.listCount(512, 62)
+	if err != nil {
+		return err
+	}
+	for range npanes {
+		var pn PaneEnc
+		readPaneRaw(f, &pn)?
+	}
+	return nil
+}
+
+func readScopeView(f *fields) (ScopeView, error) {
+	var sv ScopeView
+	sv.Layout = scopeHandle.readID(f)?
+	readFixed[Counts](f, &sv.Limits)?
+	sv.ProjectCount = f.listCount(64, 16)?
+	pStart := f.rest
+	for range sv.ProjectCount {
+		skipProject(f)?
+	}
+	pLen := len(pStart) - len(f.rest)
+	sv.projectsRaw = pStart[:pLen:pLen]
+	sv.ParkCount = f.listCount(512, 35)?
+	pkStart := f.rest
+	for range sv.ParkCount {
+		var pk ParkEnc
+		readParkRaw(f, &pk)?
+	}
+	pkLen := len(pkStart) - len(f.rest)
+	sv.parksRaw = pkStart[:pkLen:pkLen]
+	return sv, nil
+}
+
+func (tv TreeView) AllScopes() iter.Seq[ScopeView] {
+	f := fields{rest: tv.Raw}
+	for range tv.Count {
+		sv, err := readScopeView(&f)
+		if err != nil {
+			return
+		}
+		yield sv
+	}
+}
+
+func readProjectView(f *fields) (ProjectView, error) {
+	var pv ProjectView
+	pv.ID = scopeHandle.readID(f)?
+	pv.Name = f.text(255)?
+	pv.ViewCount = f.listCount(128, 21)?
+	vStart := f.rest
+	for range pv.ViewCount {
+		_ = f.take(8)?
+		if _, err := f.text(255); err != nil {
+			return ProjectView{}, err
+		}
+		skipNode(f)?
+	}
+	vLen := len(vStart) - len(f.rest)
+	pv.viewsRaw = vStart[:vLen:vLen]
+	pv.PaneCount = f.listCount(512, 62)?
+	pnStart := f.rest
+	for range pv.PaneCount {
+		var pn PaneEnc
+		readPaneRaw(f, &pn)?
+	}
+	pnLen := len(pnStart) - len(f.rest)
+	pv.panesRaw = pnStart[:pnLen:pnLen]
+	return pv, nil
+}
+
+func (sv ScopeView) AllProjects() iter.Seq[ProjectView] {
+	f := fields{rest: sv.projectsRaw}
+	for range sv.ProjectCount {
+		pv, err := readProjectView(&f)
+		if err != nil {
+			return
+		}
+		yield pv
+	}
+}
+
+func (sv ScopeView) AllParks() iter.Seq[ParkEnc] {
+	f := fields{rest: sv.parksRaw}
+	for range sv.ParkCount {
+		var pk ParkEnc
+		if err := readParkRaw(&f, &pk); err != nil {
+			return
+		}
+		yield pk
+	}
+}
+
+func parseNodeView(raw const []byte) (NodeView, error) {
+	f := fields{rest: raw}
+	nv := NodeView{raw: raw}
+	readFixed[uint8](&f, &nv.Tag)?
+	if nv.Tag == 0 {
+		nv.Pane = scopeHandle.readID(&f)?
+		return nv, nil
+	}
+	readFixed[uint8](&f, &nv.Axis)?
+	readFixed[uint16](&f, &nv.Ratio)?
+	return nv, nil
+}
+
+func (nv NodeView) Children() (NodeView, NodeView, error) {
+	if nv.Tag != 1 || len(nv.raw) < 4 {
+		return NodeView{}, NodeView{}, Invalid
+	}
+	f := fields{rest: nv.raw[4:]}
+	firstStart := f.rest
+	skipNode(&f)?
+	firstLen := len(firstStart) - len(f.rest)
+	first, err := parseNodeView(firstStart[:firstLen:firstLen])
+	if err != nil {
+		return NodeView{}, NodeView{}, err
+	}
+	second, err := parseNodeView(f.rest)
+	return first, second, err
+}
+
+func (pv ProjectView) AllViews() iter.Seq[ViewView] {
+	f := fields{rest: pv.viewsRaw}
+	for range pv.ViewCount {
+		id, err := scopeHandle.readID(&f)
+		if err != nil {
+			return
+		}
+		name, err := f.text(255)
+		if err != nil {
+			return
+		}
+		nStart := f.rest
+		if err := skipNode(&f); err != nil {
+			return
+		}
+		nLen := len(nStart) - len(f.rest)
+		root, err := parseNodeView(nStart[:nLen:nLen])
+		if err != nil {
+			return
+		}
+		yield ViewView{ID: id, Name: name, Root: root}
+	}
+}
+
+func (pv ProjectView) AllPanes() iter.Seq[PaneEnc] {
+	f := fields{rest: pv.panesRaw}
+	for range pv.PaneCount {
+		var pn PaneEnc
+		if err := readPaneRaw(&f, &pn); err != nil {
+			return
+		}
+		yield pn
+	}
+}

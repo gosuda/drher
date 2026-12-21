@@ -1,0 +1,21 @@
+SPECIFICATION Spec
+CONSTANTS
+    LastRevision = 4
+    LastEpoch = 1
+    Faulty = TRUE
+    Cap = 3
+INVARIANT ReachThreeStartsUndelivered
+INVARIANT ReachBackpressure
+PROPERTY ReachEarlyAckNamesFlight
+PROPERTY ReachPatchOverUndeliveredFull
+INVARIANT ReachInputBeforeDelivery
+INVARIANT ReachCommitBeforeDelivery
+INVARIANT ReachUngrantedInputBlocked
+PROPERTY ReachDuplicateFullAckInert
+PROPERTY ReachFatalLatchesBehindWriter
+PROPERTY ReachFatalRejectConsumed
+PROPERTY ReachFatalWaitsForFinish
+INVARIANT ReachFatalReplyDelivered
+INVARIANT ReachFatalAborted
+INVARIANT ReachZeroAcceptStart
+INVARIANT ReachHonestInputApplied

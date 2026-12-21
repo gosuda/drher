@@ -1,0 +1,474 @@
+package wire
+
+import (
+	"comptime"
+	"iter"
+)
+
+type Code uint16
+
+const (
+	Version Code = 1 + iota
+	Unsupported
+	Invalid
+	Limit
+	Denied
+	Conflict
+	Busy
+	Exited
+	NotReady
+	StaleRange
+	NoLease
+	StaleReply
+	Failed
+)
+
+const messages = [...]string{
+	Version:     "No common protocol version.",
+	Unsupported: "This operation is not supported.",
+	Invalid:     "The message is invalid.",
+	Limit:       "The size exceeds a limit.",
+	Denied:      "This item is unavailable.",
+	Conflict:    "The layout changed.",
+	Busy:        "A request is already active.",
+	Exited:      "The program has stopped.",
+	NotReady:    "The screen is not ready for input.",
+	StaleRange:  "This history range is no longer available.",
+	NoLease:     "Request control of the size again.",
+	StaleReply:  "This answer is no longer available.",
+	Failed:      "The operation failed.",
+}
+
+func (c Code) Message() string {
+	if c >= Code(len(messages)) {
+		return ""
+	}
+	return messages[c]
+}
+
+func (c Code) Error() string {
+	return c.Message()
+}
+
+type Limits struct {
+	Frame   uint32
+	Columns uint16
+	Rows    uint16
+	Cluster uint8
+	Title   uint16
+	Input   uint32
+	Lines   uint16
+}
+
+const MaxLimits = Limits{50331648, 1024, 512, 64, 4096, 1048576, 256}
+const minLimits = Limits{2097152, 1, 1, 1, 0, 1, 1}
+
+type Offer struct {
+	Low, High uint16
+	Features  uint64
+	Limits    Limits
+}
+
+type Hello struct {
+	Client   Token
+	Offer
+	PeerMode uint8
+}
+
+type Welcome struct {
+	Instance Token
+	Peer     uint64
+	Epoch    uint64
+	Version  uint16
+	Features uint64
+	Limits   Limits
+	PeerMode uint8
+}
+
+type Selected struct {
+	Version  uint16
+	Features uint64
+	Limits   Limits
+	Epoch    uint64
+}
+
+func (l Limits) within(ceiling Limits) bool {
+	const for _, field := range comptime.Fields[Limits]() {
+		if l.[field] < minLimits.[field] || l.[field] > ceiling.[field] {
+			return false
+		}
+	}
+	return true
+}
+
+func (l Limits) coversGrid() bool {
+	row := 7 + uint64(l.Columns)*(17 + uint64(l.Cluster))
+	return uint64(l.Frame) >= 81 + uint64(l.Title) + uint64(l.Rows)*row
+}
+
+func (o Offer) rangeFailure() Code {
+	if o.Low == 0 || o.High < o.Low {
+		return Invalid
+	}
+	return 0
+}
+
+func (o Offer) limitsFailure() Code {
+	if !o.Limits.within(MaxLimits) {
+		return Limit
+	}
+	return 0
+}
+
+func (o Offer) failure() Code {
+	if c := o.rangeFailure(); c != 0 {
+		return c
+	}
+	return o.limitsFailure()
+}
+
+const knownFeatures uint64 = 0
+
+func validInstance(t Token) bool {
+	for _, b := range t {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func validPeerMode(mode uint8, token Token) bool {
+	if mode != 0 && mode != 1 {
+		return false
+	}
+	zero := !validInstance(token)
+	if mode == 0 {
+		return !zero
+	}
+	return zero
+}
+
+func checkHelloPrefixVersion(prefix const []byte, host Offer) (uint16, error) {
+	low := little16(prefix[40:42])
+	high := little16(prefix[42:44])
+	if low == 0 || high < low {
+		return 0, Invalid
+	}
+	v := min(high, host.High)
+	if v < max(low, host.Low) {
+		return 0, Version
+	}
+	return v, nil
+}
+
+func DecodeHelloPrefix(frame const []byte, host Offer) (uint16, error) {
+	if c := host.rangeFailure(); c != 0 {
+		return 0, c
+	}
+	h := DecodeHeaderPrefix(frame, Selected{}, Client)?
+	if h.Length < HelloPrefixSize {
+		return 0, Invalid
+	}
+	if len(frame) < HelloPrefixSize {
+		return 0, ErrLength
+	}
+	return checkHelloPrefixVersion(frame[:HelloPrefixSize], host)
+}
+
+func Select(h const *Hello, host Offer) (Selected, Code) {
+	if c := h.Offer.rangeFailure(); c != 0 {
+		return Selected{}, c
+	}
+	if c := host.rangeFailure(); c != 0 {
+		return Selected{}, c
+	}
+	v := min(h.High, host.High)
+	if v < max(h.Low, host.Low) {
+		return Selected{}, Version
+	}
+	if !validPeerMode(h.PeerMode, h.Client) {
+		return Selected{}, Invalid
+	}
+	if c := h.Offer.limitsFailure(); c != 0 {
+		return Selected{}, c
+	}
+	if c := host.limitsFailure(); c != 0 {
+		return Selected{}, c
+	}
+	l := h.Limits
+	const for _, field := range comptime.Fields[Limits]() {
+		l.[field] = min(l.[field], host.Limits.[field])
+	}
+	if !l.coversGrid() {
+		return Selected{}, Limit
+	}
+	return Selected{Version: v, Features: h.Features & host.Features & knownFeatures, Limits: l}, 0
+}
+
+func (w Welcome) validate() error {
+	if w.Version == 0 || w.Features &^ knownFeatures != 0 {
+		return Invalid
+	}
+	if w.PeerMode != 0 && w.PeerMode != 1 {
+		return Invalid
+	}
+	if !validInstance(w.Instance) {
+		return Invalid
+	}
+	if w.PeerMode == 0 {
+		if w.Peer == 0 || w.Peer > 16 || w.Epoch == 0 {
+			return Invalid
+		}
+	} else {
+		if w.Peer < 17 || w.Epoch != 1 {
+			return Invalid
+		}
+	}
+	if !w.Limits.within(MaxLimits) || !w.Limits.coversGrid() {
+		return Limit
+	}
+	return nil
+}
+
+func Check(h const *Hello, w const *Welcome) error {
+	if c := h.Offer.rangeFailure(); c != 0 {
+		return c
+	}
+	if w.Version < h.Low || w.Version > h.High {
+		return Invalid
+	}
+	if err := w.validate(); err != nil {
+		return err
+	}
+	if !validPeerMode(h.PeerMode, h.Client) || w.PeerMode != h.PeerMode {
+		return Invalid
+	}
+	if w.Features &^ h.Features != 0 {
+		return Invalid
+	}
+	if !w.Limits.within(h.Limits) {
+		return Limit
+	}
+	return nil
+}
+
+func AppendHello(dst []byte, h const *Hello, sections []Option) ([]byte, error) {
+	if c := h.Offer.failure(); c != 0 {
+		return dst, c
+	}
+	if !validPeerMode(h.PeerMode, h.Client) {
+		return dst, Invalid
+	}
+	if err := validateHelloSectionTags(sections, h.Low, h.High); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = appendFixed[Hello](dst, *h)
+	next, err := appendSections(dst, n, sections)
+	if err != nil {
+		return dst[:keep], err
+	}
+	dst = next
+	out, err := finishHeader(dst, n, Selected{}, Header{Op: 1})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func AppendWelcome(dst []byte, w const *Welcome, sections []Option) ([]byte, error) {
+	if err := w.validate(); err != nil {
+		return dst, err
+	}
+	if err := validateWelcomeSectionTags(sections, w.Version); err != nil {
+		return dst, err
+	}
+	keep := len(dst)
+	dst, n := reserveHeader(dst)
+	dst = appendFixed[Welcome](dst, *w)
+	next, err := appendSections(dst, n, sections)
+	if err != nil {
+		return dst[:keep], err
+	}
+	dst = next
+	out, err := finishHeader(dst, n, Selected{}, Header{Op: 2})
+	if err != nil {
+		return dst[:keep], err
+	}
+	return out, nil
+}
+
+func DecodeHello(frame const []byte, host Offer) (Hello, error) {
+	_ = DecodeHelloPrefix(frame, host)?
+	n := little32(frame)
+	if n < HelloFixedSize {
+		return Hello{}, Invalid
+	}
+	if uint64(len(frame)) != uint64(n) {
+		return Hello{}, ErrLength
+	}
+	f := fields{rest: frame[HeaderSize:]}
+	var h Hello
+	readFixed[Hello](&f, &h)?
+	if err := checkHelloSections(&f, h.Low, h.High); err != nil {
+		return Hello{}, err
+	}
+	if !validPeerMode(h.PeerMode, h.Client) {
+		return Hello{}, Invalid
+	}
+	return h, nil
+}
+
+func DecodeAnswer(frame const []byte) (Welcome, Code, error) {
+	h := DecodeHeader(frame, Selected{}, Host)?
+	f := fields{rest: frame[HeaderSize:]}
+	if h.Op == 3 {
+		c := f.failure()?
+		return Welcome{}, c, nil
+	}
+	var w Welcome
+	readFixed[Welcome](&f, &w)?
+	if err := checkWelcomeSections(&f, w.Version); err != nil {
+		return Welcome{}, 0, err
+	}
+	if err := w.validate(); err != nil {
+		return Welcome{}, 0, err
+	}
+	return w, 0, nil
+}
+
+type Option struct {
+	Tag   uint16
+	Value const []byte
+}
+
+func validateHelloSectionTags(sections []Option, low, high uint16) error {
+	var last uint16
+	for _, sec := range sections {
+		if sec.Tag <= last || sec.Tag < low || sec.Tag > high {
+			return Invalid
+		}
+		last = sec.Tag
+	}
+	return nil
+}
+
+func validateWelcomeSectionTags(sections []Option, version uint16) error {
+	if len(sections) > 1 {
+		return Invalid
+	}
+	for _, sec := range sections {
+		if sec.Tag != version {
+			return Invalid
+		}
+	}
+	return nil
+}
+
+func appendSections(dst []byte, n int, sections []Option) ([]byte, error) {
+	var o optionalFields
+	for _, sec := range sections {
+		frameLen := uint32(len(dst) - n)
+		space := uint32(0)
+		if frameLen < NegotiationLimit {
+			space = uint32(NegotiationLimit) - frameLen
+		}
+		dst = o.append(dst, sec.Tag, sec.Value, space)?
+	}
+	return dst, nil
+}
+
+func HelloSections(frame const []byte) iter.Seq[Option] {
+	f := fields{rest: frame[HelloFixedSize:]}
+	for len(f.rest) != 0 {
+		var h optionalHeader
+		if err := readFixed[optionalHeader](&f, &h); err != nil {
+			return
+		}
+		yield Option{Tag: h.tag, Value: f.rest[:h.length:h.length]}
+		f.rest = f.rest[h.length:]
+	}
+}
+
+func WelcomeSections(frame const []byte) iter.Seq[Option] {
+	f := fields{rest: frame[WelcomeFixedSize:]}
+	for len(f.rest) != 0 {
+		var h optionalHeader
+		if err := readFixed[optionalHeader](&f, &h); err != nil {
+			return
+		}
+		yield Option{Tag: h.tag, Value: f.rest[:h.length:h.length]}
+		f.rest = f.rest[h.length:]
+	}
+}
+
+func checkHelloSections(f *fields, low, high uint16) error {
+	if len(f.rest) > optionalBudget {
+		return Invalid
+	}
+	var last uint16
+	for len(f.rest) != 0 {
+		var h optionalHeader
+		readFixed[optionalHeader](f, &h)?
+		if h.tag <= last || h.tag < low || h.tag > high {
+			return Invalid
+		}
+		_ = f.take(h.length)?
+		last = h.tag
+	}
+	return nil
+}
+
+func checkWelcomeSections(f *fields, version uint16) error {
+	if len(f.rest) > optionalBudget {
+		return Invalid
+	}
+	var last uint16
+	count := 0
+	for len(f.rest) != 0 {
+		var h optionalHeader
+		readFixed[optionalHeader](f, &h)?
+		if h.tag <= last || h.tag != version {
+			return Invalid
+		}
+		_ = f.take(h.length)?
+		last = h.tag
+		count++
+		if count > 1 {
+			return Invalid
+		}
+	}
+	return nil
+}
+
+func AppendFailure(dst []byte, s Selected, req uint64, c Code) ([]byte, error) {
+	msg := c.Message()
+	if msg == "" {
+		return dst, Invalid
+	}
+	h := Header{uint32(30 + len(msg)), s.Version, 3, s.Epoch, req}
+	b, err := AppendHeader(dst, h, s, Host)
+	if err != nil {
+		return dst, err
+	}
+	b = appendFixed[Code](b, c)
+	return appendText(b, const []byte(msg), 64)
+}
+
+func (f *fields) failure() (Code, error) {
+	var c Code
+	readFixed[Code](f, &c)?
+	text := f.text(64)?
+	message := c.Message()
+	if message == "" || len(text) != len(message) || len(f.rest) != 0 {
+		return 0, Invalid
+	}
+	for i, b := range text {
+		if message[i] != b {
+			return 0, Invalid
+		}
+	}
+	return c, nil
+}

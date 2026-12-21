@@ -1,0 +1,29 @@
+SPECIFICATION Spec
+CONSTANTS
+    LastEpoch = 2
+    PeerCount = 3
+    LastToken = 2
+INVARIANT ReachLiveOnly
+INVARIANT ReachExitDuringPark
+INVARIANT ReachExitedAcquire
+INVARIANT ReachParkedAcquire
+INVARIANT ReachReauthorizationEnabled
+INVARIANT ReachNoIdleWait
+PROPERTY ReachExitPermanent
+PROPERTY ReachFreshAcquireRequired
+PROPERTY ReachReauthorizationPreservesDelivery
+PROPERTY ReachPendingResult
+PROPERTY ReachStartedWithRight
+PROPERTY ReachGrantEnd
+PROPERTY ReachPreserveObligation
+PROPERTY ReachOrderedDelivery
+INVARIANT ReachResponsiveWriter
+PROPERTY ReachAdmissionOrder
+PROPERTY ReachGrantInOrder
+PROPERTY ReachCancelPreservesOrder
+PROPERTY ReachSizeRequiresLease
+PROPERTY ReachStaleEpochIgnored
+INVARIANT ReachLeaseHandoff
+PROPERTY ReachResizeBeforeHeld
+INVARIANT ReachAcquireWhileNoticeInWriter
+PROPERTY ReachStartWaitsForFinalFinish

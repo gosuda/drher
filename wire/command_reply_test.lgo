@@ -1,0 +1,271 @@
+package wire
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+const zeroSerialPane uint64 = 1 << 58
+
+func mustPass(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustFail(t *testing.T, err error, want error) {
+	t.Helper()
+	if err != want {
+		t.Fatalf("%v, want %v", err, want)
+	}
+}
+
+func u64Payload(vals ...uint64) []byte {
+	var out []byte
+	for _, v := range vals {
+		out = binary.LittleEndian.AppendUint64(out, v)
+	}
+	return out
+}
+
+func rawPaneFrame(op uint16, req uint64, payload []byte) []byte {
+	frame := make([]byte, 24, 24+len(payload))
+	binary.LittleEndian.PutUint32(frame[0:4], uint32(24+len(payload)))
+	binary.LittleEndian.PutUint16(frame[4:6], 1)
+	binary.LittleEndian.PutUint16(frame[6:8], op)
+	binary.LittleEndian.PutUint64(frame[8:16], 1)
+	binary.LittleEndian.PutUint64(frame[16:24], req)
+	return append(frame, payload...)
+}
+
+func rawReplyFrame(req uint64, r ReplyReq) []byte {
+	payload := u64Payload(r.Pane, r.Watch, r.Run, r.Prompt)
+	payload = append(payload, r.Kind, r.Action)
+	payload = binary.LittleEndian.AppendUint32(payload, uint32(len(r.Text)))
+	payload = append(payload, r.Text...)
+	return rawPaneFrame(28, req, payload)
+}
+
+func decodeUnwatchPane(frame []byte, sel Selected) (uint64, error) {
+	pane, _, _, err := DecodeUnwatch(frame, sel)
+	if err != nil {
+		return 0, err
+	}
+	return pane, nil
+}
+
+func decodeAcquirePane(frame []byte, sel Selected) (uint64, error) {
+	pane, _, err := DecodeAcquire(frame, sel)
+	if err != nil {
+		return 0, err
+	}
+	return pane, nil
+}
+
+func decodeResizePane(frame []byte, sel Selected) (uint64, error) {
+	v, _, err := DecodeResize(frame, sel)
+	if err != nil {
+		return 0, err
+	}
+	return v.Pane, nil
+}
+
+func decodeReleasePane(frame []byte, sel Selected) (uint64, error) {
+	v, _, err := DecodeRelease(frame, sel)
+	if err != nil {
+		return 0, err
+	}
+	return v.Pane, nil
+}
+
+func decodeSeenPane(frame []byte, sel Selected) (uint64, error) {
+	v, _, err := DecodeSeen(frame, sel)
+	if err != nil {
+		return 0, err
+	}
+	return v.Pane, nil
+}
+
+func decodeLeasePane(frame []byte, sel Selected) (uint64, error) {
+	v, _, err := DecodeLease(frame, sel)
+	if err != nil {
+		return 0, err
+	}
+	return v.Pane, nil
+}
+
+func decodeLeaseEndedPane(frame []byte, sel Selected) (uint64, error) {
+	v, err := DecodeLeaseEnded(frame, sel)
+	if err != nil {
+		return 0, err
+	}
+	return v.Pane, nil
+}
+
+func appendUnwatchPane(dst []byte, sel Selected, req uint64, pane uint64) ([]byte, error) {
+	return AppendUnwatch(dst, sel, req, UnwatchReq{Pane: pane, Watch: 7})
+}
+
+func appendAcquirePane(dst []byte, sel Selected, req uint64, pane uint64) ([]byte, error) {
+	return AppendAcquire(dst, sel, req, pane)
+}
+
+func appendResizePane(dst []byte, sel Selected, req uint64, pane uint64) ([]byte, error) {
+	return AppendResize(dst, sel, req, ResizeReq{Pane: pane, Lease: 9, Size: Size{Columns: 10, Rows: 5}})
+}
+
+func appendReleasePane(dst []byte, sel Selected, req uint64, pane uint64) ([]byte, error) {
+	return AppendRelease(dst, sel, req, ReleaseReq{Pane: pane, Lease: 9})
+}
+
+func appendSeenPane(dst []byte, sel Selected, req uint64, pane uint64) ([]byte, error) {
+	return AppendSeen(dst, sel, req, SeenReq{Pane: pane, Run: 8, Completion: 9})
+}
+
+func appendLeasePane(dst []byte, sel Selected, req uint64, pane uint64) ([]byte, error) {
+	return AppendLease(dst, sel, req, LeaseGrant{Pane: pane, Lease: req, Duration: 100})
+}
+
+func appendLeaseEndedPane(dst []byte, sel Selected, _ uint64, pane uint64) ([]byte, error) {
+	return AppendLeaseEnded(dst, sel, LeaseEndedNt{Pane: pane, Lease: 9})
+}
+
+type paneDecode func(frame []byte, sel Selected) (uint64, error)
+
+type paneEncode func(dst []byte, sel Selected, req uint64, pane uint64) ([]byte, error)
+
+type paneCase struct {
+	name   string
+	req    uint64
+	frame  []byte
+	decode paneDecode
+	encode paneEncode
+}
+
+func paneCases(legal uint64) []paneCase {
+	resize := u64Payload(legal, 9)
+	resize = binary.LittleEndian.AppendUint16(resize, 10)
+	resize = binary.LittleEndian.AppendUint16(resize, 5)
+	lease := u64Payload(legal, 99)
+	lease = binary.LittleEndian.AppendUint32(lease, 100)
+	return []paneCase{
+		{name: "Unwatch", req: 78, frame: rawPaneFrame(21, 78, u64Payload(legal, 7)), decode: decodeUnwatchPane, encode: appendUnwatchPane},
+		{name: "Acquire", req: 79, frame: rawPaneFrame(25, 79, u64Payload(legal)), decode: decodeAcquirePane, encode: appendAcquirePane},
+		{name: "Resize", req: 80, frame: rawPaneFrame(26, 80, resize), decode: decodeResizePane, encode: appendResizePane},
+		{name: "Release", req: 81, frame: rawPaneFrame(27, 81, u64Payload(legal, 9)), decode: decodeReleasePane, encode: appendReleasePane},
+		{name: "Seen", req: 82, frame: rawPaneFrame(29, 82, u64Payload(legal, 8, 9)), decode: decodeSeenPane, encode: appendSeenPane},
+		{name: "Lease", req: 99, frame: rawPaneFrame(35, 99, lease), decode: decodeLeasePane, encode: appendLeasePane},
+		{name: "LeaseEnded", req: 0, frame: rawPaneFrame(36, 0, u64Payload(legal, 9)), decode: decodeLeaseEndedPane, encode: appendLeaseEndedPane},
+	}
+}
+
+func checkWatchRaw(t *testing.T, sel Selected) {
+	frame := rawPaneFrame(20, 77, u64Payload(zeroSerialPane))
+	pane, req, err := DecodeWatch(frame, sel)
+	if err != nil {
+		t.Fatalf("watch legal pane decode: %v", err)
+	}
+	if pane != zeroSerialPane || req != 77 {
+		t.Fatalf("watch legal pane decode: pane %d request %d", pane, req)
+	}
+	out, err := AppendWatch(nil, sel, 78, zeroSerialPane)
+	if err != nil {
+		t.Fatalf("watch legal pane encode: %v", err)
+	}
+	if len(out) < 32 || binary.LittleEndian.Uint64(out[16:24]) != 78 || binary.LittleEndian.Uint64(out[24:32]) != zeroSerialPane {
+		t.Fatalf("watch legal pane encode: %x", out)
+	}
+	if _, err := AppendWatch(nil, sel, 79, 0); err != Invalid {
+		t.Fatalf("watch zero pane encode: %v, want Invalid", err)
+	}
+	zero := append([]byte(nil), frame...)
+	binary.LittleEndian.PutUint64(zero[24:32], 0)
+	if _, _, err := DecodeWatch(zero, sel); err != Invalid {
+		t.Fatalf("watch zero pane decode: %v, want Invalid", err)
+	}
+}
+
+func TestCommandPaneIDWithZeroSerial(t *testing.T) {
+	sel := sessionSel()
+	checkWatchRaw(t, sel)
+	for _, c := range paneCases(zeroSerialPane) {
+		pane, err := c.decode(c.frame, sel)
+		if err != nil {
+			t.Fatalf("%s legal pane decode: %v", c.name, err)
+		}
+		if pane != zeroSerialPane {
+			t.Fatalf("%s legal pane decode: pane %d", c.name, pane)
+		}
+		zero := append([]byte(nil), c.frame...)
+		binary.LittleEndian.PutUint64(zero[24:32], 0)
+		_, err = c.decode(zero, sel)
+		mustFail(t, err, Invalid)
+		out, err := c.encode(nil, sel, c.req, zeroSerialPane)
+		if err != nil {
+			t.Fatalf("%s legal pane encode: %v", c.name, err)
+		}
+		if len(out) < 32 || binary.LittleEndian.Uint64(out[16:24]) != c.req || binary.LittleEndian.Uint64(out[24:32]) != zeroSerialPane {
+			t.Fatalf("%s legal pane encode: %x", c.name, out)
+		}
+	}
+}
+
+func TestReplyKind1MultilineTextLimits(t *testing.T) {
+	sel := sessionSel()
+	sel.Limits.Input = 17
+	text := []byte("line\tone\nline two")
+	r := ReplyReq{Pane: zeroSerialPane, Watch: 2, Run: 3, Prompt: 4, Kind: 1, Action: 0, Text: text}
+	err := CheckReplyArgs(r)
+	mustPass(t, err)
+	got, req, err := DecodeReply(rawReplyFrame(90, r), sel)
+	if err != nil {
+		t.Fatalf("kind 1 raw decode: %v", err)
+	}
+	if req != 90 || got.Pane != r.Pane || got.Kind != 1 || string(got.Text) != string(text) {
+		t.Fatalf("kind 1 raw decode: %v request %d", got, req)
+	}
+	out, err := AppendReply(nil, sel, 91, r)
+	if err != nil {
+		t.Fatalf("kind 1 encode: %v", err)
+	}
+	if len(out) != 79 ||
+		binary.LittleEndian.Uint64(out[24:32]) != zeroSerialPane ||
+		binary.LittleEndian.Uint32(out[58:62]) != 17 ||
+		string(out[62:79]) != string(text) {
+		t.Fatalf("kind 1 encode: %x", out)
+	}
+	over := r
+	over.Text = append(append([]byte(nil), text...), 'x')
+	_, err = AppendReply(nil, sel, 92, over)
+	mustFail(t, err, Limit)
+	_, _, err = DecodeReply(rawReplyFrame(93, over), sel)
+	mustFail(t, err, Invalid)
+	bad := r
+	bad.Text = []byte{'x', 0xff, '\n'}
+	_, err = AppendReply(nil, sel, 94, bad)
+	mustFail(t, err, Invalid)
+	err = CheckReplyArgs(bad)
+	mustFail(t, err, Invalid)
+	_, _, err = DecodeReply(rawReplyFrame(95, bad), sel)
+	mustFail(t, err, Invalid)
+	decision := r
+	decision.Kind = 2
+	decision.Action = 2
+	err = CheckReplyArgs(decision)
+	mustFail(t, err, Invalid)
+	decisionText := r
+	decisionText.Kind = 2
+	decisionText.Action = 1
+	decisionText.Text = []byte("x")
+	wire, err := AppendReply(nil, sel, 96, decisionText)
+	if err != nil {
+		t.Fatalf("kind 2 wire encode: %v", err)
+	}
+	decoded, _, err := DecodeReply(wire, sel)
+	if err != nil {
+		t.Fatalf("kind 2 wire decode: %v", err)
+	}
+	err = CheckReplyArgs(decoded)
+	mustFail(t, err, Invalid)
+}
