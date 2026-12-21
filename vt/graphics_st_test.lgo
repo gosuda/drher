@@ -1,0 +1,76 @@
+package vt_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+const kittySTImage = "\x1b_Ga=T,i=63,s=1,v=1;AQIDBA=="
+
+func TestKittyWaitsForCompleteSTAtEverySplit(t *testing.T) {
+	for _, frame := range []string{
+		kittySTImage + "\x1b\\",
+		kittySTImage + "\x9c",
+		"\x1b_Ga=T,i=63,s=1,v=1,m=1;AQID\x1b\\\x1b_Gm=0;BA==\x1b\\",
+	} {
+		input := []byte(frame)
+		for split := range len(input) {
+			term := newTerm(t, 8, 3)
+			if reply := term.Feed(input[:split]); len(reply) != 0 || len(term.Placements()) != 0 {
+				t.Fatalf("prefix %q replied %q or displayed", input[:split], reply)
+			}
+			reply := term.Feed(input[split:])
+			pics := term.Placements()
+			if string(reply) != "\x1b_Gi=63;OK\x1b\\" || len(pics) != 1 || pics[0].Image.RGBA != "\x01\x02\x03\x04" {
+				t.Fatalf("%q split at %d: reply %q, placements %d", frame, split, reply, len(pics))
+			}
+		}
+	}
+}
+
+func TestKittyUnpairedEscapeNeverStoresOrReplies(t *testing.T) {
+	for _, tc := range []struct{ suffix, reply string }{
+		{"", ""}, {"[6n", "\x1b[1;1R"}, {"\x1b\\", ""}, {"\x9c", ""},
+	} {
+		input := []byte(kittySTImage + "\x1b" + tc.suffix)
+		for split := range len(input)+1 {
+			term := newTerm(t, 8, 3)
+			reply := term.Feed(input[:split])
+			reply = append(reply, term.Feed(input[split:])...)
+			term.Finish()
+			if string(reply) != tc.reply || len(term.Placements()) != 0 {
+				t.Fatalf("ESC + %q split at %d: reply %q or unexpected image", tc.suffix, split, reply)
+			}
+			if put := term.Feed([]byte("\x1b_Ga=p,i=63;\x1b\\")); string(put) != "\x1b_Gi=63;ENOENT\x1b\\" {
+				t.Fatalf("ESC + %q split at %d retained the asset: %q", tc.suffix, split, put)
+			}
+		}
+	}
+}
+
+func TestKittyInterruptedFinalChunkDiscardsItsPrefix(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	first := term.Feed([]byte("\x1b_Ga=T,i=63,s=1,v=1,m=1;AQID\x1b\\\x1b_Gm=0;BA==\x1b"))
+	next := term.Feed([]byte("[6n\x1b_Gm=0;BA==\x1b\\"))
+	if len(first) != 0 || string(next) != "\x1b[1;1R" || len(term.Placements()) != 0 {
+		t.Fatalf("interrupted chunk committed or survived CSI: replies %q, %q", first, next)
+	}
+}
+
+func TestTokenizerStillReportsStringEndBeforeEscapeDispatch(t *testing.T) {
+	for _, kind := range []vt.StringKind{vt.APC, vt.SOS, vt.PM} {
+		var scanner vt.Tokenizer
+		var got recording
+		scanner.Feed([]byte{0x1b, byte(kind), 'G', 0x1b}, &got)
+		want := recording{{kind: "start", arg: byte(kind)}, {kind: "put", arg: 'G'}, stringEnd}
+		if !slices.Equal(got, want) {
+			t.Fatalf("string %c at ESC: %+v", kind, got)
+		}
+		scanner.Feed([]byte{'\\'}, &got)
+		if !slices.Equal(got, append(want, escSlash)) {
+			t.Fatalf("string %c after ST: %+v", kind, got)
+		}
+	}
+}

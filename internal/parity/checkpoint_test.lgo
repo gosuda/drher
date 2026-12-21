@@ -1,0 +1,143 @@
+//go:build parity
+
+package parity
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestEmptyFinalLeavesNextScriptFramed(t *testing.T) {
+	p := startScripts(t, time.Minute, smallCap)
+	defer p.close(t)
+	if _, _, err := p.final(script{cols: 9, rows: 1}); err != nil {
+		t.Fatal(err)
+	}
+	p.require(t, "after initial record", script{name: "next", cols: 2, rows: 1, steps: []step{feed("A")}})
+}
+
+func TestEmptySeedLeavesNextScriptFramed(t *testing.T) {
+	p := startScripts(t, time.Minute, smallCap)
+	defer p.close(t)
+	p.requireSeed(t, "empty seed", script{cols: 9, rows: 1})
+	p.require(t, "after initial record", script{name: "next", cols: 2, rows: 1, steps: []step{feed("A")}})
+}
+
+func TestScriptEpochCountsED3AndRISWithoutTrimming(t *testing.T) {
+	s := script{name: "epoch", cols: 8, rows: 2, steps: []step{
+		feed("\x1b[3J"), feed("\x1bc"), feed("A"),
+	}}
+	for _, caps := range []historyCap{{}, smallCap} {
+		p := startScripts(t, time.Minute, caps)
+		scope defer p.close(t)
+		if _, _, err := p.final(s); err != nil {
+			t.Fatal(err)
+		}
+		want := [...]int{1, 2, 2}
+		if len(p.marks) != len(want) {
+			t.Fatalf("caps %v: got %d checkpoints, want %d", caps, len(p.marks), len(want))
+		}
+		for i, epoch := range want {
+			m := p.marks[i]
+			if m.epoch != epoch || m.trim != 0 {
+				t.Errorf("caps %v step %d: epoch %d trim %d, want epoch %d trim 0", caps, i, m.epoch, m.trim, epoch)
+			}
+		}
+	}
+}
+
+func TestExplicitLinkIDOnlyChangeOnConsecutiveRows(t *testing.T) {
+	p := startScripts(t, time.Minute, smallCap)
+	defer p.close(t)
+	const a = "\x1b]8;id=a;x\x07A\x1b]8;;\x07"
+	const b = "\x1b]8;id=b;x\x07A\x1b]8;;\x07"
+	s := script{name: "id-only", cols: 256, rows: 2, steps: []step{
+		feed(a + "\r\n" + a),
+		feed("\x1b[H" + b),
+	}}
+	p.require(t, "explicit id only", s)
+}
+
+func TestScriptGridRetainsOnlyValidatedCells(t *testing.T) {
+	var grids [2]scriptGrid
+	parse := func(text string) (Dump, error) {
+		p := parser{rest: text, script: true, grids: grids[:]}
+		return p.parse()
+	}
+	long := strings.Replace(scriptRecords, "U+D55C,U+0301", "U+D55C"+strings.Repeat(",U+0301", 32), 1)
+	first, err := parse(long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectRows(first.Rows)
+	second, err := parse(long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Rows[0].Cells[0].Text != "한"+strings.Repeat("\u0301", 30) || second.Rows[0].Cells[0].Text != "한"+strings.Repeat("\u0301", 32) {
+		t.Fatal("projection changed the next raw observation or split a scalar")
+	}
+	changed := strings.Replace(long, "#00ff01", "#00ff02", 1)
+	next, err := parse(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Rows[0].Cells[0].Background != "#00ff02" || next.Other.Rows[0].Cells[0].Background != "#00ff01" {
+		t.Fatal("a one-byte change was lost or crossed screens")
+	}
+	for _, fault := range []struct{ from, to, record string }{
+		{"prompt 1 input 1 line", "prompt 0 output 0 none", "row 0"},
+		{"reply 1 ", "reply 2 ", "reply 2 "},
+	} {
+		text := strings.Replace(changed, fault.from, fault.to, 1)
+		_, err := parse(text)
+		failure, ok := errors.AsType[*ParseError](err)
+		if !ok || failure.Line != 1+strings.Count(text[:strings.Index(text, fault.record)], "\n") {
+			t.Errorf("expected a located failure at %q, got %v", fault.record, err)
+		}
+	}
+}
+
+func TestTrailingRunHasStableDiagnostic(t *testing.T) {
+	var grids [2]scriptGrid
+	warm := parser{rest: scriptRecords, script: true, grids: grids[:]}
+	if _, err := warm.parse(); err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(scriptRecords, "other primary\n", "repeat-cells 1 2\nother primary\n", 1)
+	cached := parser{rest: text, script: true, grids: grids[:]}
+	fresh := parser{rest: text, script: true}
+	_, a := cached.parse()
+	_, b := fresh.parse()
+	if a == nil || b == nil || a.Error() != b.Error() {
+		t.Fatalf("trailing run with and without prior frame: %v, %v", a, b)
+	}
+}
+
+func TestRepeatedCellsKeepRowFlagsAndIndependentEdits(t *testing.T) {
+	a, b := sample(), sample()
+	a.Rows = append(a.Rows, a.Rows[0])
+	b.Rows = append(b.Rows, b.Rows[0])
+	b.Rows[1].Continuation = true
+	if diff := Compare(a, b); !strings.HasPrefix(diff, "row 1 continuation:") {
+		t.Fatalf("missed row flag on repeated cells: %q", diff)
+	}
+	b.Rows[1] = sampleScreen().Rows[0]
+	b.Rows[1].Cells[0].Protected = false
+	if diff := Compare(a, b); !strings.HasPrefix(diff, "row 1 col 0 Protected:") {
+		t.Fatalf("missed independent cell change: %q", diff)
+	}
+	if len(a.Rows[1].Cells) != 2 || len(b.Rows[1].Cells) != 2 {
+		t.Fatal("comparison consumed a repeated row")
+	}
+}
+
+func TestIdenticalGlyphsRetainCurrentProtection(t *testing.T) {
+	p := startScripts(t, time.Minute, smallCap)
+	defer p.close(t)
+	p.require(t, "protection changes on overwrite", script{cols: 12, rows: 2, steps: []step{
+		feed("X"), feed("\r\x1b[1\"qX"), feed("\r\x1b[0\"qX"),
+	}})
+}

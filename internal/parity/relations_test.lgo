@@ -108,6 +108,61 @@ func checkLayout(t *testing.T, before, edge, after string) {
 	}
 }
 
+func TestDetachedTailOnlyInScriptRows(t *testing.T) {
+	const tail = "c 1 - spacer_tail - - - --------u0 - 1 output 0\n"
+	_, old, _ := strings.Cut(screenBody, "history 0\n")
+	for _, first := range []string{
+		"c 0 - narrow - p1 - --------u0 - 0 output 2\n",
+		"c 0 - narrow - #00ff01 - --------u0 - 0 output 3\n",
+		"c 0 - narrow - - - --------u0 - 0 output 0\n",
+	} {
+		row := "row 0 wrap=0 cont=0 none\n" + first + tail
+		if _, err := Parse(strings.Replace(records, old, row, 1)); err == nil {
+			t.Errorf("standalone dump accepted a detached tail after %q", first)
+		}
+		p := parser{rest: row + "row 1 wrap=0 cont=1 none\nsame-cells\n", script: true, cellBudget: 2}
+		base, err := p.row(nil, nil, 2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared, err := p.row([]Row{base}, nil, 2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := base.Cells[1]
+		if c.Width != "spacer_tail" || !c.Protected || c.ContentTag != "codepoint" || shared.Cells[1] != c || !shared.Continuation {
+			t.Errorf("lost detached tail after %q: %+v, shared %+v", first, base, shared)
+		}
+	}
+}
+
+func TestScriptRejectsMalformedDetachedTails(t *testing.T) {
+	const blank = "- narrow - - - --------u0 - 0 output 0\n"
+	const tail = "- spacer_tail - - - --------u0 - 1 output 0\n"
+	for _, tc := range []struct {
+		first, second string
+		line int
+	}{
+		{tail, blank, 2},
+		{"- spacer_head - - - --------u0 - 0 output 0\n", tail, 2},
+		{"U+4E00 wide - - - --------u0 - 0 output 0\n", blank, 3},
+		{blank, "- spacer_tail - - - --------u0 - 0 output 0\n", 3},
+		{"U+0041 narrow - - - --------u0 - 0 output 0\n", tail, 3},
+		{"- narrow - - - --------u0 - 1 output 0\n", tail, 3},
+		{"- narrow - p1 - --------u0 - 0 output 0\n", tail, 3},
+		{"- narrow - - - B-------u0 - 0 output 0\n", tail, 3},
+		{blank, "U+0041 spacer_tail - - - --------u0 - 1 output 0\n", 3},
+		{blank, "U+0041,U+0301 spacer_tail - - - --------u0 - 1 output 1\n", 3},
+		{blank, "- spacer_tail - p1 - --------u0 - 1 output 2\n", 3},
+	} {
+		row := "row 0 wrap=0 cont=0 none\nc 0 " + tc.first + "c 1 " + tc.second
+		p := parser{rest: row, script: true, cellBudget: 2}
+		if _, err := p.row(nil, nil, 2, false); err == nil || p.line != tc.line {
+			t.Errorf("expected rejection on line %d of %q, got line %d: %v", tc.line, row, p.line, err)
+		}
+	}
+}
+
 func TestHyperlinkPayloadLimits(t *testing.T) {
 	for _, token := range []string{"e61:62", "i2:62"} {
 		prefix, suffix, _ := strings.Cut(records, token)

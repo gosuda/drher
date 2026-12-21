@@ -1,0 +1,300 @@
+package vt_test
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func TestTerminalResizeReflowsWideRowsAndClampsCursor(t *testing.T) {
+	term := newTerm(t, 6, 3)
+	term.Feed([]byte("ab한cd\x1b[?2026h"))
+	initial := picture(t, term)
+	if err := term.Resize(screen.Size{Columns: 3, Rows: 4}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	expectRow(t, v.State, 0, "ab ")
+	expectRow(t, v.State, 1, "한c")
+	expectRow(t, v.State, 2, "d  ")
+	if c := v.State.Metadata().Cursor; c.Row != 2 || c.Column != 1 || v.PendingWrap || v.DEC[2026] {
+		t.Fatalf("cursor/sync after reflow: %+v pending=%v sync=%v", c, v.PendingWrap, v.DEC[2026])
+	}
+	if err := term.Resize(initial.Size()); err != nil {
+		t.Fatal(err)
+	}
+	expectRow(t, picture(t, term), 0, "ab한cd")
+	expectRow(t, initial, 0, "ab한cd")
+	term.Feed([]byte("\x1b[?2026h"))
+	if err := term.Resize(screen.Size{Rows: 1, Columns: screen.MaxColumns+1}); !errors.Is(err, screen.ErrSize) {
+		t.Fatalf("invalid resize: %v", err)
+	}
+	if !inspect(t, term).DEC[2026] || picture(t, term).Size() != initial.Size() {
+		t.Fatal("invalid resize mutated prior state")
+	}
+}
+
+func TestTerminalResizePullsHistoryWithoutReflowingAlternate(t *testing.T) {
+	term := newTerm(t, 5, 2)
+	term.Feed([]byte("one\r\ntwo\r\nthree\x1b[?1049h\x1b[Habc한"))
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 5}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	expectRow(t, v.State, 0, "abc ")
+	expectRow(t, v.State, 1, "    ")
+	term.Feed([]byte("\x1b[?1049l"))
+	v = inspect(t, term)
+	expectRow(t, v.State, 0, "one ")
+	expectRow(t, v.State, 1, "two ")
+	expectRow(t, v.State, 2, "thre")
+	expectRow(t, v.State, 3, "e   ")
+	if len(v.History) != 0 || v.State.Metadata().Cursor.Row != 3 {
+		t.Fatal("primary saved cursor and history did not move with text")
+	}
+}
+
+func TestTerminalOverwriteRetiresWrapSpacer(t *testing.T) {
+	for x, input := range []string{"abc界\rX", "abc界\x1b[2;2HX"} {
+		term := newTerm(t, 4, 3)
+		term.Feed([]byte(input))
+		if err := term.Resize(screen.Size{Columns: 8, Rows: 3}); err != nil {
+			t.Fatal(err)
+		}
+		row := picture(t, term).Row(0)
+		if row[3].Cluster != "" || row[4+x].Cluster != "X" {
+			t.Errorf("overwritten spacer lost after %q", input)
+		}
+	}
+}
+
+func TestTerminalGrowthPreservesActiveWindow(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("A\r\nB\r\nC\x1b[H"))
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 3}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	expectRow(t, v.State, 0, "B   ")
+	expectRow(t, v.State, 1, "C   ")
+	expectRow(t, v.State, 2, "    ")
+	if len(v.History) != 1 || v.History[0].Cells[0].Cluster != "A" || v.State.Metadata().Cursor.Row != 0 {
+		t.Fatal("growth pulled history past a non-bottom cursor")
+	}
+}
+
+func TestTerminalReflowAfterClearPreservesWindow(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("A\r\nB\r\nC\x1b[H\x1b[2J"))
+	if err := term.Resize(screen.Size{Columns: 5, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	expectRow(t, v.State, 0, "     ")
+	if len(v.History) != 1 || v.State.Metadata().Cursor.Row != 0 {
+		t.Fatal("cleared row returned from history")
+	}
+}
+
+func TestTerminalShrinkTrimsPaintNotText(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("A\x1b[41m\x1b[J"))
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	expectRow(t, v.State, 0, "A   ")
+	if len(v.History) != 0 || v.State.Row(1)[3].Style.Background.RedOrIndex != 1 {
+		t.Fatal("shrink removed the wrong number of painted rows")
+	}
+}
+
+func TestTerminalResizeHomesDisplacedPins(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("A\r\nB\r\nC\x1b[1;3H\x1b7"))
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("X\x1b8Y"))
+	expectRow(t, picture(t, term), 0, "Y   ")
+}
+
+func TestTerminalAbsentSaveRestoresHome(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("A\r\nB\r\nC"))
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 3}); err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("\x1b8X"))
+	expectRow(t, picture(t, term), 0, "X   ")
+}
+
+func TestTerminalBlankSavePinsRowNotPadding(t *testing.T) {
+	term := newTerm(t, 6, 3)
+	term.Feed([]byte("A\x1b[1;6H\x1b7\x1b[H"))
+	if err := term.Resize(screen.Size{Columns: 3, Rows: 3}); err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("\x1b8X"))
+	if picture(t, term).Row(0)[2].Cluster != "X" {
+		t.Error("saved trailing blank became printable padding")
+	}
+	term = newTerm(t, 4, 3)
+	term.Feed([]byte("A\x1b[3;1H\x1b7\x1b[H"))
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	if len(v.History) != 1 || v.History[0].Cells[0].Cluster != "A" {
+		t.Fatal("saved blank row was trimmed")
+	}
+}
+
+func TestTerminalReflowPinsSkippedTail(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("ab界\x1b[1;4H"))
+	if err := term.Resize(screen.Size{Columns: 1, Rows: 3}); err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("X"))
+	state := picture(t, term)
+	expectRow(t, state, 0, "a")
+	expectRow(t, state, 1, "b")
+	expectRow(t, state, 2, "X")
+}
+
+func TestTerminalReflowIgnoresEmptyContinuation(t *testing.T) {
+	term := newTerm(t, 3, 3)
+	term.Feed([]byte("abcX\x1b[2;1H\x1b[2K\x1b[3;1HZ"))
+	if err := term.Resize(screen.Size{Columns: 5, Rows: 3}); err != nil {
+		t.Fatal(err)
+	}
+	expectRow(t, picture(t, term), 0, "abcZ ")
+}
+
+func TestTerminalCharacterEditsRetireSpacer(t *testing.T) {
+	for _, command := range []string{"\x1b[2X", "\x1b[2P"} {
+		term := newTerm(t, 4, 2)
+		term.Feed([]byte("abc界Z\x1b[2;1H" + command))
+		if err := term.Resize(screen.Size{Columns: 8, Rows: 2}); err != nil {
+			t.Fatal(err)
+		}
+		x := 6
+		if command == "\x1b[2P" {
+			x = 4
+		}
+		if picture(t, term).Row(0)[x].Cluster != "Z" {
+			t.Errorf("stale spacer after %q", command)
+		}
+	}
+}
+
+func TestTerminalNonReflowWideningDropsOldSpacer(t *testing.T) {
+	term := newTerm(t, 3, 2)
+	term.Feed([]byte("ab界\x1b[?7l"))
+	if err := term.Resize(screen.Size{Columns: 5, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("\x1b[?7h"))
+	if err := term.Resize(screen.Size{Columns: 8, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	state := picture(t, term)
+	expectRow(t, state, 0, "ab      ")
+	expectRow(t, state, 1, "界      ")
+}
+
+func TestTerminalColumnModeRequiresPermissionAndErases(t *testing.T) {
+	term := newTerm(t, 12, 2)
+	term.Feed([]byte("a\x1b[?3h"))
+	v := inspect(t, term)
+	if v.DEC[3] || v.State.Size().Columns != 12 || v.State.Row(0)[0].Cluster != "a" {
+		t.Fatal("DECCOLM changed a screen without mode 40")
+	}
+	term.Feed([]byte("\x1b[?40;3h"))
+	v = inspect(t, term)
+	if !v.DEC[3] || v.State.Size().Columns != 132 || v.State.Row(0)[0].Cluster != "" || v.State.Metadata().Cursor.Column != 0 {
+		t.Fatal("DECCOLM did not select 132 columns and clear/home")
+	}
+	term.Feed([]byte("B\x1b[?3l"))
+	if s := picture(t, term); s.Size().Columns != 80 || s.Row(0)[0].Cluster != "" {
+		t.Fatal("DECCOLM reset did not select and clear 80 columns")
+	}
+}
+
+func TestTerminalWideningReclaimsCollapsedWrap(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("A\r\nBCDEF"))
+	if err := term.Resize(screen.Size{Columns: 8, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	expectRow(t, v.State, 0, "A       ")
+	expectRow(t, v.State, 1, "BCDEF   ")
+	if len(v.History) != 0 || v.State.Metadata().Cursor.Row != 1 {
+		t.Fatal("unwrapped bottom cursor acquired a trailing blank row")
+	}
+}
+
+func TestTerminalWidenBeforeHeightTrim(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("abcde\r\nZ\x1b[H"))
+	if err := term.Resize(screen.Size{Columns: 8, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	if len(v.History) != 0 || v.State.Metadata().Cursor.Row != 0 {
+		t.Errorf("reflow pushed %d rows into history, cursor %+v", len(v.History), v.State.Metadata().Cursor)
+	}
+	expectRow(t, v.State, 0, "abcde   ")
+	expectRow(t, v.State, 1, "Z       ")
+}
+
+func TestTerminalCropBeforeHeightTrim(t *testing.T) {
+	for _, suffix := range []string{"\x1b[3;4HZ", "\x1b[3;3H界"} {
+		term := newTerm(t, 4, 3)
+		term.Feed([]byte("\x1b[?1049hA\r\nB"+suffix+"\x1b[H"))
+		if err := term.Resize(screen.Size{Columns: 3, Rows: 2}); err != nil {
+			t.Fatal(err)
+		}
+		state := picture(t, term)
+		expectRow(t, state, 0, "A  ")
+		expectRow(t, state, 1, "B  ")
+	}
+}
+
+func TestTerminalWideRetryLeavesPinOnSpacer(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("ab界\x1b[1;3H"))
+	if err := term.Resize(screen.Size{Columns: 3, Rows: 3}); err != nil {
+		t.Fatal(err)
+	}
+	v := inspect(t, term)
+	if c := v.State.Metadata().Cursor; c.Column != 2 || c.Row != 0 || !v.Rows[0].SpacerHeads[2] {
+		t.Fatalf("wide head retry moved cursor: %+v", c)
+	}
+	expectRow(t, v.State, 1, "界 ")
+}
+
+func TestTerminalDisplacedLiveWrapAdvances(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("\x1b[2;1HB\r\nC\x1b[Habcd"))
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 2}); err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("X"))
+	expectRow(t, picture(t, term), 0, "BX  ")
+}
+
+func TestTerminalTrailingSaveFitsDestination(t *testing.T) {
+	term := newTerm(t, 6, 3)
+	term.Feed([]byte("abcde\x1b7\r"))
+	if err := term.Resize(screen.Size{Columns: 3, Rows: 3}); err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("\x1b8X"))
+	state := picture(t, term)
+	expectRow(t, state, 0, "abX")
+	expectRow(t, state, 1, "de ")
+}

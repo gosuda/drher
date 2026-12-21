@@ -1,0 +1,585 @@
+package vt
+
+import (
+	"image"
+	"math"
+	"slices"
+
+	"github.com/gosuda/drher/screen"
+)
+
+// MaxHistoryRows and MaxHistoryCells are the default scrollback: the newest
+// min(MaxHistoryRows, MaxHistoryCells/cols) physical rows stay.
+const (
+	MaxHistoryRows  = 10000
+	MaxHistoryCells = 2097152
+)
+
+type historyLimit struct {
+	rows, cells, bytes int
+}
+
+func (l historyLimit) capRows(cols int) int {
+	return max(0, min(l.rows, l.cells/cols))
+}
+
+// scrollback is a ring of the newest history rows. Eviction drops whole rows and records nothing about them.
+type scrollback struct {
+	lines []line
+	start int
+	count int
+	bytes int
+}
+
+func (r *line) encodedSize() int {
+	n := 3 + 17*len(r.cells)
+	for x := range r.valid() {
+		n += r.clusterBytes(x)
+	}
+	return n
+}
+
+// Both scroll and reflow capture whole lines. Only the newest evicted
+// buffer returns to the active grid; older evictions release their storage.
+// capture returns the rows the history dropped, the captured row included
+// when it does not fit at all.
+func (h *scrollback) capture(r *line, limit historyLimit) int {
+	if h.lines == nil {
+		h.lines = make([]line, limit.capRows(len(r.cells)))
+	}
+	if len(h.lines) == 0 {
+		return 1
+	}
+	if limit.bytes != math.MaxInt {
+		r.encodedBytes = r.encodedSize()
+	}
+	var reuse line
+	dropped := 0
+	for h.count > 0 && (h.count == len(h.lines) || r.encodedBytes > limit.bytes-h.bytes) {
+		reuse = h.lines[h.start]
+		reuse.retire()
+		h.lines[h.start] = line{}
+		h.bytes -= reuse.encodedBytes
+		h.start = (h.start + 1) % len(h.lines)
+		h.count--
+		dropped++
+	}
+	if r.encodedBytes > limit.bytes {
+		return dropped + 1
+	}
+	if reuse.cells == nil {
+		reuse.cells = make([]glyph, len(r.cells))
+	}
+	*h.row(h.count) = *r
+	h.bytes += r.encodedBytes
+	h.count++
+	*r = reuse
+	return dropped
+}
+
+// row returns the i-th oldest row.
+func (h *scrollback) row(i int) *line {
+	return &h.lines[(h.start+i)%len(h.lines)]
+}
+
+func (e *emulator) blank() paint {
+	if e.pen.Background == (screen.Color{}) {
+		return paint{}
+	}
+	p := inked(screen.Style{Background: e.pen.Background}, nil)
+	if e.pen.Background.Kind != screen.Default {
+		p.ink[1] |= erasedInk
+	}
+	return p
+}
+
+func (r *line) fill(start, end int, blank paint) {
+	if touchCells != nil {
+		touchCells(end - start)
+	}
+	r.unmark(start, end)
+	clear(r.cells[start:end])
+	r.color(start, end, blank)
+}
+
+func (r *line) recycle(blank paint) {
+	r.release(0, len(r.cells))
+	clear(r.cells)
+	clear(r.paints)
+	r.paints = r.paints[:0]
+	r.wrapped, r.continuation, r.prompt = false, false, 0
+	r.source, r.start, r.end = -1, 0, 0
+	r.blank = blank.ink == ink{}
+	if !r.blank {
+		r.color(0, len(r.cells), blank)
+	}
+}
+
+func (r *line) split(x int, blank paint) {
+	if x > 0 && x < len(r.cells) && r.cells[x].width == screen.WideTail {
+		r.fill(x-1, x+1, blank)
+		r.changed(x-1, x+1)
+	}
+}
+
+type scrollKind byte
+
+const (
+	shiftLines scrollKind = iota
+	captureLines
+	clearLines
+)
+
+func (e *emulator) recycleLine(r *line, blank paint, top int, kind scrollKind) {
+	source, clean := r.source, r.end == 0
+	if top == 0 && (kind == captureLines && !e.alternate || kind == clearLines) {
+		e.captureRow(r)
+	}
+	r.recycle(blank)
+	r.source = source
+	if clean {
+		r.written(e.picture, 0, len(r.cells))
+	} else {
+		r.end = uint16(len(r.cells))
+	}
+}
+
+// captureRow moves a row from the active area into the history. Ghostty grows
+// its pages by the row; the history rows the cap drops leave the pages when
+// the action ends, so the rows dropped by the action before go first.
+func (e *emulator) captureRow(r *line) {
+	if !e.batch {
+		e.page.settle()
+	}
+	dropped := e.history.capture(r, e.limit)
+	e.backing.grow(1, e.cols)
+	e.page.bind(e)
+	e.backing.evicted += dropped
+}
+
+// beginRows starts an action that captures several rows, which Ghostty grows
+// before one trim: rows dropped inside the action stay in the pages until it
+// ends. It returns the state that endRows restores.
+func (e *emulator) beginRows() bool {
+	nested := e.batch
+	if !nested {
+		e.page.settle()
+	}
+	e.batch = true
+	return nested
+}
+
+func (e *emulator) endRows(nested bool) {
+	e.batch = nested
+}
+
+func (e *emulator) scrollPage(n int, blank paint, kind scrollKind) {
+	e.scrollPageRows(n, blank, kind, true)
+}
+
+func (e *emulator) scrollPageRows(n int, blank paint, kind scrollKind, track bool) {
+	for range min(n, e.height) {
+		e.recycleLine(&e.rows[e.head], blank, 0, kind)
+		e.head++
+		if e.head == e.height {
+			e.head = 0
+		}
+		if track {
+			e.placeRows(0, e.height)
+		} else {
+			e.placeRowsWithoutTrack(0, e.height)
+		}
+	}
+}
+
+func (e *emulator) scroll(top, delta int, kind scrollKind) {
+	if len(e.graphics.placements) != 0 {
+		switch {
+		case e.left != 0 || e.right != e.cols-1:
+			e.graphics.moveImages(image.Rect(e.left, top, e.right+1, e.bottom+1), delta)
+		case delta > 0 && top == 0 && e.bottom == e.height-1:
+			// The cursor can scroll a new image into view. Its far edges
+			// aren't clipped to the viewport until after that scroll.
+			e.graphics.moveImages(image.Rect(0, 0, math.MaxInt, math.MaxInt), delta)
+		default:
+			e.graphics.scroll(top, e.bottom, delta)
+		}
+	}
+	e.scrollRows(top, delta, kind)
+}
+
+func (e *emulator) scrollRows(top, delta int, kind scrollKind) {
+	if kind == captureLines && top == 0 && e.bottom == e.height-1 && e.left == 0 && e.right == e.cols-1 {
+		e.scrollPage(delta, e.blank(), captureLines)
+		return
+	}
+	e.linearize()
+	rows := e.rows[top:e.bottom+1]
+	delta = min(len(rows), max(-len(rows), delta))
+	if e.left != 0 || e.right != e.cols-1 {
+		e.scrollRectangle(rows, delta)
+		return
+	}
+	if kind == shiftLines {
+		e.cutWrap(top)
+		e.cutWrap(e.bottom+1)
+		if delta < 0 {
+			e.cutWrap(e.bottom+1+delta)
+		} else {
+			e.cutWrap(top+delta)
+		}
+	}
+	e.rotate(rows, top, delta, kind)
+	e.placeRows(top, e.height)
+}
+
+// rotate recycles the rows that leave the region and moves the others by
+// delta.
+func (e *emulator) rotate(rows []line, top, delta int, kind scrollKind) {
+	if delta < 0 {
+		slices.Reverse(rows)
+		defer slices.Reverse(rows)
+		delta = -delta
+		kind = shiftLines
+	}
+	blank := e.blank()
+	for i := range delta {
+		e.recycleLine(&rows[i], blank, top, kind)
+	}
+	slices.Reverse(rows[:delta])
+	slices.Reverse(rows[delta:])
+	slices.Reverse(rows)
+}
+
+func (e *emulator) scrollRectangle(rows []line, delta int) {
+	blank := e.blank()
+	for i := range rows {
+		rows[i].detach(e.left)
+		rows[i].detach(e.right+1)
+		if e.left < 2 || e.right == e.cols-1 {
+			rows[i].cells[e.cols-1].spacer = false
+		}
+		rows[i].blank = false
+	}
+	for i := range rows {
+		y := i
+		if delta < 0 {
+			y = len(rows) - 1 - i
+		}
+		if from := y + delta; uint(from) < uint(len(rows)) {
+			rows[y].move(e.left, &rows[from], e.left, e.right+1-e.left)
+			rows[y].prompt = max(rows[y].prompt, rows[from].prompt)
+		} else {
+			rows[y].fill(e.left, e.right+1, blank)
+		}
+		rows[y].written(e.picture, e.left, e.right+1)
+	}
+}
+
+func (e *emulator) lineEdit(s BorrowedSequence) {
+	if e.y < e.top || e.y > e.bottom || e.x < e.left || e.x > e.right {
+		return
+	}
+	n := optionalCount(s)
+	if n == 0 {
+		return
+	}
+	if s.Final == 'L' {
+		n = -n
+	}
+	// Kitty moves images on scroll and index, not on insert/delete line.
+	e.scrollRows(e.y, n, shiftLines)
+	e.x, e.pending = e.left, false
+	e.track()
+}
+
+func (e *emulator) scrollCommand(s BorrowedSequence) {
+	n := optionalCount(s)
+	if n == 0 {
+		y := e.y
+		e.y = e.top
+		if s.Final != 'T' && e.top == 0 && e.left == 0 && e.right == e.cols-1 && (e.bottom == e.height-1 || !e.alternate) {
+			e.y = e.bottom
+		}
+		e.track()
+		e.y = y
+		e.track()
+		return
+	}
+	defer e.endRows(e.beginRows())
+	if s.Final == 'T' {
+		n = -n
+	}
+	kind := shiftLines
+	if n > 0 && e.top == 0 && (e.bottom == e.height-1 || !e.alternate) {
+		kind = captureLines
+	}
+	y := e.y
+	e.y = e.top
+	if kind == captureLines && e.left == 0 && e.right == e.cols-1 {
+		e.y = e.bottom
+	}
+	e.track()
+	e.scroll(e.top, n, kind)
+	e.y = y
+	e.track()
+}
+
+func (e *emulator) shiftChars(delta int) {
+	if e.x < e.left || e.x > e.right {
+		return
+	}
+	r := e.row(e.y)
+	r.blank = false
+	blank := e.blank()
+	if delta < 0 {
+		e.clearWrapSpacer(r)
+		e.eraseEndSpacer(r)
+	}
+	r.split(e.x, blank)
+	r.split(e.right+1, blank)
+	width := e.right+1-e.x
+	if delta > 0 {
+		n := min(delta, width)
+		r.split(e.right+1-n, blank)
+		r.move(e.x+n, r, e.x, width-n)
+		r.fill(e.x, e.x+n, blank)
+		r.written(e.picture, e.x, e.right+1)
+		return
+	}
+	n := min(-delta, width)
+	r.split(e.x+n, blank)
+	r.move(e.x, r, e.x+n, width-n)
+	r.fill(e.right+1-n, e.right+1, blank)
+	r.written(e.picture, e.x, e.right+1)
+	e.pending = false
+	e.resetWrap(e.y)
+}
+
+func (e *emulator) charEdit(s BorrowedSequence) {
+	if s.Final == 'P' {
+		if n := optionalCount(s); n != 0 {
+			e.shiftChars(-n)
+		}
+		return
+	}
+	e.pending = false
+	e.shiftChars(count(s))
+}
+
+func (e *emulator) columnEdit(delta int) {
+	if e.x < e.left || e.x > e.right || e.y < e.top || e.y > e.bottom {
+		return
+	}
+	x, y := e.x, e.y
+	for row := e.top; row <= e.bottom; row++ {
+		e.x, e.y = x, row
+		e.track()
+		e.shiftChars(delta)
+	}
+	e.x, e.y = x, y
+	e.track()
+	e.pending = false
+}
+
+func (e *emulator) insertColumns(s BorrowedSequence) {
+	e.columnEdit(count(s))
+}
+
+func (e *emulator) deleteColumns(s BorrowedSequence) {
+	e.columnEdit(-count(s))
+}
+
+func (e *emulator) cutWrap(row int) {
+	if row < e.height {
+		e.row(row).continuation = false
+	}
+	if row > 0 {
+		if e.row(row-1).wrapped {
+			e.unWrap(row-1)
+		}
+		return
+	}
+	h := &e.history
+	if h.count == 0 {
+		return
+	}
+	prior := h.row(h.count - 1)
+	prior.wrapped = false
+	prior.cells[e.cols-1].spacer = false
+}
+
+func (e *emulator) unWrap(y int) {
+	r := e.row(y)
+	if r.wrapped && y+1 < e.height {
+		e.row(y+1).continuation = false
+	}
+	r.cells[e.cols-1].spacer = false
+	r.wrapped = false
+}
+
+func (e *emulator) resetWrap(y int) {
+	r := e.row(y)
+	if !r.wrapped {
+		return
+	}
+	if y+1 < e.height {
+		e.row(y+1).continuation = false
+	}
+	e.eraseEndSpacer(r)
+	r.wrapped = false
+}
+
+
+func (e *emulator) clearWrapSpacer(r *line) {
+	if e.x > 1 || !r.continuation || r.cells[0].width != screen.WideHead {
+		return
+	}
+	prev := e.row(max(0, e.y-1))
+	if e.y == 0 {
+		h := &e.history
+		if h.count == 0 {
+			return
+		}
+		prev = h.row(h.count - 1)
+	}
+	if prev.cells[e.cols-1].spacer {
+		prev.fill(e.cols-1, e.cols, e.blank())
+		prev.changed(e.cols-1, e.cols)
+		prev.blank = false
+	}
+}
+
+func (e *emulator) eraseEndSpacer(r *line) {
+	if r.cells[e.cols-1].spacer {
+		r.fill(e.cols-1, e.cols, e.blank())
+		r.written(e.picture, e.cols-1, e.cols)
+		r.blank = false
+	}
+}
+
+func (e *emulator) eraseLine(s BorrowedSequence) {
+	mode := param(s, 0)
+	start, end := 0, e.cols
+	r := e.row(e.y)
+	switch {
+	case s.Final == 'X':
+		start, end = e.x, min(e.cols, e.x+count(s))
+		e.clearWrapSpacer(r)
+		e.eraseEndSpacer(r)
+		r.split(start, e.blank())
+	case mode == 0:
+		start = e.x
+		if start > 0 && r.cells[start].stamp&detachedTail != 0 {
+			start--
+		}
+	case mode == 1:
+		end = e.x + 1
+	case mode != 2:
+		return
+	}
+	if mode != 1 || s.Final == 'X' {
+		e.resetWrap(e.y)
+	}
+	e.pending = false
+	e.eraseRange(r, start, end, s.Private == '?' || e.protection == ISOProtection)
+}
+
+func (e *emulator) eraseDisplay(s BorrowedSequence) {
+	mode := param(s, 0)
+	if mode == 2 || mode == 22 {
+		// Only this screen is cleared. ED3 erases history, not the screen.
+		e.graphics = imagePage{}
+	}
+	start, end := 0, e.height
+	switch mode {
+	case 0:
+		e.eraseLine(s)
+		start = e.y + 1
+	case 1:
+		e.eraseLine(s)
+		end = e.y
+	case 2:
+		if e.atPrompt() {
+			e.scrollDisplay()
+		}
+		e.pending = false
+	case 3:
+		e.page.settle()
+		partial := e.backing.drop(e.history.count)
+		e.history = scrollback{}
+		if partial {
+			e.page.recount(e.backing.spans[0])
+		}
+		return
+	case 22:
+		e.scrollDisplay()
+		return
+	default:
+		return
+	}
+	e.eraseRows(start, end, s.Private == '?' || e.protection == ISOProtection)
+}
+
+func (e *emulator) eraseRows(start, end int, selective bool) {
+	for y := start; y < end; y++ {
+		e.eraseRange(e.row(y), 0, e.cols, selective)
+		if !selective {
+			r := e.row(y)
+			r.wrapped, r.continuation, r.prompt = false, false, 0
+		}
+	}
+}
+
+func (e *emulator) scrollDisplay() {
+	defer e.endRows(e.beginRows())
+	end := e.height
+	for end > 0 && !e.row(end-1).occupied() {
+		end--
+	}
+	oldY := e.y
+	e.scrollPageRows(end, paint{}, clearLines, false)
+	if end > 0 {
+		if oldY < end {
+			e.x, e.y = 0, 0
+		} else {
+			e.y = oldY - end
+		}
+		e.track()
+	}
+	e.pending = false
+}
+
+func (r *line) occupied() bool {
+	for x, g := range r.cells {
+		if g.scalar != 0 || g.width != screen.Narrow || g.spacer || r.paintAt(x).erased() {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *line) hasText(cols int) bool {
+	end := min(cols, len(r.cells))
+	if r.cells[end-1].width == screen.WideHead {
+		end--
+	}
+	for x := range end {
+		if r.cells[x].scalar != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *emulator) protect(s BorrowedSequence) {
+	n := param(s, 0)
+	switch {
+	case s.Final == 'V':
+		e.protected, e.protection = true, ISOProtection
+	case s.Final == 'W' || n == 0 || n == 2:
+		e.protected = false
+	case n == 1:
+		e.protected, e.protection = true, DECProtection
+	}
+}

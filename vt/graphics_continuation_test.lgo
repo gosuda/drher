@@ -1,0 +1,81 @@
+package vt_test
+
+import "testing"
+
+func TestGraphicsDeleteInterruptsUploadWithIndependentSelectors(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	term.Feed([]byte("\x1b_Ga=T,i=7,p=1,C=1,s=1,v=1;/wAA/w==\x1b\\" +
+		"\x1b_Ga=p,i=7,p=2,C=1\x1b\\" +
+		"\x1b_Ga=T,i=8,p=1,C=1,s=1,v=1;AAD//w==\x1b\\"))
+	if len(term.Placements()) != 3 {
+		t.Fatal("missing initial placements")
+	}
+	// No p on the delete: both placements of 7 must go, not just p=1.
+	const interrupt = "\x1b_Ga=T,i=9,p=1,s=1,v=1,m=1;AQID\x1b\\" +
+		"\x1b_Gi=7,d=I,a=d\x1b\\" + "\x1b_Gm=0;BA==\x1b\\"
+	reply := term.Feed([]byte(interrupt))
+	pics := term.Placements()
+	if len(reply) != 0 || len(pics) != 1 || pics[0].Image.RGBA != "\x00\x00\xff\xff" {
+		t.Fatalf("delete or stale tail replied %q, placements %d", reply, len(pics))
+	}
+	for _, id := range []int{7, 9} {
+		reply := term.Feed([]byte($"\x1b_Ga=p,i={id}\x1b\\"))
+		if string(reply) != $"\x1b_Gi={id};ENOENT\x1b\\" {
+			t.Fatalf("deleted or cancelled image %d remained addressable: %q", id, reply)
+		}
+	}
+}
+
+func TestGraphicsMalformedDeleteCannotBorrowPendingImage(t *testing.T) {
+	for _, control := range []string{"a=d,d=I", "a=d,d=A,m=0", "a=d,a=d", "a=d,d=A;AQID"} {
+		term := newTerm(t, 8, 3)
+		term.Feed([]byte("\x1b_Ga=T,i=7,C=1,s=1,v=1;/wAA/w==\x1b\\" +
+			"\x1b_Ga=T,i=7,s=1,v=1,m=1;AQID\x1b\\"))
+		term.Feed([]byte("\x1b_G" + control + "\x1b\\\x1b_Gm=0;BA==\x1b\\"))
+		if pics := term.Placements(); len(pics) != 1 || pics[0].Image.RGBA != "\xff\x00\x00\xff" {
+			t.Fatalf("%q deleted or replaced the committed image", control)
+		}
+	}
+}
+
+func TestGraphicsContinuationQuietPersistsUntilExplicitlyChanged(t *testing.T) {
+	const first = "\x1b_Ga=T,i=12,p=4,q=2,s=2,v=1,m=1;AQID\x1b\\"
+	const ok = "\x1b_Gi=12,p=4;OK\x1b\\"
+	for _, tc := range []struct{ middle, last, want string }{
+		{"m=1", "m=0", ""},
+		{"m=1", "m=0,q=0", ok},
+		{"q=0,m=1", "m=0", ok},
+		{"q=0,m=1", "q=1,m=0", ""},
+	} {
+		term := newTerm(t, 8, 3)
+		input := first + "\x1b_G" + tc.middle + ";BAUG\x1b\\\x1b_G" + tc.last + ";Bwg=\x1b\\"
+		reply := term.Feed([]byte(input))
+		pics := term.Placements()
+		if string(reply) != tc.want || len(pics) != 1 || pics[0].Image.RGBA != "\x01\x02\x03\x04\x05\x06\x07\x08" {
+			t.Fatalf("%q then %q replied %q, placements %d", tc.middle, tc.last, reply, len(pics))
+		}
+	}
+	term := newTerm(t, 8, 3)
+	reply := term.Feed([]byte(first + "\x1b_Gm=0,q=0;!!!!\x1b\\"))
+	if string(reply) != "\x1b_Gi=12,p=4;EINVAL\x1b\\" || len(term.Placements()) != 0 {
+		t.Fatalf("explicit q=0 failed to report invalid data: %q", reply)
+	}
+}
+
+func TestGraphicsInvalidContinuationDiscardsPrefixAndKeepsReplyIdentity(t *testing.T) {
+	const first = "\x1b_Ga=T,i=31,p=8,s=1,v=1,m=1;AQID\x1b\\"
+	for _, control := range []string{
+		";BA==", "q=0;BA==", "m=1;", "m=1;BA==", "m=0,m=0;BA==", "m=2;BA==",
+		"q=3,m=0;BA==", "i=99,m=0;BA==", "a=T,m=0;BA==", "m=0,p=4;BA==",
+	} {
+		term := newTerm(t, 8, 3)
+		reply := term.Feed([]byte(first + "\x1b_G" + control + "\x1b\\"))
+		if string(reply) != "\x1b_Gi=31,p=8;EINVAL\x1b\\" {
+			t.Fatalf("malformed continuation %q replied %q", control, reply)
+		}
+		term.Feed([]byte("\x1b_Gm=0;BA==\x1b\\"))
+		if len(term.Placements()) != 0 {
+			t.Fatalf("malformed continuation %q committed or retained its prefix", control)
+		}
+	}
+}

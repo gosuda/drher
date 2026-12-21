@@ -1,0 +1,421 @@
+// Snapshot costs O(k * columns + rows) for k changed rows.
+// A row that received a differing write and was later restored costs a comparison over its written columns.
+package vt
+
+import (
+	"errors"
+	"io"
+	"math"
+	"slices"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+)
+
+type Terminal struct {
+	parser Tokenizer
+	term   emulator
+	limit historyLimit
+}
+
+// MaxReplyBytes bounds the replies one Feed returns.
+const (
+	MaxReplyBytes   = 8 << 20
+	replyStageBytes = 4096
+)
+
+type Protection byte
+
+const (
+	Unprotected Protection = iota
+	ISOProtection
+	DECProtection
+)
+
+type KittyStack struct {
+	Flags [8]byte
+	Index byte
+}
+
+type link struct {
+	uri, id string
+	implicit uint64
+}
+
+type glyph struct {
+	scalar    rune
+	width     screen.Width
+	extended  bool
+	stamp     cellStamp
+	spacer    bool
+}
+
+type cellStamp byte
+
+const protectedCell cellStamp = 1 << 7
+
+type ink [2]uint64
+
+const erasedInk = 1 << 48
+
+type paint struct {
+	ink  ink
+	link *link?
+}
+
+func inked(s screen.Style, l *link?) paint {
+	colors := packColor(s.Foreground) | packColor(s.Background)<<32
+	marks := packColor(s.UnderlineColor) | uint64(s.Attributes)<<32 | uint64(s.Underline)<<40
+	return paint{ink: ink{colors, marks}, link: l}
+}
+
+func packColor(c screen.Color) uint64 {
+	return uint64(c.Kind) | uint64(c.RedOrIndex)<<8 | uint64(c.Green)<<16 | uint64(c.Blue)<<24
+}
+
+func unpackColor(w uint64) screen.Color {
+	return screen.Color{Kind: screen.ColorKind(w), RedOrIndex: uint8(w >> 8), Green: uint8(w >> 16), Blue: uint8(w >> 24)}
+}
+
+func (p paint) style() screen.Style {
+	return screen.Style{
+		Foreground: unpackColor(p.ink[0]), Background: unpackColor(p.ink[0] >> 32), UnderlineColor: unpackColor(p.ink[1]),
+		Attributes: screen.Attributes(p.ink[1] >> 32), Underline: screen.Underline(p.ink[1] >> 40),
+	}
+}
+
+func (p paint) erased() bool {
+	return p.ink[1]&erasedInk != 0
+}
+
+type extension struct {
+	clusterState
+	suffix [screen.MaxClusterBytes-1]byte
+	length, points byte
+	slot uint32
+}
+
+type line struct {
+	cells        []glyph
+	marks        []extension
+	paints       []paint
+	encodedBytes int
+	source       int
+	start, end   uint16
+	used         uint16 // a resize layout wrote the first used cells
+	stale        uint16 // a resize layout reused the row: cells before stale may be stale
+	page         *span? // the backing page that holds the row
+	blank        bool
+	wrapped      bool
+	continuation bool
+	prompt       PromptMark
+}
+
+// mark returns the cluster storage of cell x. Storage grows to the cells
+// that use it, not to the row width.
+func (r *line) mark(x int) *extension {
+	if x >= len(r.marks) {
+		r.marks = slices.Grow(r.marks, x+1-len(r.marks))[:x+1]
+	}
+	return &r.marks[x]
+}
+
+type cursorState struct {
+	x, y          int
+	pen           screen.Style
+	protected     bool
+	pending       bool
+	sets          [4]byte
+	gl, gr, shift byte
+}
+
+type page struct {
+	cursorState
+	saved       cursorState
+	savedOrigin bool
+	hasSaved bool
+	shape       screen.CursorShape
+	input       PromptInput
+	click       PromptClick
+	protection  Protection
+	kitty       KittyStack
+	nextLink    uint64
+	backing     backing
+	held        cursorRefs
+	host        *emulator?
+	history      scrollback
+	rows        []line
+	head        int
+	picture     screen.State
+	graphics    imagePage
+}
+
+func (p *page) row(y int) *line {
+	i := p.head + y
+	if i >= len(p.rows) {
+		i -= len(p.rows)
+	}
+	return &p.rows[i]
+}
+
+func (p *page) linearize() {
+	if p.head == 0 {
+		return
+	}
+	slices.Reverse(p.rows[:p.head])
+	slices.Reverse(p.rows[p.head:])
+	slices.Reverse(p.rows)
+	p.head = 0
+}
+
+type emulator struct {
+	page
+	other        page
+	alternate    bool
+	batch        bool // inside an action that captures several rows
+	bufferMode   int
+	styledCursor bool
+	redraw       promptRedraw
+	cols, height int
+	top, bottom  int
+	left, right  int
+	tabs         [screen.MaxColumns]bool
+	ansi         [21]bool
+	dec          [9002]bool
+	savedModes   [9002]bool
+	mouse        screen.MouseReporting
+	encoding     screen.MouseEncoding
+	modifyKeys   byte
+	last         rune
+	palette      [259]screen.Color
+	title        string
+	directory    string
+	statusLine   bool
+	mouseShape   string
+	shiftCapture byte
+	dcs          dcsRequest
+	graphicsInput imageInput
+	limit        historyLimit
+	reportBuf    [32]byte
+	replyBuf     [replyStageBytes]byte
+	replyLen     int
+	replySink    io.Writer
+	reply        func([]byte)
+	replies      []byte
+	replyErr     error
+}
+
+// Option configures a Terminal.
+type Option func(*historyLimit)
+
+// WithHistory caps the scrollback at rows physical rows and cells cells: the
+// byte budget can reduce the retained suffix further.
+func WithHistory(rows, cells int) Option {
+	return func(l *historyLimit) { l.rows, l.cells = rows, cells }
+}
+
+// WithHistoryBytes additionally bounds the sum of encoded protocol Line sizes.
+func WithHistoryBytes(n int) Option {
+	return func(l *historyLimit) { l.bytes = max(0, n) }
+}
+
+func NewTerminal(size screen.Size, options ...Option) (*Terminal, error) {
+	base := screen.New(size)?
+	t := &Terminal{limit: historyLimit{rows: MaxHistoryRows, cells: MaxHistoryCells, bytes: math.MaxInt}}
+	t.parser.requireAPCST = true
+	for _, option := range options {
+		option(&t.limit)
+	}
+	t.term.reset(base, t.limit)
+	return t, nil
+}
+
+var ErrReplyLimit = errors.New("vt: reply byte limit exceeded")
+
+func (t *Terminal) runFeed(input []byte, sink io.Writer) {
+	e := &t.term
+	e.replySink, e.replyLen, e.replyErr = sink, 0, nil
+	t.parser.Feed(input, e)
+	t.parser.FlushText(e)
+	e.act()
+	e.flushReplies()
+	e.replySink = nil
+}
+
+// FeedReplies calls emit once per complete answer, in order. The bytes are
+// borrowed until emit returns. A nil emit discards answers.
+func (t *Terminal) FeedReplies(input []byte, emit func([]byte)) {
+	t.term.reply = emit
+	t.runFeed(input, nil)
+	t.term.reply = nil
+}
+
+// FeedTo consumes input and streams every reply to sink as the replies
+// are produced, in order, in pieces of at most replyStageBytes bytes.
+// A sink error stops the replies and is returned; the input is consumed.
+func (t *Terminal) FeedTo(input []byte, sink io.Writer) error {
+	t.runFeed(input, sink)
+	return t.takeReplyErr()
+}
+
+// Feed consumes input and returns all replies that fit in MaxReplyBytes.
+// A reply past the limit stops the replies; Overflow reports it.
+func (t *Terminal) Feed(input []byte) []byte {
+	e := &t.term
+	e.replies = []byte{}
+	t.runFeed(input, nil)
+	replies := e.replies
+	e.replies = nil
+	if len(replies) == 0 {
+		return nil
+	}
+	return replies
+}
+
+// Overflow reports why the last Feed stopped returning replies, once.
+func (t *Terminal) Overflow() error {
+	return t.takeReplyErr()
+}
+
+func (t *Terminal) takeReplyErr() error {
+	err := t.term.replyErr
+	t.term.replyErr = nil
+	return err
+}
+
+func (t *Terminal) Finish() {
+	t.parser.Finish(&t.term)
+	t.term.act()
+	t.term.graphicsInput = imageInput{}
+}
+
+func newLines(size screen.Size) []line {
+	lines := make([]line, size.Rows)
+	for y := range lines {
+		lines[y] = line{cells: make([]glyph, size.Columns), source: y, blank: true}
+	}
+	return lines
+}
+
+func newPage(base screen.State) page {
+	size := base.Size()
+	p := page{rows: newLines(size), picture: base, cursorState: cursorState{gr: 2}, backing: newBacking(size.Columns, size.Rows)}
+	p.place()
+	return p
+}
+
+// place points every row of the screen at the page that holds it, oldest
+// row first.
+func (p *page) place() {
+	y := 0
+	for _, s := range p.backing.spans {
+		for range s.rows {
+			if y >= p.backing.evicted {
+				p.screenRow(y - p.backing.evicted).page = s
+			}
+			y++
+		}
+	}
+}
+
+func (e *emulator) reset(base screen.State, limit historyLimit) {
+	size := base.Size()
+	e.flushReplies()
+	sink, replyErr := e.replySink, e.replyErr
+	*e = emulator{
+		page: newPage(base), other: page{picture: base}, limit: limit,
+		reply: e.reply, replies: e.replies, replySink: sink, replyErr: replyErr,
+		cols: size.Columns, height: size.Rows, right: size.Columns - 1, bottom: size.Rows - 1,
+		ansi: [21]bool{12: true}, dec: defaultDEC, savedModes: defaultDEC, modifyKeys: 1, bufferMode: 47, mouseShape: "text",
+	}
+	e.page.bind(e)
+	e.defaultTabs()
+}
+
+const defaultDEC = [9002]bool{7: true, 25: true, 1007: true, 1035: true, 1036: true}
+
+func (e *emulator) metadata() screen.Metadata {
+	cursor := screen.Cursor{Column: e.x, Row: e.y, Visible: e.dec[25], Shape: e.shape}
+	modes := screen.Modes{
+		ApplicationCursorKeys: e.dec[1], ApplicationKeypad: e.dec[66], AlternateScreen: e.alternate,
+		BracketedPaste: e.dec[2004], FocusReporting: e.dec[1004],
+		MouseReporting: e.mouse, MouseEncoding: e.encoding,
+	}
+	return screen.Metadata{Title: e.title, Cursor: cursor, Modes: modes}
+}
+
+// InputModes samples the active screen without constructing a picture.
+func (t *Terminal) InputModes() InputModes {
+	e := &t.term
+	return InputModes{
+		Size: screen.Size{Columns: e.cols, Rows: e.height}, Modes: e.metadata().Modes,
+		Backarrow: e.dec[67], IgnoreKeypadWithNumLock: e.dec[1035], AltSendsEscape: e.dec[1036],
+		ModifyOtherKeys: e.modifyKeys, KittyFlags: KittyFlags(e.kitty.Flags[e.kitty.Index]),
+	}
+}
+
+func (r *line) clusterBytes(i int) int {
+	g := &r.cells[i]
+	if g.scalar == 0 {
+		return 0
+	}
+	n := utf8.RuneLen(g.scalar)
+	if g.extended {
+		n += int(r.marks[i].length)
+	}
+	return n
+}
+
+func (r *line) freeze() []screen.Cell {
+	n := 0
+	for i := range r.cells {
+		n += r.clusterBytes(i)
+	}
+	text := make([]byte, 0, n)
+	for i := range r.cells {
+		g := &r.cells[i]
+		if g.scalar != 0 {
+			text = utf8.AppendRune(text, g.scalar)
+		}
+		if g.extended {
+			m := &r.marks[i]
+			text = append(text, m.suffix[:m.length]...)
+		}
+	}
+	clusters := string(text)
+	cells := make([]screen.Cell, len(r.cells))
+	for i := range cells {
+		g := &r.cells[i]
+		size := r.clusterBytes(i)
+		p := r.paintAt(i)
+		cells[i] = screen.Cell{Cluster: clusters[:size], Style: p.style(), Width: g.width, Hyperlink: p.link != nil}
+		clusters = clusters[size:]
+	}
+	return cells
+}
+
+func (t *Terminal) Snapshot() (screen.State, error) {
+	e := &t.term
+	patch := e.picture.Edit()
+	patch.Metadata = e.metadata()
+	for y := range e.rows {
+		r := e.row(y)
+		if r.source < 0 || r.end != 0 && !r.matches(e.picture, int(r.start), int(r.end)) {
+			patch.Spans = append(patch.Spans, screen.Span{Row: y, Cells: r.freeze(), Wrapped: r.wrapped})
+			continue
+		}
+		if r.source != y {
+			patch.Moves = append(patch.Moves, screen.Move{From: r.source, To: y, Count: 1})
+		}
+		if r.wrapped != e.picture.Wrapped(r.source) {
+			patch.Spans = append(patch.Spans, screen.Span{Row: y, Wrapped: r.wrapped})
+		}
+	}
+	next := screen.Apply(e.picture, patch)?
+	e.picture = next
+	for y := range e.rows {
+		r := e.row(y)
+		r.source, r.start, r.end = y, 0, 0
+	}
+	return next, nil
+}

@@ -1,0 +1,250 @@
+package vt
+
+import (
+	"io"
+	"strconv"
+)
+
+func (e *emulator) collectReply(answer const []byte) {
+	if e.replyErr != nil {
+		return
+	}
+	if len(answer) > MaxReplyBytes-len(e.replies) {
+		e.replyErr = ErrReplyLimit
+		return
+	}
+	e.replies = append(e.replies, answer...)
+}
+
+func (e *emulator) writeReply(data []byte) {
+	if emit := e.reply; emit != nil {
+		emit(data)
+		return
+	}
+	if e.replies != nil {
+		e.collectReply(data)
+		return
+	}
+	if e.replyErr != nil || len(data) == 0 || e.replySink == nil {
+		return
+	}
+	if e.replyLen+len(data) <= len(e.replyBuf) {
+		e.replyLen += copy(e.replyBuf[e.replyLen:], data)
+		return
+	}
+	e.flushReplies()
+	if e.replyErr != nil {
+		return
+	}
+	if len(data) <= len(e.replyBuf) {
+		e.replyLen = copy(e.replyBuf[:], data)
+		return
+	}
+	e.writeReplyDirect(data)
+}
+
+func (e *emulator) writeReplyString(s string) {
+	if emit := e.reply; emit != nil {
+		emit(append(e.replyBuf[:0], s...))
+		return
+	}
+	if e.replies != nil {
+		e.collectReply(const []byte(s))
+		return
+	}
+	if e.replyErr != nil || len(s) == 0 || e.replySink == nil {
+		return
+	}
+	if e.replyLen+len(s) <= len(e.replyBuf) {
+		e.replyLen += copy(e.replyBuf[e.replyLen:], s)
+		return
+	}
+	e.flushReplies()
+	if e.replyErr != nil {
+		return
+	}
+	if len(s) <= len(e.replyBuf) {
+		e.replyLen = copy(e.replyBuf[:], s)
+		return
+	}
+	for len(s) > 0 && e.replyErr == nil {
+		n := copy(e.replyBuf[:], s)
+		e.replyLen = n
+		e.flushReplies()
+		s = s[n:]
+	}
+}
+
+func (e *emulator) writeReplyDirect(data []byte) {
+	sink := e.replySink
+	if sink == nil || e.replyErr != nil {
+		return
+	}
+	for len(data) > 0 {
+		n, err := sink.Write(data[:min(len(data), replyStageBytes)])
+		if err != nil {
+			e.replyErr = err
+			return
+		}
+		if n == 0 {
+			e.replyErr = io.ErrShortWrite
+			return
+		}
+		data = data[n:]
+	}
+}
+
+func (e *emulator) flushReplies() {
+	if e.replyLen == 0 {
+		return
+	}
+	n := e.replyLen
+	e.replyLen = 0
+	e.writeReplyDirect(e.replyBuf[:n])
+}
+
+func (e *emulator) deviceAttributes(s BorrowedSequence) {
+	switch s.Private {
+	case '>':
+		e.writeReplyString("\x1b[>1;0;0c")
+	case '=':
+		e.writeReplyString("\x1bP!|00000000\x1b\\")
+	default:
+		e.writeReplyString("\x1b[?62;22c")
+	}
+}
+
+const visibilityReport = "\x1b[?999;1n"
+
+func (e *emulator) deviceStatus(s BorrowedSequence) {
+	if len(s.Params) == 0 {
+		return
+	}
+	n := param(s, 0)
+	if len(s.Params) == 2 && (s.Private != '?' || n != 63) {
+		return
+	}
+	if s.Private == '?' && n == 998 {
+		e.writeReplyString(visibilityReport)
+	}
+	if n == 5 && s.Private == 0 {
+		e.writeReplyString("\x1b[0n")
+	}
+	if s.Private == '?' {
+		if n == 63 {
+			e.memoryChecksum(param(s, 1))
+			return
+		}
+		if reply, ok := privateReport(n); ok {
+			e.writeReplyString(reply)
+			return
+		}
+	}
+	if n != 6 {
+		return
+	}
+	row, col := e.relative()
+	dst := append(e.reportBuf[:0], '\x1b', '[')
+	if s.Private == '?' {
+		dst = append(dst, '?')
+	}
+	dst = strconv.AppendInt(dst, int64(row), 10)
+	dst = append(dst, ';')
+	dst = strconv.AppendInt(dst, int64(col), 10)
+	if s.Private == '?' {
+		dst = append(dst, ';', '1')
+	}
+	dst = append(dst, 'R')
+	e.writeReply(dst)
+}
+
+func (e *emulator) report(s BorrowedSequence) {
+	switch s.Final {
+	case 'q':
+		e.writeReplyString("\x1bP>|drher\x1b\\")
+	case 'u':
+		dst := append(e.reportBuf[:0], "\x1b[?"...)
+		dst = strconv.AppendUint(dst, uint64(e.kitty.Flags[e.kitty.Index]), 10)
+		dst = append(dst, 'u')
+		e.writeReply(dst)
+	case 'm':
+		if param(s, 0) == 4 {
+			dst := append(e.reportBuf[:0], "\x1b[>4;"...)
+			dst = append(dst, '0'+e.modifyKeys, 'm')
+			e.writeReply(dst)
+		}
+	}
+}
+
+func (e *emulator) requestMode(s BorrowedSequence) {
+	if len(s.Params) != 1 {
+		return
+	}
+	n := param(s, 0)
+	dst := append(e.reportBuf[:0], '\x1b', '[')
+	if s.Private == '?' {
+		dst = append(dst, '?')
+	}
+	dst = strconv.AppendInt(dst, int64(n), 10)
+	dst = append(dst, ';', e.modeStatus(s.Private, n), '$', 'y')
+	e.writeReply(dst)
+}
+
+func (e *emulator) modeStatus(private byte, n int) byte {
+	if private == '?' {
+		return e.decStatus(n)
+	}
+	switch n {
+	case 1, 5, 7, 10, 11, 13, 14, 15, 16, 17, 18, 19:
+		return '4'
+	}
+	if n >= len(knownANSI) || knownANSI[n] == false {
+		return '0'
+	}
+	if e.ansi[n] {
+		return '1'
+	}
+	return '2'
+}
+
+func (e *emulator) decStatus(n int) byte {
+	if n == 117 {
+		return '4'
+	}
+	if n == 5522 || n >= len(knownDEC) || knownDEC[n] == false {
+		return '0'
+	}
+	if e.dec[n] {
+		return '1'
+	}
+	return '2'
+}
+
+func privateReport(n int) (string, bool) {
+	switch n {
+	case 15:
+		return "\x1b[?13n", true
+	case 25:
+		return "\x1b[?21n", true
+	case 26:
+		return "\x1b[?27;0n", true
+	case 55:
+		return "\x1b[?50n", true
+	case 56:
+		return "\x1b[?57;0n", true
+	case 62:
+		return "\x1b[0*{", true
+	case 75:
+		return "\x1b[?70n", true
+	case 85:
+		return "\x1b[?83n", true
+	}
+	return "", false
+}
+
+func (e *emulator) memoryChecksum(id int) {
+	dst := append(e.reportBuf[:0], "\x1bP"...)
+	dst = strconv.AppendInt(dst, int64(id), 10)
+	dst = append(dst, "!~0000\x1b\\"...)
+	e.writeReply(dst)
+}

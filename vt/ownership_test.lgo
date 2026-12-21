@@ -1,0 +1,295 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+func requireVisibleBlank(t *testing.T, rows []vt.RowDetails, col int, label string) {
+	t.Helper()
+	for y, row := range rows {
+		if row.Protected[col] || row.Links[col] != "" || row.LinkIDs[col] != "" {
+			t.Errorf("%s row %d: protected=%t link=%q id=%q", label, y, row.Protected[col], row.Links[col], row.LinkIDs[col])
+		}
+	}
+}
+
+func requireInactiveBlank(t *testing.T, rows []vt.HistoryRow, col int, label string) {
+	t.Helper()
+	for y := range rows {
+		row := &rows[y]
+		if row.Protected[col] || row.Links[col] != "" || row.Cells[col].Cluster != "" {
+			t.Errorf("%s row %d: protected=%t link=%q cluster=%q", label, y, row.Protected[col], row.Links[col], row.Cells[col].Cluster)
+		}
+	}
+}
+
+func TestInspectBlankRowsAreIndependent(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	first := inspect(t, term)
+	if len(first.Rows) != 3 {
+		t.Fatalf("visible rows: got %d, want 3", len(first.Rows))
+	}
+	first.Rows[0].Protected[0] = true
+	first.Rows[0].Links[0] = "mutated"
+	first.Rows[0].LinkIDs[0] = "mutated"
+	requireVisibleBlank(t, first.Rows[1:], 0, "row 0 write leaked into")
+	requireVisibleBlank(t, inspect(t, term).Rows, 0, "second inspection")
+
+	term.Feed([]byte("\x1b[?1049h"))
+	view := inspect(t, term)
+	if len(view.Rows) != 3 || len(view.OtherRows) != 3 {
+		t.Fatalf("rows: visible %d, inactive %d, want 3 and 3", len(view.Rows), len(view.OtherRows))
+	}
+	view.OtherRows[0].Protected[1] = true
+	view.OtherRows[0].Links[1] = "mutated"
+	view.OtherRows[0].Cells[1].Cluster = "X"
+	requireInactiveBlank(t, view.OtherRows[1:], 1, "inactive row 0 write leaked into")
+	view.Rows[0].Protected[2] = true
+	view.Rows[0].Links[2] = "mutated"
+	requireVisibleBlank(t, view.Rows[1:], 2, "alternate row 0 write leaked into")
+
+	fresh := inspect(t, term)
+	requireInactiveBlank(t, fresh.OtherRows, 1, "fresh inspection inactive")
+	requireVisibleBlank(t, fresh.Rows, 2, "fresh inspection visible")
+}
+
+const (
+	ownExplicitURI = "https://example.org/e"
+	ownImplicitURI = "https://example.org/i"
+	ownAltURI      = "https://example.org/a"
+)
+
+func ownShared(t *testing.T, term *vt.Terminal) vt.Inspection {
+	t.Helper()
+	view, err := term.InspectShared()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+func ownImplicitAt(row vt.RowDetails, x int) uint64 {
+	if x < len(row.ImplicitLinkIDs) {
+		return row.ImplicitLinkIDs[x]
+	}
+	return 0
+}
+
+func ownRequireLens(t *testing.T, cols int, v vt.Inspection) {
+	t.Helper()
+	checkRow := func(label string, row vt.RowDetails) {
+		if len(row.Protected) != cols || len(row.Links) != cols || len(row.LinkIDs) != cols {
+			t.Errorf("%s: lens protected=%d links=%d ids=%d, want %d", label, len(row.Protected), len(row.Links), len(row.LinkIDs), cols)
+		}
+	}
+	for _, row := range v.Rows {
+		checkRow("visible", row)
+	}
+	for _, row := range v.History {
+		checkRow("history", row.RowDetails)
+	}
+	for _, row := range v.OtherRows {
+		checkRow("other", row.RowDetails)
+	}
+}
+
+func ownRequireUnlinked(t *testing.T, label string, row vt.RowDetails) {
+	t.Helper()
+	if len(row.LinkIDs) != len(row.Links) || len(row.Protected) != len(row.Links) {
+		t.Fatalf("%s: mismatched lens ids=%d links=%d protected=%d", label, len(row.LinkIDs), len(row.Links), len(row.Protected))
+	}
+	for x := range row.Links {
+		if row.Links[x] != "" || row.LinkIDs[x] != "" || ownImplicitAt(row, x) != 0 {
+			t.Errorf("%s col %d: link=%q id=%q implicit=%d, want unlinked", label, x, row.Links[x], row.LinkIDs[x], ownImplicitAt(row, x))
+		}
+	}
+}
+
+func ownRequireExplicit(t *testing.T, row vt.RowDetails, uri, id string) {
+	t.Helper()
+	for _, x := range []int{0, 1} {
+		if row.Links[x] != uri || row.LinkIDs[x] != id || ownImplicitAt(row, x) != 0 {
+			t.Errorf("explicit col %d: link=%q id=%q implicit=%d, want %q/%q/0", x, row.Links[x], row.LinkIDs[x], ownImplicitAt(row, x), uri, id)
+		}
+	}
+	for x := 2; x < len(row.Links); x++ {
+		if row.Links[x] != "" || row.LinkIDs[x] != "" || ownImplicitAt(row, x) != 0 {
+			t.Errorf("explicit col %d: link=%q id=%q implicit=%d, want unlinked", x, row.Links[x], row.LinkIDs[x], ownImplicitAt(row, x))
+		}
+	}
+	for x := range row.Protected {
+		if row.Protected[x] {
+			t.Errorf("explicit col %d: protected set, want unprotected", x)
+		}
+	}
+}
+
+func ownRequireImplicit(t *testing.T, row vt.RowDetails, uri string) {
+	t.Helper()
+	first := ownImplicitAt(row, 0)
+	for _, x := range []int{0, 1} {
+		if row.Links[x] != uri || row.LinkIDs[x] != "" || ownImplicitAt(row, x) == 0 || ownImplicitAt(row, x) != first {
+			t.Errorf("implicit col %d: link=%q id=%q implicit=%d first=%d, want %q with one nonzero group", x, row.Links[x], row.LinkIDs[x], ownImplicitAt(row, x), first, uri)
+		}
+	}
+	for x := 2; x < len(row.Links); x++ {
+		if row.Links[x] != "" || row.LinkIDs[x] != "" || ownImplicitAt(row, x) != 0 {
+			t.Errorf("implicit col %d: link=%q id=%q implicit=%d, want unlinked", x, row.Links[x], row.LinkIDs[x], ownImplicitAt(row, x))
+		}
+	}
+	for x := range row.Protected {
+		if row.Protected[x] {
+			t.Errorf("implicit col %d: protected set, want unprotected", x)
+		}
+	}
+}
+
+func ownRequireProtected(t *testing.T, label string, row vt.RowDetails) {
+	t.Helper()
+	if !row.Protected[0] || !row.Protected[1] || row.Protected[2] {
+		t.Errorf("%s: protected=%t,%t,%t, want true,true,false", label, row.Protected[0], row.Protected[1], row.Protected[2])
+	}
+}
+
+func ownRequireAltLayout(t *testing.T, v vt.Inspection) {
+	t.Helper()
+	ownRequireLens(t, 6, v)
+	ownRequireExplicit(t, v.Rows[0], ownAltURI, "a1")
+	ownRequireUnlinked(t, "alternate painted row", v.Rows[1])
+	ownRequireUnlinked(t, "other protected row", v.OtherRows[0].RowDetails)
+	ownRequireProtected(t, "other protected row", v.OtherRows[0].RowDetails)
+	ownRequireImplicit(t, v.OtherRows[1].RowDetails, ownImplicitURI)
+	ownRequireUnlinked(t, "other painted row", v.OtherRows[2].RowDetails)
+	ownRequireExplicit(t, v.History[0].RowDetails, ownExplicitURI, "e1")
+	if v.Rows[1].Protected[0] || v.OtherRows[2].Protected[0] {
+		t.Errorf("painted unlinked rows: protected set, want unprotected")
+	}
+}
+
+func ownRequireMutableIndependent(t *testing.T, term *vt.Terminal) (vt.Inspection, uint64) {
+	t.Helper()
+	mutable := inspect(t, term)
+	implicitBefore := mutable.OtherRows[1].ImplicitLinkIDs[0]
+	links0 := func() [6]string { return [6]string{mutable.Rows[0].Links[0], mutable.Rows[1].Links[0], mutable.OtherRows[0].Links[0], mutable.OtherRows[1].Links[0], mutable.OtherRows[2].Links[0], mutable.History[0].Links[0]} }
+	ids0 := func() [6]string { return [6]string{mutable.Rows[0].LinkIDs[0], mutable.Rows[1].LinkIDs[0], mutable.OtherRows[0].LinkIDs[0], mutable.OtherRows[1].LinkIDs[0], mutable.OtherRows[2].LinkIDs[0], mutable.History[0].LinkIDs[0]} }
+	protected0 := func() [6]bool { return [6]bool{mutable.Rows[0].Protected[0], mutable.Rows[1].Protected[0], mutable.OtherRows[0].Protected[0], mutable.OtherRows[1].Protected[0], mutable.OtherRows[2].Protected[0], mutable.History[0].Protected[0]} }
+	check0 := func(stage string, links, ids [6]string, prot [6]bool) {
+		if links0() != links || ids0() != ids || protected0() != prot {
+			t.Errorf("%s: col0 links=%q ids=%q protected=%v, want %q/%q/%v", stage, links0(), ids0(), protected0(), links, ids, prot)
+		}
+	}
+	wantLinks := [6]string{ownAltURI, "", "", ownImplicitURI, "", ownExplicitURI}
+	wantIDs := [6]string{"a1", "", "", "", "", "e1"}
+	wantProt := [6]bool{false, false, true, false, false, false}
+	check0("initial", wantLinks, wantIDs, wantProt)
+	mutable.Rows[1].Links[0] = "mutated-painted"
+	mutable.Rows[1].LinkIDs[0] = "mutated-painted-id"
+	mutable.Rows[1].Protected[0] = true
+	wantLinks[1] = "mutated-painted"
+	wantIDs[1] = "mutated-painted-id"
+	wantProt[1] = true
+	check0("painted mutation", wantLinks, wantIDs, wantProt)
+	mutable.Rows[0].Links[0] = "mutated-explicit"
+	mutable.Rows[0].LinkIDs[0] = "mutated-explicit-id"
+	wantLinks[0] = "mutated-explicit"
+	wantIDs[0] = "mutated-explicit-id"
+	check0("explicit mutation", wantLinks, wantIDs, wantProt)
+	mutable.OtherRows[0].Links[0] = "mutated-protected"
+	mutable.OtherRows[0].LinkIDs[0] = "mutated-protected-id"
+	mutable.OtherRows[0].Protected[0] = false
+	wantLinks[2] = "mutated-protected"
+	wantIDs[2] = "mutated-protected-id"
+	wantProt[2] = false
+	check0("protected mutation", wantLinks, wantIDs, wantProt)
+	mutable.OtherRows[1].Links[0] = "mutated-implicit"
+	mutable.OtherRows[1].ImplicitLinkIDs[0] = implicitBefore + 1
+	wantLinks[3] = "mutated-implicit"
+	check0("implicit mutation", wantLinks, wantIDs, wantProt)
+	if mutable.OtherRows[1].ImplicitLinkIDs[1] != implicitBefore {
+		t.Errorf("implicit mutation leaked into OtherRows[1] col 1: implicit=%d, want %d", mutable.OtherRows[1].ImplicitLinkIDs[1], implicitBefore)
+	}
+	mutable.History[0].Links[0] = "mutated-history"
+	mutable.History[0].LinkIDs[0] = "mutated-history-id"
+	wantLinks[5] = "mutated-history"
+	wantIDs[5] = "mutated-history-id"
+	check0("history mutation", wantLinks, wantIDs, wantProt)
+	mutable.History[0].Protected[2] = true
+	if mutable.Rows[0].Protected[2] {
+		t.Errorf("history mutation leaked into Rows[0] col 2: protected=%t, want false", mutable.Rows[0].Protected[2])
+	}
+	if mutable.OtherRows[0].Protected[2] {
+		t.Errorf("history mutation leaked into OtherRows[0] col 2: protected=%t, want false", mutable.OtherRows[0].Protected[2])
+	}
+	return mutable, implicitBefore
+}
+
+func TestSharedHistoryPreservesCellDifferences(t *testing.T) {
+	term := newTerm(t, 5, 1)
+	term.Feed([]byte("x\r\nx\r\nx\x1b[5Gy\r\nx\r\n\x1b[1\"qx\r\n\x1b[0\"qx\r\n\x1b[31mx\r\n\x1b[0mx\u0301\r\nx\u0300\r\n"))
+	rows := ownShared(t, term).History
+	if len(rows) != 9 {
+		t.Fatalf("retained %d of 9 scrolled lines", len(rows))
+	}
+	if rows[1].Cells[4].Cluster != "" || rows[2].Cells[4].Cluster != "y" || rows[3].Cells[4].Cluster != "" {
+		t.Fatal("a last-column edit crossed a row boundary")
+	}
+	if rows[3].Protected[0] || !rows[4].Protected[0] || rows[5].Protected[0] {
+		t.Fatal("the protected cell merged with an unprotected neighbor")
+	}
+	if rows[5].Cells[0].Style == rows[6].Cells[0].Style {
+		t.Fatal("the foreground change disappeared")
+	}
+	if rows[7].Cells[0].Cluster != "x\u0301" || rows[8].Cells[0].Cluster != "x\u0300" {
+		t.Fatal("different combining marks merged")
+	}
+}
+
+func TestInspectSharedPaintedUnlinkedRowsStayUnlinked(t *testing.T) {
+	term := newTerm(t, 6, 3)
+	term.Feed([]byte("\x1b[1;1H\x1b]8;id=e1;" + ownExplicitURI + "\x07AB\x1b]8;;\x07C" + "\x1b[2;1H\x1b[1\"qDE\x1b[0\"qF" + "\x1b[3;1H\x1b]8;;" + ownImplicitURI + "\x07GH\x1b]8;;\x07I"))
+	shared := ownShared(t, term)
+	ownRequireLens(t, 6, shared)
+	ownRequireExplicit(t, shared.Rows[0], ownExplicitURI, "e1")
+	ownRequireUnlinked(t, "visible protected painted row", shared.Rows[1])
+	ownRequireProtected(t, "visible protected painted row", shared.Rows[1])
+	ownRequireImplicit(t, shared.Rows[2], ownImplicitURI)
+	for x, c := range shared.State.Row(1) {
+		if c.Hyperlink {
+			t.Errorf("painted unlinked row col %d: cell hyperlink set", x)
+		}
+	}
+	term.Feed([]byte("\r\nZZ"))
+	shared = ownShared(t, term)
+	if len(shared.History) != 1 {
+		t.Fatalf("history rows: got %d, want 1", len(shared.History))
+	}
+	ownRequireLens(t, 6, shared)
+	ownRequireExplicit(t, shared.History[0].RowDetails, ownExplicitURI, "e1")
+	ownRequireUnlinked(t, "scrolled protected painted row", shared.Rows[0])
+	ownRequireProtected(t, "scrolled protected painted row", shared.Rows[0])
+	ownRequireImplicit(t, shared.Rows[1], ownImplicitURI)
+	ownRequireUnlinked(t, "new visible painted row", shared.Rows[2])
+	term.Feed([]byte("\x1b[?1049h\x1b[1;1H\x1b]8;id=a1;" + ownAltURI + "\x07PQ\x1b]8;;\x07R\x1b[2;1HST"))
+	shared = ownShared(t, term)
+	ownRequireAltLayout(t, shared)
+	mutable, _ := ownRequireMutableIndependent(t, term)
+	if mutable.Rows[0].Links[1] != ownAltURI || mutable.Rows[0].LinkIDs[1] != "a1" {
+		t.Errorf("column 1 explicit sibling: link=%q id=%q, want %q/%q", mutable.Rows[0].Links[1], mutable.Rows[0].LinkIDs[1], ownAltURI, "a1")
+	}
+	if mutable.Rows[1].Links[1] != "" || mutable.Rows[1].LinkIDs[1] != "" || mutable.Rows[1].Protected[1] {
+		t.Errorf("column 1 painted sibling: link=%q id=%q protected=%t, want unlinked/unprotected", mutable.Rows[1].Links[1], mutable.Rows[1].LinkIDs[1], mutable.Rows[1].Protected[1])
+	}
+	if mutable.OtherRows[0].Links[1] != "" || mutable.OtherRows[0].LinkIDs[1] != "" || !mutable.OtherRows[0].Protected[1] {
+		t.Errorf("column 1 protected sibling: link=%q id=%q protected=%t, want unlinked/protected", mutable.OtherRows[0].Links[1], mutable.OtherRows[0].LinkIDs[1], mutable.OtherRows[0].Protected[1])
+	}
+	if mutable.OtherRows[1].Links[1] != ownImplicitURI {
+		t.Errorf("column 1 implicit sibling: link=%q, want %q", mutable.OtherRows[1].Links[1], ownImplicitURI)
+	}
+	if mutable.History[0].Links[1] != ownExplicitURI {
+		t.Errorf("column 1 history sibling: link=%q, want %q", mutable.History[0].Links[1], ownExplicitURI)
+	}
+	ownRequireAltLayout(t, inspect(t, term))
+	ownRequireAltLayout(t, ownShared(t, term))
+}

@@ -1,0 +1,168 @@
+package vt
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/base64"
+	"errors"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
+	"io"
+	"strings"
+
+	"github.com/gosuda/drher/screen"
+)
+
+const (
+	maxImageDimension = 4096
+	maxImageBytes     = 16 << 20
+	maxImagePixels    = maxImageBytes / 4
+)
+
+var (
+	graphicsBase64 = base64.StdEncoding.Strict()
+	errGraphicsData = errors.New("invalid image data")
+)
+
+func imageDimensionsFit(w, h int) bool {
+	return w > 0 && w <= maxImageDimension && h > 0 && h <= maxImageDimension && w*h <= maxImagePixels
+}
+
+func (tr *imageTransfer) receive(payload []byte) (screen.Image, error) {
+	if tr.Action == 'p' || tr.Action == 'd' {
+		if len(payload) != 0 {
+			return screen.Image{}, errGraphicsData
+		}
+		return screen.Image{}, nil
+	}
+	limit := maxImageBytes
+	if tr.format != 100 {
+		if !imageDimensionsFit(tr.width, tr.height) {
+			return screen.Image{}, errGraphicsData
+		}
+		limit = tr.width * tr.height * (tr.format / 8)
+	}
+	encodedLimit := limit
+	if tr.compressed {
+		encodedLimit = maxImageBytes
+	}
+	tr.appendChunk(payload, encodedLimit)?
+	if tr.more {
+		return screen.Image{}, nil
+	}
+	data := tr.data
+	if tr.compressed {
+		data = inflateImage(data, limit)?
+	}
+	if tr.size != 0 && len(data) != tr.size {
+		return screen.Image{}, errGraphicsData
+	}
+	if tr.format == 100 {
+		return decodePNG(data)
+	}
+	if len(data) != limit {
+		return screen.Image{}, errGraphicsData
+	}
+	if tr.format == 24 {
+		rgba := expandRGB(data)?
+		return screen.NewImage(tr.width, tr.height, rgba), nil
+	}
+	return screen.NewImage(tr.width, tr.height, string(data)), nil
+}
+
+func (tr *imageTransfer) appendChunk(payload []byte, limit int) error {
+	// Strict base64 still accepts CR and LF. Kitty chunks have no whitespace.
+	if len(payload)%4 != 0 || bytes.IndexAny(payload, "\r\n") >= 0 {
+		return errGraphicsData
+	}
+	needed := len(tr.data) + len(bytes.TrimRight(payload, "="))*3/4
+	if needed > limit {
+		return errGraphicsData
+	}
+	if needed > cap(tr.data) {
+		capacity := min(limit, max(needed, 2*cap(tr.data)))
+		buf := make([]byte, len(tr.data), capacity)
+		copy(buf, tr.data)
+		tr.data = buf
+	}
+	tr.data = graphicsBase64.AppendDecode(tr.data, payload)?
+	return nil
+}
+
+func inflateImage(data []byte, limit int) ([]byte, error) {
+	// A ByteReader keeps zlib from reading past the checksum. Require EOF
+	// from the inflater as well as the source, including at the exact limit.
+	src := bytes.NewReader(data)
+	stream := zlib.NewReader(src)?
+	defer stream.Close()?
+	decoded := io.ReadAll(io.LimitReader(stream, int64(limit)+1))?
+	if len(decoded) > limit || src.Len() != 0 {
+		return nil, errGraphicsData
+	}
+	return decoded, nil
+}
+
+func expandRGB(data []byte) (string, error) {
+	var rgba strings.Builder
+	rgba.Grow(len(data) / 3 * 4)
+	for i := 0; i < len(data); i += 3 {
+		_ = rgba.Write(data[i:i+3])?
+		rgba.WriteByte(255)?
+	}
+	return rgba.String(), nil
+}
+
+func decodePNG(data []byte) (screen.Image, error) {
+	src := bytes.NewReader(data)
+	cfg := png.DecodeConfig(src)?
+	w, h := cfg.Width, cfg.Height
+	if !imageDimensionsFit(w, h) {
+		return screen.Image{}, errGraphicsData
+	}
+	// Even 16-bit gray can expand to eight bytes per pixel with tRNS.
+	switch cfg.ColorModel {
+	case color.Gray16Model, color.RGBA64Model, color.NRGBA64Model:
+		if w*h > maxImageBytes/8 {
+			return screen.Image{}, errGraphicsData
+		}
+	}
+	src.Reset(data)
+	decoded := png.Decode(src)?
+	if src.Len() != 0 {
+		return screen.Image{}, errGraphicsData
+	}
+	return screen.NewImage(w, h, straightPNG(decoded)), nil
+}
+
+func straightPNG(src image.Image) string {
+	// PNG returns tightly packed, zero-origin images. Do not round-trip
+	// transparent colors through premultiplied channels.
+	switch p := src.(type) {
+	case *image.NRGBA:
+		return string(p.Pix)
+	case *image.RGBA:
+		// The PNG decoder only uses RGBA for opaque truecolor.
+		return string(p.Pix)
+	case *image.NRGBA64:
+		for i := range len(p.Pix) / 2 {
+			p.Pix[i] = p.Pix[2*i]
+		}
+		return string(p.Pix[:len(p.Pix)/2])
+	case *image.Paletted:
+		var palette [256]color.NRGBA
+		for i, c := range p.Palette {
+			palette[i] = color.NRGBAModel.Convert(c).(color.NRGBA)
+		}
+		out := make([]byte, len(p.Pix)*4)
+		for i, index := range p.Pix {
+			c := palette[index]
+			out[4*i], out[4*i+1], out[4*i+2], out[4*i+3] = c.R, c.G, c.B, c.A
+		}
+		return string(out)
+	}
+	dst := image.NewNRGBA(src.Bounds())
+	draw.Draw(dst, dst.Bounds(), src, image.Point{}, draw.Src)
+	return string(dst.Pix)
+}

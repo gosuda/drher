@@ -1,0 +1,298 @@
+package vt
+
+import "unicode/utf8"
+
+const (
+	clipboardMaxID   = 512
+	clipboardMaxPW   = 128
+	clipboardMaxMIME = 256
+	clipboardMaxName = 256
+)
+
+type clipboardOp byte
+
+const (
+	clipboardNone clipboardOp = iota
+	clipboardRead
+	clipboardWrite
+	clipboardWData
+	clipboardWAlias
+)
+
+type clipboardMeta struct {
+	op   clipboardOp
+	id   const []byte
+	mime const []byte
+	pw   const []byte
+	name const []byte
+}
+
+func (e *emulator) kittyClipboard(raw const []byte, end Terminator) {
+	metaRaw := raw
+	var payload const []byte
+	if sep := indexConstByte(raw, ';'); sep >= 0 {
+		metaRaw = raw[:sep:len(raw)]
+		payload = raw[sep+1:]
+	}
+	meta, ok := parseClipboardMeta(metaRaw)
+	if !ok {
+		return
+	}
+	if !validClipboardField(meta.mime, clipboardMaxMIME, false) {
+		return
+	}
+	if !validClipboardField(meta.pw, clipboardMaxPW, true) {
+		return
+	}
+	if !validClipboardField(meta.name, clipboardMaxName, false) {
+		return
+	}
+	switch meta.op {
+	case clipboardRead:
+		if _, valid := decodeStrictBase64UTF8(payload); !valid {
+			return
+		}
+		e.clipboardReply("read", "EPERM", meta.id, end)
+	case clipboardWrite:
+		e.clipboardReply("write", "ENOSYS", meta.id, end)
+	}
+}
+
+func parseClipboardMeta(raw const []byte) (clipboardMeta, bool) {
+	var meta clipboardMeta
+	start := 0
+	for {
+		end := start
+		for end < len(raw) && raw[end] != ':' {
+			end++
+		}
+		rec := raw[start:end:len(raw)]
+		eq := indexConstByte(rec, '=')
+		if eq < 0 {
+			return clipboardMeta{}, false
+		}
+		applyClipboardKey(&meta, rec[:eq:len(rec)], rec[eq+1:])
+		if end == len(raw) {
+			break
+		}
+		start = end + 1
+	}
+	return meta, meta.op != clipboardNone
+}
+
+func applyClipboardKey(meta *clipboardMeta, key, val const []byte) {
+	switch {
+	case equalConstString(key, "type"):
+		meta.op = parseClipboardOp(val)
+	case equalConstString(key, "id"):
+		meta.id = val
+	case equalConstString(key, "mime"):
+		meta.mime = val
+	case equalConstString(key, "pw"):
+		meta.pw = val
+	case equalConstString(key, "name"):
+		meta.name = val
+	}
+}
+
+func parseClipboardOp(val const []byte) clipboardOp {
+	switch {
+	case equalConstString(val, "read"):
+		return clipboardRead
+	case equalConstString(val, "write"):
+		return clipboardWrite
+	case equalConstString(val, "wdata"):
+		return clipboardWData
+	case equalConstString(val, "walias"):
+		return clipboardWAlias
+	}
+	return clipboardNone
+}
+
+func validClipboardField(raw const []byte, maxDecoded int, allowOverflow bool) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	maxEncoded := ((maxDecoded + 2) / 3) * 4
+	if len(raw) > maxEncoded {
+		return allowOverflow
+	}
+	n, ok := decodeStrictBase64UTF8(raw)
+	if !ok {
+		return false
+	}
+	return n <= maxDecoded || allowOverflow
+}
+
+func (e *emulator) clipboardReply(op, status string, rawID const []byte, end Terminator) {
+	var buf [64 + clipboardMaxID]byte
+	dst := append(buf[:0], "\x1b]5522;type="...)
+	dst = append(dst, op...)
+	dst = append(dst, ":status="...)
+	dst = append(dst, status...)
+	idStart := len(dst)
+	dst = append(dst, ":id="...)
+	n := appendSanitizedID(dst, rawID)
+	if len(n) == idStart+4 {
+		dst = dst[:idStart]
+	} else {
+		dst = n
+	}
+	if end == BEL {
+		dst = append(dst, '\a')
+	} else {
+		dst = append(dst, "\x1b\\"...)
+	}
+	e.writeReply(dst)
+}
+
+func appendSanitizedID(dst []byte, raw const []byte) []byte {
+	count := 0
+	for i := range len(raw) {
+		c := raw[i]
+		if !validClipboardIDByte(c) {
+			continue
+		}
+		dst = append(dst, c)
+		count++
+		if count == clipboardMaxID {
+			break
+		}
+	}
+	return dst
+}
+
+func validClipboardIDByte(c byte) bool {
+	if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+		return true
+	}
+	return c == '-' || c == '_' || c == '+' || c == '.'
+}
+
+func indexConstByte(s const []byte, target byte) int {
+	for i := range len(s) {
+		if s[i] == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func equalConstString(a const []byte, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func b64Digit(c byte) byte {
+	switch {
+	case c >= 'A' && c <= 'Z':
+		return c - 'A'
+	case c >= 'a' && c <= 'z':
+		return c - 'a' + 26
+	case c >= '0' && c <= '9':
+		return c - '0' + 52
+	case c == '+':
+		return 62
+	case c == '/':
+		return 63
+	}
+	return 0xff
+}
+
+func decodeStrictBase64UTF8(src const []byte) (int, bool) {
+	if len(src) == 0 {
+		return 0, true
+	}
+	if len(src)%4 != 0 {
+		return 0, false
+	}
+	pad := 0
+	if src[len(src)-1] == '=' {
+		pad++
+		if src[len(src)-2] == '=' {
+			pad++
+		}
+	}
+	var out [3076]byte
+	var tail [4]byte
+	tailLen := 0
+	total := 0
+	for pos := 0; pos < len(src); {
+		end := min(len(src), pos+4096)
+		n, ok := decodeBase64Block(out[tailLen:], src[pos:end:len(src)], end == len(src), pad)
+		if !ok {
+			return 0, false
+		}
+		copy(out[:tailLen], tail[:tailLen])
+		total += n
+		nextTail, ok := validateUTF8Chunk(out[:tailLen+n], tail[:], end == len(src))
+		if !ok {
+			return 0, false
+		}
+		tailLen = nextTail
+		pos = end
+	}
+	return total, tailLen == 0
+}
+
+func decodeBase64Block(dst []byte, src const []byte, final bool, pad int) (int, bool) {
+	out := 0
+	for i := 0; i < len(src); i += 4 {
+		last := final && i+4 == len(src)
+		v0, v1 := b64Digit(src[i]), b64Digit(src[i+1])
+		if v0 == 0xff || v1 == 0xff {
+			return 0, false
+		}
+		if last && pad == 2 {
+			dst[out] = v0<<2 | v1>>4
+			return out + 1, true
+		}
+		v2 := b64Digit(src[i+2])
+		if v2 == 0xff {
+			return 0, false
+		}
+		if last && pad == 1 {
+			dst[out] = v0<<2 | v1>>4
+			dst[out+1] = v1<<4 | v2>>2
+			return out + 2, true
+		}
+		v3 := b64Digit(src[i+3])
+		if v3 == 0xff {
+			return 0, false
+		}
+		dst[out] = v0<<2 | v1>>4
+		dst[out+1] = v1<<4 | v2>>2
+		dst[out+2] = v2<<6 | v3
+		out += 3
+	}
+	return out, true
+}
+
+func validateUTF8Chunk(buf, tail []byte, final bool) (int, bool) {
+	i := 0
+	for i < len(buf) {
+		if buf[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		if !utf8.FullRune(buf[i:]) {
+			if final || len(buf)-i >= 4 {
+				return 0, false
+			}
+			return copy(tail, buf[i:]), true
+		}
+		r, size := utf8.DecodeRune(buf[i:])
+		if r == utf8.RuneError && size == 1 {
+			return 0, false
+		}
+		i += size
+	}
+	return 0, true
+}

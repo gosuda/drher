@@ -1,0 +1,310 @@
+package vt_test
+
+import (
+	"bytes"
+	"math/rand/v2"
+	"slices"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func TestTerminalEveryByteSplitPreservesPictureAndReplies(t *testing.T) {
+	input := []byte("\x1b]2;안녕\x1b\\\x1b[?2027h\x1b[38:2::44:55:66m한글\x1b[6n\x1b]8;id=t;x\a\U0001F469\u200d\U0001F4BB\x1b]8;;\a\x1b[>5u\x1b[?u\x1bV\x1b[?1049hX\x1b[?1049l\x1b[?6n\x1b[0m\xe2\x82")
+	whole := newTerm(t, 14, 3)
+	replies := whole.Feed(input)
+	whole.Finish()
+	want := inspect(t, whole)
+	for split := 0; split <= len(input); split++ {
+		term := newTerm(t, 14, 3)
+		got := term.Feed(input[:split])
+		picture(t, term)
+		got = append(got, term.Feed(input[split:])...)
+		term.Finish()
+		v := inspect(t, term)
+		if !bytes.Equal(got, replies) || !screen.Equal(v.State, want.State) || v.DEC != want.DEC || v.PrimaryKitty != want.PrimaryKitty {
+			t.Fatalf("different state or reply at byte split %d: %q vs %q", split, got, replies)
+		}
+		if !slices.Equal(v.Rows[0].Links, want.Rows[0].Links) || !slices.Equal(v.Rows[0].Protected, want.Rows[0].Protected) {
+			t.Fatalf("lost per-cell attributes at byte split %d", split)
+		}
+	}
+	input = []byte("한글\x1b[bX")
+	for split := 0; split <= len(input); split++ {
+		term := newTerm(t, 6, 2)
+		term.Feed(input[:split])
+		term.Feed(input[split:])
+		state := picture(t, term)
+		expectRow(t, state, 0, "한글글")
+		expectRow(t, state, 1, "X     ")
+	}
+	for _, replacement := range []string{"XY", "語"} {
+		t.Run(replacement, func(t *testing.T) {
+			input := []byte("abc界\r\x1b[@" + replacement)
+			for split := 0; split <= len(input); split++ {
+				term := newTerm(t, 4, 3)
+				term.Feed(input[:split])
+				term.Feed(input[split:])
+				if err := term.Resize(screen.Size{Columns: 8, Rows: 3}); err != nil {
+					t.Fatal(err)
+				}
+				expectRow(t, picture(t, term), 0, "abc "+replacement+"  ")
+			}
+		})
+	}
+}
+
+func FuzzTerminalSnapshots(f *testing.F) {
+	f.Add([]byte("한\x1b[6n"))
+	f.Add([]byte("\x1b[?2027h\x1b[1;3H한\x1b[4Gx\x1b[?2J"))
+	f.Add([]byte("abc\x1b[?69h\x1b[2;4s한글\x1b[M\x1b[1L\x1b[?6h\x1b[999@"))
+	f.Add([]byte("\x1b[?40;3h\x1b[?1049h\x1b[?3l\x1b[?1049l\xff\x00\xe1"))
+	f.Add([]byte("한\rA\x1b[9999b\x1b[?7l\x1b[?2027h\u231a\ufe0e\x1b[4:5m"))
+	f.Add([]byte("\x1b[?2027h\U0001F1F0\U0001F1F7\x1b[?45h\b\b\x1b[?7s\x1b[?7l\x1b[?7r"))
+	f.Add([]byte("\x00\x84\x02\x1b[132G界\x1b[?69h\x1b[1;132s\x1b[132G界\x1b[?40;3h"))
+	f.Add([]byte("abcd界\x1b[?7l\x00\x07\x02\x1b[?7h"))
+	f.Add([]byte("abcd界\x1b[H\x1b[P\x1b[?69h\x1b[2;5s\x1b[L"))
+	f.Add([]byte("\x00\x03\x01abc界Z\x1b[2;1H\x1b[2X\x00\x07\x01"))
+	f.Add([]byte("\x1b[?2027h\x1b[?7l\x1b[4G\u2614\x1b[?69h\x1b[1;4s\x1b[4G\ufe0e"))
+	f.Add([]byte("\x00\x03\x02ab界\x1b[1;4H\x00\x00\x02X"))
+	f.Add([]byte("\x1b[?2027h\x1b[1\"q\u2764\x1b[0\"q\ufe0f\r\x1b[?2K"))
+	f.Add([]byte("\x1b[?2027h\u2764\x1b[1\"q\ufe0f\r\x1b[?2K"))
+	f.Add([]byte("\x00\x03\x02\rabc界\r\x1b[@XY"))
+	f.Add([]byte("\x00\x03\x02abc界\r\x1b[@XY"))
+	f.Add([]byte("\x00\x03\x02\rabc界\r\x1b[@語"))
+	// Ghostty Terminal.zig:2092-2115 narrows the watch without retiring the previous spacer.
+	const wrappedWatchVS15 = "0\x1b[8C\x1b[?2027h⌚︎"
+	f.Add([]byte(wrappedWatchVS15))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		term := newTerm(t, 5, 3)
+		var previous screen.State
+		for len(data) > 0 {
+			if len(data) >= 3 && data[0] == 0 {
+				size := screen.Size{Columns: int(data[1])+1, Rows: int(data[2]%8)+1}
+				if err := term.Resize(size); err != nil {
+					t.Fatal(err)
+				}
+				data = data[3:]
+				previous = screen.State{}
+			}
+			n := min(len(data), 11)
+			if split := bytes.IndexByte(data[:n], 0); split > 0 {
+				n = split
+			}
+			term.Feed(data[:n])
+			v := inspect(t, term)
+			checkInspection(t, term, v)
+			checkOverwrite(t, previous, &v, data[:n])
+			previous = v.State
+			data = data[n:]
+		}
+		term.Finish()
+		checkInspection(t, term, inspect(t, term))
+	})
+}
+
+func checkInspection(t *testing.T, term *vt.Terminal, v vt.Inspection) {
+	t.Helper()
+	vt.CheckTerminalGrid(t, term, v.State)
+	checkSnapshot(t, v.State)
+	for y, row := range v.Rows {
+		checkSpacers(t, row, v.State.Wrapped(y))
+	}
+	for _, row := range v.History {
+		checkPairs(t, row.Cells, v.State.Size().Columns)
+		checkSpacers(t, row.RowDetails, row.Wrapped)
+	}
+}
+
+func checkSpacers(t *testing.T, row vt.RowDetails, wrapped bool) {
+	t.Helper()
+	for x, spacer := range row.SpacerHeads {
+		if spacer && (!wrapped || x != len(row.Protected)-1) {
+			t.Fatalf("spacer at %d of %d, wrapped=%t", x, len(row.Protected), wrapped)
+		}
+	}
+}
+
+func checkOverwrite(t *testing.T, before screen.State, after *vt.Inspection, input []byte) {
+	t.Helper()
+	c := before.Metadata().Cursor
+	if c.Row == 0 || c.Column > 1 || len(after.Rows[c.Row-1].SpacerHeads) == 0 {
+		return
+	}
+	// ICH may displace a head to column 1 (Terminal.zig:4158-4194), but overwriting it retires the spacer (:2330-2347).
+	if before.Row(c.Row)[1].Width != screen.WideHead || after.State.Row(c.Row)[1].Width == screen.WideHead {
+		return
+	}
+	for _, b := range input {
+		if b < 0x20 || b == 0x7f {
+			return
+		}
+	}
+	t.Fatal("printing over an ICH-displaced head left an orphan spacer")
+}
+
+func checkSnapshot(t *testing.T, state screen.State) {
+	t.Helper()
+	size, cursor := state.Size(), state.Metadata().Cursor
+	if uint(cursor.Column) >= uint(size.Columns) || uint(cursor.Row) >= uint(size.Rows) {
+		t.Fatalf("cursor beyond %+v: %+v", size, cursor)
+	}
+	for y := range size.Rows {
+		checkPairs(t, state.Row(y), size.Columns)
+		for _, c := range state.Row(y) {
+			if len(c.Cluster) > screen.MaxClusterBytes || !utf8.ValidString(c.Cluster) {
+				t.Fatalf("invalid UTF-8 cluster in row %d", y)
+			}
+		}
+	}
+}
+
+func TestTerminalRandomEditsSurviveRepeatedResize(t *testing.T) {
+	rng := rand.New(rand.NewPCG(73, 251))
+	term := newTerm(t, 6, 3)
+	commands := []string{"한글", "x\u0308", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?7l", "\x1b[?7h", "\x1b[?2027h", "\x1b[2G", "\x1b[?69h\x1b[2;4s", "\x1bM", "\x1b7", "\x1b8", "\r\n", "\x1b[S", "\x1b[T", "\x1b[1K", "\u2764\ufe0f", "\x1b[P"}
+	for range 160 {
+		for range 9 {
+			term.Feed([]byte(commands[rng.IntN(len(commands))]))
+		}
+		size := screen.Size{Columns: 1+rng.IntN(8), Rows: 1+rng.IntN(5)}
+		if err := term.Resize(size); err != nil {
+			t.Fatal(err)
+		}
+		v := inspect(t, term)
+		if v.State.Size() != size || len(v.History)*size.Columns > vt.MaxHistoryCells {
+			t.Fatalf("wrong size or history beyond budget: %+v", size)
+		}
+		checkSnapshot(t, v.State)
+		for _, r := range v.History {
+			checkPairs(t, r.Cells, size.Columns)
+		}
+	}
+}
+
+func TestTerminalInspectionDistinguishesDetachedTail(t *testing.T) {
+	term := newTerm(t, 6, 2)
+	term.Feed([]byte("\x1b[?2027h\u2764\x1b[1\"q\ufe0f\x1b[0\"q"))
+	paired := inspect(t, term)
+	if len(paired.Rows[0].DetachedTails) != 0 || paired.State.Row(0)[1].Width != screen.WideTail {
+		t.Fatal("protected tail detached before selective erase")
+	}
+	term.Feed([]byte("\x1b[41m\x1b[?2K"))
+	detached := inspect(t, term)
+	shared, err := term.InspectShared()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(detached.Rows[0].DetachedTails, []bool{false, true, false, false, false, false}) ||
+		!sameDetails(detached.Rows, shared.Rows) || len(shared.Rows[1].DetachedTails) != 0 {
+		t.Fatalf("selective erase marked the wrong cells: %+v, shared %+v", detached.Rows, shared.Rows)
+	}
+	if detached.State.Row(0)[1] != (screen.Cell{}) || !detached.Rows[0].Protected[1] {
+		t.Fatal("detached tail is not a protected narrow blank")
+	}
+	term.Feed([]byte("\x1b[0m\x1b[2G\x1b[K"))
+	if len(inspect(t, term).Rows[0].DetachedTails) != 0 {
+		t.Fatal("EL retained a detached tail")
+	}
+}
+
+func TestTerminalSnapshotsDoNotChangeRewrites(t *testing.T) {
+	chunks := []string{
+		"ab", "e\u0301", "e", "#\ufe0f", "#", "\x1b[?2027h", "\x1b[31m", "\x1b[0m", "\x1b[1\"q", "\x1b[0\"q",
+		"\x1b]8;;u\a", "\x1b]8;;v\a", "\x1b]8;;\a", "\r", "\x1b[H", "\x1b[2;2H",
+		"\x1b]133;A\a", "\x1b]133;B\a", "\x1b]133;D\a",
+	}
+	rng := rand.New(rand.NewPCG(5, 8))
+	for range 400 {
+		watched, plain := newTerm(t, 6, 2), newTerm(t, 6, 2)
+		var program []string
+		for range 12 {
+			chunk := chunks[rng.IntN(len(chunks))]
+			program = append(program, chunk)
+			watched.Feed([]byte(chunk))
+			picture(t, watched)
+			plain.Feed([]byte(chunk))
+		}
+		a, b := inspect(t, watched), inspect(t, plain)
+		if !screen.Equal(a.State, b.State) || !sameDetails(a.Rows, b.Rows) {
+			t.Fatalf("snapshots between chunks changed the result of %q", program)
+		}
+	}
+}
+
+func sameDetails(a, b []vt.RowDetails) bool {
+	return slices.EqualFunc(a, b, func(x, z vt.RowDetails) bool {
+		return x.Prompt == z.Prompt && x.Continuation == z.Continuation && slices.Equal(x.Protected, z.Protected) && slices.Equal(x.Links, z.Links) &&
+			slices.Equal(x.LinkIDs, z.LinkIDs) && slices.Equal(x.Erased, z.Erased) && slices.Equal(x.SpacerHeads, z.SpacerHeads) &&
+			slices.Equal(x.DetachedTails, z.DetachedTails) && slices.Equal(x.Content, z.Content)
+	})
+}
+
+func scrollingText(text string) []byte {
+	row := bytes.Repeat([]byte(text), 120/len(text)+1)
+	var data []byte
+	for n := 81; n <= 120; n += 3 {
+		data = append(data, row[:n]...)
+		data = append(data, '\r', '\n')
+	}
+	return data
+}
+
+func BenchmarkTerminal(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		pattern []byte
+	}{
+		{"ASCII", scrollingText("the quick brown fox ")},
+		{"Korean", scrollingText("안녕하세요한글터미널작업")},
+		{"CSI", []byte("\x1b[31mred\x1b[2C\x1b[34mblue\x1b[1D\x1b[0mplain\r\n")},
+		{"Wrap", []byte("the quick brown fox ")},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := bytes.Repeat(tc.pattern, 1_000_000/len(tc.pattern))
+			term := newTerm(b, 120, 40)
+			term.Feed(data)
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				term.Feed(data)
+			}
+		})
+	}
+}
+
+func BenchmarkTerminalSnapshot(b *testing.B) {
+	row := append([]byte("\x1b[32m"), bytes.Repeat([]byte("a"), 512)...)
+	row = append(row, "\x1b[34m"...)
+	row = append(row, bytes.Repeat([]byte("b"), 512)...)
+	row = append(row, "\x1b[0m\r\n"...)
+	full := append([]byte("\x1b[H"), bytes.Repeat(row, 512)...)
+	sparse := append([]byte("\x1b[H"), bytes.Repeat([]byte("X\r\n"), 512)...)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		interval int
+	}{
+		{"Full", full[:len(full)-2], 1},
+		{"FullEvery64", full[:len(full)-2], 64},
+		{"OneCellPerRow", sparse[:len(sparse)-2], 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			term := newTerm(b, 1024, 512)
+			term.Feed(tc.data)
+			picture(b, term)
+			b.ReportAllocs()
+			until := tc.interval
+			for b.Loop() {
+				term.Feed(tc.data)
+				until--
+				if until == 0 {
+					picture(b, term)
+					until = tc.interval
+				}
+			}
+		})
+	}
+}

@@ -1,0 +1,466 @@
+package vt
+
+import (
+	"math"
+	"math/bits"
+)
+
+// Ghostty stores a page's styles, grapheme clusters, hyperlink strings,
+// hyperlinks and linked cells in tables after the cells (G/page.zig:2038-2165
+// Page.layout and MetaLayout). The capacity of those tables sets the byte
+// size of the page and with it the rows the page holds. A page doubles a
+// table that its content outgrows and keeps its rows (G/PageList.zig:5012-5248
+// increaseCapacity); a new page takes its tables from what the page before it
+// used (G/PageList.zig:4604-4669 growCapacity). vt counts what each page holds
+// and applies the same policy, so its pages hold the rows Ghostty's hold.
+// TestPageArithmeticMatchesGhostty checks the arithmetic against the probe;
+// TestPagesMatchGhostty checks the pages, tables and usage of whole programs.
+
+// tables is the capacity of a page's tables (G/page.zig:2191-2228 Capacity).
+type tables struct {
+	styles, graphemeBytes, stringBytes, linkBytes, linkCells int
+}
+
+// capacity is a page's capacity: rows and columns, then its tables.
+type capacity struct {
+	rows, cols int
+	tables
+}
+
+const (
+	styleItem, styleAlign = 32, 16 // G/style.zig:676 Set; Style is 16 bytes, 16-aligned
+	linkItem, linkAlign   = 48, 8  // G/hyperlink.zig:207 Set
+	graphemeChunk         = 16     // G/page.zig:90-91: four u21 codepoints
+	stringChunk           = 32     // G/page.zig:114-115
+	graphemeMaxCodepoints = 64     // G/page.zig:92
+	linkMapLoad           = 80     // G/hyperlink.zig:22, percent
+	cellsAlign            = 128    // G/page.zig:136-145: a cache line
+	metaAlign             = 16     // G/page.zig:2094-2104 MetaLayout.alignment
+	pageQuantum           = 4096
+	maxPageRows           = math.MaxUint16 // G/size.zig CellCountInt
+	maxCount              = math.MaxUint16 // StyleCountInt and HyperlinkCountInt
+	maxBytes              = math.MaxUint32 // G/size.zig:8 max_page_size; GraphemeBytesInt, StringBytesInt
+	linkCarryMin          = 32             // G/PageList.zig:4904 hyperlink_set_carry_min
+	growHints             = 3              // G/PageList.zig:4673 grow_hint_pages
+)
+
+// standardTables is std_capacity (G/page.zig:2167-2174, 118-132).
+var standardTables = tables{styles: 128, graphemeBytes: 8192, stringBytes: 2048, linkBytes: 4 * linkItem, linkCells: 64}
+
+// defaultTables are the Capacity field defaults that a zero table grows to
+// (G/PageList.zig:5096-5113).
+var defaultTables = tables{styles: 16, graphemeBytes: 8192, stringBytes: 2048, linkBytes: 4 * linkItem, linkCells: 64}
+
+var standardCapacity = capacity{rows: 215, cols: 215, tables: standardTables}
+
+// standardBytes is std_size, the byte size of a pooled page (G/PageList.zig:325).
+var standardBytes = standardCapacity.bytes()
+
+func alignUp(n, to int) int {
+	return (n + to - 1) / to * to
+}
+
+func ceilPow2(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	return 1 << bits.Len(uint(n-1))
+}
+
+func chunks(n, chunk int) int {
+	return (n + chunk - 1) / chunk
+}
+
+// setLayout is a reference-counted set laid out for capacity n: its bytes and
+// its items, reserved ID 0 included (G/ref_counted_set.zig:188-218).
+func setLayout(n, item, align int) (size, items int) {
+	if n == 0 {
+		return 0, 0
+	}
+	slots := ceilPow2(n)
+	items = slots * 13 / 16
+	return alignUp(2*slots, align) + items*item, items
+}
+
+// countCapacity is the set capacity that holds n items
+// (G/ref_counted_set.zig:84-88).
+func countCapacity(n int) int {
+	if n == 0 {
+		return 0
+	}
+	return chunks((n+1)*16, 13)
+}
+
+// linkBytesFor is the hyperlink set bytes that hold n links
+// (G/page.zig:843-845 hyperlinkBytesForCount).
+func linkBytesFor(n int) int {
+	return countCapacity(n) * linkItem
+}
+
+// bitmapLayout is a bitmap allocator for n bytes: its bytes and its chunks
+// (G/bitmap_allocator.zig:242-270).
+func bitmapLayout(n, chunk int) (size, count int) {
+	count = alignUp(chunks(n, chunk), 64)
+	return count/8 + count*chunk, count
+}
+
+// graphemeSlots is the grapheme map's slots, filled up to all of them
+// (G/page.zig:2116-2123, G/hash_map.zig:54).
+func graphemeSlots(bytes int) int {
+	if bytes == 0 {
+		return 0
+	}
+	return ceilPow2(chunks(bytes, graphemeChunk))
+}
+
+// linkSlots is the hyperlink map's slots for cells linked cells at its load
+// factor (G/page.zig:2140-2142, G/hash_map.zig:998-1012).
+func linkSlots(cells int) int {
+	if cells == 0 {
+		return 0
+	}
+	return ceilPow2(chunks(cells*100, linkMapLoad))
+}
+
+// linkCellRoom is the linked cells the hyperlink map holds
+// (G/page.zig:1727-1729, G/hash_map.zig:930-936 maxLoad).
+func (t tables) linkCellRoom() int {
+	return linkSlots(t.linkCells) * linkMapLoad / 100
+}
+
+// mapSize is an offset hash map of slots slots: a four-byte size, a metadata
+// byte for each slot, four-byte keys, then the values (G/hash_map.zig:964-990).
+func mapSize(slots, value, align int) int {
+	keys := alignUp(4+slots, 4) + 4*slots
+	return alignUp(alignUp(keys, align)+value*slots, max(4, align))
+}
+
+// meta is the bytes of the tables (G/page.zig:2107-2163 MetaLayout.init).
+func (t tables) meta() int {
+	n, _ := setLayout(t.styles, styleItem, styleAlign)
+	graphemes, _ := bitmapLayout(t.graphemeBytes, graphemeChunk)
+	n = alignUp(n, 8) + graphemes
+	n = alignUp(n, 8) + mapSize(graphemeSlots(t.graphemeBytes), 16, 8)
+	strings, _ := bitmapLayout(t.stringBytes, stringChunk)
+	n = alignUp(n, 8) + strings
+	links, _ := setLayout(t.linkBytes/linkItem, linkItem, linkAlign)
+	n = alignUp(n, 8) + links
+	return alignUp(n, 4) + mapSize(linkSlots(t.linkCells), 2, 2)
+}
+
+// bytes is the byte size of a page: row headers, cells aligned to a cache
+// line, then the tables (G/page.zig:2038-2068).
+func (c capacity) bytes() int {
+	cells := alignUp(alignUp(8*c.rows, cellsAlign)+8*c.rows*c.cols, metaAlign)
+	return alignUp(cells+c.meta(), pageQuantum)
+}
+
+// fit is c with as many rows as fit in n bytes; false when no row fits
+// (G/page.zig:2299-2330 fitRows).
+func (c capacity) fit(n int) (capacity, bool) {
+	meta := c.meta()
+	if meta >= n {
+		return c, false
+	}
+	c.rows = min((n-meta)/(8+8*c.cols), maxPageRows)
+	for c.rows > 0 && c.bytes() > n {
+		c.rows--
+	}
+	return c, c.rows > 0
+}
+
+// adjust is c at cols columns in the bytes c takes (G/page.zig:2280-2290).
+func (c capacity) adjust(cols int) (capacity, bool) {
+	n := c.bytes()
+	c.cols = cols
+	return c.fit(n)
+}
+
+// initialCapacity is a standard page of cols columns (G/PageList.zig:543-580).
+func initialCapacity(cols int) capacity {
+	if c, ok := standardCapacity.adjust(cols); ok {
+		return c
+	}
+	c := standardCapacity
+	c.cols = cols
+	return c
+}
+
+// resized is the page a resize makes from a page of capacity c: c at cols
+// columns, or, when not one row of that width fits in its bytes, c at cols
+// columns with rows rows (G/PageList.zig:1503-1513, 2062-2080, 3288-3302).
+func (c capacity) resized(cols, rows int) capacity {
+	if r, ok := c.adjust(cols); ok {
+		return r
+	}
+	c.cols, c.rows = cols, rows
+	return c
+}
+
+// grownCapacity is the capacity c grown in dimension d for a page holding
+// s's content, as Ghostty's grownCapacity (G/PageList.zig:5095-5248). It
+// mutates nothing: s supplies only the projection inputs (used(d) and
+// rows). The result is false, with c unchanged, when the dimension is at
+// its limit or the doubled layout exceeds max_page_size; the projection
+// jump is taken only when its layout fits, as in growTable.
+func (s *span) grownCapacity(c capacity, d dimension) (capacity, bool) {
+	orig := c
+	field := c.tables.field(d)
+	old := *field
+	if old == d.limit() {
+		return orig, false
+	}
+	switch {
+	case old == 0:
+		*field = *defaultTables.field(d)
+	case old > d.limit()/2:
+		*field = d.limit()
+	default:
+		*field = old * 2
+	}
+	if c.bytes() > maxBytes {
+		return orig, false
+	}
+	used := s.used(d)
+	if used == 0 || s.rows == 0 {
+		return c, true
+	}
+	density := used * c.rows / s.rows
+	projected := min(density+density/4, max(old, floorOf(d, c.rows))*32, d.limit())
+	if projected <= *field {
+		return c, true
+	}
+	p := c
+	*p.tables.field(d) = projected
+	if p.bytes() > maxBytes {
+		return c, true
+	}
+	return p, true
+}
+
+// dimension names a table.
+type dimension uint8
+
+const (
+	styleTable dimension = iota
+	graphemeTable
+	stringTable
+	linkTable
+	linkCellTable
+	tableCount
+)
+
+func (t *tables) field(d dimension) *int {
+	switch d {
+	case styleTable:
+		return &t.styles
+	case graphemeTable:
+		return &t.graphemeBytes
+	case stringTable:
+		return &t.stringBytes
+	case linkTable:
+		return &t.linkBytes
+	default:
+		return &t.linkCells
+	}
+}
+
+func (d dimension) limit() int {
+	if d == graphemeTable || d == stringTable {
+		return maxBytes
+	}
+	return maxCount
+}
+
+// amount is what a table uses of what it holds, in the units of
+// G/page.zig:1979-2001 Page.usage.
+type amount struct {
+	used, room int
+}
+
+// usage counts what a page's tables hold: the references to each style and
+// each hyperlink, from cells and from the cursor, the string chunks of the
+// living hyperlinks, the cells with grapheme data and their chunks, and the
+// cells that carry a hyperlink.
+type usage struct {
+	styles    map[ink]int32
+	links     map[link]int32
+	strings   int
+	clusters  int
+	graphemes int
+	linked    int
+}
+
+func (u *usage) amount(t tables, d dimension) amount {
+	switch d {
+	case styleTable:
+		_, items := setLayout(t.styles, styleItem, styleAlign)
+		return amount{len(u.styles), items}
+	case graphemeTable:
+		_, count := bitmapLayout(t.graphemeBytes, graphemeChunk)
+		return amount{u.graphemes * graphemeChunk, count * graphemeChunk}
+	case stringTable:
+		_, count := bitmapLayout(t.stringBytes, stringChunk)
+		return amount{u.strings * stringChunk, count * stringChunk}
+	case linkTable:
+		_, items := setLayout(t.linkBytes/linkItem, linkItem, linkAlign)
+		return amount{len(u.links), items}
+	default:
+		return amount{u.linked, t.linkCellRoom()}
+	}
+}
+
+func linkChunks(l *link) int {
+	n := chunks(len(l.uri), stringChunk)
+	if l.id != "" {
+		n += chunks(len(l.id), stringChunk)
+	}
+	return n
+}
+
+type chunkIndex struct {
+	words []uint64
+	first int
+}
+
+func (b *chunkIndex) take(n, limit int) (uint32, bool) {
+	mask := uint64(1)<<n - 1
+	for b.first < len(b.words) && ^b.words[b.first] == 0 {
+		b.first++
+	}
+	for i := b.first; i < len(b.words); i++ {
+		free := ^b.words[i]
+		starts := free
+		for k := 1; k < n && starts != 0; k++ {
+			starts &= free >> k
+		}
+		if starts != 0 {
+			bit := bits.TrailingZeros64(starts)
+			b.words[i] |= mask << bit
+			return uint32(i*64 + bit), true
+		}
+	}
+	if len(b.words) >= limit {
+		return 0, false
+	}
+	at := uint32(len(b.words) * 64)
+	b.words = append(b.words, mask)
+	return at, true
+}
+
+func (b *chunkIndex) release(at uint32, n int) {
+	i := int(at / 64)
+	b.words[i] &^= (uint64(1)<<n - 1) << (at % 64)
+	b.first = min(b.first, i)
+}
+
+type occupiedChunks struct {
+	at uint32
+	n  uint8
+}
+
+func graphemeChunks(codepoints int) int {
+	return chunks(4*codepoints, graphemeChunk)
+}
+
+func headroom(n int) int {
+	return n + n/2
+}
+
+// request is the capacity field that holds headroom over used
+// (G/PageList.zig:4796-4880).
+func request(d dimension, used int) int {
+	switch d {
+	case styleTable:
+		return countCapacity(headroom(used))
+	case linkTable:
+		if used == 0 {
+			return 0
+		}
+		return linkBytesFor(max(headroom(used), linkCarryMin))
+	default:
+		return headroom(used)
+	}
+}
+
+// need is the tables a page after s takes: a table used to a third or more
+// keeps its size, one used less shrinks to headroom over what it holds, never
+// below the standard, with usage scaled to the rows of a standard page base
+// (G/PageList.zig:4778-4975 utilizationCapacity, scaleUsage, nextCapacity).
+func (s *span) need(base capacity) tables {
+	t := base.tables
+	for d := range tableCount {
+		a := s.amount(d)
+		if s.rows > 0 {
+			a.used = min(a.used*base.rows/s.rows, a.room)
+		}
+		v := *s.capacity.tables.field(d)
+		if a.used*3 < a.room {
+			v = request(d, a.used)
+		}
+		field := t.field(d)
+		*field = min(max(v, *field), d.limit())
+	}
+	return t
+}
+
+// hint is what one full page needed and which tables it used
+// (G/PageList.zig:4676-4707 GrowHint).
+type hint struct {
+	need tables
+	used [tableCount]bool
+}
+
+// hintRing remembers the pages that filled before the last one
+// (G/PageList.zig:452-463, 4711-4734).
+type hintRing struct {
+	ring   [growHints]hint
+	next   int
+	filled int
+}
+
+func (h *hintRing) push(x hint) {
+	h.ring[h.next] = x
+	h.next = (h.next + 1) % growHints
+	h.filled = min(h.filled+1, growHints)
+}
+
+// capacityFor is the capacity of the page that grow appends after last, and
+// the hint that last leaves (G/PageList.zig:4604-4669 growCapacity).
+func (h *hintRing) capacityFor(last *span, cols int) (capacity, hint) {
+	base := initialCapacity(cols)
+	left := hint{need: last.need(base)}
+	for d := range tableCount {
+		left.used[d] = last.amount(d).used > 0
+	}
+	c := capacity{rows: base.rows, cols: base.cols, tables: left.need}
+	if h.filled > 0 {
+		h.carry(&c.tables, left.used)
+	}
+	size := c.bytes()
+	if size > standardBytes {
+		if f, ok := c.fit(standardBytes); ok && f.rows*size*10 >= c.rows*standardBytes*9 {
+			return f, left
+		}
+	}
+	if size > maxBytes {
+		return base, left
+	}
+	return c, left
+}
+
+// carry raises each table to what the remembered pages needed when the last
+// page or the newest remembered page used it, else to what the newest needed.
+func (h *hintRing) carry(t *tables, used [tableCount]bool) {
+	newest := h.ring[(h.next+growHints-1)%growHints]
+	for d := range tableCount {
+		v := *newest.need.field(d)
+		if used[d] || newest.used[d] {
+			for _, x := range h.ring[:h.filled] {
+				v = max(v, *x.need.field(d))
+			}
+		}
+		field := t.field(d)
+		*field = max(*field, v)
+	}
+}

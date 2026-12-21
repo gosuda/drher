@@ -4,8 +4,12 @@
 // Screen is active. Other.Rows is nil when no alternate screen exists.
 // Both screens use the same dimensions. After each saved cursor, history N
 // introduces N retained rows, oldest first, then the visible rows. Each
-// block starts at row zero. The two blocks together hold at most 1,048,576
-// cells per screen. Kitty slot zero is the top, followed by the seven slots
+// block starts at row zero. In standalone mode the two blocks together hold
+// at most 1,048,576 cells per screen; script mode bounds them to 16,384 rows
+// and lists the backing pages after the history count (pages: rows, capacity
+// rows and columns, the capacity of the style, grapheme, string, hyperlink and
+// linked-cell tables, then what each table holds), a generator witness that
+// Compare ignores. Kitty slot zero is the top, followed by the seven slots
 // that successive pops can expose.
 //
 // Compare assigns implicit OSC 8 IDs by first appearance on each screen:
@@ -20,6 +24,54 @@
 // The extra resize changes the ID of X. Insert A just after BEL and A
 // and X share a link only without that resize. Compare preserves this
 // split, but page boundaries themselves are not terminal semantics.
+//
+// Script mode sends each input length and payload or resize together.
+// The probe flushes a NUL-terminated record after each step. An empty
+// script gets one initial record. A same-cells record in a script grid
+// reuses the preceding row's cell data, never its row flags. The
+// probe checks the packed cells on one page and rules out per-cell
+// hyperlink and grapheme storage first. Within one script row, repeat-cells
+// gives the first column and total length of an identical narrow-cell run.
+// Links and graphemes are never run encoded. Standalone v5 lists every cell.
+// When both sides share a preceding row's cells, compare those cells once
+// and compare every row's own wrap, continuation and prompt flags.
+//
+// Each checkpoint compares both screens, history, registers, input modes
+// and the per-step PTY byte stream delta. Script mode omits unused continuation serialization; standalone mode verifies continuation bytes. Callback boundaries within a feed
+// are not observable. A late reply or a difference erased by RIS fails.
+// Generated feeds split at random byte positions, and each fragment is a
+// step on both sides. All named scripts run as written. The selected named
+// split cases also replay one byte per step. Every generated seed runs as written
+// and with one byte per VT feed. Compare both at every original checkpoint.
+// A second script forces the promised states without changing the seed stream.
+// For indices divisible by eight, replay that script through both terminals
+// with a separate comparison after every byte and resize.
+// The non-race named-cut gate replays each named feed as a prefix step
+// and suffix step at every interior byte boundary. Every 64 consecutive
+// cuts of a feed share one probe process, and no cut is omitted. The probe trims each page to min(rows, cells/cols) history rows after each decoded action, before a reflow, and at the end of a step, so a multi-row action (REP, SU, ED 22) appends all its rows before the trim, as vt orders its pages. Each step header carries trim N, epoch N and pruned 0 or 1: rows the probe evicted, the count of ED 3 and RIS, and a page Ghostty pruned by its own policy. A resize that grows alternate rows with alternate history and may need a new page is rejected as pruned before it runs, because the resize's own history erase would hide a prune. Generated families earn credit only when the probe's records show every state they promise.
+//
+// The live adapter differs from the full v5 inventory below as follows:
+//
+//	Field                                 Treatment and reason
+//	Continuation                          Excluded: vt.Terminal exposes no tokenizer replay suffix; script mode omits probe continuation serialization and tests mid-sequence state by completing partial inputs.
+//	Prompt.Seen                           Excluded: Ghostty reads it only with Content other than output, which implies it. Compare Content, ClearEOL and Click.
+//	DefaultShape, DefaultBlink             Expect block and 0: fixed host defaults. Compare CursorDefault and current shape and blink.
+//	Focused                               Expect true: no host focus events in scripts. Display, ShiftCapture and MouseShape come live from vt.
+//	SavedModes (ANSI part)                 Expect a12: the save/restore commands affect only private modes.
+//	DefaultModes                           Expect a12 d7 d25 d1007 d1035 d1036: no host override. Compare current and saved DEC independently.
+//	History                               Compare every history row, cell, flag and link of both pages, the head row included. The probe evicts with Ghostty eraseHistory to the cap vt uses (48 rows / 1024 cells; the named product-cap cases run the product cap, one of them at the cell cap), after each decoded action, before a reflow and at each step end. Its header reports trim, epoch and pruned. A pruned step means Ghostty decided by its page policy: the program is outside the oracle domain and fails. The reference is Ghostty with the drher cap, not native Ghostty, which prunes whole pages by bytes; TestCappedParityIsNotNativeParity pins the difference.
+//	Cluster text                          Keep the longest UTF-8 prefix within the independently pinned 64-byte cluster budget.
+//	Callback framing                      Join replies within each step in order.
+//
+// The adapter checks public cursor keys, keypad, focus, paste and cursor
+// visibility against DEC 1, 66, 1004, 2004 and 25, and blink against 12.
+// The last 47, 1047 or 1049 selects the screen; earlier bits may remain
+// set. Check that bit and compare the active selector and all modes with
+// the probe. Both grid dimensions come from the published snapshot, and
+// inspection details of another size are rejected. A modifyOtherKeys
+// level other than 1 or 2 is rejected; level 2 sets ModifyOtherKeys2.
+// Check each hyperlink flag against URI presence before converting the
+// target and identity. No reference value comes from vt.
 //
 // State inventory for the pinned ghostty-vt stream:
 //

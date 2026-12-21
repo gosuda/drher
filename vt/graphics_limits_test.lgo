@@ -1,0 +1,165 @@
+package vt_test
+
+import (
+	"encoding/base64"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func TestGraphicsCroppedPutRejectsBeforeReplacementOrCursorScroll(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	first := compressedGraphics(t, "i=61,p=11,", 2048)
+	term.Feed(first)
+	term.Feed(compressedGraphics(t, "i=62,p=22,", 2048))
+	before := term.Placements()
+	if len(before) != 2 {
+		t.Fatal("two 16 MiB sources must fit")
+	}
+	a, b := before[0], before[1]
+	term.Feed([]byte("X\x1b[2;4H"))
+	// Replacing the pair, adding a new pair with cursor scroll, and
+	// retransmitting the source all need unbudgeted crop pixels.
+	// Wrapping also has to pay for crops of earlier images.
+	for _, tc := range []struct {
+		packet []byte
+		pair   string
+	}{
+		{[]byte("\x1b_Ga=p,i=61,p=11,c=2,r=1,C=1;\x1b\\"), "11"},
+		{[]byte("\x1b_Ga=p,i=61,p=12,c=2,r=1;\x1b\\"), "12"},
+		{[]byte("\x1b_Ga=p,i=61,p=13,c=1,r=1;\x1b\\"), "13"},
+		{first, "11"},
+	} {
+		reply := term.Feed(tc.packet)
+		if string(reply) != $"\x1b_Gi=61,p={tc.pair};ENOSPC\x1b\\" {
+			t.Fatalf("over-budget display replied %q", reply)
+		}
+		pics := term.Placements()
+		if len(pics) != 2 || pics[0] != a || pics[1] != b || before[0] != a || before[1] != b {
+			t.Fatal("failed display changed a placement or its paint order")
+		}
+		state := picture(t, term)
+		expectRow(t, state, 0, "X   ")
+		if cursor := state.Metadata().Cursor; cursor.Column != 3 || cursor.Row != 1 {
+			t.Fatalf("failed display moved the cursor: %+v", cursor)
+		}
+	}
+	retryCroppedPuts(t, term, a.ID)
+}
+
+func retryCroppedPuts(t *testing.T, term *vt.Terminal, idBefore uint32) {
+	t.Helper()
+	term.Feed([]byte("\x1b_Ga=d,d=I,i=62;\x1b\\"))
+	for _, id := range []int{11, 12, 11} {
+		reply := term.Feed([]byte($"\x1b_Ga=p,i=61,p={id},c=2,r=1,C=1;\x1b\\"))
+		if string(reply) != $"\x1b_Gi=61,p={id};OK\x1b\\" {
+			t.Fatalf("two half-width crops and a replacement must fit: %q", reply)
+		}
+	}
+	pics := term.Placements()
+	if len(pics) != 2 || pics[1].ID != idBefore || pics[1].Image.Width != 1024 || pics[1].Image.Height != 2048 {
+		t.Fatal("retry lost the original source, placement identity or right-edge crop")
+	}
+}
+
+func TestGraphicsHorizontalCropUsesOriginalCellSpan(t *testing.T) {
+	for _, widths := range [][]int{{2}, {3, 2}} {
+		term := newTerm(t, 4, 2)
+		term.Feed([]byte("\x1b_Ga=T,i=1,s=2,v=1,c=4,r=1,C=1;/wAA/wAA//8=\x1b\\"))
+		before := term.Placements()
+		for _, width := range widths {
+			if err := term.Resize(screen.Size{Columns: width, Rows: 2}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pics := term.Placements()
+		if len(pics) != 1 || pics[0].Columns != 2 || pics[0].Image.RGBA != scrollRedPixel {
+			t.Fatalf("resize via %v did not retain just the red half: %+v", widths, pics)
+		}
+		expectScrollPairAt(t, before, 0, 0)
+	}
+}
+
+func TestGraphicsRepeatedScrollKeepsAnonymousSourceCoordinates(t *testing.T) {
+	// With one pixel per half the first scroll discards no pixels. With
+	// three it discards one, so the second cut must use a nonzero origin.
+	for _, n := range []int{1, 3} {
+		blue := strings.Repeat(scrollBluePixel, n)
+		pixels := strings.Repeat(scrollRedPixel, n) + blue
+		data := base64.StdEncoding.EncodeToString([]byte(pixels))
+		for _, move := range []string{"\x1b[2S", "\x1b[S\x1b[S"} {
+			term := newTerm(t, 4, 4)
+			term.Feed([]byte($"\x1b_Ga=T,s=1,v={2*n},c=1,r=4,C=1;{data}\x1b\\"))
+			before := term.Placements()
+			term.Feed([]byte(move))
+			pics := term.Placements()
+			if len(pics) != 1 || pics[0].Rows != 2 || pics[0].Image.RGBA != blue {
+				t.Fatalf("scroll %q did not retain just the blue half: %+v", move, pics)
+			}
+			if len(before) != 1 || before[0].Rows != 4 || before[0].Image.RGBA != pixels {
+				t.Fatal("scroll changed the published anonymous image")
+			}
+		}
+	}
+}
+
+func TestGraphicsCursorScrollKeepsLastRowsOfOversizeImage(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	const tail = scrollRedPixel + scrollBluePixel
+	data := base64.StdEncoding.EncodeToString([]byte("\x00\xff\x00\xff\x00\x00\x00\xff\xff\xff\xff\xff" + tail))
+	want := "\xff\xff\xff\xff" + scrollRedPixel
+	term.Feed([]byte("\x1b_Ga=T,i=3,s=1,v=5,c=1,r=5;" + data + "\x1b\\"))
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Row != 0 || pics[0].Rows != 2 || pics[0].Image.RGBA != want {
+		t.Fatalf("expected source rows three and four (white and red), got %+v", pics)
+	}
+	if cursor := picture(t, term).Metadata().Cursor; cursor.Column != 1 || cursor.Row != 1 {
+		t.Fatalf("cursor did not finish beside the fifth row: %+v", cursor)
+	}
+	term.Feed([]byte("\x1b[S"))
+	last := term.Placements()
+	if len(last) != 1 || last[0].Image.RGBA != scrollRedPixel || pics[0].Image.RGBA != want {
+		t.Fatal("scrolling the tail lost the red row or rewrote the prior snapshot")
+	}
+}
+
+func TestGraphicsCursorScrollEightByFourKeepsSourcePixelsOneToFour(t *testing.T) {
+	term := newTerm(t, 8, 4)
+	pixels := scrollRedPixel + "\x00\xff\x00\xff" + "\xff\xff\xff\xff" + scrollBluePixel
+	data := base64.StdEncoding.EncodeToString([]byte(pixels))
+	term.Feed([]byte("\x1b[4;1H\x1b_Ga=T,i=4,s=1,v=4,c=1,r=6;" + data + "\x1b\\"))
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Row != 0 || pics[0].Rows != 4 || pics[0].Image.RGBA != pixels {
+		t.Fatalf("expected source pixels one through four, got %+v", pics)
+	}
+}
+
+func TestGraphicsPromptScrollRespectsRegion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		input  string
+		top    int
+		bottom int
+	}{
+		{"region at top", "\x1b[1;2r\x1b[2;1H\x1b]133;A\a\x1b_Ga=T,i=1,s=1,v=1,c=1,r=4;AQIDBA==\x1b\\", 0, 1},
+		{"region below top", "\x1b[2;3r\x1b[3;1H\x1b]133;A\a\x1b_Ga=T,i=1,s=1,v=1,c=1,r=4;AQIDBA==\x1b\\", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := newTerm(t, 4, 4)
+			term.Feed([]byte(tc.input))
+			state := inspect(t, term)
+			for _, row := range []int{tc.bottom, tc.bottom - 1} {
+				if got := state.Rows[row].Prompt; got != vt.PromptContinuation {
+					t.Fatalf("row %d prompt = %v, want %v", row, got, vt.PromptContinuation)
+				}
+			}
+			for row := 0; row < tc.top; row++ {
+				if got := state.Rows[row].Prompt; got != vt.NoPrompt {
+					t.Fatalf("row %d above region prompt = %v, want %v", row, got, vt.NoPrompt)
+				}
+			}
+		})
+	}
+}

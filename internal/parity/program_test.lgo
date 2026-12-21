@@ -1,0 +1,930 @@
+//go:build parity
+
+package parity
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var writes = [...]string{
+	"a", "xyz", "ab cd", "#", "12345678", "界", "한글", "語Z", "a界", "\u2764\ufe0f", "\u231a\ufe0e",
+	"\U0001f469\u200d\U0001f4bb", "\U0001f3f4\u200d\u2620\ufe0f", "e\u0301",
+	"\U0001f1f0\U0001f1f7", "\U0001f44d\U0001f3fd", "\U00011100\u1161\u11a8", "\u0915\u094d\u0937",
+	"\xff", "\xe2\x82", " \r\n",
+}
+
+var marks = [...]string{"A", "B", "C", "D", "L", "N", "P", "I", "A;click_events=1", "N;click_events=2", "A;cl=line", "P;k=s"}
+
+var decModes = [...]string{
+	"5", "6", "7", "9", "12", "25", "45", "47", "66", "67", "69",
+	"1000", "1002", "1003", "1004", "1005", "1006", "1007", "1015", "1016",
+	"1035", "1036", "1039", "1045", "1047", "1048", "1049",
+	"2004", "2026", "2027", "2031", "2033", "2048", "5522", "9001",
+}
+
+var ansiModes = [...]string{"2", "4", "12", "20"}
+
+var paints = [...][2]string{
+	{"30;47", "39;49"}, {"91;102", "39;49"},
+	{"38;5;197", "39"}, {"38;2;12;34;56", "39"}, {"38:2::12:34:56", "39"},
+	{"48;5;42", "49"}, {"48;2;25;50;75", "49"}, {"48:2::25:50:75", "49"},
+	{"4:1;58;5;61", "59;24"}, {"4:2;58;2;33;77;99", "59;24"}, {"4:3;58:2::33:77:99", "59;4:0"},
+	{"4:4", "24"}, {"4:5", "24"},
+	{"1", "22"}, {"2", "22"}, {"3", "23"}, {"5", "25"}, {"7", "27"}, {"8", "28"}, {"9", "29"}, {"53", "55"},
+}
+
+var queries = [...]string{"\x1b[6n", "\x1b[?6n", "\x1b[5n", "\x1b[c", "\x1b[>c", "\x1b[=c", "\x1b[?4m", "\x1b[?7$p", "\x1b[4$p"}
+
+func pick(r *rand.Rand, forms []string) string {
+	return forms[r.IntN(len(forms))]
+}
+
+func pickFrom(r *rand.Rand, forms ...string) string {
+	return forms[r.IntN(len(forms))]
+}
+
+func counted(r *rand.Rand, final string) string {
+	n := [...]string{"", "0", strconv.Itoa(1 + r.IntN(3)), strconv.Itoa(1 + r.IntN(9)), "65535"}[r.IntN(5)]
+	return "\x1b[" + n + final
+}
+
+func (s *script) fragments(r *rand.Rand, text string) {
+	for len(text) > 1 && r.IntN(2) == 0 {
+		cut := 1 + r.IntN(len(text)-1)
+		s.steps = append(s.steps, feed(text[:cut]))
+		text = text[cut:]
+	}
+	s.steps = append(s.steps, feed(text))
+}
+
+func (s *script) transition(r *rand.Rand, cols, rows int) {
+	switch r.IntN(12) {
+	case 0:
+		s.fragments(r, queries[r.IntN(len(queries))])
+		s.fragments(r, writes[r.IntN(len(writes))])
+	case 1, 2:
+		pair := paints[r.IntN(len(paints))]
+		s.fragments(r, "\x1b[" + pair[0] + "mX")
+		s.fragments(r, "\x1b[" + pair[1] + "mY")
+	case 3:
+		mode := "\x1b[?" + decModes[r.IntN(len(decModes))]
+		s.fragments(r, mode + "s")
+		s.fragments(r, mode + [...]string{"h", "l"}[r.IntN(2)])
+		s.fragments(r, mode + "r")
+	default:
+		s.fragments(r, command(r, cols, rows))
+	}
+}
+
+func command(r *rand.Rand, cols, rows int) string {
+	switch r.IntN(21) {
+	case 0, 1:
+		return writes[r.IntN(len(writes))]
+	case 2:
+		return pick(r, escAlphabet[:])
+	case 3, 4:
+		return pick(r, oscAlphabet[:])
+	case 5:
+		return pick(r, dcsAlphabet[:])
+	case 6:
+		return pick(r, controlAlphabet[:])
+	case 7, 8, 9, 10:
+		return pick(r, csiAlphabet[:])
+	case 11, 12:
+		return countedRepeat(r)
+	case 13:
+		return randomCUP(r, cols, rows)
+	case 14:
+		return margins(r, cols, rows)
+	case 15:
+		return "\x1b]133;" + marks[r.IntN(len(marks))] + "\a"
+	case 16:
+		return columnOrIndex(r)
+	case 17:
+		return "\x1b[" + strconv.Itoa(r.IntN(7)) + " q"
+	case 18:
+		return modeCommand(r, true)
+	case 19:
+		return modeCommand(r, false)
+	}
+	return "\x1b" + pickFrom(r, "]22;pointer\x07", "]22;\x07", "#8", "c")
+}
+
+func countedRepeat(r *rand.Rand) string {
+	const ops = "ABCDXP@LMSTbIZ"
+	return counted(r, ops[r.IntN(len(ops)):][:1])
+}
+
+func randomCUP(r *rand.Rand, cols, rows int) string {
+	return "\x1b[" + strconv.Itoa(1+r.IntN(rows)) + ";" + strconv.Itoa(1+r.IntN(cols)) + "H"
+}
+
+func columnOrIndex(r *rand.Rand) string {
+	if r.IntN(2) == 0 {
+		return counted(r, pickFrom(r, "'}", "'~"))
+	}
+	return "\x1b" + pickFrom(r, "6", "9")
+}
+
+func modeCommand(r *rand.Rand, dec bool) string {
+	if dec {
+		return "\x1b[?" + decModes[r.IntN(len(decModes))] + [...]string{"h", "l"}[r.IntN(2)]
+	}
+	return "\x1b[" + ansiModes[r.IntN(len(ansiModes))] + [...]string{"h", "l"}[r.IntN(2)]
+}
+
+func margins(r *rand.Rand, cols, rows int) string {
+	if r.IntN(2) == 0 {
+		return "\x1b[?69h\x1b[" + interval(r, cols) + "s"
+	}
+	return "\x1b[" + interval(r, rows) + "r"
+}
+
+func interval(r *rand.Rand, limit int) string {
+	first := 1 + r.IntN(max(1, limit-1))
+	last := first + 1 + r.IntN(max(1, limit-first))
+	return strconv.Itoa(first) + ";" + strconv.Itoa(last)
+}
+
+// family names a generator family. A family earns credit in a program only
+// when the probe's records show every state the family promises.
+type family uint8
+
+const (
+	familyFill family = iota
+	familyResize
+	familyAlternate47
+	familyAlternate1047
+	familyAlternate1049
+	familyClear
+	familyPagesAlternate
+	familyPagesPrimary
+	familyLinks
+	familyStyles
+	familyClusters
+	familyCount
+)
+
+var familyNames = [familyCount]string{
+	"fill", "resize", "alternate 47", "alternate 1047", "alternate 1049", "clear",
+	"pages on the alternate screen", "pages on the primary screen without wraparound",
+	"page tables grown by hyperlinks", "page tables grown by styles", "page tables grown by grapheme clusters",
+}
+
+type familySet uint16
+
+func (f family) set() familySet {
+	return 1 << f
+}
+
+// familyTally counts, for each family, the passing programs that include it
+// and the programs that reached every state it promises, and names the
+// programs that missed a state.
+var familyTally [familyCount]struct {
+	included, reached atomic.Uint64
+}
+
+var familyMisses struct {
+	sync.Mutex
+	labels []string
+}
+
+const altModes = [...]string{"47", "1047", "1049"}
+
+type generatedProgram struct {
+	s, original script
+	checks      []familyCheck
+}
+
+// Both scripts use the same corpus draws. Only s earns family credit.
+type generator struct {
+	generatedProgram
+	r          *rand.Rand
+	cols, rows int
+	shared     int
+}
+
+func (g *generator) feed(text string) {
+	g.s.fragments(g.r, text)
+}
+
+// whole keeps a sequence inside one feed step.
+func (g *generator) whole(text string) {
+	g.s.steps = append(g.s.steps, feed(text))
+}
+
+// revise draws the original cuts before adding a precondition. Keep the
+// original program for parity, and reuse its cuts that fit the new feed.
+// An insertion without an original feed consumes no random draws.
+func (g *generator) revise(original, text string) {
+	g.original.steps = append(g.original.steps, g.s.steps[g.shared:]...)
+	if original != "" {
+		first := len(g.original.steps)
+		g.original.fragments(g.r, original)
+		for _, part := range g.original.steps[first:len(g.original.steps)-1] {
+			n := len(part.text)
+			if n >= len(text) {
+				break
+			}
+			g.whole(text[:n])
+			text = text[n:]
+		}
+	}
+	g.whole(text)
+	g.shared = len(g.s.steps)
+}
+
+// check attaches a promised state to the last step.
+func (g *generator) check(f family, reached func(before, at *Dump) bool) {
+	g.checks = append(g.checks, familyCheck{step: len(g.s.steps) - 1, family: f, reached: reached})
+}
+
+// cpr asks for the position and prints one glyph after a resize.
+func (g *generator) cpr() {
+	g.feed("\x1b[6n" + pick(g.r, writes[:]))
+}
+
+func (g *generator) resize(cols, rows int) {
+	g.cols, g.rows = cols, rows
+	g.s.steps = append(g.s.steps, resize(cols, rows))
+}
+
+// primary returns the primary screen of a record.
+func primary(d *Dump) *Screen {
+	if d.Buffer == "primary" {
+		return &d.Screen
+	}
+	return &d.Other
+}
+
+func smallCapRows(cols int) int {
+	return min(smallCap.rows, smallCap.cells/cols)
+}
+
+// historyFull reports a primary history at the cap.
+func historyFull(d *Dump) bool {
+	return len(primary(d).History) == smallCapRows(d.Cols)
+}
+
+// cutInsideLine reports a full primary history whose oldest row continues an
+// evicted row: the cap cut the line, not a line end.
+func cutInsideLine(d *Dump) bool {
+	h := primary(d).History
+	return historyFull(d) && len(h) > 0 && h[0].Continuation
+}
+
+// line prints a wide glyph at the right edge, then more than one history cap
+// of a mixed-width line with REP counts. The cap evicts inside the line across
+// mixed narrow and wide glyphs without bloating bytewise fragmentation.
+func (g *generator) line() string {
+	capRows := smallCapRows(g.cols)
+	evictCells := 4*g.cols + 16
+	keepCells := (capRows + g.rows) * g.cols
+	evictGlyph := pickFrom(g.r, "界", "c")
+	keepGlyph := pickFrom(g.r, "界", "c")
+	if g.cols == 1 {
+		evictGlyph, keepGlyph = "c", "c"
+	}
+	evictCount := evictCells
+	if evictGlyph == "界" {
+		evictCount = evictCells/2 + 1
+	}
+	keepCount := keepCells
+	if keepGlyph == "界" {
+		keepCount = keepCells/2 + 1
+	}
+	repeats := strconv.Itoa(8 + g.r.IntN(64))
+	return "\x1b[" + strconv.Itoa(g.rows) + ";" + strconv.Itoa(g.cols) + "H界a界b한c" +
+		evictGlyph + "\x1b[" + strconv.Itoa(evictCount) + "b" +
+		"a界b한c界a界b한c" +
+		keepGlyph + "\x1b[" + strconv.Itoa(keepCount) + "b" +
+		"a界b한c" + pickFrom(g.r, "界", "c") + "\x1b[" + repeats + "b"
+}
+
+// evict fills the primary history cap from inside one line.
+func (g *generator) evict(f family) {
+	g.feed(g.line())
+	g.check(f, func(_, at *Dump) bool { return cutInsideLine(at) })
+}
+
+func (g *generator) fillFamily() {
+	g.evict(familyFill)
+	g.cpr()
+}
+
+// width draws a new column count that differs from the given ones.
+func (g *generator) width(not ...int) int {
+	for {
+		cols := 2 + g.r.IntN(10)
+		if cols != g.cols && !slices.Contains(not, cols) {
+			return cols
+		}
+	}
+}
+
+// resizeFamily changes the width twice with no write between the changes
+// after the cap is full. It fills the cap again before DECCOLM inside a
+// feed, and again before growing the rows.
+func (g *generator) resizeFamily() {
+	g.evict(familyResize)
+	first := g.width()
+	second := g.width(first)
+	g.resize(first, g.rows)
+	g.resize(second, g.rows)
+	g.check(familyResize, func(before, at *Dump) bool { return before.Cols == first && at.Cols == second })
+	g.cpr()
+	g.whole("\x1b[" + strconv.Itoa(g.rows) + ";1Hz\r\n")
+	cells := (smallCapRows(second) + g.rows + 1) * second
+	g.revise("", "\x1b[Hc\x1b[" + strconv.Itoa(cells) + "b")
+	g.whole("\x1b[?40;3h" + pick(g.r, writes[:]) + "\x1b[6n")
+	g.cols = 132
+	g.check(familyResize, func(before, at *Dump) bool {
+		return before.Cols == second && cutInsideLine(before) && at.Cols == 132
+	})
+	if g.r.IntN(2) == 0 {
+		g.whole("\x1b[?3l" + pick(g.r, writes[:]) + "\x1b[6n")
+		g.cols = 80
+		g.check(familyResize, func(_, at *Dump) bool { return at.Cols == 80 })
+	}
+	g.evict(familyResize)
+	rows := g.rows + 1 + g.r.IntN(6)
+	g.resize(g.cols, rows)
+	g.check(familyResize, func(before, at *Dump) bool { return historyFull(before) && len(before.Rows) < rows && len(at.Rows) == rows })
+	g.cpr()
+}
+
+// alternateFamily saves a pending wrap, moves a narrow glyph into alternate
+// history with ED 22, shrinks to one row, grows, restores and leaves.
+func (g *generator) alternateFamily() {
+	mode := g.r.IntN(len(altModes))
+	f := familyAlternate47 + family(mode)
+	g.evict(f)
+	g.feed("\x1b[?" + altModes[mode] + "h")
+	glyph, col := "a", g.cols
+	if g.cols > 1 && g.r.IntN(2) == 0 {
+		glyph, col = "界", g.cols-1
+	}
+	g.feed("\x1b[" + strconv.Itoa(col) + "G" + glyph + "\x1b7")
+	g.check(f, func(_, at *Dump) bool { return at.Buffer == "alternate" && at.Screen.Saved.Present && at.Screen.Saved.PendingWrap })
+	for range 1 + g.r.IntN(3) {
+		g.feed(pick(g.r, writes[:]) + "\x1b[22J")
+	}
+	g.whole("z\x1b[22J")
+	g.check(f, func(_, at *Dump) bool {
+		return at.Buffer == "alternate" && slices.ContainsFunc(at.History, hasNarrowZ) && !slices.ContainsFunc(at.Rows, hasNarrowZ)
+	})
+	if g.rows == 1 {
+		g.resize(g.cols, 2+g.r.IntN(5))
+	}
+	g.resize(g.cols, 1)
+	g.check(f, func(before, at *Dump) bool { return at.Buffer == "alternate" && len(before.Rows) > 1 && len(at.Rows) == 1 })
+	g.cpr()
+	rows := 2 + g.r.IntN(5)
+	g.resize(2+g.r.IntN(10), rows)
+	g.check(f, func(before, at *Dump) bool { return len(before.Rows) == 1 && len(at.Rows) == rows })
+	g.cpr()
+	// Shrinking to one row pinned the saved cursor to row zero.
+	g.revise("", "\x1b[2;1H")
+	g.feed("\x1b8")
+	g.check(f, restoredAlternate)
+	g.cpr()
+	g.feed("\x1b[?" + altModes[mode] + "l")
+	g.check(f, func(before, at *Dump) bool { return before.Buffer == "alternate" && at.Buffer == "primary" })
+}
+
+func hasNarrowZ(row Row) bool {
+	return slices.ContainsFunc(row.Cells, func(c Cell) bool { return c.Width == "narrow" && c.Text == "z" })
+}
+
+func restoredAlternate(before, at *Dump) bool {
+	saved := before.Saved
+	return before.Buffer == "alternate" && at.Buffer == "alternate" && saved.Present &&
+		(before.Cursor.Row != saved.Row || before.Cursor.Col != saved.Col) &&
+		at.Cursor.Row == saved.Row && at.Cursor.Col == saved.Col && at.Cursor.PendingWrap == saved.PendingWrap
+}
+
+// clearFamily erases a full history and prints the same line again, in one
+// feed and in a split feed.
+func (g *generator) clearFamily() {
+	text := g.line()
+	g.feed(text)
+	g.check(familyClear, func(_, at *Dump) bool { return cutInsideLine(at) })
+	g.whole("\x1b[3J" + text)
+	g.check(familyClear, func(before, at *Dump) bool { return at.Epoch == before.Epoch+1 && cutInsideLine(at) })
+	g.whole("\x1b[3J")
+	g.check(familyClear, func(before, at *Dump) bool { return at.Epoch == before.Epoch+1 && len(primary(at).History) == 0 })
+	g.feed(text)
+	g.check(familyClear, func(_, at *Dump) bool { return cutInsideLine(at) })
+}
+
+// pagesFamily creates several 1024-column pages and resizes without reflow.
+func (g *generator) pagesFamily() {
+	alternate := g.r.IntN(2) == 0
+	f, enter, leave := familyPagesPrimary, "\x1b[?7l", "\x1b[?7h"
+	if alternate {
+		f, enter, leave = familyPagesAlternate, "\x1b[?1049h", "\x1b[?1049l"
+	}
+	rows := 48 + g.r.IntN(53)
+	g.resize(screenMaxColumns, rows)
+	g.feed(enter)
+	narrow := 2 + g.r.IntN(11)
+	g.resize(narrow, rows)
+	wrapRow := 2 + g.r.IntN(40)
+	spacerRow := 47 + g.r.IntN(rows-47)
+	g.markPages(f, wrapRow, spacerRow)
+	g.cpr()
+	g.feed(leave)
+	g.resize(1+g.r.IntN(12), 1+g.r.IntN(6))
+}
+
+// tablesFamily grows the selected table and scrolls into pages that
+// inherit its capacity. A larger hyperlink table can still fit 45 rows.
+func (g *generator) tablesFamily(f family) {
+	rows := 48 + g.r.IntN(53)
+	g.resize(screenMaxColumns, rows)
+	g.feed("\x1b[?7l")
+	g.whole("\x1b[" + strconv.Itoa(rows) + "H" + tableContent(g.r, f) + strings.Repeat("\n", 45+g.r.IntN(46)))
+	g.check(f, func(before, at *Dump) bool { return tableGrew(f, before, at) })
+	narrow := 2 + g.r.IntN(11)
+	g.resize(narrow, rows)
+	wrapRow := 2 + g.r.IntN(rows/2)
+	spacerRow := rows/2 + 1 + g.r.IntN(rows-rows/2)
+	g.markPages(f, wrapRow, spacerRow)
+	g.cpr()
+	g.feed("\x1b[?7h")
+	g.resize(1+g.r.IntN(12), 1+g.r.IntN(6))
+}
+
+// Compare the promised capacity, not an unrelated nonstandard table.
+func tableGrew(f family, before, at *Dump) bool {
+	slot := [...]int{3, 0, 1}[f-familyLinks] // hyperlink bytes, styles, grapheme bytes
+	limit := standardTables[slot]
+	for _, p := range primary(before).Pages {
+		limit = max(limit, p.Tables[slot])
+	}
+	return before.Cols == screenMaxColumns && at.Cols == screenMaxColumns && at.Buffer == "primary" &&
+		slices.ContainsFunc(at.Pages, func(p Page) bool { return p.Tables[slot] > limit })
+}
+
+// tableContent is one row of content that grows a table past the standard:
+// three or more distinct hyperlinks, more than 104 distinct styles, or more
+// than 512 cells with grapheme data.
+func tableContent(r *rand.Rand, f family) string {
+	var b strings.Builder
+	switch f {
+	case familyLinks:
+		for i := range 3 + r.IntN(20) {
+			fmt.Fprintf(&b, "\x1b]8;;file://host/home/user/project/src/file%03d.txt\x1b\\f\x1b]8;;\x1b\\ ", i)
+		}
+	case familyStyles:
+		for i := range 110 + r.IntN(300) {
+			fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dmS", i%256, i/256, r.IntN(256))
+		}
+		b.WriteString("\x1b[m")
+	default:
+		b.WriteString(strings.Repeat("e\u0301", 520+r.IntN(500)))
+	}
+	return b.String()
+}
+
+const screenMaxColumns = 1024
+
+// At 1024 columns a standard page holds at most 45 rows. Separate the
+// marks by at least that distance, and leave room after the wide glyph
+// so it cannot scroll the screen. CUP rows are one-based.
+func (g *generator) markPages(f family, wrapRow, spacerRow int) {
+	const pageRows = 45
+	cols, rows := g.cols, g.rows
+	buffer, fixed := "primary", "\x1b[?7l"
+	if f == familyPagesAlternate {
+		buffer, fixed = "alternate", ""
+	}
+	markText := func(wrap, spacer int) string {
+		return "\x1b[?7h\x1b[" + strconv.Itoa(wrap) + "H" + strings.Repeat("w", cols+1) +
+			"\x1b[" + strconv.Itoa(spacer) + "H" + strings.Repeat("s", cols-1) + "界" + fixed
+	}
+	original := markText(wrapRow, spacerRow)
+	wrapRow = min(wrapRow, rows-1-pageRows)
+	spacerRow = min(rows-1, max(spacerRow, wrapRow+pageRows))
+	revised := markText(wrapRow, spacerRow)
+	if original == revised {
+		g.feed(original)
+	} else {
+		g.revise(original, revised)
+	}
+	wrap, spacer := wrapRow-1, spacerRow-1
+	g.check(f, func(_, at *Dump) bool {
+		return at.Buffer == buffer && at.Cols == cols && len(at.Rows) == rows &&
+			wrapApartFromSpacer(&at.Screen, cols, wrap, spacer)
+	})
+	g.resize(cols+1+g.r.IntN(screenMaxColumns-cols), rows)
+	g.check(f, func(_, at *Dump) bool {
+		return at.Buffer == buffer && at.Cols > cols && len(at.Rows) == rows &&
+			markedWrap(&at.Screen, cols, wrap) && !at.Rows[spacer].Wrap
+	})
+}
+
+func markedWrap(s *Screen, cols, wrap int) bool {
+	return s.Rows[wrap].Wrap && s.Rows[wrap].Cells[cols-1].Text == "w" && s.Rows[wrap+1].Cells[0].Text == "w"
+}
+
+// Page intervals include history. An incidental wrap on another page
+// cannot stand in for the marked row, or save a page with a spacer.
+func wrapApartFromSpacer(s *Screen, cols, wrap, spacer int) bool {
+	head := func(row Row) bool { return row.Cells[cols-1].Width == "spacer_head" }
+	if !markedWrap(s, cols, wrap) || !s.Rows[spacer].Wrap || !head(s.Rows[spacer]) || s.Rows[spacer].Cells[cols-2].Text != "s" {
+		return false
+	}
+	start := -len(s.History)
+	for _, page := range s.Pages {
+		end := start + page.Rows
+		if end > wrap {
+			return end <= spacer && !slices.ContainsFunc(s.History[len(s.History)+min(0, start):], head) &&
+				!slices.ContainsFunc(s.Rows[max(0, start):end], head)
+		}
+		start = end
+	}
+	return false
+}
+
+func program(r *rand.Rand) generatedProgram {
+	g := generator{r: r, cols: 1 + r.IntN(12), rows: 1 + r.IntN(6)}
+	g.s = script{cols: g.cols, rows: g.rows}
+	g.original = g.s
+	if r.IntN(4) == 0 {
+		g.feed("\x1b[?2027h")
+	}
+	families := [...]func(*generator){
+		(*generator).fillFamily, (*generator).resizeFamily, (*generator).alternateFamily,
+		(*generator).clearFamily, (*generator).pagesFamily,
+		func(g *generator) { g.tablesFamily(familyLinks + family(g.r.IntN(3))) },
+	}
+	r.Shuffle(len(families), func(i, j int) { families[i], families[j] = families[j], families[i] })
+	for _, run := range families {
+		run(&g)
+	}
+	g.transitions()
+	if r.IntN(48) == 0 {
+		g.feed("\x1b[?40h\x1b[?3" + [...]string{"h", "l"}[r.IntN(2)])
+		if r.IntN(2) == 0 {
+			g.resize(1+r.IntN(12), 1+r.IntN(6))
+		}
+	}
+	g.original.steps = append(g.original.steps, g.s.steps[g.shared:]...)
+	return g.generatedProgram
+}
+
+func (g *generator) transitions() {
+	for range 2 + g.r.IntN(12) {
+		if g.r.IntN(7) == 0 {
+			g.resize(1+g.r.IntN(12), 1+g.r.IntN(6))
+			continue
+		}
+		g.s.transition(g.r, g.cols, g.rows)
+	}
+}
+
+const generatedTotal, generatedBatch = 2048, 128
+
+// TestGeneratedTerminal runs both corpora, then requires that every passing
+// program that includes a family reached every state it promises. A program
+// that misses a state is named and fails the gate.
+func TestGeneratedTerminal(t *testing.T) {
+	t.Run("corpus", func(t *testing.T) {
+		for _, seed := range []uint64{314159, 271828} {
+			for first := 0; first < generatedTotal; first += generatedBatch {
+				t.Run($"seed-{seed}-cases-{first}-{first+generatedBatch-1}", func(t *testing.T) {
+					t.Parallel()
+					checkGenerated(t, seed, first)
+				})
+			}
+		}
+	})
+	for f := range familyCount {
+		included, reached := familyTally[f].included.Load(), familyTally[f].reached.Load()
+		t.Logf("%s: %d of %d programs reached every promised state", familyNames[f], reached, included)
+		if included == 0 || reached != included {
+			t.Errorf("generator: %s reached its states in %d of %d programs", familyNames[f], reached, included)
+		}
+	}
+	for _, label := range familyMisses.labels {
+		t.Errorf("generator: missed a promised state: %s", label)
+	}
+}
+
+func checkGenerated(t *testing.T, seed uint64, first int) {
+	r := rand.New(rand.NewPCG(seed, 17))
+	for range first {
+		program(r)
+	}
+	p := startScripts(t, scriptTimeFactor*10*time.Minute, smallCap)
+	defer p.close(t)
+	var scheduled, selected uint64
+	var replayed atomic.Uint64
+	t.Cleanup(func() {
+		if want := uint64((first+generatedBatch+7)/8 - (first+7)/8); scheduled != want {
+			t.Errorf("seed %d from %d: scheduled %d byte replays, want %d", seed, first, scheduled, want)
+		}
+		if got := replayed.Load(); got != selected {
+			t.Errorf("seed %d from %d: replayed %d programs bytewise, want %d selected", seed, first, got, selected)
+		}
+	})
+	for i := first; i < first+generatedBatch; i++ {
+		g := program(r)
+		label := $"seed {seed} case {i}"
+		g.compare(t, p, label)
+		tally(g.checks, p.reached)
+		if missed := p.missed; missed != 0 {
+			familyMisses.Lock()
+			familyMisses.labels = append(familyMisses.labels, fmt.Sprintf("%s: %s (families %b)", label, g.s, missed))
+			familyMisses.Unlock()
+		}
+		if i%8 == 0 {
+			if t.Run($"byte-{i}", func(t *testing.T) {
+				selected++
+				t.Parallel()
+				bytes := startScripts(t, scriptTimeFactor*10*time.Minute, smallCap)
+				defer bytes.close(t)
+				bytes.replayBytes(t, label, g.s, &replayed)
+			}) {
+				scheduled++
+			}
+		}
+	}
+}
+
+func (g generatedProgram) compare(t *testing.T, p *scripts, label string) {
+	t.Helper()
+	p.requireSeed(t, label, g.original)
+	diff, err := p.checked(g.s, g.checks)
+	if err != nil {
+		t.Fatalf("%s: %s: %v", label, g.s, err)
+	}
+	if diff != "" {
+		t.Fatalf("%s: %s: %s", label, g.s, diff)
+	}
+}
+
+func (p *scripts) replayBytes(t *testing.T, label string, s script, replayed *atomic.Uint64) {
+	t.Helper()
+	want := 0
+	for _, op := range s.steps {
+		want += max(1, len(op.text))
+	}
+	p.require(t, label + " one byte per step", s.fragmented())
+	if len(p.marks) != want {
+		t.Fatalf("%s: observed %d byte/resize checkpoints, want %d", label, len(p.marks), want)
+	}
+	replayed.Add(1)
+}
+
+// tally credits each family a passing program includes, and each family
+// whose promised states the program reached.
+func tally(checks []familyCheck, reached familySet) {
+	var included familySet
+	for _, c := range checks {
+		included |= c.family.set()
+	}
+	for f := range familyCount {
+		if included&f.set() != 0 {
+			familyTally[f].included.Add(1)
+		}
+		if reached&f.set() != 0 {
+			familyTally[f].reached.Add(1)
+		}
+	}
+}
+
+// TestFamilyCreditNeedsItsState checks the crediting itself: a family whose
+// promised state the probe's record does not show earns no credit and is
+// reported as missed, while a family whose state the record shows is
+// credited.
+func TestFamilyCreditNeedsItsState(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, smallCap)
+	defer p.close(t)
+	s := script{"family-credit", 4, 2, []step{feed("ab"), feed("cd")}}
+	checks := []familyCheck{
+		{step: 0, family: familyFill, reached: func(_, at *Dump) bool { return cutInsideLine(at) }},
+		{step: 0, family: familyClear, reached: func(_, at *Dump) bool { return len(at.Rows) == 2 }},
+		// Both later predicates succeed. The earlier fill miss must stick.
+		{step: 1, family: familyFill, reached: func(_, at *Dump) bool { return at.Cursor.PendingWrap }},
+		{step: 1, family: familyClear, reached: func(_, at *Dump) bool { return at.Cursor.PendingWrap }},
+	}
+	diff, err := p.checked(s, checks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff != "" {
+		t.Fatal(diff)
+	}
+	if p.missed != familyFill.set() || p.reached != familyClear.set() {
+		t.Errorf("credit: missed %b reached %b, want missed %b reached %b", p.missed, p.reached, familyFill.set(), familyClear.set())
+	}
+}
+
+// The reviewed programs must stay independently replayable, including the
+// original 5x1 fill / alternate 47 / styles program after seed 314159 case 0.
+func TestGeneratedWitnessExamples(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, smallCap)
+	defer p.close(t)
+	for _, tc := range []struct {
+		seed  uint64
+		cases []int
+	}{{314159, []int{0, 1, 10}}, {271828, []int{2, 4, 10}}} {
+		r := rand.New(rand.NewPCG(tc.seed, 17))
+		for i := range 11 {
+			g := program(r)
+			if !slices.Contains(tc.cases, i) {
+				continue
+			}
+			label := $"seed {tc.seed} case {i}"
+			g.compare(t, p, label)
+			if p.missed != 0 {
+				t.Fatalf("%s missed families %b: %s", label, p.missed, g.s)
+			}
+			want := familyFill.set() | familyAlternate47.set() | familyStyles.set()
+			if tc.seed == 314159 && i == 1 && (g.original.cols != 5 || g.original.rows != 1 || p.reached&want != want) {
+				t.Fatalf("%s moved: %dx%d families %b", label, g.original.cols, g.original.rows, p.reached)
+			}
+		}
+	}
+}
+
+// Losing the private-mode parameter at a standalone semicolon leaves VT
+// at the old width. Split just this feed; keep all other cuts unchanged.
+func TestGeneratedSplitDECCOLM(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, smallCap)
+	defer p.close(t)
+	const set = "\x1b[?40;3h"
+	g := program(rand.New(rand.NewPCG(314159, 17)))
+	i := slices.IndexFunc(g.s.steps, func(op step) bool { return strings.HasPrefix(op.text, set) })
+	if i < 1 {
+		t.Fatal("seed 314159 case 0 lacks the DECCOLM feed")
+	}
+	split := g.s
+	split.steps = slices.Clone(g.s.steps[:i])
+	text := g.s.steps[i].text
+	for j := range len(text) {
+		split.steps = append(split.steps, feed(text[j:j+1]))
+	}
+	split.steps = append(split.steps, g.s.steps[i+1:]...)
+	p.require(t, "seed 314159 case 0 split DECCOLM", split)
+	if p.marks[i+len(set)-2].cols == 132 || p.marks[i+len(set)-1].cols != 132 {
+		t.Fatal("split DECCOLM did not change width on its final byte")
+	}
+}
+
+// Each variant changes the input to both terminals. Agreement alone must
+// not earn credit. Stop at the affected check so no other miss can mask it.
+func TestGeneratedCheckpointOmissions(t *testing.T) {
+	p := startScripts(t, scriptTimeFactor*90*time.Second, smallCap)
+	defer p.close(t)
+	g := program(rand.New(rand.NewPCG(314159, 17)))
+	var missed [familyCount]int
+	for _, c := range g.checks {
+		s := g.s
+		s.steps = slices.Clone(g.s.steps[:c.step+1])
+		if !omitWitness(s.steps, c.family) {
+			continue
+		}
+		requireMiss(t, p, s, c)
+		if c.family == familyResize {
+			// A full history of hard newlines is not a cut either.
+			s.steps[c.step-1] = feed("\x1b[3J\x1b[999H" + strings.Repeat("\r\n", 2*smallCap.rows))
+			requireMiss(t, p, s, c)
+		}
+		missed[c.family]++
+	}
+	alt := missed[familyAlternate47] + missed[familyAlternate1047] + missed[familyAlternate1049]
+	pages := missed[familyPagesPrimary] + missed[familyPagesAlternate]
+	tables := missed[familyLinks] + missed[familyStyles] + missed[familyClusters]
+	if missed[familyResize] != 1 || alt != 3 || pages != 2 || tables != 3 {
+		t.Fatalf("missing omission controls: refill %d, ED22/restore/exit %d, page marks/widen %d, table growth/marks/widen %d", missed[familyResize], alt, pages, tables)
+	}
+}
+
+func requireMiss(t *testing.T, p *scripts, s script, c familyCheck) {
+	t.Helper()
+	diff, err := p.checked(s, []familyCheck{c})
+	if err != nil {
+		t.Fatalf("%s step %d: %v", familyNames[c.family], c.step+1, err)
+	}
+	if diff != "" || p.missed != c.family.set() || p.reached != 0 {
+		t.Fatalf("%s step %d: missed %b reached %b difference %s", familyNames[c.family], c.step+1, p.missed, p.reached, diff)
+	}
+}
+
+func omitWitness(steps []step, f family) bool {
+	last := len(steps)-1
+	text := steps[last].text
+	switch {
+	case f == familyResize && strings.HasPrefix(text, "\x1b[?40;3h"):
+		// Leave nonempty history, but no cut through a full line.
+		steps[last-1] = feed("\x1b[3J\x1b[999H\r\n")
+	case f >= familyAlternate47 && f <= familyAlternate1049 && text != "":
+		return omitAlternateWitness(&steps[last])
+	case f >= familyPagesAlternate && text == "":
+		steps[last-1].text += "\x1b[2J"
+	case f >= familyLinks && strings.Contains(text, "\n"):
+		steps[last] = feed("\x00")
+	case f >= familyPagesAlternate:
+		for i := last; i >= 0 && steps[i].text != ""; i-- {
+			steps[i] = feed("\x00")
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func omitAlternateWitness(op *step) bool {
+	text := op.text
+	final := len(text)-1
+	switch text[final] {
+	case 'J':
+		*op = feed(text[:final] + "C")
+	case '8':
+		*op = feed(text[:final] + "7")
+	case 'l':
+		*op = feed(text[:final] + "h")
+	default:
+		return false
+	}
+	return true
+}
+
+// At the reviewed 3x93 checkpoint the marks were at absolute rows 44 and
+// 78, with one history row. The [40,85) page holds both. Moving the first
+// boundary to 44 still fails; only 45 separates them.
+func TestGeneratedPageBoundary(t *testing.T) {
+	rows := make([]Row, 94)
+	blank := make([]Cell, 3)
+	for i := range rows {
+		rows[i].Cells = blank
+	}
+	rows[0].Wrap = true // an unrelated early wrap must not count
+	rows[44] = Row{Wrap: true, Cells: []Cell{{Text: "w"}, {Text: "w"}, {Text: "w"}}}
+	rows[45] = Row{Cells: []Cell{{Text: "w"}, {}, {}}}
+	rows[78] = Row{Wrap: true, Cells: []Cell{{Text: "s"}, {Text: "s"}, {Width: "spacer_head"}}}
+	s := Screen{History: rows[:1], Rows: rows[1:]}
+	for _, end := range []int{40, 44, 45} {
+		s.Pages = []Page{{Rows: end}, {Rows: 85-end}, {Rows: 9}}
+		if wrapApartFromSpacer(&s, 3, 43, 77) != (end == 45) {
+			t.Errorf("first page ends at %d: wrong credit for marks at 44 and 78", end)
+		}
+	}
+	rows[78].Cells[2].Width = "narrow"
+	if wrapApartFromSpacer(&s, 3, 43, 77) {
+		t.Error("credited a wrapped last cell without a spacer head")
+	}
+	rows[78].Cells[2].Width = "spacer_head"
+	rows[44].Wrap = false
+	if wrapApartFromSpacer(&s, 3, 43, 77) || markedWrap(&s, 3, 43) {
+		t.Error("credited the marked text after its wrap was lost")
+	}
+}
+
+// The saved cursor in 314159/0 had pending wrap. Neither an unmoved
+// cursor nor the right coordinates without that flag prove restoration.
+func TestGeneratedRestoredCursor(t *testing.T) {
+	before := Dump{Buffer: "alternate"}
+	before.Saved = SavedCursor{Present: true, Row: 0, Col: 2, PendingWrap: true}
+	before.Cursor = Cursor{Row: 1, Col: 0}
+	at := before
+	at.Cursor = Cursor{Row: 0, Col: 2, PendingWrap: true}
+	if !restoredAlternate(&before, &at) || restoredAlternate(&at, &at) {
+		t.Fatal("restoration must move a displaced cursor to the saved position")
+	}
+	for _, wrong := range []Cursor{{Row: 1, Col: 2, PendingWrap: true}, {Row: 0, Col: 1, PendingWrap: true}, {Row: 0, Col: 2}} {
+		at.Cursor = wrong
+		if restoredAlternate(&before, &at) {
+			t.Errorf("credited cursor %+v instead of saved (0,2,pending)", wrong)
+		}
+	}
+}
+
+func TestGeneratedSelectedTableMustGrow(t *testing.T) {
+	page := Page{Capacity: 45, Tables: standardTables}
+	before := Dump{Cols: 1024, Buffer: "primary", Screen: Screen{Pages: []Page{page}}}
+	for _, tc := range []struct {
+		family     family
+		slot, size int
+	}{{familyLinks, 3, 900}, {familyStyles, 0, 256}, {familyClusters, 1, 16384}} {
+		grown := page
+		grown.Tables[tc.slot] = tc.size
+		at := Dump{Cols: 1024, Buffer: "primary", Screen: Screen{Pages: []Page{grown}}}
+		for f := familyLinks; f < familyCount; f++ {
+			if tableGrew(f, &before, &at) != (f == tc.family) || tableGrew(f, &at, &at) {
+				t.Errorf("%s: wrong credit when only %s grew", familyNames[f], familyNames[tc.family])
+			}
+		}
+	}
+}

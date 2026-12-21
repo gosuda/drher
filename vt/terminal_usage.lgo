@@ -1,0 +1,538 @@
+package vt
+
+// A page's tables hold what its cells and its cursor refer to. Each change
+// below follows the Ghostty operation it names; a change that a table cannot
+// take doubles that table first, as increaseCapacity does.
+
+func styled(p paint) bool {
+	return p.ink != ink{} && !p.erased()
+}
+
+func (s *span) addStyle(k ink, src *span?) {
+	if (s.usage.styles[k] ?? 0) == 0 {
+		s.storeStyle(k, src)
+	}
+	s.usage.takeStyle(k)
+}
+
+func (s *span) storeStyle(k ink, src *span?) {
+	x := &s.styles
+	if len(x.items) == 0 {
+		x.init(s.capacity.styles)
+	}
+	hash := styleHash(k)
+	pref := 0
+	if src != nil {
+		pref = src.styles.id(k, hash)
+	}
+	if pref != 0 && samePage(src, s) {
+		x.items[pref].dead = false
+		return
+	}
+	for {
+		if id := x.reserve(pref, len(s.usage.styles), nil); id != 0 {
+			x.insert(id, setItem[ink, struct{}]{key: k, hash: hash}, s.usage.styles, nil)
+			return
+		}
+		s.increase(styleTable)
+	}
+}
+
+// canReserve reports whether pageSet.reserve would hand out an id for
+// (pref, living), without mutating the set: reserve trims trailing dead
+// items before it decides, so the length checked is the trimmed one.
+func canReserve[K comparable, V any](x *pageSet[K, V], pref, living int) bool {
+	if pref > 0 && pref < len(x.items) && !x.items[pref].live() {
+		return true
+	}
+	n := len(x.items)
+	for n > 1 && !x.items[n-1].live() {
+		n--
+	}
+	if n < x.limit {
+		return true
+	}
+	return living < x.limit*9/10
+}
+
+// tryStoreStyle is storeStyle for a strict write: it grows styles with
+// tryIncrease and reports false, before storing, when the styles table
+// cannot grow. The print-path set growth past maxCount never runs here.
+func (s *span) tryStoreStyle(k ink, src *span?) bool {
+	if !s.tryInitStyles() {
+		return false
+	}
+	x := &s.styles
+	hash := styleHash(k)
+	pref := 0
+	if src != nil {
+		pref = src.styles.id(k, hash)
+	}
+	if pref != 0 && samePage(src, s) {
+		x.items[pref].dead = false
+		return true
+	}
+	for {
+		if canReserve(x, pref, len(s.usage.styles)) {
+			if id := x.reserve(pref, len(s.usage.styles), nil); id != 0 {
+				x.insert(id, setItem[ink, struct{}]{key: k, hash: hash}, s.usage.styles, nil)
+				return true
+			}
+		}
+		if !s.tryIncrease(styleTable) {
+			return false
+		}
+	}
+}
+
+func (s *span) tryAddStyle(k ink, src *span?) bool {
+	if (s.usage.styles[k] ?? 0) == 0 {
+		if !s.tryStoreStyle(k, src) {
+			return false
+		}
+	}
+	s.usage.takeStyle(k)
+	return true
+}
+
+func (s *span) releaseStyle(k ink, n int32) {
+	if c := (s.usage.styles[k] ?? 0) - n; c > 0 {
+		s.usage.styles[k] = c
+		return
+	}
+	delete(s.usage.styles, k)
+	s.styles.items[s.styles.id(k, styleHash(k))].dead = true
+}
+
+// storeLink loops growing the table tryLink needs, as Ghostty's
+// startHyperlink does (G/Screen.zig:2807-2852). When a table is at its
+// limit and the link still does not fit, the page has no room for it
+// (G/PageList.zig grownCapacity OutOfSpace).
+func (s *span) storeLink(l *link, pref int) {
+	d := s.tryLink(l, pref)
+	for d != tableCount {
+		before := *s.capacity.tables.field(d)
+		s.increase(d)
+		stalled := *s.capacity.tables.field(d) == before
+		d = s.tryLink(l, pref)
+		if d != tableCount && stalled {
+			panic("vt: page link tables cannot hold the link")
+		}
+	}
+}
+
+// tryStoreLink is storeLink for a strict write.
+func (s *span) tryStoreLink(l *link, pref int) bool {
+	if !s.tryInitLinks() {
+		return false
+	}
+	d := s.tryLink(l, pref)
+	for d != tableCount {
+		if !s.tryIncrease(d) {
+			return false
+		}
+		d = s.tryLink(l, pref)
+	}
+	return true
+}
+
+func (s *span) tryLink(l *link, pref int) dimension {
+	x := &s.links
+	if len(x.items) == 0 {
+		x.init(s.capacity.linkBytes / linkItem)
+	}
+	e, ok := x.allocate(l, s.stringWords())
+	if !ok {
+		return stringTable
+	}
+	if (s.usage.links[*l] ?? 0) != 0 {
+		if pref == 0 || pref >= len(x.items) || x.items[pref].live() && x.items[pref].key != *l {
+			x.trim(x.reclaim)
+		}
+		x.releaseStrings(&e)
+		return tableCount
+	}
+	id := x.reserve(pref, len(s.usage.links), x.reclaim)
+	if id == 0 {
+		x.releaseStrings(&e)
+		return linkTable
+	}
+	e.hash = linkHash(l)
+	x.insert(id, e, s.usage.links, x.reclaim)
+	return tableCount
+}
+
+func (s *span) copyLink(l *link, src *span?) {
+	if (s.usage.links[*l] ?? 0) == 0 {
+		pref := 0
+		if src != nil {
+			pref = src.links.id(l)
+		}
+		if pref != 0 && samePage(src, s) {
+			s.links.items[pref].dead = false
+			s.links.dead -= linkChunks(l)
+		} else {
+			s.storeLink(l, pref)
+		}
+	}
+	s.usage.takeLink(l)
+}
+
+func (s *span) releaseLink(l *link, n int32) {
+	u := &s.usage
+	if c := (u.links[*l] ?? 0) - n; c > 0 {
+		u.links[*l] = c
+		return
+	}
+	delete(u.links, *l)
+	u.strings -= linkChunks(l)
+	s.links.retire(l)
+}
+
+func (s *span) linkCell() {
+	if s.usage.linked >= s.capacity.linkCellRoom() {
+		s.increase(linkCellTable)
+	}
+	s.usage.linked++
+}
+
+// tryLinkCell is linkCell for a strict write.
+func (s *span) tryLinkCell() bool {
+	for s.usage.linked >= s.capacity.linkCellRoom() {
+		if !s.tryIncrease(linkCellTable) {
+			return false
+		}
+	}
+	s.usage.linked++
+	return true
+}
+
+func (s *span) printLink() *link? {
+	if s.usage.linked >= s.capacity.linkCellRoom() {
+		for {
+			l := s.cursorLink
+			if l == nil {
+				break
+			}
+			if _, ok := s.links.strings.take(chunks(len(l.uri), stringChunk), s.stringWords()); ok {
+				break
+			}
+			s.increase(stringTable)
+		}
+		s.increase(linkCellTable)
+	}
+	if l := s.cursorLink; l != nil {
+		s.usage.linked++
+		s.usage.takeLink(l)
+	}
+	return s.cursorLink
+}
+
+func (s *span) reserveGraphemes(n int) uint32 {
+	for {
+		_, count := bitmapLayout(s.capacity.graphemeBytes, graphemeChunk)
+		if at, ok := s.glyphs.take(n, count/64); ok {
+			return at
+		}
+		s.increase(graphemeTable)
+	}
+}
+
+func (s *span) addCluster(m *extension, n int) {
+	if s.usage.clusters >= graphemeSlots(s.capacity.graphemeBytes) {
+		s.increase(graphemeTable)
+	}
+	m.slot = s.reserveGraphemes(graphemeChunks(n))
+	s.usage.clusters++
+	s.usage.graphemes += graphemeChunks(n)
+}
+
+// tryReserveGraphemes is reserveGraphemes for a strict write: false
+// when the grapheme table cannot grow to take the chunks. A failed
+// take changes nothing but the bitmap scan hint, which is restored.
+func (s *span) tryReserveGraphemes(n int) (uint32, bool) {
+	for {
+		_, count := bitmapLayout(s.capacity.graphemeBytes, graphemeChunk)
+		first := s.glyphs.first
+		if at, ok := s.glyphs.take(n, count/64); ok {
+			return at, true
+		}
+		s.glyphs.first = first
+		if !s.tryIncrease(graphemeTable) {
+			return 0, false
+		}
+	}
+}
+
+// tryAddCluster is addCluster for a strict write.
+func (s *span) tryAddCluster(m *extension, n int) bool {
+	for s.usage.clusters >= graphemeSlots(s.capacity.graphemeBytes) {
+		if !s.tryIncrease(graphemeTable) {
+			return false
+		}
+	}
+	at, ok := s.tryReserveGraphemes(graphemeChunks(n))
+	if !ok {
+		return false
+	}
+	m.slot = at
+	s.usage.clusters++
+	s.usage.graphemes += graphemeChunks(n)
+	return true
+}
+
+func (s *span) appendCodepoint(m *extension, n int) {
+	if n == 0 {
+		s.addCluster(m, 1)
+		return
+	}
+	if n%4 != 0 {
+		return
+	}
+	at := s.reserveGraphemes(graphemeChunks(n+1))
+	s.glyphs.release(m.slot, graphemeChunks(n))
+	m.slot = at
+	s.usage.graphemes++
+}
+
+func (s *span) releaseCluster(m *extension, n int) {
+	s.usage.clusters--
+	s.usage.graphemes -= graphemeChunks(n)
+	s.glyphs.release(m.slot, graphemeChunks(n))
+}
+
+func (s *span) amount(d dimension) amount {
+	a := s.usage.amount(s.capacity.tables, d)
+	if d == stringTable {
+		a.used += s.links.dead * stringChunk
+	}
+	return a
+}
+
+func (s *span) free(d dimension) int {
+	a := s.amount(d)
+	return a.room - a.used
+}
+
+// give takes back the usage u from the page.
+func (s *span) give(u *usage) {
+	for k, n := range u.styles {
+		s.releaseStyle(k, n)
+	}
+	for k, n := range u.links {
+		s.releaseLink(&k, n)
+	}
+	s.usage.clusters -= u.clusters
+	s.usage.graphemes -= u.graphemes
+	s.usage.linked -= u.linked
+}
+
+// increase grows table d of the page: it doubles, or takes the density the
+// page holds so far projected to all its rows with a quarter of headroom when
+// that is more, bounded by 32 times a base (G/PageList.zig:5084-5248
+// grownCapacity). The rows stay.
+func (s *span) increase(d dimension) {
+	s.growTable(d)
+	if len(s.styles.items) != 0 {
+		count := s.capacity.styles
+		if count == maxCount {
+			count = max(count, countCapacity(len(s.usage.styles)+1))
+		}
+		s.styles.rebuild(count, s.usage.styles)
+	}
+	active := s.cursorLink
+	if active != nil {
+		s.releaseLink(active, 1)
+		s.cursorLink = nil
+	}
+	if temp := s.resizeLink; temp != nil {
+		s.releaseLink(temp, 1)
+		s.resizeLink = nil
+	}
+	if style := s.resizeStyle; style != (ink{}) {
+		s.releaseStyle(style, 1)
+		s.resizeStyle = ink{}
+	}
+	s.resetLinks()
+	// Ghostty's cursorPageReplaced re-adds the cursor hyperlink once with
+	// startHyperlinkOnce and drops it on failure (G/Screen.zig:699-738).
+	if active != nil && s.tryLink(active, 0) == tableCount {
+		s.usage.takeLink(active)
+		s.cursorLink = active
+	}
+}
+
+func (s *span) growTable(d dimension) {
+	c := s.capacity
+	field := c.tables.field(d)
+	old := *field
+	switch {
+	case old == 0:
+		*field = *defaultTables.field(d)
+	case old > d.limit()/2:
+		*field = d.limit()
+	default:
+		*field = old * 2
+	}
+	s.capacity = c
+	used := s.used(d)
+	if used == 0 || s.rows == 0 {
+		return
+	}
+	density := used * c.rows / s.rows
+	projected := min(density+density/4, max(old, floorOf(d, c.rows))*32, d.limit())
+	if projected <= *field {
+		return
+	}
+	*field = projected
+	if c.bytes() <= maxBytes {
+		s.capacity = c
+	}
+}
+
+// used is the usage of table d in the units of its capacity field
+// (G/PageList.zig:5166-5188).
+func (s *span) used(d dimension) int {
+	switch d {
+	case styleTable:
+		return len(s.usage.styles)
+	case graphemeTable:
+		return s.usage.graphemes * graphemeChunk
+	case stringTable:
+		return (s.usage.strings + s.links.dead) * stringChunk
+	case linkTable:
+		return linkBytesFor(len(s.usage.links))
+	default:
+		return s.usage.linked
+	}
+}
+
+// floorOf is the base that bounds a projection (G/PageList.zig:5210-5228).
+func floorOf(d dimension, rows int) int {
+	switch d {
+	case styleTable:
+		return standardTables.styles
+	case graphemeTable:
+		return standardTables.graphemeBytes
+	case linkTable:
+		return linkBytesFor(rows)
+	case linkCellTable:
+		return rows
+	default:
+		return rows * 64
+	}
+}
+
+// codepoints is the grapheme data Ghostty keeps for cell x: the codepoints
+// after the first, at most graphemeMaxCodepoints.
+func (r *line) codepoints(x int) int {
+	return int(r.marks[x].points)
+}
+
+// valid is the end of the cells whose content the page counts: a row that a
+// resize is writing holds stale cells after the ones it wrote.
+func (r *line) valid() int {
+	if r.stale > r.used {
+		return int(r.used)
+	}
+	return len(r.cells)
+}
+
+// release gives back what cells [start, end) hold.
+func (r *line) release(start, end int) {
+	s := r.page
+	if s == nil {
+		return
+	}
+	r.unmark(start, end)
+	for x := start; x < min(end, r.valid(), len(r.paints)); x++ {
+		s.drop(r.paints[x])
+	}
+}
+
+func (s *span) drop(p paint) {
+	if styled(p) {
+		s.releaseStyle(p.ink, 1)
+	}
+	if l := p.link; l != nil {
+		s.usage.linked--
+		s.releaseLink(l, 1)
+	}
+}
+
+// tally adds what the row holds to u, whose page has room for it.
+func (r *line) tally(u *usage) {
+	if len(r.paints) == 0 && r.marks == nil {
+		return
+	}
+	for x := range r.valid() {
+		if r.cells[x].extended {
+			u.clusters++
+			u.graphemes += graphemeChunks(r.codepoints(x))
+		}
+		p := r.paintAt(x)
+		if l := p.link; l != nil {
+			u.linked++
+			u.takeLink(l)
+		}
+		if styled(p) {
+			u.takeStyle(p.ink)
+		}
+	}
+}
+
+func (u *usage) takeStyle(k ink) {
+	if u.styles == nil {
+		u.styles = make(map[ink]int32)
+	}
+	u.styles[k]++
+}
+
+func (u *usage) takeLink(l *link) {
+	if u.links == nil {
+		u.links = make(map[link]int32)
+	}
+	if (u.links[*l] ?? 0) == 0 {
+		u.strings += linkChunks(l)
+	}
+	u.links[*l]++
+}
+
+// retire gives what an evicted row holds back to its page when the action
+// ends, and detaches the row.
+func (r *line) retire() {
+	if s := r.page; s != nil {
+		r.tally(&s.released)
+		r.retireChunks(s)
+		r.page = nil
+	}
+}
+
+func (r *line) retireChunks(s *span) {
+	for x := 0; x < min(r.valid(), len(r.marks)); x++ {
+		if r.cells[x].extended {
+			s.retired = append(s.retired, occupiedChunks{r.marks[x].slot, uint8(graphemeChunks(r.codepoints(x)))})
+		}
+	}
+}
+
+func (r *line) restoreChunks(s *span) {
+	for x := 0; x < min(r.valid(), len(r.marks)); x++ {
+		if r.cells[x].extended {
+			r.marks[x].slot = s.reserveGraphemes(graphemeChunks(r.codepoints(x)))
+		}
+	}
+}
+
+// unmark gives back the grapheme data of cells [start, end).
+func (r *line) unmark(start, end int) {
+	s := r.page
+	if s == nil || r.marks == nil {
+		return
+	}
+	for x := start; x < min(end, r.valid()); x++ {
+		if r.cells[x].extended {
+			s.releaseCluster(&r.marks[x], r.codepoints(x))
+		}
+	}
+}

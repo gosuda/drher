@@ -1,0 +1,184 @@
+package vt
+
+import (
+	"image"
+	"strings"
+
+	"github.com/gosuda/drher/screen"
+)
+
+// Keep the original scale and the first surviving cell, not a second
+// reference to the original pixels. Anonymous images can release them.
+type imageRef struct {
+	name               imageName
+	grid, size, offset image.Point
+}
+
+// cells is the destination on the page. pixels is relative to the current
+// (possibly already cropped) buffer, not the original transmission.
+type imageView struct {
+	ref           imageRef
+	cells, pixels image.Rectangle
+}
+
+func (v imageView) cost() int {
+	if v.ref.name.image != 0 && v.pixels.Size() == v.ref.size {
+		return 0 // The named asset already owns these pixels.
+	}
+	return 4*v.pixels.Dx()*v.pixels.Dy()
+}
+
+// Round the discarded edges down so even a fraction of a pixel remains
+// visible when an image is enlarged across several cells.
+func (ref imageRef) pixelsAt(cells image.Point) image.Point {
+	return image.Pt(
+		int(int64(cells.X)*int64(ref.size.X)/int64(ref.grid.X)),
+		int(int64(cells.Y)*int64(ref.size.Y)/int64(ref.grid.Y)),
+	)
+}
+
+func (ref imageRef) cut(img screen.Image, full, visible image.Rectangle) imageView {
+	if visible.Empty() {
+		return imageView{}
+	}
+	if visible == full {
+		return imageView{ref, visible, image.Rect(0, 0, img.Width, img.Height)}
+	}
+	// Compute both boundaries in the original grid. Rounding an earlier
+	// crop again would make two one-cell scrolls differ from a two-cell one.
+	origin := ref.pixelsAt(ref.offset)
+	ref.offset = ref.offset.Add(visible.Min.Sub(full.Min))
+	far := ref.grid.Sub(ref.offset.Add(visible.Size()))
+	pixels := image.Rectangle{Min: ref.pixelsAt(ref.offset), Max: ref.size.Sub(ref.pixelsAt(far))}
+	return imageView{ref, visible, pixels.Sub(origin)}
+}
+
+type imageShift struct {
+	region image.Rectangle
+	rows   int
+	resize bool
+}
+
+func imageCells(pic screen.Placement) image.Rectangle {
+	return image.Rect(pic.Column, pic.Row, pic.Column+pic.Columns, pic.Row+pic.Rows)
+}
+
+func (s imageShift) place(img screen.Image, ref imageRef, cells image.Rectangle) imageView {
+	moved := cells.Sub(image.Pt(0, s.rows))
+	return ref.cut(img, moved, moved.Intersect(s.region))
+}
+
+// Only existing placements must fit wholly inside the scrolling margins.
+// A resize shifts every placement before clipping it to the new viewport.
+func (s imageShift) project(pic screen.Placement, ref imageRef) imageView {
+	cells := imageCells(pic)
+	if !s.resize && !cells.In(s.region) {
+		return ref.cut(pic.Image, cells, cells)
+	}
+	return s.place(pic.Image, ref, cells)
+}
+
+// The VT margins are inclusive. A positive delta takes content from a
+// lower row, so the placement's destination is its old row minus delta.
+func (p *imagePage) scroll(top, bottom, delta int) {
+	if delta != 0 {
+		p.moveImages(image.Rect(0, top, screen.MaxColumns, bottom+1), delta)
+	}
+}
+
+func (p *imagePage) clip(cols, rows, offset int) {
+	p.reposition(imageShift{region: image.Rect(0, 0, cols, rows), rows: offset, resize: true})
+}
+
+func (p *imagePage) moveImages(region image.Rectangle, delta int) {
+	p.reposition(imageShift{region: region, rows: delta})
+}
+
+// Keep addressable originals, then fit crops in paint order before making
+// any pixel buffers. Copy on the first change: a painter may still be
+// reading the old placements, even after a page switch.
+func (p *imagePage) reposition(shift imageShift) {
+	free := p.assetSpace(0)
+	var next []screen.Placement
+	var crops imageCrops
+	for i, pic := range p.placements {
+		view := shift.project(pic, p.ref(pic.ID))
+		cost := view.cost()
+		keep := !view.cells.Empty() && cost <= free
+		if keep {
+			free -= cost
+		}
+		if next == nil && keep && view.cells == imageCells(pic) {
+			continue
+		}
+		if next == nil {
+			next = make([]screen.Placement, i, len(p.placements))
+			copy(next, p.placements[:i])
+		}
+		if !keep {
+			delete(p.refs, pic.ID)
+			continue
+		}
+		p.refs[pic.ID] = view.ref
+		next = append(next, view.placement(pic.ID, pic.Image, &crops, i+1 < len(p.placements)))
+	}
+	if next != nil {
+		p.placements = next
+	}
+}
+
+func (v imageView) placement(id uint32, img screen.Image, crops *imageCrops, cache bool) screen.Placement {
+	if v.pixels.Dx() != img.Width || v.pixels.Dy() != img.Height {
+		img = crops.cut(img, v.pixels, cache)
+	}
+	return screen.Placement{Image: img, ID: id, Column: v.cells.Min.X, Row: v.cells.Min.Y,
+		Columns: v.cells.Dx(), Rows: v.cells.Dy(),
+		SampleX: croppedAxis(v.ref.grid.X, v.ref.size.X, v.ref.offset.X, v.cells.Dx()),
+		SampleY: croppedAxis(v.ref.grid.Y, v.ref.size.Y, v.ref.offset.Y, v.cells.Dy())}
+}
+
+// A cell crop can change the sampling scale even when every pixel survives.
+func croppedAxis(cells, pixels, offset, visible int) screen.SampleAxis {
+	if visible == cells {
+		return screen.SampleAxis{}
+	}
+	return screen.SampleAxis{Cells: uint32(cells), Pixels: uint32(pixels), Offset: uint32(offset)}
+}
+
+type imageCrop struct {
+	key    [32]byte
+	pixels image.Rectangle
+}
+
+// A single named image can have many placements. Share identical crops.
+type imageCrops struct {
+	made map[imageCrop]screen.Image
+}
+
+func (c *imageCrops) cut(img screen.Image, r image.Rectangle, cache bool) screen.Image {
+	key := imageCrop{key: img.Key, pixels: r}
+	if prior, ok := c.made[key]; ok {
+		return prior
+	}
+	result := screen.NewImage(r.Dx(), r.Dy(), cropRGBA(img, r))
+	if cache {
+		if c.made == nil {
+			c.made = make(map[imageCrop]screen.Image)
+		}
+		c.made[key] = result
+	}
+	return result
+}
+
+func cropRGBA(img screen.Image, r image.Rectangle) string {
+	stride := 4*img.Width
+	if r.Dx() == img.Width {
+		return strings.Clone(img.RGBA[r.Min.Y*stride:r.Max.Y*stride])
+	}
+	var b strings.Builder
+	b.Grow(4*r.Dx()*r.Dy())
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		b.WriteString(img.RGBA[y*stride+4*r.Min.X:y*stride+4*r.Max.X])
+	}
+	return b.String()
+}

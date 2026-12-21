@@ -1,0 +1,98 @@
+package vt_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func rowText(pic screen.State, y int) string {
+	var b strings.Builder
+	for _, c := range pic.Row(y) {
+		if c.Cluster == "" {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteString(c.Cluster)
+	}
+	return b.String()
+}
+
+func TestColumnInsertAndDeleteShiftEveryRow(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("ABCD\r\nEFGH\x1b[1;2H\x1b[1'}"))
+	pic := picture(t, term)
+	if rowText(pic, 0) != "A BC" || rowText(pic, 1) != "E FG" || pic.Metadata().Cursor.Column != 1 {
+		t.Fatalf("DECIC: %q %q cursor %d", rowText(pic, 0), rowText(pic, 1), pic.Metadata().Cursor.Column)
+	}
+	term.Feed([]byte("\x1b[1'~"))
+	if pic := picture(t, term); rowText(pic, 0) != "ABC " || rowText(pic, 1) != "EFG " {
+		t.Fatalf("DECDC after DECIC: %q %q", rowText(pic, 0), rowText(pic, 1))
+	}
+}
+
+func TestBackIndexAtLeftMarginInsertsColumn(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("AB\r\nCD\x1b[H\x1b6"))
+	pic := picture(t, term)
+	if rowText(pic, 0) != " AB " || rowText(pic, 1) != " CD " || pic.Metadata().Cursor.Column != 0 {
+		t.Fatalf("DECBI: %q %q cursor %d", rowText(pic, 0), rowText(pic, 1), pic.Metadata().Cursor.Column)
+	}
+}
+
+func TestForwardIndexAtRightMarginDeletesLeftColumn(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("AB\r\nCD\x1b[1;4H\x1b9"))
+	pic := picture(t, term)
+	if rowText(pic, 0) != "B   " || rowText(pic, 1) != "D   " || pic.Metadata().Cursor.Column != 3 {
+		t.Fatalf("DECFI: %q %q cursor %d", rowText(pic, 0), rowText(pic, 1), pic.Metadata().Cursor.Column)
+	}
+}
+
+func TestColumnEditStaysInsideHorizontalMargins(t *testing.T) {
+	term := newTerm(t, 6, 2)
+	term.Feed([]byte("abcdef\r\nghijkl\x1b[?69h\x1b[2;5s\x1b[1;3H\x1b[2'~"))
+	pic := picture(t, term)
+	if rowText(pic, 0) != "abe  f" || rowText(pic, 1) != "ghk  l" {
+		t.Fatalf("DECDC inside margins: %q %q", rowText(pic, 0), rowText(pic, 1))
+	}
+}
+
+func TestProtectedWideHeadSurvivesEraseCharacter(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("\x1b]133;A\a\x1bV界\x1bW\r\x1b[X"))
+	pic := picture(t, term)
+	protected := inspect(t, term).Rows[0].Protected
+	if pic.Row(0)[0].Cluster != "界" || len(protected) == 0 || !protected[0] {
+		t.Fatalf("protected wide head erased: %q", pic.Row(0)[0].Cluster)
+	}
+}
+
+func TestStyledNarrowZeroDoesNotCreateHistory(t *testing.T) {
+	term := newTerm(t, 1, 2)
+	term.Feed([]byte("\x1b]133;A\a\x1b[41m界\x1b[0m\x1b[2J"))
+	if n := len(inspect(t, term).History); n != 0 {
+		t.Fatalf("styled empty cell created %d history rows", n)
+	}
+}
+
+func TestAlignmentFillsScreenOnEachRepeat(t *testing.T) {
+	term := newTerm(t, 6, 2)
+	term.Feed([]byte("\x1b#8"))
+	first := picture(t, term)
+	term.Feed([]byte("\x1b#8"))
+	second := picture(t, term)
+	if rowText(first, 0) != "EEEEEE" || rowText(second, 1) != "EEEEEE" {
+		t.Fatalf("alignment text: %q %q", rowText(first, 0), rowText(second, 1))
+	}
+}
+
+func TestClusterKeepsExactlySixtyFourBytes(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	term.Feed([]byte("e" + strings.Repeat("\u0301", 40)))
+	want := "e" + strings.Repeat("\u0301", 31)
+	if got := picture(t, term).Row(0)[0].Cluster; got != want || len(got) != 63 {
+		t.Fatalf("cluster is %d bytes, want the 63-byte prefix", len(got))
+	}
+}

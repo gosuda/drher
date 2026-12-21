@@ -1,0 +1,68 @@
+package vt_test
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestTerminalOSC8RejectsNewLinkAtCapacity(t *testing.T) {
+	const cols, links = 80, 1663
+	term := newTerm(t, cols, 24)
+	var input []byte
+	for id := 1; id <= links; id++ {
+		input = append(input, "\x1b]8;id="...)
+		input = strconv.AppendInt(input, int64(id), 10)
+		input = append(input, ";x\aX"...)
+	}
+	term.Feed(input)
+	if v := inspect(t, term); v.Link != "x" || v.LinkID != "1663" {
+		t.Fatalf("last accepted link: %q id=%q", v.Link, v.LinkID)
+	}
+	term.Feed([]byte("\x1b]8;id=1664;x\a"))
+	if v := inspect(t, term); v.Link != "" || v.LinkID != "" || v.ImplicitLinkID != 0 {
+		t.Fatalf("rejected opener left cursor link %q id=%q", v.Link, v.LinkID)
+	}
+	term.Feed([]byte("!"))
+	term.Feed([]byte("\x1b]8;id=1;x\aR"))
+	v := inspect(t, term)
+	for i := range links {
+		y, x := i/cols, i%cols
+		row := v.Rows[y]
+		if row.Links[x] != "x" || row.LinkIDs[x] != strconv.Itoa(i+1) {
+			t.Fatalf("retained link %d: %q id=%q", i+1, row.Links[x], row.LinkIDs[x])
+		}
+	}
+	const y, x = links/cols, links%cols
+	row := v.State.Row(y)
+	if row[x].Cluster != "!" || row[x].Hyperlink || v.Rows[y].Links[x] != "" || v.Rows[y].LinkIDs[x] != "" {
+		t.Fatal("sentinel inherited a link after rejection")
+	}
+	if cell := row[x+1]; cell.Cluster != "R" || !cell.Hyperlink || v.Rows[y].Links[x+1] != "x" || v.Rows[y].LinkIDs[x+1] != "1" {
+		t.Fatal("could not reuse a live link at capacity")
+	}
+	term.Feed([]byte("\x1b]8;;\a\x1b[21;63H.\x1b]8;id=1664;x\aN"))
+	v = inspect(t, term)
+	if v.State.Row(y)[x].Cluster != "N" || v.Rows[y].LinkIDs[x] != "1664" || v.Rows[y].Links[x] != "x" {
+		t.Fatal("could not install a new link after releasing the last occupied slot")
+	}
+}
+
+func TestTerminalOSC8KeepsLinkLimitAcrossPageGrowth(t *testing.T) {
+	const cols, links, colors = 80, 1663, 104
+	term := newTerm(t, cols, 24)
+	uri := strings.Repeat("u", 33)
+	term.Feed([]byte(strings.Repeat("\x1b]8;;"+uri+"\aX", links)))
+	for color := range colors {
+		term.Feed([]byte($"\x1b[38;5;{color}m."))
+	}
+	term.Feed([]byte("\x1b]8;id=new;x\a!"))
+	v := inspect(t, term)
+	const y, x = (links+colors)/cols, (links+colors)%cols
+	if v.Rows[y].Links[x-1] != uri || v.Rows[y].ImplicitLinkIDs[x-1] != links {
+		t.Fatal("page growth lost the last valid implicit link")
+	}
+	if cell := v.State.Row(y)[x]; cell.Cluster != "!" || cell.Hyperlink || v.Link != "" {
+		t.Fatal("page growth allowed a link past the physical limit")
+	}
+}

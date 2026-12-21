@@ -1,0 +1,582 @@
+package vt_test
+
+import (
+	"math/rand/v2"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func TestTerminalWideOverwriteBeforeColumnMode(t *testing.T) {
+	term := newTerm(t, 133, 3)
+	term.Feed([]byte("\x1b[132G界\x1b[?69h\x1b[1;132s\x1b[132G界\x1b[?40;3h"))
+	state := picture(t, term)
+	if state.Size() != (screen.Size{Columns: 132, Rows: 3}) {
+		t.Fatalf("DECCOLM size: %+v", state.Size())
+	}
+	for y := range 3 {
+		expectRow(t, state, y, strings.Repeat(" ", 132))
+	}
+}
+
+func TestTerminalErasesRespectActiveProtection(t *testing.T) {
+	term := newTerm(t, 6, 3)
+	term.Feed([]byte("a\x1b[1\"qb\x1b[0\"qc\x1b[?2K"))
+	view := inspect(t, term)
+	expectRow(t, view.State, 0, " b    ")
+	if !view.Rows[0].Protected[1] || view.Protected || view.Protection != vt.DECProtection {
+		t.Fatal("DECSCA off must preserve the protection family and existing cells")
+	}
+	term.Feed([]byte("\x1b[2K\x1b[2H\x1bVx\x1bWy\r\x1b[2X"))
+	view = inspect(t, term)
+	expectRow(t, view.State, 0, "      ")
+	expectRow(t, view.State, 1, "x     ")
+	if view.Protection != vt.ISOProtection || view.Protected {
+		t.Fatal("EPA must end writing protected cells, not ISO erase semantics")
+	}
+	term.Feed([]byte("\x1b[3Hzzz\x1b[2J"))
+	expectRow(t, picture(t, term), 1, "x     ")
+	term.Feed([]byte("\x1b[1\"q\x1b[2\"q\x1b[?2J"))
+	expectRow(t, picture(t, term), 1, "x     ")
+	term.Feed([]byte("\x1b[1J"))
+	expectRow(t, picture(t, term), 1, "      ")
+}
+
+func TestTerminalEditsKeepTextInsideMargins(t *testing.T) {
+	term := newTerm(t, 7, 4)
+	term.Feed([]byte("abcdefg\r\n1234567\r\nABCDEFG\r\n.......\x1b[?69h\x1b[2;6s\x1b[2;4r\x1b[?6h"))
+	term.Feed([]byte("\x1b[1;2H\x1b[2@X\x1b[P"))
+	expectRow(t, picture(t, term), 1, "12X34 7")
+	term.Feed([]byte("\x1b[L"))
+	state := picture(t, term)
+	expectRow(t, state, 1, "1     7")
+	expectRow(t, state, 2, "A2X34 G")
+	expectRow(t, state, 3, ".BCDEF.")
+	term.Feed([]byte("\x1b[M\x1b[2;1H\x1b[4h?\x1b[4l\x1b[H\x1bM"))
+	state = picture(t, term)
+	expectRow(t, state, 0, "abcdefg")
+	expectRow(t, state, 1, "1     7")
+	expectRow(t, state, 2, "A2X34 G")
+	expectRow(t, state, 3, ".?BCDE.")
+	term.Feed([]byte("\x1b[S"))
+	state = picture(t, term)
+	expectRow(t, state, 1, "12X34 7")
+	expectRow(t, state, 2, "A?BCDEG")
+	expectRow(t, state, 3, ".     .")
+	term.Feed([]byte("\x1b[T"))
+	state = picture(t, term)
+	expectRow(t, state, 1, "1     7")
+	expectRow(t, state, 2, "A2X34 G")
+	expectRow(t, state, 3, ".?BCDE.")
+	term.Feed([]byte("\x1b[99;99H"))
+	v := inspect(t, term)
+	if c := v.State.Metadata().Cursor; c.Row != 3 || c.Column != 5 || len(v.History) != 0 {
+		t.Fatalf("partial scroll escaped margins: %+v history=%d", c, len(v.History))
+	}
+	term.Feed([]byte("\x1b[?6l\x1b[1;3r\x1b[3;1H\n"))
+	if picture(t, term).Metadata().Cursor.Row != 2 {
+		t.Fatal("index outside the left margin moved below the scroll region")
+	}
+}
+
+func TestTerminalEditsMoveClustersWithColorAndLinks(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	term.Feed([]byte("one\r\n\x1b[31m\x1b]8;id=m;urn:x\aA\u0308가\x1b]8;;\a\x1b[0mz\r\nv"))
+	term.Feed([]byte("\x1b[H\x1b[2@\x1b[P"))
+	checkPaintedPair(t, inspect(t, term), 0)
+	if err := term.Resize(screen.Size{Columns: 6, Rows: 3}); err != nil {
+		t.Fatal(err)
+	}
+	checkPaintedPair(t, inspect(t, term), 0)
+	term.Feed([]byte("\x1b[Habcde"))
+	v := inspect(t, term)
+	for _, cell := range v.State.Row(0) {
+		if cell.Hyperlink || cell.Style != (screen.Style{}) || len(cell.Cluster) > 1 {
+			t.Fatalf("plain overwrite retained previous attributes: %+v", cell)
+		}
+	}
+}
+
+func checkPaintedPair(t *testing.T, v vt.Inspection, y int) {
+	t.Helper()
+	row := v.State.Row(y)
+	if row[1].Cluster != "A\u0308" || row[2].Cluster != "가" || row[3].Width != screen.WideTail || row[4].Cluster != "z" {
+		t.Fatalf("shift or resize detached a cluster in row %d", y)
+	}
+	red := screen.Color{Kind: screen.Palette, RedOrIndex: 1}
+	for x, cell := range row {
+		colored := x >= 1 && x <= 3
+		linked := v.Rows[y].Links[x] == "urn:x" && v.Rows[y].LinkIDs[x] == "m"
+		if (cell.Style.Foreground == red) != colored || cell.Hyperlink != colored || linked != colored {
+			t.Fatalf("attribute mismatch at (%d, %d): %+v", x, y, cell)
+		}
+	}
+}
+
+func TestTerminalHistoryEvictsOldestPrimaryRows(t *testing.T) {
+	term := newTerm(t, 3, 2)
+	term.Feed([]byte("abcd\r\nef\r\ng"))
+	before := inspect(t, term)
+	if len(before.History) != 2 || !before.History[0].Wrapped || !before.History[1].Continuation {
+		t.Fatal("lost soft wrap across scrollback")
+	}
+	term.Feed([]byte("\x1b[?1049h" + strings.Repeat("!\n", 20) + "\x1b[?1049l"))
+	if len(inspect(t, term).History) != 2 {
+		t.Fatal("alternate screen polluted primary history")
+	}
+	term.Feed([]byte(strings.Repeat("\r\nx", vt.MaxHistoryRows)))
+	after := inspect(t, term)
+	if len(after.History) != vt.MaxHistoryRows || after.History[0].Cells[0].Cluster != "e" {
+		t.Fatal("ring evicted the wrong row")
+	}
+	if before.History[0].Cells[0].Cluster != "a" {
+		t.Fatal("ring mutation leaked into previous inspection")
+	}
+	term.Feed([]byte("\x1b[3J"))
+	if len(inspect(t, term).History) != 0 {
+		t.Fatal("ED3 did not clear scrollback")
+	}
+}
+
+func TestTerminalRowEditsPreserveWidePairs(t *testing.T) {
+	rng := rand.New(rand.NewPCG(42, 99))
+	operations := []string{"한", "界", "abc", "\x1b[1K", "\x1b[K", "\x1b[X", "\x1b[@", "\x1b[P", "\x1b[?J", "\x1b[J", "\x1b[S", "\x1b[T", "\x1b[L", "\x1b[M"}
+	term := newTerm(t, 8, 3)
+	term.Feed([]byte("한한\x1b[2G\x1b[P"))
+	expectRow(t, picture(t, term), 0, " 한     ")
+	for range 240 {
+		x := byte('1' + rng.IntN(8))
+		term.Feed([]byte{'\x1b', '[', x, 'G'})
+		term.Feed([]byte(operations[rng.IntN(len(operations))]))
+		state := picture(t, term)
+		for y := range 3 {
+			checkPairs(t, state.Row(y), 8)
+		}
+	}
+	term.Feed([]byte("\x1bc123456한\x1b[?69h\x1b[2;7s\x1b[1;2H\x1b[P"))
+	expectRow(t, picture(t, term), 0, "13456   ")
+}
+
+func checkPairs(t *testing.T, cells const []screen.Cell, cols int) {
+	t.Helper()
+	if len(cells) != cols {
+		t.Fatalf("row length %d; expected %d", len(cells), cols)
+	}
+	needTail := false
+	for x, cell := range cells {
+		if needTail != (cell.Width == screen.WideTail) || cell.Width == screen.WideTail && cell.Cluster != "" {
+			t.Fatalf("orphan wide cell at %d", x)
+		}
+		needTail = cell.Width == screen.WideHead
+	}
+	if needTail {
+		t.Fatal("missing final wide tail")
+	}
+}
+
+func TestTerminalWideHistoryRespectsCellBudgetAndScrollClear(t *testing.T) {
+	term := newTerm(t, screen.MaxColumns, 2)
+	budget := vt.MaxHistoryCells / screen.MaxColumns
+	term.Feed([]byte(strings.Repeat("x\r\x1bD", budget+2) + "y\x1b[22J"))
+	v := inspect(t, term)
+	if len(v.History) != budget || v.History[budget-1].Cells[0].Cluster != "y" {
+		t.Fatal("wide history exceeded cell budget or lost last row at scroll-clear")
+	}
+	if v.State.Row(0)[0].Cluster != "" || v.State.Row(1)[0].Cluster != "" {
+		t.Fatal("scroll-clear retained visible cells")
+	}
+	if c := v.State.Metadata().Cursor; c.Column != 0 || c.Row != 0 || v.PendingWrap {
+		t.Fatalf("evicted scroll-clear cursor: %+v", c)
+	}
+	for y := range 2 {
+		for _, cell := range v.State.Row(y) {
+			if cell.Style != (screen.Style{}) {
+				t.Fatal("scroll clear retained paint")
+			}
+		}
+	}
+}
+
+func TestTerminalECHSplitsBeforeProtection(t *testing.T) {
+	term := newTerm(t, 4, 1)
+	term.Feed([]byte("\x1bV界\x1bW\x1b[2G\x1b[X"))
+	expectRow(t, picture(t, term), 0, "    ")
+}
+
+func TestTerminalDetachedBoundariesRetainPaint(t *testing.T) {
+	term := newTerm(t, 5, 2)
+	term.Feed([]byte("\x1b[41m界\x1b[0m\x1b[?69h\x1b[2;4s\x1b[1;2H\x1b[L"))
+	red := screen.Color{Kind: screen.Palette, RedOrIndex: 1}
+	if g := picture(t, term).Row(0)[0]; g.Cluster != "" || g.Style.Background != red {
+		t.Errorf("shift erased paint outside margin: %+v", g)
+	}
+	term = newTerm(t, 3, 3)
+	term.Feed([]byte("\x1b[41mab界\x1b[0m\x1b[2;1H\x1b[L"))
+	if g := picture(t, term).Row(0)[2]; g.Style.Background != red {
+		t.Errorf("shift repainted detached spacer: %+v", g)
+	}
+}
+
+func TestTerminalEDLeftKeepsCursorContinuation(t *testing.T) {
+	term := newTerm(t, 3, 2)
+	term.Feed([]byte("abcXY\x1b[2;1H\x1b[1J"))
+	v := inspect(t, term)
+	expectRow(t, v.State, 1, " Y ")
+	if v.State.Wrapped(0) || !v.Rows[1].Continuation {
+		t.Fatal("bulk erase reset wrap flags outside erased rows")
+	}
+}
+
+func TestTerminalLineMovesCutOnlyBrokenWraps(t *testing.T) {
+	for _, tc := range []struct {
+		op   string
+		head int
+	}{{"\x1b[L", 3}, {"\x1b[M", 1}, {"\x1b[S", 1}, {"\x1b[T", 3}, {"\x1bM", 3}} {
+		term := newTerm(t, 3, 6)
+		term.Feed([]byte("abcX\r\ndefY\r\nghiZ\x1b[2;5r\x1b[2;1H" + tc.op))
+		v := inspect(t, term)
+		for y := range 6 {
+			if v.State.Wrapped(y) != (y == tc.head) || v.Rows[y].Continuation != (y == tc.head+1) {
+				t.Fatalf("%q joined unrelated rows or split surviving pair at row %d", tc.op, y)
+			}
+		}
+		expectRow(t, v.State, tc.head, "def")
+		expectRow(t, v.State, tc.head+1, "Y  ")
+	}
+}
+
+func TestTerminalZeroCountsDoNotEditOrMove(t *testing.T) {
+	term := newTerm(t, 5, 3)
+	term.Feed([]byte("\x1b[0a\x1b[0eX"))
+	if picture(t, term).Row(0)[0].Cluster != "X" {
+		t.Error("zero HPR or VPR moved the cursor")
+	}
+	term = newTerm(t, 8, 3)
+	got := term.Feed([]byte("AB\r\x1b[0P\x1b[0a\x1b[0e\x1b[6n"))
+	if string(got) != "\x1b[1;1R" || picture(t, term).Row(0)[0].Cluster != "A" {
+		t.Errorf("zero delete or relative motion: %q", got)
+	}
+	for _, op := range []string{"L", "M", "S", "T"} {
+		term = newTerm(t, 8, 3)
+		term.Feed([]byte("A\x1b[0" + op))
+		state := picture(t, term)
+		if state.Row(0)[0].Cluster != "A" || state.Metadata().Cursor.Column != 1 {
+			t.Errorf("zero %s shifted the screen or cursor", op)
+		}
+	}
+}
+
+func TestTerminalScrollClearTracksCursor(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("A\r\nB\x1b[22JX"))
+	expectRow(t, picture(t, term), 0, "X   ")
+	term = newTerm(t, 4, 3)
+	term.Feed([]byte("A\x1b[3;2H\x1b[22JX"))
+	expectRow(t, picture(t, term), 1, " X  ")
+}
+
+func TestTerminalScrollClearCountsPaintAndRecyclesDefault(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("\x1b[41m\x1b[2J\x1b[0m\x1b[22J"))
+	v := inspect(t, term)
+	if len(v.History) != 2 || v.History[1].Cells[3].Style.Background.RedOrIndex != 1 || v.State.Row(0)[0].Style != (screen.Style{}) {
+		t.Error("scroll clear ignored colored blanks")
+	}
+	term = newTerm(t, 4, 2)
+	term.Feed([]byte("\x1b[41mA\x1b[22J"))
+	if picture(t, term).Row(1)[0].Style != (screen.Style{}) {
+		t.Fatal("scroll clear leaked active background")
+	}
+}
+
+// TestTerminalHistoryCapKeepsNewestRows reads no trim code: with no resize, a
+// terminal capped at c shows the last capRows rows of a terminal capped at a
+// million rows, on both pages.
+func TestTerminalHistoryCapKeepsNewestRows(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 3))
+	words := [...]string{"a", "界", "한글", "\r\n", "\x1b[22J", "\x1b[3J", "\x1b[2b", "\x1b[?47h", "\x1b[?47l", "\x1b[?1049h", "\x1b[?1049l", "\x1bD", "\x1bM", "\x1b[S", "\x1b[?7l", "\x1b[?7h"}
+	for range 300 {
+		cols, rows := 1+rng.IntN(8), 1+rng.IntN(3)
+		size := screen.Size{Columns: cols, Rows: rows}
+		rowCap, cellCap := 1+rng.IntN(6), 4+rng.IntN(60)
+		capped := newCappedTerminal(t, size, rowCap, cellCap)
+		full := newCappedTerminal(t, size, 1_000_000, 1<<30)
+		for range 12 {
+			input := []byte(words[rng.IntN(len(words))])
+			capped.Feed(input)
+			full.Feed(input)
+			checkCappedHistory(t, inspect(t, capped), inspect(t, full), min(rowCap, cellCap/cols))
+		}
+	}
+}
+
+func newCappedTerminal(t *testing.T, size screen.Size, rows, cells int) *vt.Terminal {
+	t.Helper()
+	term, err := vt.NewTerminal(size, vt.WithHistory(rows, cells))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return term
+}
+
+func checkCappedHistory(t *testing.T, capped, full vt.Inspection, keep int) {
+	t.Helper()
+	cols := capped.State.Size().Columns
+	for _, pages := range [][2][]vt.HistoryRow{{capped.History, full.History}, {capped.OtherHistory, full.OtherHistory}} {
+		cappedRows, fullRows := pages[0], pages[1]
+		switch {
+		case len(fullRows) <= keep:
+			if !sameHistory(cappedRows, fullRows) {
+				t.Fatalf("%d cols: capped history differs below the cap: %d and %d rows", cols, len(cappedRows), len(fullRows))
+			}
+		default:
+			if len(cappedRows) != keep || !sameHistory(cappedRows, fullRows[len(fullRows)-keep:]) {
+				t.Fatalf("%d cols: cap keeps %d of %d rows, want the newest %d", cols, len(cappedRows), len(fullRows), keep)
+			}
+		}
+	}
+}
+
+func sameHistory(a, b []vt.HistoryRow) bool {
+	return slices.EqualFunc(a, b, func(x, y vt.HistoryRow) bool {
+		return x.Wrapped == y.Wrapped && x.Continuation == y.Continuation && x.Prompt == y.Prompt && slices.Equal(x.Cells, y.Cells)
+	})
+}
+
+// TestTerminalResizeAllocatesOneRowSet counts the bytes one resize allocates
+// with a full history. A resize builds one row set of at most the history cap
+// plus the active rows; it never builds one set per history row.
+func TestTerminalResizeAllocatesOneRowSet(t *testing.T) {
+	const cols, rows, cap = 40, 4, 1000
+	term, err := vt.NewTerminal(screen.Size{Columns: cols, Rows: rows}, vt.WithHistory(cap, 1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte(strings.Repeat("x\r\n", cap+4)))
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := term.Resize(screen.Size{Columns: cols + 1, Rows: rows}); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	// One glyph and one paint per cell, with room for the row headers.
+	budget := uint64(64 * (cap + rows) * (cols + 1))
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > budget {
+		t.Errorf("one resize with %d history rows allocated %d bytes, want at most %d", cap, grown, budget)
+	}
+}
+
+func protectionSwitch(iso, on bool) string {
+	if iso {
+		if on {
+			return "\x1bV"
+		}
+		return "\x1bW"
+	}
+	if on {
+		return "\x1b[1\"q"
+	}
+	return "\x1b[0\"q"
+}
+
+func protectionStart(iso, on bool) string {
+	if on {
+		return protectionSwitch(iso, true)
+	}
+	if iso {
+		return "\x1bV\x1bW"
+	}
+	return "\x1b[1\"q\x1b[0\"q"
+}
+
+func widePairSequence(iso, headProtected, tailProtected bool) string {
+	s := "\x1b[?2027h" + protectionStart(iso, headProtected) +
+		"\x1b[31m\x1b]8;id=a;urn:head\a\u2764"
+	if headProtected != tailProtected {
+		s += protectionSwitch(iso, tailProtected)
+	}
+	s += "\x1b[32m\x1b]8;id=b;urn:tail\a\ufe0f"
+	if tailProtected {
+		s += protectionSwitch(iso, false)
+	}
+	return s + "\x1b]8;;\a\x1b[0m"
+}
+
+func widePairCells() [2]screen.Cell {
+	return [2]screen.Cell{
+		{
+			Cluster:   "\u2764\ufe0f",
+			Style:     screen.Style{Foreground: screen.Color{Kind: screen.Palette, RedOrIndex: 1}},
+			Width:     screen.WideHead,
+			Hyperlink: true,
+		},
+		{
+			Style:     screen.Style{Foreground: screen.Color{Kind: screen.Palette, RedOrIndex: 2}},
+			Width:     screen.WideTail,
+			Hyperlink: true,
+		},
+	}
+}
+
+type widePairExpect struct {
+	cells [2]screen.Cell
+	prot  [2]bool
+	links [2]string
+	ids   [2]string
+}
+
+func intactPairExpect(headProtected, tailProtected bool) widePairExpect {
+	return widePairExpect{
+		cells: widePairCells(),
+		prot:  [2]bool{headProtected, tailProtected},
+		links: [2]string{"urn:head", "urn:tail"},
+		ids:   [2]string{"a", "b"},
+	}
+}
+
+func survivingPairExpect(headProtected, tailProtected bool) widePairExpect {
+	pair := widePairCells()
+	blank := screen.Cell{}
+	switch {
+	case headProtected && tailProtected:
+		return intactPairExpect(true, true)
+	case !headProtected && !tailProtected:
+		return widePairExpect{cells: [2]screen.Cell{blank, blank}}
+	case headProtected:
+		return widePairExpect{
+			cells: [2]screen.Cell{pair[0], screen.Cell{Width: screen.WideTail}},
+			prot:  [2]bool{true, false},
+			links: [2]string{"urn:head", ""},
+			ids:   [2]string{"a", ""},
+		}
+	default:
+		tail := pair[1]
+		tail.Width = screen.Narrow
+		return widePairExpect{
+			cells: [2]screen.Cell{blank, tail},
+			prot:  [2]bool{false, true},
+			links: [2]string{"", "urn:tail"},
+			ids:   [2]string{"", "b"},
+		}
+	}
+}
+
+func TestTerminalSelectiveEraseSplitsWidePairProtection(t *testing.T) {
+	routes := []struct {
+		name  string
+		iso   bool
+		erase string
+	}{
+		{"ECH-ISO", true, "\x1b[1G\x1b[2X"},
+		{"EL-DEC", false, "\x1b[1G\x1b[?2K"},
+		{"EL-ISO", true, "\x1b[1G\x1b[2K"},
+		{"ED-DEC", false, "\x1b[1G\x1b[?2J"},
+		{"ED-ISO", true, "\x1b[1G\x1b[2J"},
+	}
+	cases := []struct {
+		name                         string
+		headProtected, tailProtected bool
+	}{
+		{"both-unprotected", false, false},
+		{"both-protected", true, true},
+		{"protected-head", true, false},
+		{"protected-tail", false, true},
+	}
+	for _, route := range routes {
+		for _, tc := range cases {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				term := newTerm(t, 6, 2)
+				term.Feed([]byte(widePairSequence(route.iso, tc.headProtected, tc.tailProtected)))
+				before := inspect(t, term)
+				checkWidePairRow(t, term, before, intactPairExpect(tc.headProtected, tc.tailProtected))
+				term.Feed([]byte(route.erase))
+				after := inspect(t, term)
+				checkWidePairRow(t, term, after, survivingPairExpect(tc.headProtected, tc.tailProtected))
+			})
+		}
+	}
+}
+
+func TestTerminalELDoesNotBackUpAtProtectedWrapSpacer(t *testing.T) {
+	term := newTerm(t, 6, 2)
+	term.Feed([]byte("abcde\x1b[1\"q界\x1b[0\"q\x1b[1;6H"))
+	before := inspect(t, term)
+	if before.State.Row(0)[5] != (screen.Cell{}) || !before.Rows[0].Protected[5] {
+		t.Fatal("expected a protected blank before the wrapped character")
+	}
+	term.Feed([]byte("\x1b[K"))
+	expectRow(t, picture(t, term), 0, "abcde ")
+}
+
+func TestTerminalELTracksSurvivingTailAcrossSnapshot(t *testing.T) {
+	const first = "\x1b[?2027h\u2764\x1b[1\"q\ufe0f\x1b[0\"q\x1b[41m\x1b[?2K\x1b[0m"
+	red := screen.Color{Kind: screen.Palette, RedOrIndex: 1}
+	for _, tc := range []struct {
+		name, edit string
+		keep       string
+	}{
+		{"tail", "\x1b[2G", ""},
+		{"shifted", "\r\x1b[@\x1b[3G", ""},
+		{"column-zero", "\r\x1b[P", ""},
+		{"replaced-with-protected-space", "\x1b[2G\x1b[1\"q \x1b[0\"q\rA", "A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := newTerm(t, 6, 2)
+			term.Feed([]byte(first))
+			before := inspect(t, term)
+			checkSnapshot(t, before.State)
+			row, details := before.State.Row(0), before.Rows[0]
+			if row[0].Style.Background != red || row[1] != (screen.Cell{}) || !details.Protected[1] || len(details.Content) != 0 {
+				t.Fatalf("DECSEL lost paint or exposed the tail: %+v %+v %+v", row[0], row[1], details)
+			}
+			term.Feed([]byte(tc.edit + "\x1b[K"))
+			after := inspect(t, term)
+			for x, cell := range after.State.Row(0) {
+				var want screen.Cell
+				if x == 0 {
+					want.Cluster = tc.keep
+				}
+				if cell != want || after.Rows[0].Protected[x] {
+					t.Fatalf("EL column %d: %+v protected=%t, want %+v unprotected", x, cell, after.Rows[0].Protected[x], want)
+				}
+			}
+		})
+	}
+}
+
+func checkWidePairRow(t *testing.T, term *vt.Terminal, v vt.Inspection, want widePairExpect) {
+	t.Helper()
+	cols := v.State.Size().Columns
+	checkPairs(t, v.State.Row(0), cols)
+	checkSnapshot(t, v.State)
+	vt.CheckTerminalGrid(t, term, v.State)
+	row := v.State.Row(0)
+	details := v.Rows[0]
+	if len(details.Protected) != cols || len(details.Links) != cols || len(details.LinkIDs) != cols {
+		t.Fatalf("row 0 details length: protected=%d links=%d ids=%d, want %d",
+			len(details.Protected), len(details.Links), len(details.LinkIDs), cols)
+	}
+	blank := screen.Cell{}
+	for x := range cols {
+		wantCell := blank
+		wantProtected, wantLink, wantID := false, "", ""
+		if x < 2 {
+			wantCell = want.cells[x]
+			wantProtected = want.prot[x]
+			wantLink = want.links[x]
+			wantID = want.ids[x]
+		}
+		if row[x] != wantCell {
+			t.Fatalf("row 0 column %d: %+v, want %+v", x, row[x], wantCell)
+		}
+		if details.Protected[x] != wantProtected || details.Links[x] != wantLink || details.LinkIDs[x] != wantID {
+			t.Fatalf("row 0 column %d details: protected=%t link=%q id=%q, want %t %q %q",
+				x, details.Protected[x], details.Links[x], details.LinkIDs[x], wantProtected, wantLink, wantID)
+		}
+	}
+}

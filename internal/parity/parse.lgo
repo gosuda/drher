@@ -10,6 +10,8 @@ import (
 )
 
 const maxCells = 1 << 20
+// maxScriptRows bounds the rows of a script screen; repeated rows share cells.
+const maxScriptRows = 1 << 14
 
 var errGridLimit = errors.New("final grid exceeds cell limit")
 
@@ -26,14 +28,31 @@ func (e *ParseError) Unwrap() error {
 	return e.Err
 }
 
+type scriptGrid struct {
+	wire string
+	cols, history, lines int
+	seen bool
+	rows []Row
+}
+
 type parser struct {
 	rest string
 	line int
+	script bool
+	grids []scriptGrid
 	text strings.Builder
+	lastSuffix string
+	lastCell Cell
+	cellBudget int
+	prevRowLinkedOrGrapheme bool
 }
 
 func Parse(input string) (Dump, error) {
 	p := parser{rest: input}
+	return p.parse()
+}
+
+func (p *parser) parse() (Dump, error) {
 	dump, err := p.dump()
 	if err != nil {
 		return Dump{}, &ParseError{Line: p.line, Err: err}
@@ -56,8 +75,12 @@ func (p *parser) record(kind string) (string, error) {
 }
 
 func (p *parser) fields(kind string, count int) ([11]string, error) {
-	var fields [11]string
 	body := p.record(kind)?
+	return cutFields(body, kind, count)
+}
+
+func cutFields(body string, kind string, count int) ([11]string, error) {
+	var fields [11]string
 	for i := range count {
 		fields[i], body, _ = strings.Cut(body, " ")
 		if fields[i] == "" {
@@ -86,11 +109,19 @@ func (p *parser) dump() (Dump, error) {
 		return Dump{}, errors.New("invalid screen")
 	}
 	d := Dump{Cols: cols, Buffer: screen[0]}
+	if p.script {
+		trim := p.fields("trim", 1)?
+		d.Trim = decimal(trim[0], strconv.IntSize-1)?
+		epoch := p.fields("epoch", 1)?
+		d.Epoch = decimal(epoch[0], 31)?
+		pruned := p.fields("pruned", 1)?
+		d.Pruned = bit(pruned[0])?
+	}
 	d.Title = p.bytes("title", 1024)?
 	d.Directory = p.bytes("directory", 4096)?
 	d.Continuation = p.bytes("continuation", 1<<20)?
 	d.Modes = p.modes("modes")?
-	if slices.Contains(d.Modes, "d3") && cols != 132 {
+	if !p.script && slices.Contains(d.Modes, "d3") && cols != 132 {
 		return Dump{}, errors.New("DECCOLM requires 132 columns")
 	}
 	if d.Buffer == "alternate" && !slices.Contains(d.Modes, "d47") && !slices.Contains(d.Modes, "d1047") && !slices.Contains(d.Modes, "d1049") {
@@ -100,23 +131,28 @@ func (p *parser) dump() (Dump, error) {
 	d.DefaultModes = p.modes("default-modes")?
 	d.Input = p.inputState(d.Modes)?
 	p.core(&d.Core, cols, rows, d.Modes)?
-	d.Screen = p.screen(&d, rows, d.Buffer)?
+	p.screens(&d, rows)?
+	d.Replies = p.replies()?
+	return d, nil
+}
+
+func (p *parser) screens(d *Dump, rows int) error {
+	d.Screen = p.screen(d, rows, d.Buffer)?
 	other := p.fields("other", 1)?
 	switch other[0] {
 	case "-":
 		if d.Buffer != "primary" {
-			return Dump{}, errors.New("missing primary screen")
+			return errors.New("missing primary screen")
 		}
 	case "primary", "alternate":
 		if other[0] == d.Buffer {
-			return Dump{}, errors.New("duplicate screen")
+			return errors.New("duplicate screen")
 		}
-		d.Other = p.screen(&d, rows, other[0])?
+		d.Other = p.screen(d, rows, other[0])?
 	default:
-		return Dump{}, errors.New("invalid other screen")
+		return errors.New("invalid other screen")
 	}
-	d.Replies = p.replies()?
-	return d, nil
+	return nil
 }
 
 func (p *parser) replies() ([]string, error) {
@@ -168,25 +204,92 @@ func (p *parser) screen(d *Dump, rows int, name string) (Screen, error) {
 	s.Registers = p.registers(d, rows, name)?
 	count := p.fields("history", 1)?
 	history := decimal(count[0], strconv.IntSize-1)?
-	if history > maxCells/cols-rows {
+	limit := maxCells/cols
+	if p.script {
+		limit = maxScriptRows
+	}
+	if history > limit-rows {
 		return Screen{}, errGridLimit
 	}
+	if p.script {
+		s.Pages = p.pages(history+rows)?
+	}
+	grid := p.grid(cols, rows, history, s.Prompt.Seen)?
+	s.History, s.Rows = grid[:history:history], grid[history:]
+	return s, nil
+}
+
+func (p *parser) grid(cols, rows, history int, seen bool) ([]Row, error) {
+	if len(p.grids) == 0 {
+		return p.readGrid(cols, rows, history, seen)
+	}
+	last := &p.grids[0]
+	p.grids = p.grids[1:]
+	if last.cols == cols && last.history == history && len(last.rows) == rows+history &&
+		last.seen == seen && strings.HasPrefix(p.rest, last.wire) &&
+		!strings.HasPrefix(p.rest[len(last.wire):], "repeat-cells ") {
+		p.rest = p.rest[len(last.wire):]
+		p.line += last.lines
+		return slices.Clone(last.rows), nil
+	}
+	wire, line := p.rest, p.line
+	grid := p.readGrid(cols, rows, history, seen)?
+	*last = scriptGrid{wire: wire[:len(wire)-len(p.rest)], cols: cols, history: history, lines: p.line-line, seen: seen, rows: slices.Clone(grid)}
+	return grid, nil
+}
+
+func (p *parser) readGrid(cols, rows, history int, seen bool) ([]Row, error) {
 	total := rows + history
 	const minCellBytes = len("c 0 - wide - - - --------u0 - 0 input 0\n")
-	if cols > len(p.rest)/total/minCellBytes {
-		return Screen{}, errors.New("impossible grid dimensions")
+	p.cellBudget = maxCells + 2<<20
+	if !p.script && cols > len(p.rest)/total/minCellBytes {
+		return nil, errors.New("impossible grid dimensions")
 	}
 	grid := make([]Row, total)
-	s.History, s.Rows = grid[:history:history], grid[history:]
-	cells := make([]Cell, cols*total)
+	var cells []Cell
+	if !p.script {
+		if cols > p.cellBudget/total {
+			return nil, errGridLimit
+		}
+		cells = make([]Cell, cols*total)
+	}
 	p.text.Grow(len(cells))
-	for _, block := range [2][]Row{s.History, s.Rows} {
+	for _, block := range [2][]Row{grid[:history], grid[history:]} {
 		for y := range block {
-			block[y] = p.row(y, cells[:cols:cols], s.Prompt.Seen)?
-			cells = cells[cols:]
+			var available []Cell
+			if len(cells) != 0 {
+				available = cells[:cols:cols]
+				cells = cells[cols:]
+			}
+			block[y] = p.row(block[:y], available, cols, seen)?
 		}
 	}
-	return s, nil
+	return grid, nil
+}
+
+func (p *parser) pages(total int) ([]Page, error) {
+	body := p.record("pages")?
+	var pages []Page
+	for field := range strings.SplitSeq(body, " ") {
+		parts := strings.SplitN(field, "/", 16)
+		if len(parts) != 15 || total <= 0 {
+			return nil, errors.New("invalid pages record")
+		}
+		var n [15]int
+		bits := [15]int{16,16,16,16,32,32,16,16,strconv.IntSize-1,strconv.IntSize-1,strconv.IntSize-1,strconv.IntSize-1,strconv.IntSize-1,strconv.IntSize-1,strconv.IntSize-1}
+		for i, part := range parts {
+			n[i] = decimal(part, bits[i])?
+		}
+		if n[0] == 0 || n[0] > n[1] || n[0] > total || n[2] == 0 {
+			return nil, errors.New("invalid page")
+		}
+		total -= n[0]
+		pages = append(pages, Page{Rows: n[0], Capacity: n[1], Cols: n[2], Tables: [5]int(n[3:8]), Usage: [5]int(n[8:13]), DeadStyles: n[13], DeadLinks: n[14]})
+	}
+	if total != 0 {
+		return nil, errors.New("pages do not cover the screen")
+	}
+	return pages, nil
 }
 
 var modeOrder = [...]string{
@@ -214,9 +317,9 @@ func (p *parser) modes(kind string) ([]string, error) {
 	return modes, nil
 }
 
-func (p *parser) row(y int, cells []Cell, seen bool) (Row, error) {
+func (p *parser) row(previous []Row, cells []Cell, cols int, seen bool) (Row, error) {
 	parts := p.fields("row", 4)?
-	index(parts[0], y)?
+	index(parts[0], len(previous))?
 	wrap, hasWrap := strings.CutPrefix(parts[1], "wrap=")
 	cont, hasCont := strings.CutPrefix(parts[2], "cont=")
 	if !hasWrap || !hasCont {
@@ -233,20 +336,78 @@ func (p *parser) row(y int, cells []Cell, seen bool) (Row, error) {
 	row := Row{Cells: cells, Prompt: parts[3]}
 	row.Wrap = bit(wrap)?
 	row.Continuation = bit(cont)?
-	for x := range cells {
-		cells[x] = p.cell(x)?
-		if !seen && cells[x].Content != "output" {
-			return Row{}, errors.New("semantic cell without prompt state")
+	if cells == nil {
+		if p.script && len(previous) > 0 && strings.HasPrefix(p.rest, "same-cells\n") {
+			p.record("same-cells")?
+			// The flag still describes the shared cells, since a same-cells row reuses the preceding row and chained same-cells rows keep the original row's flag.
+			if p.prevRowLinkedOrGrapheme {
+				return Row{}, errors.New("same-cells after linked or grapheme row")
+			}
+			row.Cells = previous[len(previous)-1].Cells
+			p.checkWidth(&row, cols-1)?
+			return row, nil
 		}
-		checkWidth(&row, x)?
+		if cols > p.cellBudget {
+			return Row{}, errGridLimit
+		}
+		p.cellBudget -= cols
+		cells = make([]Cell, cols)
+		row.Cells = cells
 	}
+	p.readCells(&row, seen)?
 	return row, nil
 }
 
-func checkWidth(row *Row, x int) error {
+func (p *parser) readCells(row *Row, seen bool) error {
+	p.prevRowLinkedOrGrapheme = false
+	cells := row.Cells
+	for x := 0; x < len(cells); {
+		c := p.cell(x)?
+		if !seen && c.Content != "output" {
+			return errors.New("semantic cell without prompt state")
+		}
+		if c.Hyperlink != "" || c.ContentTag == "codepoint_grapheme" {
+			p.prevRowLinkedOrGrapheme = true
+		}
+		cells[x] = c
+		p.checkWidth(row, x)?
+		if !p.script || !strings.HasPrefix(p.rest, "repeat-cells ") {
+			x++
+			continue
+		}
+		fields := p.fields("repeat-cells", 2)?
+		index(fields[0], x)?
+		n := decimal(fields[1], strconv.IntSize-1)?
+		if n < 2 || n > len(cells)-x || c.Width != "narrow" || c.Hyperlink != "" || c.ContentTag == "codepoint_grapheme" {
+			return errors.New("invalid repeated cells")
+		}
+		for i := x + 1; i < x+n; i++ {
+			cells[i] = c
+		}
+		x += n
+	}
+	return nil
+}
+
+func (p *parser) detachedTail(row *Row, x int) bool {
+	c := &row.Cells[x]
+	if !p.script || x == 0 || c.Width != "spacer_tail" || !c.Protected {
+		return false
+	}
+	prev := &row.Cells[x-1]
+	if prev.ContentTag == "bg_color_palette" || prev.ContentTag == "bg_color_rgb" {
+		return true
+	}
+	return *prev == (Cell{
+		Width: "narrow", Foreground: "-", Background: "-", UnderlineColor: "-",
+		Flags: "--------u0", Content: "output", ContentTag: "codepoint",
+	})
+}
+
+func (p *parser) checkWidth(row *Row, x int) error {
 	c := &row.Cells[x]
 	tail := x != 0 && row.Cells[x-1].Width == "wide"
-	if tail != (c.Width == "spacer_tail") {
+	if tail != (c.Width == "spacer_tail") && !p.detachedTail(row, x) {
 		return errors.New("unpaired wide cell or spacer tail")
 	}
 	last := x == len(row.Cells)-1
@@ -271,7 +432,13 @@ func checkWidth(row *Row, x int) error {
 }
 
 func (p *parser) cell(x int) (Cell, error) {
-	parts := p.fields("c", 11)?
+	body := p.record("c")?
+	head, suffix, split := strings.Cut(body, " ")
+	if split && head != "" && suffix != "" && suffix == p.lastSuffix {
+		index(head, x)?
+		return p.lastCell, nil
+	}
+	parts := cutFields(body, "c", 11)?
 	index(parts[0], x)?
 	text := p.cluster(parts[1])?
 	checkPen(parts[3:7])?
@@ -279,10 +446,13 @@ func (p *parser) cell(x int) (Cell, error) {
 	protected := bit(parts[8])?
 	checkContent(parts[9])?
 	tag := contentTag(parts[:])?
-	return Cell{
+	cell := Cell{
 		Text: text, Width: parts[2], Foreground: parts[3], Background: parts[4],
 		UnderlineColor: parts[5], Flags: parts[6], Hyperlink: link, Protected: protected, Content: parts[9], ContentTag: tag,
-	}, nil
+	}
+	p.lastSuffix = suffix
+	p.lastCell = cell
+	return cell, nil
 }
 
 func backgroundOnly(parts []string) bool {

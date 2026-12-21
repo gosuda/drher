@@ -14,7 +14,7 @@ type Error string
 const (
 	ErrSize    Error = "screen: size out of bounds"
 	ErrCluster Error = "screen: invalid or oversized UTF-8 cluster"
-	ErrTitle   Error = "screen: invalid or oversized UTF-8 title"
+	ErrTitle   Error = "screen: oversized title"
 	ErrCursor  Error = "screen: invalid cursor"
 	ErrModes   Error = "screen: invalid mouse mode"
 	ErrWidth   Error = "screen: invalid cell width or wide pair"
@@ -194,7 +194,7 @@ type Metadata struct {
 }
 
 func (m Metadata) validate(size Size) error {
-	if len(m.Title) > MaxTitleBytes || !utf8.ValidString(m.Title) {
+	if len(m.Title) > MaxTitleBytes {
 		return ErrTitle
 	}
 	c := m.Cursor

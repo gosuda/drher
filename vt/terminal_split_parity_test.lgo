@@ -1,0 +1,148 @@
+//go:build parity
+
+package vt
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+// Deterministic page-split regressions at the hyperlink table limit. Each
+// feed saturates the first page with 1663 live links, the most a page holds
+// at hyperlink_bytes 65535 (1664 set items including the reserved ID 0), then
+// puts link 1664 on the second page. The probe decides the expected pages;
+// every step is compared by the full page records, and a pruned page or dead
+// set items fail the test instead of discarding it.
+
+const pageSplitLinkCell = "\x1b]8;;u\x07A"
+const pageSplitCloseLink = "\x1b]8;;\x07"
+const pageSplitLinks = 1663
+
+// saturatedSplitFeed fills the first page of a cols wide screen with
+// pageSplitLinks distinct implicit links, pads it to its last row, then
+// wraps into the second page, where the long line puts link 1664 at column 1
+// (pageRows is the standard page row count at cols: 45 at 1024, 231 at 200).
+func saturatedSplitFeed(cols, pageRows int) string {
+	var b strings.Builder
+	remaining := pageSplitLinks
+	for remaining > cols {
+		b.WriteString(strings.Repeat(pageSplitLinkCell, cols) + "\r\n")
+		remaining -= cols
+	}
+	b.WriteString(strings.Repeat(pageSplitLinkCell, remaining) + pageSplitCloseLink)
+	b.WriteString(strings.Repeat("x", cols-remaining) + "\r\n")
+	for row := pageSplitLinks/cols + 1; row < pageRows-1; row++ {
+		b.WriteString("a\r\n")
+	}
+	b.WriteString(strings.Repeat("x", cols) + "y" + pageSplitLinkCell + pageSplitCloseLink + strings.Repeat("x", 10))
+	return b.String()
+}
+
+func TestPageSplitReflowSaturatedLinksAt1024(t *testing.T) {
+	caps := [2]int{MaxHistoryRows, MaxHistoryCells}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	steps := []pageStep{
+		{text: saturatedSplitFeed(1024, 45)},
+		{size: screen.Size{Columns: 512, Rows: 2}},
+	}
+	if err := probe.compare(steps, screen.Size{Columns: 1024, Rows: 2}, caps); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPageSplitReflowSaturatedLinksAt200(t *testing.T) {
+	caps := [2]int{MaxHistoryRows, MaxHistoryCells}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	steps := []pageStep{
+		{text: saturatedSplitFeed(200, 231)},
+		{size: screen.Size{Columns: 100, Rows: 2}},
+	}
+	if err := probe.compare(steps, screen.Size{Columns: 200, Rows: 2}, caps); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fixedGrowSplitFeed writes, on the alternate screen at 200 columns, a first
+// page whose last rows hold 1663 links and a second page whose first rows
+// hold another 1663 links, with filler rows after them. The fixed growth to
+// 1000 columns clones both pages with their link tables at the limit: the
+// last fresh page cloned from the first page already holds links, so the
+// second page's link rows backfill it only until the cumulative count hits
+// 1663, and the rest go to fresh pages.
+func fixedGrowSplitFeed() string {
+	var b strings.Builder
+	b.WriteString("\x1b[?47h")
+	linkRow := func(row, links int) {
+		fmt.Fprintf(&b, "\x1b[%d;1H%s", row, strings.Repeat(pageSplitLinkCell, links))
+	}
+	for row := 1; row <= 222; row++ {
+		fmt.Fprintf(&b, "\x1b[%d;1Ha", row)
+	}
+	for row := 223; row <= 230; row++ {
+		linkRow(row, 200)
+	}
+	linkRow(231, 63)
+	b.WriteString(pageSplitCloseLink + strings.Repeat("x", 137))
+	for row := 232; row <= 239; row++ {
+		linkRow(row, 200)
+	}
+	linkRow(240, 63)
+	b.WriteString(pageSplitCloseLink + strings.Repeat("x", 137))
+	for row := 241; row <= 260; row++ {
+		fmt.Fprintf(&b, "\x1b[%d;1Ha", row)
+	}
+	return b.String()
+}
+
+func TestPageSplitFixedGrowLinkExhaustion(t *testing.T) {
+	caps := [2]int{MaxHistoryRows, MaxHistoryCells}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	steps := []pageStep{
+		{text: fixedGrowSplitFeed()},
+		{size: screen.Size{Columns: 1000, Rows: 512}},
+	}
+	if err := probe.compare(steps, screen.Size{Columns: 200, Rows: 512}, caps); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// saturatedStringSplitFeed builds the 1024-column, 45-page-row saturated
+// feed: 1024 linked cells on row 0, 639 on row 1 padded with x to fill the
+// row, 42 filler rows, then the long wrapped line carrying link 1664 onto
+// page 2. Links 0-384 use distinct 33-byte URIs (2 chunks each) and links 385-1662
+// keep the one-byte URI (1 chunk each), so both the hyperlink set (1663
+// slots) and the string table (385*2+1278 = 2048 chunks = 65536 bytes) are
+// exactly full before link 1664.
+func saturatedStringSplitFeed() string {
+	var b strings.Builder
+	for i := 0; i < 385; i++ {
+		b.WriteString("\x1b]8;;" + fmt.Sprintf("%033d", i) + "\x07A")
+	}
+	b.WriteString(strings.Repeat(pageSplitLinkCell, 1024-385) + "\r\n")
+	b.WriteString(strings.Repeat(pageSplitLinkCell, 639) + pageSplitCloseLink)
+	b.WriteString(strings.Repeat("x", 1024-639) + "\r\n")
+	for row := 2; row < 44; row++ {
+		b.WriteString("a\r\n")
+	}
+	b.WriteString(strings.Repeat("x", 1024) + "y" + pageSplitLinkCell + pageSplitCloseLink + strings.Repeat("x", 10))
+	return b.String()
+}
+
+func TestPageSplitStringFullLinksAt1024x45(t *testing.T) {
+	caps := [2]int{MaxHistoryRows, MaxHistoryCells}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	steps := []pageStep{
+		{text: saturatedStringSplitFeed()},
+		{size: screen.Size{Columns: 512, Rows: 45}},
+	}
+	if err := probe.compare(steps, screen.Size{Columns: 1024, Rows: 45}, caps); err != nil {
+		t.Fatal(err)
+	}
+}

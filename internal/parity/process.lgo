@@ -1,0 +1,104 @@
+//go:build parity
+
+package parity
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func probePath() (string, error) {
+	path := os.Getenv("DRHER_GHOSTTY_PROBE")
+	if path == "" {
+		return "", errors.New("DRHER_GHOSTTY_PROBE is unset; run just parity")
+	}
+	return path, nil
+}
+
+func probeCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	path := probePath()?
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.WaitDelay = time.Second
+	cmd.Stderr = os.Stderr
+	return cmd, nil
+}
+
+func PageLayouts(ctx context.Context, input io.Reader) ([]byte, error) {
+	cmd := probeCommand(ctx, "--pages")?
+	cmd.Stdin = input
+	return cmd.Output()
+}
+
+type ScriptProbe struct {
+	cmd    *exec.Cmd
+	input  *os.File
+	output *bufio.Reader
+	cancel context.CancelFunc
+}
+
+func OpenScript(ctx context.Context, rows, cells int) (*ScriptProbe, error) {
+	args := []string{"--script"}
+	if rows != 0 || cells != 0 {
+		args = append(args, "--history-rows="+strconv.Itoa(rows), "--history-cells="+strconv.Itoa(cells))
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	errdefer cancel()
+	cmd := probeCommand(ctx, args...)?
+	reader, writer := os.Pipe()?
+	errdefer writer.Close()?
+	cmd.Stdin = reader
+	out := startReading(cmd, reader)?
+	return &ScriptProbe{cmd: cmd, input: writer, output: bufio.NewReaderSize(out, 64<<10), cancel: cancel}, nil
+}
+
+func startReading(cmd *exec.Cmd, reader *os.File) (io.ReadCloser, error) {
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, errors.Join(err, reader.Close())
+	}
+	startErr := cmd.Start()
+	closeErr := reader.Close()
+	if startErr != nil {
+		return nil, errors.Join(startErr, closeErr)
+	}
+	if closeErr != nil {
+		return nil, errors.Join(closeErr, cmd.Cancel(), cmd.Wait())
+	}
+	return out, nil
+}
+
+func (p *ScriptProbe) Close() error {
+	defer p.cancel()
+	return errors.Join(p.input.Close(), p.cmd.Wait())
+}
+
+func (p *ScriptProbe) Send(frame []byte) error {
+	_ = p.input.Write(frame)?
+	return nil
+}
+
+func (p *ScriptProbe) Record() (string, error) {
+	var b strings.Builder
+	for {
+		part, err := p.output.ReadSlice(0)
+		if len(part)+b.Len() > maxDumpBytes {
+			p.cancel()
+			return "", errDumpLimit
+		}
+		if err == nil {
+			b.Write(part[:len(part)-1])?
+			return b.String(), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", &ProbeError{Err: err}
+		}
+		b.Write(part)?
+	}
+}

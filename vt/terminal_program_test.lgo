@@ -1,0 +1,155 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+func TestDECRQSSReportsEachDeclaredSetting(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1b[1m\x1bP$qm\x1b\\" +
+		"\x1b[2;5r\x1bP$qr\x1b\\" +
+		"\x1bP$qs\x1b\\" +
+		"\x1b[?69h\x1b[2;5s\x1bP$qs\x1b\\" +
+		"\x1b[4 q\x1bP$q q\x1b\\" +
+		"\x1b[>4;2m\x1bP$q>4m\x1b\\" +
+		"\x1bP$qz\x1b\\"))
+	want := "\x1bP1$r0;1m\x1b\\" +
+		"\x1bP1$r1;2r\x1b\\" +
+		"\x1bP0$r\x1b\\" +
+		"\x1bP1$r2;5s\x1b\\" +
+		"\x1bP1$r4 q\x1b\\" +
+		"\x1bP1$r>4;2m\x1b\\" +
+		"\x1bP0$r\x1b\\"
+	if string(got) != want {
+		t.Fatalf("DECRQSS replies:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestDECRQSSIgnoresOverlongRequests(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1bP$qfoob\x1b\\\x1bP$qm\x1b\\"))
+	if string(got) != "\x1bP1$r0m\x1b\\" {
+		t.Fatalf("overlong request answered or swallowed the next one: %q", got)
+	}
+}
+
+func TestXTGETTCAPAnswersKnownCapabilitiesOnly(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1bP+q436F\x1b\\\x1bP+q616D\x1b\\\x1bP+q544E\x1b\\" +
+		"\x1bP+q5A5A\x1b\\\x1bP+q524742\x1b\\\x1bP+q436f;616D\x1b\\"))
+	want := "\x1bP1+r436F=323536\x1b\\" +
+		"\x1bP1+r616D\x1b\\" +
+		"\x1bP1+r544E=787465726D2D323536636F6C6F72\x1b\\" +
+		"\x1bP1+r524742=38\x1b\\" +
+		"\x1bP1+r436F=323536\x1b\\" +
+		"\x1bP1+r616D\x1b\\"
+	if string(got) != want {
+		t.Fatalf("XTGETTCAP replies:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestPrivateStatusReportsNameTheirRequest(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1b[?15n\x1b[?63;123n\x1b[?25n\x1b[?55n\x1b[?56n\x1b[?62n\x1b[?75n\x1b[?85n\x1b[?996n\x1b[?26n"))
+	want := "\x1b[?13n" +
+		"\x1bP123!~0000\x1b\\" +
+		"\x1b[?21n" +
+		"\x1b[?50n" +
+		"\x1b[?57;0n" +
+		"\x1b[0*{" +
+		"\x1b[?70n" +
+		"\x1b[?83n" +
+		"\x1b[?27;0n"
+	if string(got) != want {
+		t.Fatalf("private DSR replies:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestKittyColorListSetsQueriesAndResets(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1b]21;foreground=rgb:12/34/56;2=rgb:aa/bb/cc\x1b\\" +
+		"\x1b]21;foreground=?;background=?;2=?\x1b\\"))
+	if want := "\x1b]21;foreground=rgb:12/34/56;background=;2=rgb:aa/bb/cc\x1b\\"; string(got) != want {
+		t.Fatalf("set and query:\n got %q\nwant %q", got, want)
+	}
+	got = term.Feed([]byte("\x1b]21;foreground=\x1b\\\x1b]21;foreground=?;cursor=?\x07"))
+	if want := "\x1b]21;foreground=;cursor=\x07"; string(got) != want {
+		t.Fatalf("reset and BEL-terminated query:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestKittyColorUnsupportedKeysAreSilent(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1b]21;selection_background=?;visual_bell=#123456;nope=?\x1b\\"))
+	if len(got) != 0 {
+		t.Fatalf("unsupported or unknown keys replied: %q", got)
+	}
+}
+
+func TestPointerShapeAndShiftCaptureAreProgramState(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	term.Feed([]byte("\x1b]22;pointer\x1b\\\x1b[>1s"))
+	v := inspect(t, term)
+	if v.MouseShape != "pointer" || v.ShiftCapture != "true" {
+		t.Fatalf("program-selected pointer and shift capture: %q %q", v.MouseShape, v.ShiftCapture)
+	}
+	term.Feed([]byte("\x1b]22;nope\x1b\\"))
+	if v := inspect(t, term); v.MouseShape != "pointer" {
+		t.Fatalf("unknown shape changed pointer to %q", v.MouseShape)
+	}
+	term.Feed([]byte("\x1b]22;crosshair\x1b\\"))
+	if v := inspect(t, term); v.MouseShape != "crosshair" || v.ShiftCapture != "true" {
+		t.Fatalf("before hand alias: %q %q", v.MouseShape, v.ShiftCapture)
+	}
+	term.Feed([]byte("\x1b]22;hand\x1b\\\x1b[>0s"))
+	if v := inspect(t, term); v.MouseShape != "pointer" || v.ShiftCapture != "false" {
+		t.Fatalf("alias or capture clear: %q %q", v.MouseShape, v.ShiftCapture)
+	}
+	term.Feed([]byte("\x1b]22;\x1b\\"))
+	if v := inspect(t, term); v.MouseShape != "text" {
+		t.Fatalf("empty shape did not restore text: %q", v.MouseShape)
+	}
+}
+
+func TestStatusLineDiscardsPrintedText(t *testing.T) {
+	term := newTerm(t, 4, 3)
+	term.Feed([]byte("X\x1b[2K\x1b[1$}Y"))
+	v := inspect(t, term)
+	if v.Display != "status_line" || v.Previous != 'X' {
+		t.Fatalf("display %q, previous %q", v.Display, v.Previous)
+	}
+	pic := picture(t, term)
+	if pic.Row(0)[0].Cluster != "" || pic.Metadata().Cursor.Column != 1 {
+		t.Fatalf("status-line text reached the main display: row %q cursor %d", pic.Row(0)[0].Cluster, pic.Metadata().Cursor.Column)
+	}
+	term.Feed([]byte("\x1b[0$}Z"))
+	if v := inspect(t, term); v.Display != "main" || picture(t, term).Row(0)[1].Cluster != "Z" {
+		t.Fatalf("return to main display: %q", v.Display)
+	}
+}
+
+func TestOSC133CommandStartSurvivesInvalidOptionBytes(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	term.Feed([]byte("\x1b]133;A\a$ \x1b]133;B\ax\r\n\x1b]133;C;cmdline=\xff\aout"))
+	v := inspect(t, term)
+	if len(v.Rows[0].Content) < 3 || v.Rows[0].Content[2] != vt.InputCell {
+		t.Fatal("typed command text was not tagged as input")
+	}
+	if len(v.Rows[1].Content) != 0 {
+		t.Fatalf("output after an invalid option kept input tags: %v", v.Rows[1].Content)
+	}
+	if picture(t, term).Row(1)[0].Cluster != "o" {
+		t.Fatal("output text lost")
+	}
+}
+
+func TestConEmuPromptAliasStartsPrompt(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	term.Feed([]byte("x\x1b]9;12\a$"))
+	v := inspect(t, term)
+	if v.Rows[1].Prompt != vt.PromptStart || picture(t, term).Row(1)[0].Cluster != "$" {
+		t.Fatalf("OSC 9;12 did not start a prompt on the next row: %v %q", v.Rows[1].Prompt, picture(t, term).Row(1)[0].Cluster)
+	}
+}

@@ -1,0 +1,580 @@
+package vt
+
+import "github.com/gosuda/drher/screen"
+
+type layout struct {
+	rows      []line
+	cols      int
+	x, y      int
+	wrap      bool
+	redraw    rowRange
+	started   bool
+	history   scrollback
+	limit     historyLimit
+	capture   bool
+	displaced pinFate
+	cursor    cursorState
+	saved     cursorState
+	// made counts the destination rows opened; padding marks the rows the
+	// row step adds below the text, and added counts them on a fixed resize.
+	// deferred counts blank rows a reflow has not yet put in a page.
+	made     int
+	padding  bool
+	added    int
+	deferred int
+	// source holds the pages of the old rows; src is the page of the row
+	// being copied, which still holds srcLeft rows after it. kept says which
+	// pages keep their flags on a fixed growth; pages are the pages a reflow
+	// builds. A fixed resize keeps the rows in place: target holds the pages
+	// of the new rows, and dest is the page of the row being written, which
+	// still holds destLeft rows after it.
+	source   []*span
+	src      int
+	srcLeft  int
+	kept     []bool
+	survive  []int
+	host     *emulator?
+	pages    backing
+	target   []*span
+	dest     int
+	destLeft int
+	dropped  int // destination rows the history dropped
+}
+
+// pinFate says where a resize leaves the cursor or the saved cursor.
+type pinFate uint8
+
+const (
+	pinActive    pinFate = iota // on its cell in the active area
+	pinHome                     // on (0,0): a pending wrap still steps one cell
+	pinForgotten                // the saved cursor's row is primary history: (0,0), no pending wrap
+)
+
+// resolvePin places a pin after a resize as Ghostty's Screen.resize does: a
+// pin in the active area keeps its cell and its pending step; a homed pin
+// lands on (0,0) and still steps; a forgotten saved cursor drops its pending
+// wrap with it.
+func resolvePin(fate pinFate, c cursorState, cols int) cursorState {
+	if fate == pinForgotten {
+		c.pending = false
+	}
+	if fate != pinActive {
+		c.x, c.y = 0, 0
+	}
+	if c.pending && c.x < cols-1 {
+		c.pending, c.x = false, c.x+1
+	}
+	return c
+}
+
+// resizePage lays the rows of p out at the new size. A reflow builds new
+// pages; a fixed resize keeps the pages and applies Ghostty's rule for each
+// page on a growth (see backing.widen). The primary history keeps the newest
+// rows the cap allows: the rows dropped leave the pages when the action ends.
+// The alternate history is erased at once.
+func (l *layout) resizePage(p *page, base screen.State, history *scrollback) {
+	p.linearize()
+	p.settle()
+	size := base.Size()
+	oldCols := len(p.rows[0].cells)
+	if l.wrap && size.Columns > oldCols {
+		size.Rows = max(size.Rows, len(p.rows))
+	}
+	if l.wrap && l.cols < oldCols {
+		added := size.Rows - len(p.rows)
+		if p.y == len(p.rows)-1 {
+			added -= history.count
+		}
+		p.backing.grow(added, oldCols)
+	}
+	l.source = make([]*span, 0, len(p.backing.spans))
+	l.source = append(l.source, p.backing.spans...)
+	l.src = -1
+	l.dest = -1
+	l.prepare(p, oldCols)
+	l.target = p.backing.spans
+	l.rows = newLines(size)
+	l.cursor, l.saved = p.cursorState, p.saved
+	for i := range history.count {
+		l.addLine(history.row(i), i-history.count, p)
+	}
+	activeStart := l.y
+	trimmed := l.activeRows(p, history)
+	l.history.clearStale()
+	for i := range l.rows {
+		l.rows[i].clearStale()
+	}
+	if l.wrap {
+		p.backing = l.pages
+	} else {
+		p.backing.trimTail(trimmed)
+		p.backing.grow(l.added, l.cols)
+	}
+	offset := max(0, l.y-len(l.rows))
+	p.head = offset % len(l.rows)
+	p.rows, p.picture = l.rows, base
+	if size.Rows > base.Size().Rows {
+		offset += l.trimReflow(p, offset, base.Size().Rows)
+	}
+	for y := range p.rows {
+		if r := p.row(y); r.blank {
+			r.source, r.end = y, uint16(l.cols)
+		}
+	}
+	p.cursorState = l.pin(l.cursor, offset, pinHome)
+	if p.hasSaved {
+		p.saved = l.pin(l.saved, offset, l.displaced)
+	}
+	*history = l.history
+	l.settle(p)
+	p.graphics.clip(l.cols, len(p.rows), offset-activeStart)
+	p.bind(l.host)
+	l.transfer(p)
+}
+
+// prepare chooses the destination pages for the new size and records which
+// old pages survive it.
+func (l *layout) prepare(p *page, oldCols int) {
+	switch {
+	case l.wrap:
+		first := l.source[0]
+		l.pages.spans = []*span{{capacity: first.capacity.resized(l.cols, first.rows)}}
+		l.pages.hints = p.backing.hints
+	case l.cols > oldCols:
+		l.kept, l.survive = p.backing.widen(l.cols, oldCols, p.screenRow)
+	default:
+		p.backing.fresh()
+		l.survive = make([]int, len(l.source))
+		for i := range l.source {
+			l.survive[i] = i
+		}
+	}
+}
+
+// settle points the rows at their pages. The rows the history dropped stay
+// in the pages until the action ends, without their usage; the alternate
+// screen drops them at once.
+func (l *layout) settle(p *page) {
+	if l.capture {
+		p.backing.evicted = l.dropped
+		p.backing.recount = l.dropped > 0
+		p.place()
+		return
+	}
+	partial := l.dropped > 0 && p.backing.drop(l.dropped)
+	p.place()
+	if partial {
+		p.recount(p.backing.spans[0])
+	}
+}
+
+// transfer moves the temporary cursor references a resize held on the old
+// pages to the pages that survived it. A page that the resize replaced drops
+// them with the old page, as Ghostty destroys the old page node
+// (G/Screen.zig:2330-2374).
+func (l *layout) transfer(p *page) {
+	for i, old := range l.source {
+		style := old.resizeStyle
+		temp := old.resizeLink
+		if style == (ink{}) && temp == nil {
+			continue
+		}
+		old.resizeStyle, old.resizeLink = ink{}, nil
+		idx := -1
+		if i < len(l.survive) {
+			idx = l.survive[i]
+		}
+		if idx < 0 || idx >= len(p.backing.spans) {
+			continue
+		}
+		to := p.backing.spans[idx]
+		if style != (ink{}) {
+			to.addStyle(style, nil)
+			to.resizeStyle = style
+		}
+		if temp != nil {
+			if (to.usage.links[*temp] ?? 0) != 0 {
+				to.usage.takeLink(temp)
+			} else {
+				to.storeLink(temp, 0)
+				to.usage.takeLink(temp)
+			}
+			to.resizeLink = temp
+		}
+	}
+	l.survive = nil
+}
+
+// screenRow returns row y of the screen, history first.
+func (p *page) screenRow(y int) *line {
+	if y < p.history.count {
+		return p.history.row(y)
+	}
+	return p.row(y-p.history.count)
+}
+
+func (l *layout) trimReflow(p *page, offset, height int) int {
+	p.linearize()
+	p.y, p.saved.y = l.cursor.y-offset, l.saved.y-offset
+	end := p.trimBottom(height, l.cols)
+	start := end-height
+	for y := range start {
+		p.rows[y].page = nil
+		l.dropped += l.evict(&p.rows[y])
+	}
+	p.backing.trimTail(len(p.rows) - end)
+	clear(p.rows[:start])
+	clear(p.rows[end:])
+	p.rows = p.rows[start:end]
+	return start
+}
+
+// activeRows lays out the active rows and the rows the row step adds, and
+// returns the trailing blank rows it trimmed. Every destination row of the
+// window is opened, so the resize republishes every visible row.
+func (l *layout) activeRows(p *page, history *scrollback) int {
+	cols := l.cols
+	if l.wrap {
+		cols = len(p.rows[0].cells)
+	}
+	viewport := len(l.rows)
+	if l.wrap && l.cols > cols {
+		viewport = len(p.rows)
+	}
+	end := p.trimBottom(viewport, cols)
+	first := max(0, end-viewport)
+	if p.y == len(p.rows)-1 {
+		first = max(-history.count, end-viewport)
+	}
+	preservedRow := p.y
+	if p.y >= first {
+		preservedRow -= first
+	}
+	below := max(0, viewport-1-preservedRow)
+	if l.wrap {
+		for end > p.y+1 && (!p.hasSaved || end > p.saved.y+1) && l.discardable(&p.rows[end-1], end-1) {
+			end--
+		}
+	}
+	for i := range end {
+		l.addLine(&p.rows[i], i, p)
+	}
+	if l.started {
+		l.y++
+	}
+	if l.wrap {
+		below -= l.extraWraps(p, viewport, first, history)
+	}
+	total := max(l.y, l.cursor.y+1+below)
+	if p.y < len(p.rows)-1 {
+		total += len(l.rows)-viewport
+	}
+	l.padding = true
+	for l.y < max(total, len(l.rows)) {
+		l.begin(true)
+		l.y++
+	}
+	l.padding = false
+	return len(p.rows) - end
+}
+
+func (l *layout) extraWraps(p *page, viewport, first int, history *scrollback) int {
+	count := 0
+	for y := max(0, l.y-viewport); y <= l.cursor.y; y++ {
+		if l.rows[y%len(l.rows)].continuation {
+			count++
+		}
+	}
+	for i := first; i < 0; i++ {
+		if history.row(history.count+i).continuation {
+			count--
+		}
+	}
+	for i := max(0, first); i <= p.y; i++ {
+		if p.rows[i].continuation {
+			count--
+		}
+	}
+	return max(0, count)
+}
+
+func (p *page) trimBottom(rows, cols int) int {
+	end := len(p.rows)
+	for end > rows && end > p.y+1 {
+		if p.hasSaved && end == p.saved.y+1 || p.rows[end-1].hasText(cols) {
+			break
+		}
+		end--
+	}
+	return end
+}
+
+func (r *line) contentEnd() int {
+	if r.wrapped {
+		return len(r.cells)
+	}
+	for i := len(r.cells); i > 0; i-- {
+		c := &r.cells[i-1]
+		if c.scalar != 0 || c.width != screen.Narrow || c.spacer || r.paintAt(i-1).erased() {
+			return i
+		}
+	}
+	return 0
+}
+
+// pin resolves a reflowed pin. A displaced cursor goes home and keeps its
+// pending step, like Ghostty's cursorReload. A displaced saved cursor follows
+// the page: forgotten on the primary screen, home on the alternate screen,
+// whose erased history moved it there.
+func (l *layout) pin(c cursorState, offset int, fate pinFate) cursorState {
+	if c.y < offset {
+		return resolvePin(fate, c, l.cols)
+	}
+	c.y -= offset
+	c.x = min(c.x, l.cols-1)
+	return resolvePin(pinActive, c, l.cols)
+}
+
+// begin opens destination row l.y. A new row that leaves the window moves
+// into the history. A reflow puts a blank row in a page only when a later row
+// writes, with the page of that row (G/PageList.zig:1820-1846); write says
+// that this row writes.
+func (l *layout) begin(write bool) {
+	i := l.y % len(l.rows)
+	r := &l.rows[i]
+	if l.y != l.made {
+		r.release(0, len(r.cells))
+		r.reuse()
+		return
+	}
+	l.made++
+	if l.y >= len(l.rows) {
+		r.page = nil
+		l.dropped += l.evict(r)
+	}
+	r.reuse()
+	if !write && l.wrap && !l.padding {
+		r.page = nil
+		l.deferred++
+		return
+	}
+	for ; l.deferred > 0; l.deferred-- {
+		l.openPageRow()
+	}
+	r.page = l.openPageRow()
+}
+
+// evict moves a row that leaves the window into the history, or drops it when
+// the screen keeps no history. It returns the rows dropped.
+func (l *layout) evict(r *line) int {
+	if !l.capture {
+		return 1
+	}
+	return l.history.capture(r, l.limit)
+}
+
+// openPageRow counts a new destination row in the pages and returns its
+// page. A reflow fills its pages in order; the rows the row step adds grow
+// the pages as Ghostty's grow does. A fixed resize keeps its pages and counts
+// the added rows, which have no page until it grows them.
+func (l *layout) openPageRow() *span? {
+	switch {
+	case l.wrap && l.padding:
+		l.pages.grow(1, l.cols)
+		return l.pages.last()
+	case l.wrap:
+		l.pages.open(l.source[l.src], l.cols)
+		return l.pages.last()
+	case l.padding:
+		l.added++
+		return nil
+	}
+	for l.destLeft == 0 {
+		l.dest++
+		l.destLeft = l.target[l.dest].rows
+	}
+	l.destLeft--
+	return l.target[l.dest]
+}
+
+// next moves the source cursor to the next old row.
+func (l *layout) next() {
+	for l.srcLeft == 0 {
+		l.src++
+		l.srcLeft = l.source[l.src].rows
+	}
+	l.srcLeft--
+}
+
+// reuse opens a row the layout wrote for new content without clearing it.
+// Every row the layout opens is fresh or was written by the same layout, so
+// only its first used cells can hold anything; they become stale, the layout
+// writes over them from the left, and clearStale clears what is left once the
+// layout ends. A row the history drops costs nothing.
+func (r *line) reuse() {
+	r.stale = max(r.stale, r.used)
+	r.used = 0
+	r.paints = r.paints[:0]
+	r.wrapped, r.continuation, r.prompt = false, false, 0
+	r.source, r.start, r.end = -1, 0, 0
+	r.blank = true
+}
+
+// clearStale clears the stale cells after the cells the layout wrote.
+func (r *line) clearStale() {
+	if r.stale > r.used {
+		if touchCells != nil {
+			touchCells(int(r.stale - r.used))
+		}
+		clear(r.cells[r.used:r.stale])
+	}
+	r.stale = 0
+}
+
+func (h *scrollback) clearStale() {
+	for i := range h.count {
+		h.row(i).clearStale()
+	}
+}
+
+// wrote records that the layout wrote the cells before end.
+func (r *line) wrote(end int) {
+	r.used = max(r.used, uint16(end))
+}
+
+func (l *layout) addLine(r *line, row int, p *page) {
+	l.next()
+	if !l.wrap {
+		l.begin(true)
+		l.copyLine(r, row, p)
+		return
+	}
+	if row >= l.redraw.first && row < l.redraw.end {
+		l.redrawBlankLine(r, row, p)
+		return
+	}
+	end := l.reflowEnd(r, row, p)
+	if end == 0 && r.continuation {
+		return
+	}
+	l.resumeReflow(end != 0)
+	dst := &l.rows[l.y%len(l.rows)]
+	if end != 0 && (!r.continuation || l.x < l.cols && (l.x == 0 || dst.prompt == NoPrompt)) {
+		dst.prompt = r.prompt
+	}
+	for x := range min(end, len(r.cells)) {
+		l.addCell(r, x, row, p)
+	}
+	if !r.wrapped {
+		l.finishReflowLine()
+	}
+}
+
+func (l *layout) redrawBlankLine(r *line, row int, p *page) {
+	l.blankPrompt(r, row, p)
+}
+
+func (l *layout) reflowEnd(r *line, row int, p *page) int {
+	end := r.contentEnd()
+	if l.y == 0 && !l.started || r.prompt != 0 {
+		end = max(1, end)
+	}
+	if p.hasSaved && row == p.saved.y {
+		if p.saved.x >= end {
+			p.saved.x = min(p.saved.x, l.cols-l.x%l.cols-1)
+		}
+		end = max(end, p.saved.x+1)
+	}
+	if row == p.y {
+		end = max(end, p.x+1)
+	}
+	return end
+}
+
+// resumeReflow opens a destination row with no lead: the first retained row
+// of an evicted line starts at column 0 with no continuation flag, as
+// Ghostty's reflow starts a new list at column 0 with no pending wrap.
+func (l *layout) resumeReflow(write bool) {
+	if !l.started {
+		l.begin(write)
+		l.started = true
+	}
+}
+
+func (l *layout) finishReflowLine() {
+	l.started = false
+	l.x, l.y = 0, l.y+1
+}
+
+func (l *layout) copyLine(r *line, row int, p *page) {
+	dst := &l.rows[l.y%len(l.rows)]
+	dst.blank = r.blank
+	dst.prompt = r.prompt
+	if l.kept == nil || l.kept[l.src] {
+		dst.wrapped, dst.continuation = r.wrapped, r.continuation
+	}
+	n := min(len(r.cells), l.cols)
+	dst.move(0, r, 0, n)
+	dst.wrote(n)
+	if n == l.cols && dst.cells[l.cols-1].width == screen.WideHead {
+		dst.fill(l.cols-1, l.cols, paint{})
+	}
+	if row >= l.redraw.first && row < l.redraw.end {
+		dst.fill(0, l.cols, paint{})
+		dst.wrote(l.cols)
+		dst.blank = true
+	}
+	if row == p.y {
+		l.cursor.y = l.y
+	}
+	if p.hasSaved && row == p.saved.y {
+		l.saved.y = l.y
+	}
+	l.y++
+}
+
+func (l *layout) wrapLine(prompt PromptMark) {
+	prev := &l.rows[l.y%len(l.rows)]
+	prev.wrapped = true
+	if l.x < l.cols {
+		if l.x >= int(prev.used) {
+			prev.cells[l.x] = glyph{}
+		}
+		prev.cells[l.x].spacer = true
+		prev.wrote(l.x + 1)
+	}
+	l.x, l.y = 0, l.y+1
+	l.begin(true)
+	l.rows[l.y%len(l.rows)].continuation = true
+	if prompt != NoPrompt {
+		l.rows[l.y%len(l.rows)].prompt = PromptContinuation
+	}
+}
+
+func (l *layout) addCell(r *line, x, row int, p *page) {
+	g := &r.cells[x]
+	skipTail := l.cols == 1 && g.width == screen.WideTail
+	if !skipTail && l.x == l.cols {
+		l.wrapLine(r.prompt)
+	}
+	if row == p.y && x == p.x {
+		l.cursor.x, l.cursor.y = min(l.x, l.cols-1), l.y
+	}
+	if p.hasSaved && row == p.saved.y && x == p.saved.x {
+		l.saved.x, l.saved.y = min(l.x, l.cols-1), l.y
+	}
+	if g.spacer || skipTail {
+		return
+	}
+	if g.width == screen.WideHead && l.x == l.cols-1 && l.cols != 1 {
+		l.wrapLine(r.prompt)
+	}
+	if l.cols != 1 || g.width == screen.Narrow {
+		dst := &l.rows[l.y%len(l.rows)]
+		dst.blank = false
+		dst.transfer(l.x, r, x, 1)
+		dst.wrote(l.x + 1)
+		l.writeReflowCell(dst, r, x)
+	}
+	l.x++
+}

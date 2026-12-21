@@ -1,0 +1,157 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func TestTerminalSavedCursorRetainsCharsetsPenAndWrap(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	term.Feed([]byte("\x1b)0\x0eqx\x0f\x1b*A\x1bN##\x1b+0\x1bOqx\x1bn#\x1boq"))
+	expectRow(t, picture(t, term), 0, "─│£#─x£─")
+	term.Feed([]byte("\x1b[1;31m\x1b[1\"q\x1b7\x0f\x1b[H\x1b[m\x1b[0\"q\x1b8q\x1b[2b"))
+	v := inspect(t, term)
+	expectRow(t, v.State, 1, "───     ")
+	if v.State.Row(1)[2].Style.Attributes != screen.Bold || !v.Rows[1].Protected[0] || !v.State.Wrapped(0) {
+		t.Fatal("restore lost pen, protected bit or deferred wrap")
+	}
+	term.Feed([]byte("\x1b[s\x1b[H\x1b[u\x1b+Bx\x1b~\x1b}\x1b|"))
+	expectRow(t, picture(t, term), 1, "───x    ")
+	term = newTerm(t, 8, 3)
+	term.Feed([]byte("\x1b(0q\x1b(B\x1b[2b"))
+	expectRow(t, picture(t, term), 0, "─qq     ")
+}
+
+func TestTerminalAlternateBuffersAndSaveSlotsAreIndependent(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	term.Feed([]byte("P\x1b[?1049hA\x1b[?1048h\x1b[3;1H!\x1b[?1048lB"))
+	alt := picture(t, term)
+	if !alt.Metadata().Modes.AlternateScreen {
+		t.Fatal("alternate not selected")
+	}
+	expectRow(t, alt, 0, " AB     ")
+	term.Feed([]byte("\x1b[?1049lQ\x1b[?47h"))
+	expectRow(t, picture(t, term), 0, " AB     ")
+	term.Feed([]byte("X\x1b[?1047l\x1b[?47h"))
+	expectRow(t, picture(t, term), 0, "        ")
+	term.Feed([]byte("\x1b[?47l"))
+	expectRow(t, picture(t, term), 0, "PQ      ")
+	expectRow(t, alt, 2, "!       ")
+	term.Feed([]byte("\x1b[?47hX\x1b[?47l\x1b[?1049h"))
+	expectRow(t, picture(t, term), 0, "        ")
+}
+
+func TestTerminalModesTrackEffectiveMouseAndSoftReset(t *testing.T) {
+	term := newTerm(t, 6, 3)
+	term.Feed([]byte("\x1b[?1;25;1000;1003;1004;1006;1016;2004;2026h\x1b=\x1b[5 q\x1b[20hA\nB"))
+	v := inspect(t, term)
+	m := v.State.Metadata().Modes
+	if m.MouseReporting != screen.MouseAnyMotion || m.MouseEncoding != screen.EncodingSGRPixels || !m.FocusReporting || !m.BracketedPaste || !m.ApplicationCursorKeys || !m.ApplicationKeypad {
+		t.Fatalf("effective input modes: %+v", m)
+	}
+	expectRow(t, v.State, 1, "B     ")
+	if !v.DEC[2026] || !v.Blink || v.State.Metadata().Cursor.Shape != screen.CursorBar {
+		t.Fatal("sync or cursor style not retained")
+	}
+	term.Feed([]byte("\x1b[?1000;1006l\x1b[?1;7s\x1b[?1;7;25l\x1b[?1;7r\x1b>\x1b[3 q"))
+	v = inspect(t, term)
+	m = v.State.Metadata().Modes
+	if !v.DEC[1003] || m.MouseReporting != screen.MouseOff || m.MouseEncoding != screen.EncodingX10 || !v.DEC[7] || !m.ApplicationCursorKeys || m.ApplicationKeypad {
+		t.Fatalf("saved bits must not override effective modes: %+v", m)
+	}
+	if v.State.Metadata().Cursor.Visible || v.State.Metadata().Cursor.Shape != screen.CursorUnderline {
+		t.Fatal("cursor visibility or shape ignored")
+	}
+	term.Feed([]byte("\x1b[4h\x1b[!p"))
+	v = inspect(t, term)
+	if v.ANSI[4] || v.DEC[1] || !v.DEC[25] || !v.DEC[2026] || !v.ANSI[20] {
+		t.Fatal("DECSTR must reset editing modes but preserve linefeed and sync")
+	}
+	term.Feed([]byte("\x1bc"))
+	v = inspect(t, term)
+	if v.DEC[2026] || v.ANSI[20] || v.State.Metadata().Cursor.Row != 0 {
+		t.Fatal("RIS did not restore initial modes and home position")
+	}
+	expectRow(t, v.State, 0, "      ")
+}
+
+func TestTerminalKittyStackWrapsAndPopsPerPage(t *testing.T) {
+	term := newTerm(t, 6, 2)
+	term.Feed([]byte("\x1b[=1u\x1b[>4u\x1b[=3;2u\x1b[=2;3u\x1b[>4;2m\x1b[?1049h\x1b[>9u"))
+	v := inspect(t, term)
+	if v.PrimaryKitty.Flags[v.PrimaryKitty.Index] != 5 || v.AlternateKitty.Flags[v.AlternateKitty.Index] != 9 || v.ModifyOtherKeys != 2 {
+		t.Fatal("kitty set/or/clear leaked between buffers or lost modifyOtherKeys")
+	}
+	term.Feed([]byte("\x1b[?1049l\x1b[<u\x1b[>4n"))
+	v = inspect(t, term)
+	if v.PrimaryKitty.Flags[v.PrimaryKitty.Index] != 1 || v.ModifyOtherKeys != 1 {
+		t.Fatal("keyboard pop or modifyOtherKeys reset lost initial value")
+	}
+	term.Feed([]byte("\x1b[>1u\x1b[>2u\x1b[>3u\x1b[>4u\x1b[>5u\x1b[>6u\x1b[>7u\x1b[>8u\x1b[>9u\x1b[>32u"))
+	v = inspect(t, term)
+	if v.PrimaryKitty.Index != 1 || v.PrimaryKitty.Flags[1] != 9 {
+		t.Fatal("overflow must wrap at eight and reject flag bit 5")
+	}
+	if got := term.Feed([]byte("\x1b[<2u\x1b[?u")); string(got) != "\x1b[?7u" {
+		t.Fatalf("partial pop after wrap: %q", got)
+	}
+	term.Feed([]byte("\x1b[<65535u"))
+	if inspect(t, term).PrimaryKitty.Flags != ([8]byte{}) {
+		t.Fatal("large pop retained stale flags")
+	}
+}
+
+func TestTerminalReverseWrapAndAlignment(t *testing.T) {
+	term := newTerm(t, 3, 2)
+	term.Feed([]byte("abcD\x1b[?45h\b\bX\x1b[?1045h\x1b[H\bY"))
+	state := picture(t, term)
+	expectRow(t, state, 0, "abX")
+	expectRow(t, state, 1, "D Y")
+	term.Feed([]byte("\x1b[1;31m\x1b#8"))
+	state = picture(t, term)
+	for y := range 2 {
+		expectRow(t, state, y, "EEE")
+		if state.Row(y)[0].Style.Attributes != 0 || state.Row(y)[0].Style.Foreground.RedOrIndex != 1 {
+			t.Fatalf("DECALN retained non-color attributes on row %d", y)
+		}
+	}
+	term.Feed([]byte("X"))
+	if g := picture(t, term).Row(0)[0]; g.Cluster != "X" || g.Style.Foreground.RedOrIndex != 1 || g.Style.Attributes != 0 {
+		t.Fatal("DECALN did not replace the active pen")
+	}
+}
+
+func TestTerminalMouseProtocolsReplaceOneAnother(t *testing.T) {
+	term := newTerm(t, 5, 2)
+	tests := []struct {
+		set    string
+		event  screen.MouseReporting
+		format screen.MouseEncoding
+	}{
+		{"\x1b[?9;1005h", screen.MouseX10, screen.EncodingUTF8},
+		{"\x1b[?1000;1006h", screen.MouseNormal, screen.EncodingSGR},
+		{"\x1b[?1002;1015h", screen.MouseButtonMotion, screen.EncodingURXVT},
+		{"\x1b[?1003;1016h", screen.MouseAnyMotion, screen.EncodingSGRPixels},
+		{"\x1b[?1002;1006l", screen.MouseOff, screen.EncodingX10},
+	}
+	for _, tc := range tests {
+		term.Feed([]byte(tc.set))
+		m := picture(t, term).Metadata().Modes
+		if m.MouseReporting != tc.event || m.MouseEncoding != tc.format {
+			t.Fatalf("%q selected %+v", tc.set, m)
+		}
+	}
+}
+
+func TestTerminalReverseWrapAboveTopMargin(t *testing.T) {
+	term := newTerm(t, 5, 4)
+	term.Feed([]byte("\x1b[2;4r\x1b[?45h\bX"))
+	expectRow(t, picture(t, term), 1, "X    ")
+}
+
+func TestTerminalRestoreIgnoresParameters(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	term.Feed([]byte("A\x1b7B\x1b[0uX"))
+	expectRow(t, picture(t, term), 0, "AX      ")
+}

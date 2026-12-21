@@ -1,0 +1,84 @@
+package vt
+
+// writeReflowCell writes the transferred cell at l.x into the last
+// destination page. A strict reflow write reports false when the page is
+// out of space (G/PageList.zig:1953-1988). Ghostty then moves the current
+// last row to a new page, restores the failed cell's cleared refs from
+// the source cell, and retries the same cell at the same column; a page
+// holding only this row cannot split, so it keeps the partial cell the
+// failed write left (G/PageList.zig:1961-1967). The caller wrote the
+// cell before this call, so the refs the failed write left held are
+// accounted in the row and move with it.
+func (l *layout) writeReflowCell(dst *line, srcLine *line, sx int) {
+	src := l.source[l.src]
+	if l.pages.last().reflowCell(dst, l.x, src) {
+		return
+	}
+	if l.pages.last().rows > 1 {
+		l.splitLastRow(dst)
+		next := l.pages.last()
+		next.retryCellRefs(dst, l.x, srcLine, sx)
+		next.reflowCell(dst, l.x, src)
+	}
+}
+
+// splitLastRow moves the current destination row, the last row of the
+// last destination page, into a new page after it
+// (G/PageList.zig:2744-2880). The new page takes the capacity resized
+// from the source page, with each table at least as large as the old
+// page's tables; its rows and columns stay the resized ones. The row
+// is checked against the detached new page before the old page gives
+// anything back, as Ghostty clones into a page that is not in the list
+// yet. Only the written cells move, the failed cell at l.x included:
+// the refs it still holds transfer to the new page and are given back
+// there by the retry. l.x, l.y and the global cursor and saved pins
+// are unchanged, because the row keeps its global index.
+func (l *layout) splitLastRow(dst *line) {
+	src := l.source[l.src]
+	old := l.pages.last()
+	c := src.capacity.resized(l.cols, min(src.rows, standardCapacity.rows))
+	c.styles = max(c.styles, old.capacity.styles)
+	c.graphemeBytes = max(c.graphemeBytes, old.capacity.graphemeBytes)
+	c.stringBytes = max(c.stringBytes, old.capacity.stringBytes)
+	c.linkBytes = max(c.linkBytes, old.capacity.linkBytes)
+	c.linkCells = max(c.linkCells, old.capacity.linkCells)
+	n := l.x + 1
+	for {
+		fits, dim := writtenPacks(dst, n, c)
+		if fits {
+			break
+		}
+		grown, ok := old.grownCapacity(c, dim)
+		if !ok {
+			panic("vt: reflow split row does not fit its new page")
+		}
+		c = grown
+	}
+	next := &span{rows: 1, capacity: c}
+	dst.release(0, n)
+	next.takeCells(dst, 0, n, old)
+	dst.page = next
+	old.rows--
+	l.pages.spans = append(l.pages.spans, next)
+}
+
+// writtenPacks reports that an empty page of capacity c takes the
+// first n cells of r, packing grapheme and hyperlink string chunks
+// exactly as takeCells allocates them on the new page. Only cells
+// [0, n) count, never r.valid(): a row a resize is writing may hold
+// stale cells past the written end, and a fresh row's valid end is
+// its full width. A failed accountCell ends the trial: its page and
+// attempt are discarded and the caller grows capacity c in the
+// returned dimension before trialling again. The scratch page is
+// thrown away either way, so nothing is tallied into it; the real
+// page takes the row's references through takeCells.
+func writtenPacks(r *line, n int, c capacity) (bool, dimension) {
+	emptySpan := &span{capacity: c}
+	attempt := newClonePage(emptySpan).newAttempt()
+	for x := range n {
+		if ok, dim := attempt.accountCell(r, x); !ok {
+			return false, dim
+		}
+	}
+	return true, tableCount
+}

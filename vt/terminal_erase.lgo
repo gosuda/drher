@@ -1,0 +1,59 @@
+package vt
+
+import "github.com/gosuda/drher/screen"
+
+const detachedTail cellStamp = 1 << 6
+
+func (e *emulator) eraseRange(r *line, start, end int, selective bool) {
+	if r.cells[start].width == screen.WideTail {
+		start--
+	}
+	if r.cells[end-1].width == screen.WideHead {
+		end++
+	}
+	blank := e.blank()
+	if r.blank && blank.empty() {
+		return
+	}
+	r.blank = !selective && start == 0 && end == e.cols && blank.empty()
+	if !selective {
+		r.fill(start, end, blank)
+		r.written(e.picture, start, end)
+		return
+	}
+	for i := start; i < end; {
+		next := i + 1
+		if r.cells[i].width == screen.WideHead {
+			next++
+		}
+		e.eraseProtectedSpan(r, i, next, blank)
+		i = next
+	}
+}
+
+func (e *emulator) eraseProtectedSpan(r *line, start, end int, blank paint) {
+	headProtected := r.cells[start].stamp&protectedCell != 0
+	if end-start < 2 {
+		if !headProtected {
+			r.fill(start, end, blank)
+			r.written(e.picture, start, end)
+		}
+		return
+	}
+	tailProtected := r.cells[start+1].stamp&protectedCell != 0
+	switch {
+	case !headProtected && !tailProtected:
+		r.fill(start, end, blank)
+		r.written(e.picture, start, end)
+	case headProtected && tailProtected:
+	case headProtected:
+		r.fill(start+1, end, blank)
+		r.cells[start+1].width = screen.WideTail
+		r.written(e.picture, start, end)
+	default:
+		r.fill(start, start+1, blank)
+		r.cells[start+1].width = screen.Narrow
+		r.cells[start+1].stamp |= detachedTail
+		r.written(e.picture, start, end)
+	}
+}

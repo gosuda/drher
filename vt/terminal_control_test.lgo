@@ -1,0 +1,166 @@
+package vt_test
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+func TestDECSTRRestoresMainDisplay(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("\x1b[1$}\x1b[!pX"))
+	if v := inspect(t, term); v.Display != "main" || v.State.Metadata().Cursor.Column != 1 || picture(t, term).Row(0)[0].Cluster != "X" {
+		t.Fatalf("DECSTR left display %q; text after it is %q", v.Display, picture(t, term).Row(0)[0].Cluster)
+	}
+}
+
+func TestXTGETTCAPDefersMultiKeyRepliesAndRetractsOverflow(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	if first := term.Feed([]byte("\x1bP+q436F;")); len(first) != 0 {
+		t.Fatalf("replied before the request ended: %q", first)
+	}
+	if second := term.Feed([]byte("616D\x1b\\")); string(second) != "\x1bP1+r436F=323536\x1b\\\x1bP1+r616D\x1b\\" {
+		t.Fatalf("deferred replies: %q", second)
+	}
+	term = newTerm(t, 8, 2)
+	term.Feed([]byte("\x1bP+q436F;"))
+	if got := term.Feed(append(bytes.Repeat([]byte("0"), vt.MaxDCSBytes), '\x1b', '\\')); len(got) != 0 {
+		t.Fatalf("an overflowing request kept its staged replies: %q", got)
+	}
+	term = newTerm(t, 8, 2)
+	term.Feed([]byte("\x1bP$qm"))
+	term.Finish()
+	if got := term.Feed(nil); len(got) != 0 {
+		t.Fatalf("an unfinished request answered at end of stream: %q", got)
+	}
+}
+
+// The expected bytes come from the terminfo capability conventions, not from
+// the terminal's table: a boolean is the hex name alone, a number is its
+// decimal text, a plain string keeps its escapes decoded and a parameterized
+// string stays in terminfo source form.
+func TestXTGETTCAPAnswersReferenceTerminfoTypes(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1bP+q5463;66756C6C6B6264;636F6C6F7273;7061697273;6B6631;6B6273;62656C;" +
+		"536d756c78;536574756C63;73657472676266;5A5A\x1b\\"))
+	want := "\x1bP1+r5463\x1b\\" +
+		"\x1bP1+r66756C6C6B6264\x1b\\" +
+		"\x1bP1+r636F6C6F7273=323536\x1b\\" +
+		"\x1bP1+r7061697273=3332373637\x1b\\" +
+		"\x1bP1+r6B6631=1B4F50\x1b\\" +
+		"\x1bP1+r6B6273=7F\x1b\\" +
+		"\x1bP1+r62656C=07\x1b\\" +
+		"\x1bP1+r536D756C78=5C455B343A25703125646D\x1b\\" +
+		"\x1bP1+r536574756C63=5C455B35383A323A3A257031257B36353533367D252F25643A257031257B3235367D252F257B3235357D252625643A257031257B3235357D25262564253B6D\x1b\\" +
+		"\x1bP1+r73657472676266=5C455B33383A323A25703125643A25703225643A25703325646D\x1b\\"
+	if string(got) != want {
+		t.Fatalf("XTGETTCAP replies:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestDCSUnhookOnCANAndSUB(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1bP$qm\x18\x1bP$qr\x1a\x1bP+q436F\x18\x1bP$qfoob\x18"))
+	if want := "\x1bP1$r0m\x1b\\\x1bP1$r1;2r\x1b\\\x1bP1+r436F=323536\x1b\\"; string(got) != want {
+		t.Fatalf("CAN and SUB ended requests:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestPrivateDSRRejectsSecondParamExceptChecksum(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	got := term.Feed([]byte("\x1b[?15;1n\x1b[?6;1n\x1b[?998;1n\x1b[?63;7;8n\x1b[?63;7n\x1b[?63n\x1b[?998;1n"))
+	if want := "\x1bP7!~0000\x1b\\\x1bP0!~0000\x1b\\"; string(got) != want {
+		t.Fatalf("only DECCKSR takes an identifier:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestTertiaryDeviceAttributes(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	if got := term.Feed([]byte("\x1b[=c\x1b[=0c")); string(got) != "\x1bP!|00000000\x1b\\\x1bP!|00000000\x1b\\" {
+		t.Fatalf("tertiary device attributes: %q", got)
+	}
+}
+
+func TestOSC5522WithoutHostDeniesReadAndWrite(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	for _, tc := range [...]struct{ input, want string }{
+		{"\x1b]5522;type=read\x07", "\x1b]5522;type=read:status=EPERM\x07"},
+		{"\x1b]5522;type=read:loc=primary:id=*4 2*;dGV4dC9wbGFpbg==\x1b\\", "\x1b]5522;type=read:status=EPERM:id=42\x1b\\"},
+		{"\x1b]5522;type=read;!!!\x1b\\", ""},
+		{"\x1b]5522;type=read;////\x1b\\", ""},
+		{"\x1b]5522;type=write:id=x\x1b\\", "\x1b]5522;type=write:status=ENOSYS:id=x\x1b\\"},
+		{"\x1b]5522;type=write:id=x:mime=!!!\x07", ""},
+		{"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;R2hvc3Q=\x1b\\", ""},
+		{"\x1b]5522;type=read:bare\x1b\\", ""},
+		{"\x1b]5522;type=read:pw=" + strings.Repeat("A", 180) + "\x1b\\", "\x1b]5522;type=read:status=EPERM\x1b\\"},
+	} {
+		if got := term.Feed([]byte(tc.input)); string(got) != tc.want {
+			t.Errorf("%q:\n got %q\nwant %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+type replyCounter struct {
+	total, largest, calls int
+	fail   error
+}
+
+func (c *replyCounter) Write(p []byte) (int, error) {
+	c.calls++
+	c.total += len(p)
+	c.largest = max(c.largest, len(p))
+	if c.fail != nil {
+		return 0, c.fail
+	}
+	return len(p), nil
+}
+
+func TestFeedToStreamsRepliesInBoundedPieces(t *testing.T) {
+	term := newTerm(t, 8, 2)
+	input := bytes.Repeat([]byte("\x1b[c"), 10000)
+	counter := &replyCounter{}
+	if err := term.FeedTo(input, counter); err != nil || counter.total != 90000 || counter.calls < 20 || counter.largest > 4096 {
+		t.Fatalf("streamed %d bytes in %d pieces of at most %d, err %v", counter.total, counter.calls, counter.largest, err)
+	}
+	stalled := errors.New("sink stalled")
+	counter = &replyCounter{fail: stalled}
+	if err := term.FeedTo(input, counter); !errors.Is(err, stalled) || counter.calls != 1 {
+		t.Fatalf("a failing sink was written %d times, err %v", counter.calls, err)
+	}
+	counter = &replyCounter{}
+	if err := term.FeedTo([]byte("\x1b[6n"), counter); err != nil || counter.total != 6 {
+		t.Fatalf("the failure outlived its Feed: %d bytes, err %v", counter.total, err)
+	}
+	if err := term.FeedTo([]byte("\x1b[c"), nil); err != nil {
+		t.Fatalf("no sink is not an error: %v", err)
+	}
+	checkReplyFlood(t, "\x1b[6n", "\x1b[1;1R")
+	checkReplyFlood(t, "\x1b[c", "\x1b[?62;22c")
+	checkReplyFlood(t, "\x1b]21;2=rgb:aa/bb/cc" + strings.Repeat(";2=?", 400) + "\a",
+		"\x1b]21" + strings.Repeat(";2=rgb:aa/bb/cc", 400) + "\a")
+}
+
+func checkReplyFlood(t *testing.T, query, answer string) {
+	t.Helper()
+	term := newTerm(t, 8, 2)
+	count := vt.MaxReplyBytes / len(answer)
+	queries := count + 2
+	const tail = "\x1b[5nX"
+	flood := bytes.Repeat([]byte(query), queries+(len(tail)+len(query)-1)/len(query))
+	got := term.Feed(append(flood[:queries*len(query)], tail...))
+	if !bytes.Equal(got, bytes.Repeat([]byte(answer), count)) {
+		t.Fatalf("Feed returned %d bytes, want %d complete replies of %d bytes", len(got), count, len(answer))
+	}
+	if err := term.Overflow(); !errors.Is(err, vt.ErrReplyLimit) {
+		t.Fatalf("Feed overflow: %v", err)
+	}
+	if err := term.Overflow(); err != nil {
+		t.Fatalf("repeated overflow: %v", err)
+	}
+	if next := term.Feed([]byte("\x1b[6n")); string(next) != "\x1b[1;2R" {
+		t.Fatalf("cursor after overflow and X: %q", next)
+	}
+}

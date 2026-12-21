@@ -1,0 +1,260 @@
+package vt
+
+type cursorRefs struct {
+	page  *span?
+	style ink
+}
+
+func (h *cursorRefs) hyperlink() *link? {
+	if s := h.page; s != nil {
+		return s.cursorLink
+	}
+	return nil
+}
+
+func (h *cursorRefs) setLink(l *link?) {
+	s := h.page
+	if s == nil {
+		return
+	}
+	if old := s.cursorLink; old != nil {
+		s.releaseLink(old, 1)
+		s.cursorLink = nil
+	}
+	if l == nil {
+		return
+	}
+	if a := s.amount(linkTable); s.links.limit > a.room && a.used+1 >= a.room && (s.usage.links[*l] ?? 0) == 0 {
+		return
+	}
+	if s.tryStoreLink(l, 0) {
+		s.usage.takeLink(l)
+		s.cursorLink = l
+	}
+}
+
+func (h *cursorRefs) release() {
+	if s := h.page; s != nil && h.style != (ink{}) {
+		s.releaseStyle(h.style, 1)
+	}
+	h.setLink(nil)
+	*h = cursorRefs{}
+}
+
+// keepForResize takes an extra reference to the cursor's style and hyperlink
+// on the page that holds them, so the page keeps them alive while a resize
+// releases the cursor's own references (G/Screen.zig:2191-2228).
+func (h *cursorRefs) keepForResize() {
+	s := h.page
+	if s == nil {
+		return
+	}
+	if h.style != (ink{}) {
+		s.usage.takeStyle(h.style)
+		s.resizeStyle = h.style
+	}
+	if l := s.cursorLink; l != nil {
+		s.usage.takeLink(l)
+		s.resizeLink = l
+	}
+}
+
+// cursorSpan is the page of the cursor's row.
+func (p *page) cursorSpan() *span? {
+	if len(p.rows) == 0 {
+		return nil
+	}
+	return p.spanOf(p.y)
+}
+
+func (p *page) hold(style ink) {
+	h := &p.held
+	at := p.cursorSpan()
+	if !samePage(h.page, at) {
+		h.release()
+		h.page = at
+	}
+	if at == nil || h.style == style {
+		return
+	}
+	if h.style != (ink{}) {
+		at.releaseStyle(h.style, 1)
+	}
+	h.style = style
+	if style != (ink{}) {
+		at.addStyle(style, nil)
+	}
+}
+
+func (e *emulator) track() {
+	if e.page.host == nil { e.page.bind(e) }
+	h := &e.held
+	active := h.hyperlink()
+	prev := h.page
+	e.page.hold(inked(e.pen, nil).ink)
+	if active == nil || samePage(prev, h.page) {
+		return
+	}
+	if active.implicit == 0 {
+		h.setLink(active)
+		return
+	}
+	e.startImplicitLink(active.uri)
+}
+
+func (e *emulator) startImplicitLink(uri string) {
+	e.nextLink++
+	l := &link{uri: uri, implicit: e.nextLink}
+	e.held.setLink(l)
+	for e.held.hyperlink() == nil && e.splitLinkPage() {
+		e.held.setLink(l)
+	}
+}
+
+// act starts an action: the rows the actions before it evicted leave their
+// pages, as Ghostty trims after each action, and the cursor's references
+// follow it.
+func (e *emulator) act() {
+	if !e.batch {
+		e.page.settle()
+		e.other.settle()
+	}
+	e.track()
+}
+
+// moveTo takes the row's content from its page to page s.
+func (r *line) moveTo(s *span?) {
+	r.release(0, len(r.cells))
+	srcPage := r.page
+	r.page = s
+	if s != nil {
+		s.takeCells(r, 0, r.valid(), srcPage)
+	}
+}
+
+// reflowCell writes the managed memory of dst cell x (already
+// transferred from src) into s, in Ghostty writeCell order: graphemes,
+// hyperlink, style (G/PageList.zig:2346-2728). It reports false on
+// OutOfSpace. Items before the failing one stay held by s, with their
+// refs present in the cell; the failing item holds nothing in s, and
+// items after it hold nothing and have their refs cleared in the
+// cell, so the refs left in the cell are exactly the items s holds.
+// The caller then either keeps that partial cell (a page's only row)
+// or moves the row, restores the cleared refs with retryCellRefs, and
+// retries this call on the new page.
+func (s *span) reflowCell(r *line, x int, src *span) bool {
+	if !s.tryReflowCluster(r, x) {
+		return false
+	}
+	p := r.paintAt(x)
+	if !s.tryReflowLink(r, x, p.link, src) {
+		return false
+	}
+	if styled(p) {
+		if !s.tryAddStyle(p.ink, src) {
+			if x < len(r.paints) {
+				r.paints[x].ink = ink{}
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func (s *span) tryReflowCluster(r *line, x int) bool {
+	if !r.cells[x].extended {
+		return true
+	}
+	if s.tryAddCluster(&r.marks[x], r.codepoints(x)) {
+		return true
+	}
+	r.cells[x].extended = false
+	r.marks[x].slot = 0
+	r.marks[x].length = 0
+	r.marks[x].points = 0
+	if x < len(r.paints) {
+		r.paints[x] = paint{}
+	}
+	return false
+}
+
+func (s *span) tryReflowLink(r *line, x int, l *link?, src *span) bool {
+	if l == nil {
+		return true
+	}
+	if !s.tryLinkCell() {
+		r.clearLinkPaint(x)
+		return false
+	}
+	if !s.tryStoreLink(l, src.links.id(l)) {
+		s.usage.linked--
+		r.clearLinkPaint(x)
+		return false
+	}
+	s.usage.takeLink(l)
+	return true
+}
+
+func (r *line) clearLinkPaint(x int) {
+	if x < len(r.paints) {
+		r.paints[x].link = nil
+		r.paints[x].ink = ink{}
+	}
+}
+
+// retryCellRefs prepares dst cell dstX for a reflowCell retry on s after
+// the row moved to s: it gives back the items the failed write left
+// held by s (the refs still present in the cell), then restores the
+// cell's managed refs from src cell srcX, as Ghostty re-reads the
+// source cell and clears the moved cell's grapheme and hyperlink
+// before retrying (G/PageList.zig:1970-1990). The caller wrote the
+// cell before moving the row, so every item the row holds is
+// accounted. dstX and srcX differ when a source row wraps: the
+// destination column is the reflow cursor's, the source column is
+// where the cell came from.
+func (s *span) retryCellRefs(r *line, dstX int, src *line, srcX int) {
+	if r.cells[dstX].extended {
+		s.releaseCluster(&r.marks[dstX], r.codepoints(dstX))
+	}
+	s.drop(r.paintAt(dstX))
+	r.cells[dstX].extended = src.cells[srcX].extended
+	if srcX < len(src.marks) {
+		r.mark(dstX)
+		r.marks[dstX] = src.marks[srcX]
+		r.marks[dstX].slot = 0
+	}
+	r.growPaints(dstX + 1)
+	r.paints[dstX] = src.paintAt(srcX)
+}
+
+func (s *span) takeCells(src *line, from, n int, srcPage *span?) {
+	end := min(from+n, max(len(src.marks), len(src.paints)))
+	for x := from; x < end; x++ {
+		if src.cells[x].extended {
+			s.addCluster(&src.marks[x], src.codepoints(x))
+		}
+		p := src.paintAt(x)
+		if l := p.link; l != nil {
+			s.linkCell()
+			s.copyLink(l, srcPage)
+		}
+		if styled(p) {
+			s.addStyle(p.ink, srcPage)
+		}
+	}
+}
+
+// regraph counts the grapheme data of cell x, a wide cluster that moved from
+// the end of the row above: Ghostty sets the codepoints it had, then appends
+// the newest one (G/Terminal.zig:2008-2052, 2127).
+func (r *line) regraph(x int) {
+	s := r.page
+	n := r.codepoints(x)
+	if s == nil || n == 0 {
+		return
+	}
+	if n > 1 {
+		s.addCluster(&r.marks[x], n-1)
+	}
+	s.appendCodepoint(&r.marks[x], n-1)
+}

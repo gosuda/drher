@@ -1,0 +1,631 @@
+package vt
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math/rand/v2"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func pendingSnapshotCells(term *Terminal) int {
+	n := 0
+	for i := range term.term.rows {
+		r := &term.term.rows[i]
+		if r.source < 0 {
+			n += len(r.cells)
+			continue
+		}
+		n += int(r.end - r.start)
+	}
+	return n
+}
+
+func TestTerminalSnapshotWriteRanges(t *testing.T) {
+	term, err := NewTerminal(screen.Size{Columns: 1024, Rows: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := append([]byte("\x1b[H"), bytes.Repeat([]byte("X\r\n"), 511)...)
+	for _, tc := range []struct {
+		first, second []byte
+		limit int
+	}{
+		{[]byte("\x1b[41m\x1b[2J"), []byte("\x1b[41m\x1b[2J"), 0},
+		{[]byte("\x1b#8"), []byte("\x1b#8"), 0},
+		{[]byte("\x1b[41m\x1b[2J"), append(bytes.Repeat([]byte("\x1b[P\n"), 511), "\x1b[P"...), 0},
+		{append(p, 'X'), append(bytes.Clone(p), 'Y'), 512},
+		{[]byte("\x1b[H"), []byte("\x1b[123;567HZ"), 2},
+	} {
+		term.Feed(tc.first)
+		gridSnapshot(t, term)
+		term.Feed(tc.second)
+		if n := pendingSnapshotCells(term); n > tc.limit {
+			t.Errorf("snapshot comparison budget %d, marked %d", tc.limit, n)
+		}
+		gridSnapshot(t, term)
+	}
+}
+
+func TestTerminalSnapshotSparseScroll(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second, kept string
+		rows, column int
+	}{
+		{"Rectangle", "\x1b[?69h\x1b[2;1024s\x1b[1;2HX", "\x1b[S", "", 512, 1},
+		{"Insert", "X\r", "\x1b[512L", "", 512, 0},
+		{"History", "\x1b[41m\x1b[2JX\r", "\x1b[512S", "", 66, 0},
+		{"DirtyRecycle", "X\r", "\x1b[2;1HY\x1b[M", "X", 512, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			size := screen.Size{Columns: 1024, Rows: tc.rows}
+			term, err := NewTerminal(size, WithHistory(64, MaxHistoryCells))
+			if err != nil {
+				t.Fatal(err)
+			}
+			term.Feed([]byte(tc.first))
+			before := gridSnapshot(t, term)
+			term.Feed([]byte(tc.second))
+			n := pendingSnapshotCells(term)
+			after := gridSnapshot(t, term)
+			if before.Row(0)[tc.column].Cluster != "X" || after.Row(0)[tc.column].Cluster != tc.kept {
+				t.Fatalf("row 0 column %d holds %q after the scroll, want %q", tc.column, after.Row(0)[tc.column].Cluster, tc.kept)
+			}
+			replaced := 0
+			for y := 1; y < size.Rows; y++ {
+				if &before.Row(y)[0] != &after.Row(y)[0] {
+					replaced++
+				}
+			}
+			if n > size.Columns || replaced != 0 {
+				t.Errorf("snapshot marked %d cells and replaced %d unchanged rows", n, replaced)
+			}
+		})
+	}
+}
+
+func TestTerminalSnapshotWideEdgePaint(t *testing.T) {
+	term, err := NewTerminal(screen.Size{Columns: 6, Rows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []int{1, 2} {
+		term.Feed([]byte("\x1b[HA界\r\nA界"))
+		before := gridSnapshot(t, term)
+		for y := range 2 {
+			r := term.term.row(y)
+			r.color(x, x+1, inked(screen.Style{Attributes: screen.Bold}, nil))
+			r.written(before, x, x+1)
+			if r.start != 1 || r.end != 3 {
+				t.Fatalf("write at %d split the pair: [%d,%d)", x, r.start, r.end)
+			}
+		}
+		r := term.term.row(0)
+		r.color(x, x+1, paint{})
+		r.written(before, x, x+1)
+		after := gridSnapshot(t, term)
+		if &before.Row(0)[0] != &after.Row(0)[0] || &before.Row(1)[0] == &after.Row(1)[0] {
+			t.Errorf("failed to distinguish identical and changed paint at column %d", x)
+		}
+	}
+}
+
+func TestRepetitionAndPayloadCostBounds(t *testing.T) {
+	term, err := NewTerminal(screen.Size{Columns: 80, Rows: 24}, WithHistory(512, MaxHistoryCells))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workloads := []struct {
+		name   string
+		input  []byte
+		feedTo bool
+	}{
+		{"REP-ASCII", []byte("A\x1b[65535b"), false},
+		{"OSC-5522-256KiB", []byte("\x1b]5522;type=read;" + strings.Repeat("AAAA", 65536) + "\x1b\\"), true},
+		{"DCS-Ignored-256KiB", []byte("\x1bPq" + strings.Repeat("x", 262144) + "\x1b\\"), true},
+		{"CSI-Params-256KiB", []byte("\x1b[" + strings.Repeat("0", 262144) + "m"), true},
+		{"ReplyFlood-FeedTo", bytes.Repeat([]byte("\x1b[c"), 20000), true},
+	}
+	// Warm up the terminal and grow reusable buffers (e.g. the OSC
+	// buffer) once, so measured runs should allocate nothing.
+	for _, tc := range workloads {
+		if tc.feedTo {
+			if err := term.FeedTo(tc.input, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			term.Feed(tc.input)
+		}
+	}
+	const runs = 5
+	for _, tc := range workloads {
+		feed := func() {
+			if tc.feedTo {
+				if err := term.FeedTo(tc.input, io.Discard); err != nil {
+					t.Error(err)
+				}
+			} else {
+				term.Feed(tc.input)
+			}
+		}
+		allocs := testing.AllocsPerRun(runs, feed)
+		start := time.Now()
+		for range runs {
+			feed()
+		}
+		elapsed := time.Since(start) / runs
+		t.Logf("%s: %.1f allocs, %v per run", tc.name, allocs, elapsed)
+		if allocs > 2 {
+			t.Errorf("%s: %v allocs per run, want <= 2", tc.name, allocs)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Errorf("%s: %v per run, want < 500ms", tc.name, elapsed)
+		}
+	}
+}
+
+// TestTerminalResizeWorkBounds bounds a resize by the cells it touches and
+// the bytes it allocates. A resize copies each cell of the old rows at most
+// once; a row the layout reuses is not cleared, and only the rows that stay
+// clear the stale cells after what the layout wrote, so the cells touched
+// stay within the old cells plus the cells kept, whatever the history drops,
+// including a mid-width narrowing that drops thousands of full rows. The
+// count comes from the row copies and clears themselves (touchCells), not
+// from the layout. The old grid stays live until the resize returns, so the
+// bytes the resize allocates bound the peak live heap above the heap before
+// it: cluster and paint storage grows with the cells that use them, so live
+// clusters and styled cells do not make each kept row allocate its width.
+func TestTerminalResizeWorkBounds(t *testing.T) {
+	wide := screen.Size{Columns: screen.MaxColumns, Rows: 2}
+	narrow := screen.Size{Columns: 1, Rows: 2}
+	fullRow := "A\x1b[" + strconv.Itoa(screen.MaxColumns-1) + "b"
+	fullRows := strings.Repeat(fullRow, MaxHistoryCells/screen.MaxColumns+2)
+	for _, tc := range []struct {
+		name     string
+		from, to screen.Size
+		input    string
+		budget   uint64
+	}{
+		{"narrow-to-wide", narrow, wide, strings.Repeat("x\r\n", MaxHistoryRows+2), 32 << 20},
+		{"narrow-to-wide-overwritten-cluster", narrow, wide, strings.Repeat("e\u0301\rx\r\n", MaxHistoryRows+2), 32 << 20},
+		{"narrow-to-wide-live-cluster", narrow, wide, strings.Repeat("e\u0301\r\n", MaxHistoryRows+2), 32 << 20},
+		{"narrow-to-wide-styled", narrow, wide, strings.Repeat("\x1b[31mx\x1b[m\r\n", MaxHistoryRows+2), 32 << 20},
+		{"wide-to-narrow", wide, narrow, fullRows, 16 << 20},
+		{"200-to-80", screen.Size{Columns: 200, Rows: 50}, screen.Size{Columns: 80, Rows: 50}, strings.Repeat(strings.Repeat("y", 200)+"\r\n", 10100), 16 << 20},
+		{"1024-to-20", wide, screen.Size{Columns: 20, Rows: 2}, fullRows, 16 << 20},
+		{"one-line-209-to-100", screen.Size{Columns: 209, Rows: 50}, screen.Size{Columns: 100, Rows: 50}, strings.Repeat("y", 209*10100), 16 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term, err := NewTerminal(tc.from)
+			if err != nil {
+				t.Fatal(err)
+			}
+			term.Feed([]byte(tc.input))
+			e := &term.term
+			oldCells := (e.history.count + e.height) * e.cols
+			base, err := screen.New(tc.to)
+			if err != nil {
+				t.Fatal(err)
+			}
+			touched := 0
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			touchCells = func(n int) { touched += n }
+			e.resize(base)
+			touchCells = nil
+			runtime.ReadMemStats(&after)
+			kept := e.history.count + e.height
+			if bound := oldCells + kept*e.cols; touched > bound {
+				t.Errorf("resize touched %d cells, want at most %d (old %d, kept rows %d, evicted %d)", touched, bound, oldCells, kept, e.backing.evicted)
+			}
+			if grown := after.TotalAlloc - before.TotalAlloc; grown > tc.budget {
+				t.Errorf("resize allocated %d bytes above a live heap of %d, want at most %d", grown, before.HeapAlloc, tc.budget)
+			}
+		})
+	}
+}
+
+// TestTerminalResizeRepublishesEveryRow checks I6: after a resize every
+// visible row is open for publication across its full width, including the
+// rows the row step adds below the text.
+func TestTerminalResizeRepublishesEveryRow(t *testing.T) {
+	for _, tc := range []struct {
+		input    string
+		from, to screen.Size
+	}{
+		{"abc", screen.Size{Columns: 2, Rows: 2}, screen.Size{Columns: 4, Rows: 2}},
+		{"abc\x1b[H", screen.Size{Columns: 4, Rows: 2}, screen.Size{Columns: 4, Rows: 5}},
+		{"abcdef", screen.Size{Columns: 6, Rows: 3}, screen.Size{Columns: 3, Rows: 4}},
+		{"\x1b[?47habc", screen.Size{Columns: 3, Rows: 2}, screen.Size{Columns: 5, Rows: 4}},
+	} {
+		term, err := NewTerminal(tc.from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		term.Feed([]byte(tc.input))
+		gridSnapshot(t, term)
+		if err := term.Resize(tc.to); err != nil {
+			t.Fatal(err)
+		}
+		if n, want := pendingSnapshotCells(term), tc.to.Columns*tc.to.Rows; n != want {
+			t.Errorf("%q %v -> %v: resize opened %d cells for publication, want %d", tc.input, tc.from, tc.to, n, want)
+		}
+		gridSnapshot(t, term)
+	}
+}
+
+// TestBackingCoversTheScreen checks the page invariant on random programs:
+// when an action ends, the pages of each screen hold exactly its history rows
+// and active rows, each row points at the page that holds it, and each page
+// counts exactly what its rows and its cursor hold. The history ring, the
+// grid and a recount of the rows are the oracle for the incremental counts;
+// no page holds an empty or overfull span.
+func TestBackingCoversTheScreen(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 8))
+	for program := range 300 {
+		term, err := NewTerminal(screen.Size{Columns: 1 + r.IntN(40), Rows: 1 + r.IntN(8)}, WithHistory(1+r.IntN(60), 64+r.IntN(2048)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var actions []string
+		for step := range 60 {
+			actions = append(actions, randomAction(t, r, term))
+			e := &term.term
+			e.act()
+			if err := errors.Join(e.page.checkBacking(), e.other.checkBacking()); err != nil {
+				t.Fatalf("program %d step %d after %q: %v", program, step, actions, err)
+			}
+		}
+	}
+}
+
+var backingInputs = [...]string{
+	"abc界", "x\r\n", "\x1b[200b", "\x1b[3S", "\x1b[2T", "\x1b[22J", "\x1b[3J", "\x1b[?47h", "\x1b[?47l",
+	"\x1b[?1049h", "\x1b[?1049l", "\x1b[?7l", "\x1b[?7h", "\x1b[?40;3h", "\x1b[?3l", "\x1bc", "e\u0301",
+	"\x1b[31mred\x1b[m", "\x1b[38;2;9;8;7mT", "\x1b[48;5;3mU\x1b[K", "\x1b]8;;http://a\x1b\\L\x1b]8;;\x1b\\",
+	"\x1b]8;id=x;http://bb\x1b\\LL", "\x1b]8;;\x1b\\", "e\u0301\u0302\u0303\u0304\u0305", "\U0001f44d\U0001f3fd",
+	"\x1b[2;4r\x1b[4H\n\n\x1b[r", "\x1b[L", "\x1b[2M", "\x1b[3@", "\x1b[2P", "\x1b[4X", "\x1b[H", "\x1b[9;1H",
+	"\x1b#8", "\x1b[?69h\x1b[2;5s\x1b[3S\x1b[?69l", "\x1b[J", "\x1b[1K", "\x1b7", "\x1b8", "\u2764\ufe0f",
+}
+
+func randomAction(t *testing.T, r *rand.Rand, term *Terminal) string {
+	t.Helper()
+	if r.IntN(5) != 0 {
+		input := backingInputs[r.IntN(len(backingInputs))]
+		term.Feed([]byte(input))
+		return input
+	}
+	size := screen.Size{Columns: 1 + r.IntN(300), Rows: 1 + r.IntN(60)}
+	if err := term.Resize(size); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprint(size)
+}
+
+func TestDistinctLinksAcrossPagePressure(t *testing.T) {
+	term, err := NewTerminal(screen.Size{Columns: 200, Rows: 11})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input strings.Builder
+	for i := range 2000 {
+		fmt.Fprintf(&input, "\x1b]8;;file://doc/%d\x07X\x1b]8;;\x07", i)
+	}
+	term.Feed([]byte(input.String()))
+	view, err := term.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2000 {
+		if got := view.Rows[i/200].Links[i%200]; got != fmt.Sprintf("file://doc/%d", i) {
+			t.Fatalf("cell %d: link %q", i, got)
+		}
+		if ids := view.Rows[i/200].ImplicitLinkIDs; len(ids) == 0 || ids[i%200] != uint64(i+1) {
+			t.Fatalf("cell %d lost its implicit group", i)
+		}
+	}
+	if err := term.term.page.checkBacking(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func inspectLinkPressure(t *testing.T, term *Terminal) Inspection {
+	t.Helper()
+	view, err := term.Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := term.term.page.checkBacking(); err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+func TestImplicitLinkPressureAtFirstRow(t *testing.T) {
+	const cols, links = 128, 1663
+	term, err := NewTerminal(screen.Size{Columns: cols, Rows: 14}, WithHistory(1, cols))
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("\x1b[31m\x1b[1;2H" + strings.Repeat("\x1b]8;;x\ae\u0301\x1b]8;;\a", links)))
+	term.Feed([]byte("\x1b[H\x1b]8;;y\aY"))
+	view := inspectLinkPressure(t, term)
+	if view.Link != "y" || view.ImplicitLinkID != links+1 || view.Rows[0].Links[0] != "y" {
+		t.Fatal("new implicit group did not reach the cursor and first row")
+	}
+	for i := 1; i <= links; i++ {
+		y, x := i/cols, i%cols
+		cell := view.State.Row(y)[x]
+		if cell.Cluster != "e\u0301" || cell.Style != view.Pen || view.Rows[y].Links[x] != "x" || view.Rows[y].ImplicitLinkIDs[x] != uint64(i) {
+			t.Fatalf("cell %d changed across link pressure", i)
+		}
+	}
+	term.Feed([]byte("\x1b]8;;\a\x1b[14;1H\r\n\r\n\x1b]8;;z\aZ"))
+	view = inspectLinkPressure(t, term)
+	if len(view.History) != 1 || view.History[0].ImplicitLinkIDs[0] != cols || view.Rows[13].Links[0] != "z" || view.ImplicitLinkID != links+2 {
+		t.Fatal("eviction lost a retained group or prevented a fresh one")
+	}
+}
+
+func TestImplicitLinkReachesDestinationPage(t *testing.T) {
+	const closeLink = "\x1b]8;;\a"
+	const open = "\x1b]8;;y\a"
+	full := "\x1b[2;2H" + strings.Repeat("\x1b]8;;x\aX"+closeLink, 1663)
+	for _, tc := range []struct {
+		name, before string
+		column int
+	}{
+		{"non-tail vacancy", "\x1b[H" + open + "Y" + closeLink + "\x1b[2;2H.", 2},
+		{"pending wrap", "\x1b[1;128H.", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term, err := NewTerminal(screen.Size{Columns: 128, Rows: 14})
+			if err != nil {
+				t.Fatal(err)
+			}
+			term.Feed([]byte(full + tc.before + open + "Y"))
+			view := inspectLinkPressure(t, term)
+			row := view.Rows[1]
+			if view.Link != "y" || row.Links[tc.column] != "y" || view.State.Row(1)[tc.column].Cluster != "Y" {
+				t.Fatal("new link did not follow the cursor onto the saturated destination")
+			}
+			if view.ImplicitLinkID == 0 || row.ImplicitLinkIDs[tc.column] != view.ImplicitLinkID {
+				t.Fatal("new link and cursor have different groups")
+			}
+			if view.Rows[13].Links[127] != "x" || view.State.Row(13)[127].Cluster != "X" {
+				t.Fatal("page split lost the last retained group")
+			}
+		})
+	}
+}
+
+func TestCombiningSpanLimit(t *testing.T) {
+	for _, tc := range []struct{ accents, rows int }{{9, 167}, {17, 96}, {61, 30}} {
+		term, err := NewTerminal(screen.Size{Columns: 2, Rows: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := "e" + strings.Repeat("\u0301", tc.accents) + "\r\n"
+		term.Feed([]byte(strings.Repeat(text, tc.rows)))
+		before := term.term.backing.last().capacity.graphemeBytes
+		term.Feed([]byte(text))
+		after := term.term.backing.last().capacity.graphemeBytes
+		if before != 8192 || after != 262144 {
+			t.Errorf("%d accents after %d rows: capacity %d -> %d", tc.accents, tc.rows, before, after)
+		}
+	}
+}
+
+func TestPageGraphemeStorage(t *testing.T) {
+	for _, size := range []int{31, 32, 33, 60, 64, 65} {
+		term, err := NewTerminal(screen.Size{Columns: 4, Rows: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		term.Feed([]byte("e" + strings.Repeat("\u0301", size)))
+		if err := term.Resize(screen.Size{Columns: 5, Rows: 3}); err != nil {
+			t.Fatal(err)
+		}
+		view, err := term.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := view.Row(0)[0].Cluster; got != "e"+strings.Repeat("\u0301", 31) {
+			t.Fatalf("%d accents: incorrect UTF-8 prefix %q", size, got)
+		}
+		want := (min(size, 64) + 3) / 4
+		if got := term.term.backing.spans[0].usage.graphemes; got != want {
+			t.Errorf("%d accents: charged %d chunks after resize, want %d", size, got, want)
+		}
+	}
+}
+
+func TestPageRotationAfterResize(t *testing.T) {
+	for _, columns := range []int{1023, 1024} {
+		term, err := NewTerminal(screen.Size{Columns: 1024, Rows: 46})
+		if err != nil {
+			t.Fatal(err)
+		}
+		term.Feed([]byte("\x1b[?7l\x1b[46;1H\x1b[31mX\r\n"))
+		if err := term.Resize(screen.Size{Columns: columns, Rows: 45}); err != nil {
+			t.Fatal(err)
+		}
+		term.term.act()
+		p := &term.term.page
+		if len(p.backing.spans) < 2 || p.head == 0 {
+			t.Fatalf("did not cross a page after rotating the rows: head %d, pages %d", p.head, len(p.backing.spans))
+		}
+		for y := range p.rows {
+			if !samePage(p.row(y).page, p.spanOf(y)) {
+				t.Fatalf("%d columns: row %d belongs to a different page", columns, y)
+			}
+		}
+		if err := p.checkBacking(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (p *page) checkBacking() error {
+	if len(p.rows) == 0 {
+		return nil
+	}
+	live, y := -p.backing.evicted, 0
+	for i, s := range p.backing.spans {
+		if s.rows <= 0 || s.rows > s.capacity.rows {
+			return fmt.Errorf("page %d: %d rows of %d", i, s.rows, s.capacity.rows)
+		}
+		if err := p.checkSpan(s, y); err != nil {
+			return fmt.Errorf("page %d: %w", i, err)
+		}
+		y += s.rows
+		live += s.rows
+	}
+	if live != p.history.count+len(p.rows) {
+		return fmt.Errorf("pages hold %d rows, screen has %d history and %d active", live, p.history.count, len(p.rows))
+	}
+	return nil
+}
+
+// checkSpan checks that the rows of page s, which starts at row y, point at
+// it, and that it counts exactly what they and the cursor hold.
+func (p *page) checkSpan(s *span, y int) error {
+	var want usage
+	for i := max(y, p.backing.evicted); i < y+s.rows; i++ {
+		row := p.screenRow(i - p.backing.evicted)
+		if !samePage(row.page, s) {
+			return fmt.Errorf("row %d points at another page", i-p.backing.evicted)
+		}
+		row.tally(&want)
+	}
+	if h := &p.held; samePage(h.page, s) && h.style != (ink{}) {
+		want.takeStyle(h.style)
+	}
+	if l := s.cursorLink; l != nil {
+		if !samePage(p.held.page, s) {
+			return errors.New("cursor link retained by another page")
+		}
+		want.takeLink(l)
+	}
+	return sameUsage(&s.usage, &want)
+}
+
+func sameUsage(got, want *usage) error {
+	if !maps.Equal(got.styles, want.styles) || !maps.Equal(got.links, want.links) {
+		return fmt.Errorf("references: got %v %v, want %v %v", got.styles, got.links, want.styles, want.links)
+	}
+	if got.strings != want.strings || got.clusters != want.clusters || got.graphemes != want.graphemes || got.linked != want.linked {
+		return fmt.Errorf("counts: got %+v, want %+v", *got, *want)
+	}
+	return nil
+}
+
+type linkGrowthCase struct {
+	name                   string
+	stringBytes, linkBytes int
+	other                  string
+	uri                    string
+	resetStrings           bool
+	kept                   bool
+}
+
+func newLinkGrowthSpan(c linkGrowthCase) (*span, *link, []*link) {
+	s := &span{rows: 4, capacity: capacity{rows: 4, tables: tables{
+		styles: 16, graphemeBytes: 8192, stringBytes: 2048,
+		linkBytes: 8 * linkItem, linkCells: 64,
+	}}}
+	var held []*link
+	if c.other != "" {
+		other := &link{uri: c.other}
+		s.storeLink(other, 0)
+		s.usage.takeLink(other)
+		held = append(held, other)
+	}
+	active := &link{uri: c.uri}
+	s.storeLink(active, 0)
+	s.usage.takeLink(active)
+	s.cursorLink = active
+	s.capacity.tables.stringBytes = c.stringBytes
+	s.capacity.tables.linkBytes = c.linkBytes
+	if c.resetStrings {
+		s.links.strings.words = nil
+	}
+	return s, active, held
+}
+
+type linkGrowthResult struct {
+	page   *span
+	active *link
+	held   []*link
+	kept   bool
+}
+
+func checkCursorLinkGrowth(t *testing.T, g linkGrowthResult) {
+	t.Helper()
+	s := g.page
+	active := g.active
+	held := g.held
+	kept := g.kept
+	if kept {
+		var want *link? = active
+		if !same(s.cursorLink, want) {
+			t.Fatal("cursor link lost in a page with room")
+		}
+		if id := s.links.id(active); id == 0 || s.links.items[id].dead {
+			t.Fatal("link table does not hold the cursor link")
+		}
+	} else {
+		if s.cursorLink != nil {
+			t.Fatal("cursor link kept with no room in the tables")
+		}
+		if s.links.id(active) != 0 {
+			t.Fatal("link table still holds the dropped cursor link")
+		}
+	}
+	wantLinks := map[link]int32{}
+	wantStrings := 0
+	if kept {
+		wantLinks[*active] = 1
+		wantStrings += linkChunks(active)
+	}
+	for _, l := range held {
+		wantLinks[*l] = 1
+		wantStrings += linkChunks(l)
+	}
+	if !maps.Equal(s.usage.links, wantLinks) {
+		t.Fatalf("link usage %v, want %v", s.usage.links, wantLinks)
+	}
+	if s.usage.strings != wantStrings {
+		t.Fatalf("string chunks charged %d, want %d", s.usage.strings, wantStrings)
+	}
+}
+
+// TestCursorLinkAfterPageGrowthTablePressure checks the cursor's hyperlink
+// when the page holding it grows and its tables have no room to store the
+// link again: increase releases the cursor's reference, rebuilds the link
+// tables and tries the link once, as Ghostty's cursorPageReplaced calls
+// startHyperlinkOnce; when that attempt fails the cursor drops the link
+// with no reference or string chunk left charged for it (G/Screen.zig:699-738).
+// A page with room keeps the link, charged once.
+func TestCursorLinkAfterPageGrowthTablePressure(t *testing.T) {
+	for _, tc := range []linkGrowthCase{
+		{"link table full", 2048, linkItem, "", "file://a", false, false},
+		{"string table full", 0, 8 * linkItem, "b", strings.Repeat("a", 2048), true, false},
+		{"room for the link", 2048, 4 * linkItem, "", "file://a", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, active, held := newLinkGrowthSpan(tc)
+			s.increase(styleTable)
+			checkCursorLinkGrowth(t, linkGrowthResult{s, active, held, tc.kept})
+		})
+	}
+}

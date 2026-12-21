@@ -1,0 +1,91 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func TestTerminalSGRIndependentChannelsAndResets(t *testing.T) {
+	term := newTerm(t, 12, 1)
+	term.Feed([]byte("\x1b[1;2;3;4:3;5;7;8;9;53;38;5;201;48:2::1:2:3;58:2:4:5:6mA"))
+	term.Feed([]byte("\x1b[22;23;24;25;27;28;29;55;39;49;59mB\x1b[6;21;91;104;58;5;9mC\x1b[mD"))
+	term.Feed([]byte("\x1b[31;42;4:5mE\x1b[38;2;300;21;22;48;5;246;4:4mF\x1b[4:0;58;2;1;2;3mG"))
+	cells := picture(t, term).Row(0)
+	a := screen.Style(cells[0].Style)
+	if a.Attributes != 255 || a.Underline != screen.CurlyUnderline || a.Foreground != (screen.Color{Kind: screen.Palette, RedOrIndex: 201}) {
+		t.Fatalf("flags, underline or indexed foreground: %+v", a)
+	}
+	if a.Background != (screen.Color{Kind: screen.RGB, RedOrIndex: 1, Green: 2, Blue: 3}) || a.UnderlineColor != (screen.Color{Kind: screen.RGB, RedOrIndex: 4, Green: 5, Blue: 6}) {
+		t.Fatalf("colon RGB channels: %+v", a)
+	}
+	if cells[1].Style != (screen.Style{}) || cells[3].Style != (screen.Style{}) {
+		t.Fatal("channel reset and SGR reset must converge on defaults")
+	}
+	c := screen.Style(cells[2].Style)
+	if c.Attributes != screen.Blink || c.Underline != screen.DoubleUnderline || c.Foreground.RedOrIndex != 9 || c.Background.RedOrIndex != 12 || c.UnderlineColor.RedOrIndex != 9 {
+		t.Fatalf("bright palette, double underline and blink: %+v", c)
+	}
+	e, f, g := screen.Style(cells[4].Style), screen.Style(cells[5].Style), screen.Style(cells[6].Style)
+	if e.Foreground.RedOrIndex != 1 || e.Background.RedOrIndex != 2 || e.Underline != screen.DashedUnderline {
+		t.Fatalf("basic palette: %+v", e)
+	}
+	if f.Foreground.RedOrIndex != 44 || f.Background.RedOrIndex != 246 || f.Underline != screen.DottedUnderline || g.Underline != screen.NoUnderline || g.UnderlineColor != a.Background {
+		t.Fatalf("semicolon colors and truncation: %+v %+v", f, g)
+	}
+}
+
+func TestTerminalBackgroundOnlyOnEraseAndScroll(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	term.Feed([]byte("\x1b[44;31;1;4mA\x1b[KB\x1b[2;1HC\n"))
+	v := inspect(t, term)
+	want := screen.Style{Background: screen.Color{Kind: screen.Palette, RedOrIndex: 4}}
+	if v.History[0].Cells[3].Style != want || v.State.Row(1)[0].Style != want {
+		t.Fatal("erase or scroll lost background, or leaked the pen")
+	}
+	if v.State.Row(0)[0].Style.Underline != screen.SingleUnderline || v.State.Row(0)[0].Style.Attributes != screen.Bold {
+		t.Fatal("active background clear reset the pen")
+	}
+}
+
+func TestTerminalTruncatedRGBResumesAttributes(t *testing.T) {
+	for _, channel := range []string{"38", "48", "58"} {
+		term := newTerm(t, 8, 3)
+		term.Feed([]byte("\x1b[" + channel + ";2;31mX"))
+		want := screen.Style{Attributes: screen.Faint, Foreground: screen.Color{Kind: screen.Palette, RedOrIndex: 1}}
+		if picture(t, term).Row(0)[0].Style != want {
+			t.Errorf("truncated %s consumed independent attributes", channel)
+		}
+	}
+}
+
+func TestTerminalColonColorRecoveryPreservesAttributes(t *testing.T) {
+	for _, tc := range []struct {
+		suffix string
+		want   screen.Style
+	}{
+		{":2", screen.Style{Attributes: screen.Faint}},
+		{":5", screen.Style{Attributes: screen.Blink}},
+		{":4:3", screen.Style{Underline: screen.CurlyUnderline}},
+		{":2;1;3", screen.Style{Attributes: screen.Faint | screen.Bold | screen.Italic}},
+		{":2;1;3;7", screen.Style{Attributes: screen.Bold | screen.Italic | screen.Inverse}},
+		{":2:31;1", screen.Style{Attributes: screen.Bold}},
+	} {
+		for _, channel := range []string{"38", "48", "58"} {
+			term := newTerm(t, 8, 2)
+			term.Feed([]byte("\x1b[" + channel + tc.suffix + "mX"))
+			if got := picture(t, term).Row(0)[0].Style; got != tc.want {
+				t.Errorf("SGR %s%s: printed style %+v, want %+v", channel, tc.suffix, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestTerminalUnfinishedColonGroupsAreIgnored(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	term.Feed([]byte("\x1b[31:mX\x1b[4:3:mY"))
+	row := picture(t, term).Row(0)
+	if row[0].Style != (screen.Style{}) || row[1].Style != (screen.Style{}) {
+		t.Fatal("trailing colon committed a partial SGR")
+	}
+}

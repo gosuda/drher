@@ -1,0 +1,137 @@
+package vt
+
+import (
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+// TestTerminalCloneFixedGrowCostBounds checks that a fixed-width grow
+// clone allocates linearly in rows. Each fed row holds one maximal
+// combining cell: 16 grapheme chunks, so four rows fill one 64-bit
+// bitmap word. A trial that copied the accumulated glyph bitmap per row
+// instead of mutating it in place allocated 8*sum(ceil(i/4)) bytes for
+// that bitmap alone, quadratic in rows. The bound is the ratio of
+// per-row clone allocations at 1024 and 128 rows, so it pins no absolute
+// byte count or timing. Each repeat clones into a fresh empty backing,
+// the state widen leaves before cloning this page, and only
+// backing.clone runs in the measured window: no screen allocation, no
+// feed, no fixture construction.
+func TestTerminalCloneFixedGrowCostBounds(t *testing.T) {
+	const repeats = 32
+	type workload struct {
+		rows  int
+		bytes uint64 // total over repeats
+	}
+	results := make([]workload, 0, 2)
+	for _, rows := range []int{128, 1024} {
+		bytes := cloneGrowAllocations(t, cloneCostInput(rows), rows, repeats)
+		perClone := bytes / repeats
+		t.Logf("%d combining rows at 2 columns: %d bytes per fixed-grow clone (%d bytes/row over %d repeats)",
+			rows, perClone, perClone/uint64(rows), repeats)
+		results = append(results, workload{rows: rows, bytes: bytes})
+	}
+	small, large := results[0], results[1]
+	if large.bytes*uint64(small.rows) > small.bytes*uint64(large.rows)*2 {
+		t.Errorf("fixed-grow clone allocations scale superlinearly: %d rows allocated %d bytes per clone, %d rows allocated %d bytes per clone",
+			small.rows, small.bytes/repeats, large.rows, large.bytes/repeats)
+	}
+}
+
+// cloneCostInput is the narrow-history feed: autowrap off, then rows
+// copies of one combining run per row.
+func cloneCostInput(rows int) string {
+	row := "e" + strings.Repeat("\u0301", graphemeMaxCodepoints) + "\r\n"
+	return "\x1b[?7l" + strings.Repeat(row, rows)
+}
+
+// cloneCostFixture is one prepared history: a fed 2-column terminal
+// whose rows sit on a single page, and the empty backing clone appends to.
+type cloneCostFixture struct {
+	term *Terminal
+	src  *span
+	want int // rows the clone must hold: src.rows
+	row  func(int) *line
+	dst  backing
+}
+
+// cloneCostFixtureFor feeds input into a 2x2 terminal and keeps the one
+// page holding the combining rows as the clone source. widen clones
+// that page with y=0 and the screen rows, into an empty backing.
+func cloneCostFixtureFor(t testing.TB, input string, rows int) cloneCostFixture {
+	t.Helper()
+	term, err := NewTerminal(screen.Size{Columns: 2, Rows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte(input))
+	e := &term.term
+	if len(e.backing.spans) != 1 {
+		t.Fatalf("fixture has %d pages, want one page holding the combining rows", len(e.backing.spans))
+	}
+	src := e.backing.spans[0]
+	total := e.history.count + e.height
+	if total < rows || src.usage.clusters < rows {
+		t.Fatalf("fixture has %d rows and %d combining cells, want at least %d combining rows",
+			total, src.usage.clusters, rows)
+	}
+	return cloneCostFixture{term: term, src: src, want: src.rows, row: e.screenRow}
+}
+
+// cloneGrowAllocations prepares repeats fixtures, then clones each one
+// from 2 to 3 columns and returns the bytes backing.clone allocated.
+// The row postcheck runs after the measured window.
+func cloneGrowAllocations(t *testing.T, input string, rows, repeats int) uint64 {
+	t.Helper()
+	fixtures := make([]cloneCostFixture, 0, repeats)
+	for range repeats {
+		fixtures = append(fixtures, cloneCostFixtureFor(t, input, rows))
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := range fixtures {
+		fixtures[i].dst.clone(fixtures[i].src, 3, 0, fixtures[i].row)
+	}
+	runtime.ReadMemStats(&after)
+	if after.TotalAlloc <= before.TotalAlloc {
+		t.Fatalf("%d rows: fixed-grow clone allocated no bytes, want a clone allocation", rows)
+	}
+	for i := range fixtures {
+		got := 0
+		for _, s := range fixtures[i].dst.spans {
+			got += s.rows
+			if s.capacity.cols != 3 {
+				t.Fatalf("%d rows: cloned page has %d columns, want 3", rows, s.capacity.cols)
+			}
+		}
+		if got != fixtures[i].want {
+			t.Fatalf("%d rows: clone holds %d rows, want %d", rows, got, fixtures[i].want)
+		}
+	}
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// BenchmarkTerminalCloneFixedGrow is the end-to-end resize benchmark,
+// independent of the clone-only cost test above: each iteration builds
+// a fresh fixture with the timer stopped, then resizes 2 to 3 columns.
+func BenchmarkTerminalCloneFixedGrow(b *testing.B) {
+	for _, rows := range []int{128, 1024} {
+		b.Run(strconv.Itoa(rows), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				b.StopTimer()
+				fixture := cloneCostFixtureFor(b, cloneCostInput(rows), rows)
+				base, err := screen.New(screen.Size{Columns: 3, Rows: 2})
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+				fixture.term.term.resize(base)
+			}
+		})
+	}
+}

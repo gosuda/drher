@@ -1,0 +1,227 @@
+package vt
+
+type linkIndex struct {
+	pageSet[link, linkStorage]
+	strings chunkIndex
+	dead    int
+}
+
+type linkStorage struct {
+	uriAt, idAt uint32
+}
+
+func (x *linkIndex) allocate(l *link, limit int) (setItem[link, linkStorage], bool) {
+	uri := chunks(len(l.uri), stringChunk)
+	at, ok := x.strings.take(uri, limit)
+	if !ok {
+		return setItem[link, linkStorage]{}, false
+	}
+	e := setItem[link, linkStorage]{key: *l, storage: linkStorage{uriAt: at}}
+	if l.id != "" {
+		e.storage.idAt, ok = x.strings.take(chunks(len(l.id), stringChunk), limit)
+		if !ok {
+			x.strings.release(at, uri)
+			return setItem[link, linkStorage]{}, false
+		}
+	}
+	return e, true
+}
+
+func (x *linkIndex) releaseStrings(e *setItem[link, linkStorage]) {
+	x.strings.release(e.storage.uriAt, chunks(len(e.key.uri), stringChunk))
+	if e.key.id != "" {
+		x.strings.release(e.storage.idAt, chunks(len(e.key.id), stringChunk))
+	}
+}
+
+func (x *linkIndex) id(l *link) int {
+	return x.pageSet.id(*l, linkHash(l))
+}
+
+func (x *linkIndex) retire(l *link) {
+	id := x.id(l)
+	x.items[id].dead = true
+	x.dead += linkChunks(l)
+}
+
+func (x *linkIndex) reclaim(e *setItem[link, linkStorage]) {
+	x.dead -= linkChunks(&e.key)
+	x.releaseStrings(e)
+}
+
+func (s *span) stringWords() int {
+	_, count := bitmapLayout(s.capacity.stringBytes, stringChunk)
+	return count/64
+}
+
+func (e *emulator) pageOf(s *span) *page? {
+	if e.page.backing.holds(s) {
+		return &e.page
+	}
+	if e.other.backing.holds(s) {
+		return &e.other
+	}
+	return nil
+}
+
+func (p *page) spanStart(s *span) (int, bool) {
+	start := 0
+	for _, sp := range p.backing.spans {
+		if sp == s {
+			return start, true
+		}
+		start += sp.rows
+	}
+	return 0, false
+}
+
+func (s *span) collectLinks(r *line, seen map[link]struct{}, out []link) []link {
+	for x := range r.valid() {
+		if l := r.paintAt(x).link; l != nil {
+			if _, ok := seen[*l]; !ok {
+				seen[*l] = struct{}{}
+				out = append(out, *l)
+			}
+		}
+	}
+	return out
+}
+
+func (s *span) cellLinks() []link {
+	e := s.host
+	if e == nil {
+		return nil
+	}
+	p := e.pageOf(s)
+	if p == nil {
+		return nil
+	}
+	start, ok := p.spanStart(s)
+	if !ok {
+		return nil
+	}
+	var out []link
+	seen := make(map[link]struct{})
+	for g := start; g < start+s.rows; g++ {
+		r := p.backingLine(g)
+		if r == nil || !samePage(r.page, s) {
+			continue
+		}
+		out = s.collectLinks(r, seen, out)
+	}
+	return out
+}
+
+func (s *span) linkOrder() []int {
+	x := &s.links
+	if len(x.items) <= 1 {
+		return nil
+	}
+	ids := make(map[link]int, len(x.items)-1)
+	for id := 1; id < len(x.items); id++ {
+		if x.items[id].live() {
+			ids[x.items[id].key] = id
+		}
+	}
+	order := make([]int, 0, len(ids))
+	seen := make([]bool, len(x.items))
+	for _, key := range s.cellLinks() {
+		id, ok := ids[key]
+		if ok && !seen[id] {
+			seen[id] = true
+			order = append(order, id)
+		}
+	}
+	for id := 1; id < len(x.items); id++ {
+		if x.items[id].live() && !seen[id] {
+			seen[id] = true
+			order = append(order, id)
+		}
+	}
+	return order
+}
+
+func (s *span) repackStrings(order []int) bool {
+	x := &s.links
+	clear(x.strings.words)
+	x.strings.first = 0
+	for _, id := range order {
+		e := &x.items[id]
+		copy, ok := x.allocate(&e.key, s.stringWords())
+		if !ok {
+			return false
+		}
+		e.storage = copy.storage
+	}
+	return true
+}
+
+func (s *span) resetLinks() {
+	x := &s.links
+	if len(x.items) == 0 {
+		return
+	}
+	count := s.capacity.linkBytes / linkItem
+	if s.capacity.linkBytes == maxCount {
+		count = max(count, countCapacity(len(s.usage.links)+1))
+	}
+	x.rebuild(count, s.usage.links)
+	x.dead = 0
+	order := s.linkOrder()
+	for !s.repackStrings(order) {
+		s.growTable(stringTable)
+	}
+}
+
+// repackFits reports whether the live link strings pack into a string
+// table of stringBytes bytes, in the order resetLinks repacks them,
+// without touching the live bitmap. tryIncrease grows its candidate
+// string table until this holds, so the repack after a strict growth
+// cannot fail halfway.
+func (s *span) repackFits(stringBytes int) bool {
+	if len(s.links.items) <= 1 {
+		return true
+	}
+	_, count := bitmapLayout(stringBytes, stringChunk)
+	limit := count / 64
+	var words chunkIndex
+	for _, id := range s.linkOrder() {
+		l := &s.links.items[id].key
+		if _, ok := words.take(chunks(len(l.uri), stringChunk), limit); !ok {
+			return false
+		}
+		if l.id != "" {
+			if _, ok := words.take(chunks(len(l.id), stringChunk), limit); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// resetLinksStrict is resetLinks for a strict growth: the set is
+// rebuilt at the capacity its linkBytes field holds, never past
+// maxCount as resetLinks does on the print path. The rebuild keeps
+// the current bucket count as a floor so a set the print path already
+// grew past its field is never shrunk below its live items; it grows
+// no capacity field. tryIncrease has already grown the candidate
+// string table until repackFits holds, so the repack fits; the loop
+// only keeps a failure from repeating forever.
+func (s *span) resetLinksStrict() {
+	x := &s.links
+	if len(x.items) == 0 {
+		return
+	}
+	count := s.capacity.linkBytes / linkItem
+	count = max(count, len(x.buckets))
+	x.rebuild(count, s.usage.links)
+	x.dead = 0
+	order := s.linkOrder()
+	for !s.repackStrings(order) {
+		next, ok := s.grownCapacity(s.capacity, stringTable)
+		if !ok {
+			return
+		}
+		s.capacity = next
+	}
+}

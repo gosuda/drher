@@ -1,0 +1,252 @@
+package vt
+
+import (
+	"strings"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+)
+
+type dispatch struct {
+	limit int
+	run   func(*emulator, BorrowedSequence)
+}
+
+var csiTable = [256]dispatch{
+	'c': {MaxParams, (*emulator).deviceAttributes}, 'n': {1, (*emulator).deviceStatus},
+	'h': {MaxParams, (*emulator).changeModes}, 'l': {MaxParams, (*emulator).changeModes},
+	'm': {MaxParams, (*emulator).sgr}, 'A': {1, (*emulator).move}, 'B': {1, (*emulator).move}, 'C': {1, (*emulator).move},
+	'D': {1, (*emulator).move}, 'E': {1, (*emulator).move}, 'F': {1, (*emulator).move},
+	'k': {1, (*emulator).move}, 'j': {1, (*emulator).move}, 'G': {1, (*emulator).address},
+	'`': {1, (*emulator).address}, 'd': {1, (*emulator).address}, 'e': {1, (*emulator).address},
+	'a': {1, (*emulator).address}, 'H': {2, (*emulator).address}, 'f': {2, (*emulator).address},
+	'I': {1, (*emulator).tabTravel}, 'Z': {1, (*emulator).tabTravel}, 'g': {1, (*emulator).tabCommand},
+	'W': {1, (*emulator).tabCommand}, 'b': {1, (*emulator).repeat},
+	'J': {1, (*emulator).eraseDisplay}, 'K': {1, (*emulator).eraseLine}, 'X': {1, (*emulator).eraseLine},
+	'@': {1, (*emulator).charEdit}, 'P': {1, (*emulator).charEdit},
+	'L': {1, (*emulator).lineEdit}, 'M': {1, (*emulator).lineEdit},
+	'S': {1, (*emulator).scrollCommand}, 'T': {1, (*emulator).scrollCommand},
+	's': {2, (*emulator).margins}, 'r': {2, (*emulator).margins}, 'u': {MaxParams, (*emulator).cursorCommand},
+}
+
+var prefixedCSI = map[string]dispatch{
+	">c": {MaxParams, (*emulator).deviceAttributes}, "=c": {MaxParams, (*emulator).deviceAttributes}, "?n": {2, (*emulator).deviceStatus},
+	"$p": {1, (*emulator).requestMode}, "?$p": {1, (*emulator).requestMode},
+	">q": {MaxParams, (*emulator).report}, "?u": {MaxParams, (*emulator).report}, "?m": {1, (*emulator).report},
+	"?h": {MaxParams, (*emulator).changeModes}, "?l": {MaxParams, (*emulator).changeModes},
+	"?s": {MaxParams, (*emulator).changeModes}, "?r": {MaxParams, (*emulator).changeModes},
+	">u": {MaxParams, (*emulator).kittyCommand}, "<u": {MaxParams, (*emulator).kittyCommand},
+	"=u": {MaxParams, (*emulator).kittyCommand}, "!p": {0, (*emulator).softReset},
+	">m": {2, (*emulator).modifyOtherKeys}, ">n": {MaxParams, (*emulator).modifyOtherKeys},
+	"?W": {1, (*emulator).tabCommand}, "?J": {1, (*emulator).eraseDisplay}, "?K": {1, (*emulator).eraseLine},
+	" q": {1, (*emulator).cursorStyle}, "\"q": {1, (*emulator).protect},
+	"'}": {1, (*emulator).insertColumns}, "'~": {1, (*emulator).deleteColumns},
+	"$}": {1, (*emulator).statusDisplay}, ">s": {1, (*emulator).shiftEscape},
+}
+
+var escapeTable = map[string]func(*emulator, BorrowedSequence){
+	"Z": (*emulator).deviceAttributes,
+	"=": (*emulator).keypad, ">": (*emulator).keypad, "c": (*emulator).fullReset,
+	"7": (*emulator).cursorCommand, "8": (*emulator).cursorCommand, "#8": (*emulator).alignment,
+	"D": (*emulator).indexCommand, "E": (*emulator).indexCommand, "M": (*emulator).indexCommand,
+	"H": (*emulator).tabCommand, "V": (*emulator).protect, "W": (*emulator).protect,
+	"N": (*emulator).invoke, "O": (*emulator).invoke, "n": (*emulator).invoke, "o": (*emulator).invoke,
+	"~": (*emulator).invoke, "}": (*emulator).invoke, "|": (*emulator).invoke,
+	"(0": (*emulator).designate, ")0": (*emulator).designate, "*0": (*emulator).designate, "+0": (*emulator).designate,
+	"(A": (*emulator).designate, ")A": (*emulator).designate, "*A": (*emulator).designate, "+A": (*emulator).designate,
+	"(B": (*emulator).designate, ")B": (*emulator).designate, "*B": (*emulator).designate, "+B": (*emulator).designate,
+	"6": (*emulator).backIndex, "9": (*emulator).forwardIndex,
+}
+
+func param(s BorrowedSequence, index int) int {
+	if index >= len(s.Params) {
+		return 0
+	}
+	return int(s.Params[index])
+}
+
+func optionalCount(s BorrowedSequence) int {
+	if len(s.Params) == 0 {
+		return 1
+	}
+	return int(s.Params[0])
+}
+
+func count(s BorrowedSequence) int {
+	return max(1, param(s, 0))
+}
+
+func (e *emulator) CSI(s BorrowedSequence) {
+	e.act()
+	entry := csiTable[s.Final]
+	if s.Private != 0 || len(s.Intermediates) != 0 {
+		var key [MaxIntermediates+2]byte
+		n := 0
+		if s.Private != 0 {
+			key[0], n = s.Private, 1
+		}
+		n += copy(key[n:], s.Intermediates)
+		key[n] = s.Final
+		var ok bool
+		entry, ok = prefixedCSI[string(key[:n+1])]
+		if !ok {
+			return
+		}
+	}
+	if entry.run != nil && len(s.Params) <= entry.limit {
+		alternate := e.alternate
+		entry.run(e, s)
+		if alternate != e.alternate {
+			e.graphicsInput = imageInput{}
+		}
+	}
+}
+
+func (e *emulator) EscapeBorrowed(intermediates const []byte, final byte) {
+	e.act()
+	var key [MaxIntermediates+1]byte
+	n := copy(key[:], intermediates)
+	key[n] = final
+	if run, ok := escapeTable[string(key[:n+1])]; ok {
+		run(e, BorrowedSequence{Intermediates: intermediates, Final: final})
+	}
+}
+
+func (e *emulator) Execute(c byte) {
+	e.act()
+	if c >= 0x80 {
+		e.EscapeBorrowed(nil, c-0x40)
+		return
+	}
+	switch c {
+	case '\b':
+		e.back(1)
+	case '\t':
+		e.tab(1)
+	case '\n', '\v', '\f':
+		e.index()
+		if e.ansi[20] {
+			e.carriageReturn()
+		}
+	case '\r':
+		e.carriageReturn()
+	case 14, 15:
+		e.gl = 15-c
+	}
+}
+
+func (e *emulator) OSCBorrowed(raw const []byte, end Terminator) {
+	e.act()
+	if len(raw) >= 5 && raw[0] == '5' && raw[1] == '5' && raw[2] == '2' && raw[3] == '2' && raw[4] == ';' {
+		e.kittyClipboard(raw[5:], end)
+		return
+	}
+	if len(raw) > MaxOSCBytes+5 {
+		return
+	}
+	selector, payload, separated := strings.Cut(string(raw), ";")
+	switch selector {
+	case "104":
+		e.resetColors(payload)
+		return
+	case "110", "111", "112":
+		if strings.Trim(payload, ";") == "" {
+			e.palette[256+int(selector[2]-'0')] = screen.Color{}
+		}
+		return
+	}
+	if !separated {
+		return
+	}
+	if selector == "133" {
+		e.promptMark(payload)
+		return
+	}
+	e.oscValue(selector, payload, end)
+}
+
+func (e *emulator) oscValue(selector, payload string, end Terminator) {
+	if len(payload) >= MaxOSCBytes && (selector == "0" || selector == "2" || selector == "7" || selector == "8") {
+		return
+	}
+	switch selector {
+	case "4":
+		e.indexedColors(payload, end)
+	case "10", "11", "12":
+		e.dynamicColors(256+int(selector[1]-'0'), payload, end)
+	case "0", "2":
+		if !utf8.ValidString(payload) {
+			return
+		}
+		e.title = payload[:min(1024, len(payload))]
+	case "7":
+		e.directory = payload
+	case "8":
+		e.hyperlink(payload)
+	case "9":
+		if strings.HasPrefix(payload, "12") {
+			e.promptMark("A")
+		}
+	case "21":
+		e.kittyColors(payload, end)
+	case "22":
+		e.setMouseShape(payload)
+	}
+}
+
+func (e *emulator) dynamicColors(n int, payload string, end Terminator) {
+	for value := range strings.SplitSeq(payload, ";") {
+		if value == "" {
+			continue
+		}
+		if n >= len(e.palette) || !e.colorCommand(n, value, end) {
+			return
+		}
+		n++
+	}
+}
+
+func linkID(params string) string {
+	var result string
+	for item := range strings.SplitSeq(params, ":") {
+		key, id, found := strings.Cut(item, "=")
+		if !found {
+			break
+		}
+		if key == "id" && id != "" {
+			result = id
+		}
+	}
+	return result
+}
+
+func (e *emulator) hyperlink(payload string) {
+	params, uri, ok := strings.Cut(payload, ";")
+	if !ok {
+		return
+	}
+	id := linkID(params)
+	if uri == "" {
+		if id == "" {
+			e.held.setLink(nil)
+		}
+		return
+	}
+	if id == "" {
+		e.startImplicitLink(uri)
+		return
+	}
+	e.held.setLink(&link{uri: uri, id: id})
+}
+
+func (e *emulator) StringStart(kind StringKind) {
+	e.graphicsInput.start(kind)
+}
+
+func (e *emulator) StringPut(b byte) {
+	e.graphicsInput.put(b)
+}
+
+func (e *emulator) StringEnd(end Terminator) {
+	e.graphicsInput.end(e, end)
+}

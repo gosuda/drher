@@ -1,0 +1,60 @@
+package vt_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func TestKittyInvalidBytesCannotPublishOrDispatchAtAnySplit(t *testing.T) {
+	const head = "\x1b_Ga=T,i=63,s=1,v=1;"
+	const invalid = "\x1b_Gi=63;EINVAL\x1b\\"
+	const retry = "\x1b_Ga=T,i=64,s=1,v=1,C=1;AQIDBA==\x1b\\"
+	for _, tc := range []struct{ frame, reply string }{
+		{head + "AQID\xffBA==\x1b\\", invalid},
+		{"\x1b_Ga=T,i=63,s=\xa01,v=1;AQIDBA==\x1b\\", invalid},
+		{head + "AQID\x9fBA==\x9c", invalid},
+		{head + "AQID\x9b2JBA==\x1b\\", invalid},
+		{head + "AQID\x9d2;changed\aBA==\x1b\\", invalid},
+		{"\x1b_Ga=T,i=63,s=1,v=1,m=1;AQID\x1b\\\x1b_Gm=0;B\xffA==\x1b\\", invalid},
+		{"\x1b_\xffGa=T,i=63,s=1,v=1;AQIDBA==\x1b\\", ""},
+	} {
+		checkKittyByteSplits(t, []byte(tc.frame+retry), tc.reply+"\x1b_Gi=64;OK\x1b\\")
+	}
+}
+
+func checkKittyByteSplits(t *testing.T, input []byte, want string) {
+	t.Helper()
+	for split := range len(input)+1 {
+		term := newTerm(t, 8, 3)
+		term.Feed([]byte("keep"))
+		before := picture(t, term)
+		reply := term.Feed(input[:split])
+		reply = append(reply, term.Feed(input[split:])...)
+		if string(reply) != want || !screen.Equal(before, picture(t, term)) {
+			t.Fatalf("%q split at %d changed the screen or replied %q, want %q", input, split, reply, want)
+		}
+		pics := term.Placements()
+		if len(pics) != 1 || pics[0].Image.RGBA != "\x01\x02\x03\x04" || pics[0].Column != 4 {
+			t.Fatalf("%q split at %d: expected only the retry at column 4, got %+v", input, split, pics)
+		}
+		if put := term.Feed([]byte("\x1b_Ga=p,i=63;\x1b\\")); string(put) != "\x1b_Gi=63;ENOENT\x1b\\" {
+			t.Fatalf("%q split at %d retained the rejected asset: %q", input, split, put)
+		}
+	}
+}
+
+func TestKittyByteQuarantineLeavesOtherStringsAndRawTokensAlone(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	for _, prefix := range []string{"\x1b_A", "\x1bXG", "\x1b^G"} {
+		if reply := term.Feed([]byte(prefix + "\xff\x9b6n")); string(reply) != "\x1b[1;1R" {
+			t.Fatalf("%q swallowed the following CSI: %q", prefix, reply)
+		}
+	}
+	got := tokenize([]byte("\x1b_G\xff\x9b6n"))
+	want := recording{apc, {kind: "put", arg: 'G'}, cancelled, {kind: "csi", params: "6", arg: 'n'}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("raw APC tokens: %+v, want %+v", got, want)
+	}
+}

@@ -1,0 +1,43 @@
+//go:build parity
+
+package parity
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestLiveLinksFollowCursorAndCloneOrder pins the page and cursor ownership
+// rules of OSC 8 hyperlinks: string reinsertion on a page growth uses the
+// first live cell in row/column order, a no-reflow resize retains the
+// surviving page's cursor reference until restoration, and cursor movements
+// (including the last action in a feed and temporary crossings) migrate the
+// active link when the cursor changes page.
+func TestLiveLinksFollowCursorAndCloneOrder(t *testing.T) {
+	p := startScripts(t, time.Minute, productCap)
+	defer p.close(t)
+	const begin = "\x1b]8;;"
+	const end = "\x1b]8;;\x07"
+	const start = begin + "x\x07A"
+	left := begin + strings.Repeat("a", 480) + "\x07A" + end
+	right := begin + strings.Repeat("b", 1280) + "\x07B" + end
+	middle := begin + strings.Repeat("c", 960) + "\x07" + strings.Repeat("f", 101)
+	var styles strings.Builder
+	for i := range 103 {
+		fmt.Fprintf(&styles, "\x1b[38;5;%dmX", i)
+	}
+	styles.WriteString(begin + strings.Repeat("a", 1280) + "\x07")
+	const relink = "\x1b]8;id=a;x\x07A" + end
+	for _, s := range []script{
+		{"nonsequential-cells", 1024, 45, []step{feed(left + "\x1b[1;103H" + right + "\x1b[1;2H" + middle), feed("x")}},
+		{"row-grow-retains-cursor", 200, 2, []step{feed(styles.String()), resize(200, 3), feed("A\x1b[38;5;103mB")}},
+		{"final-move", 1024, 46, []step{feed(start + "\x1b[46;1H"), feed("B")}},
+		{"column-visit", 1024, 46, []step{feed(start + "\x1b[1'}B")}},
+		{"scroll-visit", 1024, 46, []step{feed(start + "\x1b[1SB")}},
+		{"wide-details-only", 256, 2, []step{feed(relink + "\r\n" + relink), feed("\r\x1b]8;id=b;x\x07A" + end)}},
+	} {
+		t.Run(s.name, func(t *testing.T) { p.require(t, s.name, s) })
+	}
+}

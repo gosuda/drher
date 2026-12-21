@@ -1,0 +1,265 @@
+package vt
+
+import (
+	"slices"
+
+	"github.com/gosuda/drher/screen"
+)
+
+type RowDetails struct {
+	Continuation bool
+	Protected    []bool
+	SpacerHeads  []bool
+	DetachedTails []bool
+	Erased       []bool
+	Links        []string
+	LinkIDs      []string
+	ImplicitLinkIDs []uint64
+	Content         []CellContent
+	Prompt          PromptMark
+}
+
+type HistoryRow struct {
+	RowDetails
+	Wrapped bool
+	Cells   []screen.Cell
+}
+
+type Charset struct {
+	Sets [4]byte
+	GL, GR, SingleShift byte
+}
+
+type SavedCursor struct {
+	Column, Row int
+	Present, Origin, PendingWrap, Protected bool
+	Pen screen.Style
+	Charset Charset
+}
+
+type PageRegisters struct {
+	Protection Protection
+	Protected, PendingWrap bool
+	Pen screen.Style
+	Charset Charset
+	Saved SavedCursor
+	NextLinkID uint64
+	PromptInput PromptInput
+	PromptClick PromptClick
+}
+
+type Inspection struct {
+	State           screen.State
+	Rows            []RowDetails
+	History         []HistoryRow
+	OtherRows       []HistoryRow
+	OtherHistory    []HistoryRow
+	OtherCursor     screen.Cursor
+	OtherRegisters  PageRegisters
+	PageRegisters
+	ANSI            [21]bool
+	DEC, SavedDEC   [9002]bool
+	PrimaryKitty    KittyStack
+	AlternateKitty  KittyStack
+	ModifyOtherKeys byte
+	Blink           bool
+	CursorDefault   bool
+	BufferMode      int
+	PromptRedraw    string
+	Palette         [259]screen.Color
+	Top, Bottom     int
+	Left, Right     int
+	Tabs            []bool
+	Previous        rune
+	Link, LinkID    string
+	ImplicitLinkID  uint64
+	Directory       string
+	Display         string
+	MouseShape      string
+	ShiftCapture    string
+}
+
+func (d *RowDetails) recordLink(x int, l *link, own bool) bool {
+	if !own {
+		n := len(d.Links)
+		d.Links = make([]string, n)
+		d.LinkIDs = make([]string, n)
+		own = true
+	}
+	d.Links[x], d.LinkIDs[x] = l.uri, l.id
+	if l.implicit != 0 {
+		if d.ImplicitLinkIDs == nil {
+			d.ImplicitLinkIDs = make([]uint64, len(d.Links))
+		}
+		d.ImplicitLinkIDs[x] = l.implicit
+	}
+	return own
+}
+
+func setDetail(flags *[]bool, n, x int) {
+	if *flags == nil {
+		*flags = make([]bool, n)
+	}
+	(*flags)[x] = true
+}
+
+func (d *RowDetails) recordStamp(x int, stamp cellStamp) {
+	d.Protected[x] = stamp&protectedCell != 0
+	if stamp&detachedTail != 0 {
+		setDetail(&d.DetachedTails, len(d.Protected), x)
+	}
+	if content := CellContent(stamp &^ (protectedCell | detachedTail)); content != OutputCell {
+		if d.Content == nil {
+			d.Content = make([]CellContent, len(d.Protected))
+		}
+		d.Content[x] = content
+	}
+}
+
+func (r *line) initialDetails(blank *HistoryRow?, empty bool) (RowDetails, bool) {
+	n := len(r.cells)
+	if blank == nil {
+		return RowDetails{Protected: make([]bool, n), Links: make([]string, n), LinkIDs: make([]string, n)}, true
+	}
+	if blank.Links == nil {
+		blank.RowDetails = RowDetails{Protected: make([]bool, n), Links: make([]string, n), LinkIDs: make([]string, n)}
+	}
+	if empty {
+		return blank.RowDetails, false
+	}
+	return RowDetails{Protected: make([]bool, n), Links: blank.Links, LinkIDs: blank.LinkIDs}, false
+}
+
+func (r *line) details(blank *HistoryRow?) RowDetails {
+	empty := r.blank && r.stale == 0
+	d, ownLinks := r.initialDetails(blank, empty)
+	d.Continuation, d.Prompt = r.continuation, r.prompt
+	if empty {
+		return d
+	}
+	n := len(r.cells)
+	for x := range r.cells {
+		g := &r.cells[x]
+		d.recordStamp(x, g.stamp)
+		if g.spacer {
+			setDetail(&d.SpacerHeads, n, x)
+		}
+		p := r.paintAt(x)
+		if p.erased() {
+			setDetail(&d.Erased, n, x)
+		}
+		if l := p.link; l != nil {
+			ownLinks = d.recordLink(x, l, ownLinks)
+		}
+	}
+	return d
+}
+
+func (p *page) registers() PageRegisters {
+	features := PageRegisters{
+		Pen: p.pen, Protection: p.protection, Protected: p.protected,
+		PendingWrap: p.pending, NextLinkID: p.nextLink + 1, PromptInput: p.input, PromptClick: p.click,
+		Charset: Charset{Sets: p.sets, GL: p.gl, GR: p.gr, SingleShift: p.shift},
+	}
+	if p.hasSaved {
+		c := &p.saved
+		features.Saved = SavedCursor{
+			Present: true, Column: c.x, Row: c.y, Pen: c.pen, Origin: p.savedOrigin,
+			PendingWrap: c.pending, Protected: c.protected,
+			Charset: Charset{Sets: c.sets, GL: c.gl, GR: c.gr, SingleShift: c.shift},
+		}
+	}
+	return features
+}
+
+func (r *line) inspect(blank *HistoryRow?) HistoryRow {
+	h := HistoryRow{RowDetails: r.details(blank), Wrapped: r.wrapped}
+	if !r.blank || r.stale != 0 {
+		h.Cells = r.freeze()
+	} else if blank != nil && blank.Cells != nil {
+		h.Cells = blank.Cells
+	} else {
+		h.Cells = make([]screen.Cell, len(r.cells))
+		if blank != nil {
+			blank.Cells = h.Cells
+		}
+	}
+	return h
+}
+
+func (r *line) samePlainHistory(previous *line) bool {
+	return !r.blank && !previous.blank && len(r.paints) == 0 && len(previous.paints) == 0 &&
+		len(r.marks) == 0 && len(previous.marks) == 0 && slices.Equal(r.cells, previous.cells)
+}
+
+func (h *scrollback) inspect(blank *HistoryRow?) []HistoryRow {
+	rows := make([]HistoryRow, h.count)
+	for i := range rows {
+		r := h.row(i)
+		if blank != nil && i > 0 && r.samePlainHistory(h.row(i-1)) {
+			rows[i] = rows[i-1]
+			rows[i].Wrapped, rows[i].Continuation, rows[i].Prompt = r.wrapped, r.continuation, r.prompt
+			continue
+		}
+		rows[i] = r.inspect(blank)
+	}
+	return rows
+}
+
+func (v *Inspection) inspectPages(e *emulator, blank *HistoryRow?) {
+	primary, alternate := &e.page, &e.other
+	if e.alternate {
+		primary, alternate = alternate, primary
+	}
+	v.PrimaryKitty, v.AlternateKitty = primary.kitty, alternate.kitty
+	v.History = primary.history.inspect(blank)
+	if len(alternate.rows) > 0 {
+		v.OtherHistory = alternate.history.inspect(blank)
+	}
+	v.PageRegisters = e.registers()
+	v.Rows = make([]RowDetails, e.height)
+	for i := range v.Rows {
+		v.Rows[i] = e.row(i).details(blank)
+	}
+	if p := &e.other; len(p.rows) > 0 {
+		v.OtherRegisters = p.registers()
+		v.OtherCursor = screen.Cursor{Column: p.x, Row: p.y, Visible: e.dec[25], Shape: p.shape}
+		v.OtherRows = make([]HistoryRow, e.height)
+		for i := range v.OtherRows {
+			v.OtherRows[i] = p.row(i).inspect(blank)
+		}
+	}
+}
+
+func (t *Terminal) Inspect() (Inspection, error) {
+	return t.inspect(nil)
+}
+
+// InspectShared returns a read-only snapshot. Blank rows and identical
+// plain history rows may share slices within a result, never across calls.
+// Unlinked rows share one zero Links/LinkIDs pair within the result only;
+// linked rows get private pairs, never shared across calls.
+func (t *Terminal) InspectShared() (Inspection, error) {
+	return t.inspect(&HistoryRow{})
+}
+
+func (t *Terminal) inspect(blank *HistoryRow?) (Inspection, error) {
+	state := t.Snapshot()?
+	e := &t.term
+	view := Inspection{
+		State: state, ANSI: e.ansi, DEC: e.dec, SavedDEC: e.savedModes, Blink: e.dec[12], Palette: e.palette,
+		ModifyOtherKeys: e.modifyKeys, CursorDefault: !e.styledCursor, BufferMode: e.bufferMode,
+		PromptRedraw: [...]string{"true", "false", "last"}[e.redraw],
+		Tabs: slices.Clone(e.tabs[:e.cols]), Previous: e.last, Directory: e.directory,
+		Top: e.top, Bottom: e.bottom, Left: e.left, Right: e.right,
+		Display: "main", MouseShape: e.mouseShape, ShiftCapture: [...]string{"null", "false", "true"}[e.shiftCapture],
+	}
+	if e.statusLine {
+		view.Display = "status_line"
+	}
+	if l := e.held.hyperlink(); l != nil {
+		view.Link, view.LinkID, view.ImplicitLinkID = l.uri, l.id, l.implicit
+	}
+	view.inspectPages(e, blank)
+	return view, nil
+}

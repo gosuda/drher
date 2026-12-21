@@ -1,0 +1,260 @@
+package vt_test
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/base64"
+	"strings"
+	"testing"
+)
+
+func TestGraphicsChunkedDisplayCommitsOnlyAtFinalChunk(t *testing.T) {
+	term := newTerm(t, 9, 5)
+	term.Feed([]byte("ab\x1b[2;4H"))
+	first := []byte("\x1b_Ga=T,f=32,s=1,v=1,i=41,c=2,r=2,C=1,m=1;/wAA\x1b\\")
+	for i := range first {
+		if reply := term.Feed(first[i:i+1]); len(reply) != 0 || len(term.Placements()) != 0 {
+			t.Fatalf("incomplete image visible or acknowledged at byte %d: %q", i, reply)
+		}
+	}
+	var replies []byte
+	last := []byte("\x1b_Gm=0;/w==\x1b\\")
+	for i := range last {
+		replies = append(replies, term.Feed(last[i:i+1])...)
+	}
+	pics := term.Placements()
+	if string(replies) != "\x1b_Gi=41;OK\x1b\\" || len(pics) != 1 {
+		t.Fatalf("final chunk: %q, %d placements", replies, len(pics))
+	}
+	p := pics[0]
+	if p.ID == 0 || p.Image.RGBA != "\xff\x00\x00\xff" || p.Column != 3 || p.Row != 1 || p.Columns != 2 || p.Rows != 2 {
+		t.Fatalf("wrong placement: %+v", p)
+	}
+	state := picture(t, term)
+	expectRow(t, state, 0, "ab       ")
+	expectRow(t, state, 1, "         ")
+	if cursor := state.Metadata().Cursor; cursor.Column != 3 || cursor.Row != 1 {
+		t.Fatalf("C=1 moved the cursor: %+v", cursor)
+	}
+}
+
+func TestGraphicsQueryNeitherCreatesNorReplacesAnImage(t *testing.T) {
+	term := newTerm(t, 8, 4)
+	term.Feed([]byte("\x1b_Ga=t,i=7,f=32,s=1,v=1;/wAA/w==\x1b\\"))
+	for _, id := range []int{7, 8} {
+		reply := term.Feed([]byte($"\x1b_Ga=q,i={id},f=32,s=1,v=1;AAD//w==\x1b\\"))
+		if string(reply) != $"\x1b_Gi={id};OK\x1b\\" || len(term.Placements()) != 0 {
+			t.Fatalf("query displayed pixels or failed: %q", reply)
+		}
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=8;\x1b\\")); !strings.Contains(string(reply), ";ENOENT") {
+		t.Fatalf("query populated image 8: %q", reply)
+	}
+	term.Feed([]byte("\x1b_Ga=p,i=7;\x1b\\"))
+	if pics := term.Placements(); len(pics) != 1 || pics[0].Image.RGBA != "\xff\x00\x00\xff" {
+		t.Fatal("query replaced the red image")
+	}
+}
+
+func TestGraphicsPlacementNamesAreScopedToOneImage(t *testing.T) {
+	term := newTerm(t, 12, 4)
+	term.Feed([]byte("\x1b_Ga=T,i=7,p=9,C=1,f=32,s=1,v=1;/wAA/w==\x1b\\"))
+	term.Feed([]byte("\x1b_Ga=T,i=8,p=9,C=1,f=32,s=1,v=1;AAD//w==\x1b\\"))
+	before := term.Placements()
+	if len(before) != 2 || before[0].ID == before[1].ID {
+		t.Fatal("placement 9 collided across images")
+	}
+	term.Feed([]byte("\x1b[3;6H\x1b_Ga=p,i=7,p=9,C=1;\x1b\\"))
+	moved := term.Placements()
+	if len(moved) != 2 || before[0].Column != 0 || before[0].Row != 0 {
+		t.Fatal("replacement duplicated a placement or mutated an earlier picture")
+	}
+	first, second := moved[0], moved[1]
+	term.Feed([]byte("\x1b_Ga=d,d=i,i=8,p=9;\x1b\\"))
+	if pics := term.Placements(); len(pics) != 1 || pics[0].ID != before[0].ID || pics[0].Column != 5 || pics[0].Row != 2 {
+		t.Fatal("deleting image 8 also disturbed the replacement of image 7")
+	}
+	term.Feed([]byte("\x1b_Ga=p,i=8,p=10,C=1;\x1b\\\x1b_Ga=d,d=I,i=7;\x1b\\"))
+	if pics := term.Placements(); len(pics) != 1 || pics[0].Image.RGBA != "\x00\x00\xff\xff" {
+		t.Fatal("lowercase delete lost reusable pixels or uppercase delete left a placement")
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=7;\x1b\\")); !strings.Contains(string(reply), ";ENOENT") {
+		t.Fatalf("uppercase delete left image 7 addressable: %q", reply)
+	}
+	if moved[0] != first || moved[1] != second {
+		t.Fatal("later deletes changed an earlier placement list")
+	}
+}
+
+func TestGraphicsPageSwitchIsolatesImagesAndRISClearsBothPages(t *testing.T) {
+	term := newTerm(t, 8, 4)
+	term.Feed([]byte("\x1b_Ga=T,i=5,C=1,f=32,s=1,v=1;/wAA/w==\x1b\\\x1b[?1049h"))
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=5;\x1b\\")); !strings.Contains(string(reply), ";ENOENT") || len(term.Placements()) != 0 {
+		t.Fatalf("primary image leaked into alternate page: %q", reply)
+	}
+	term.Feed([]byte("\x1b_Ga=T,i=5,C=1,f=32,s=1,v=1;AAD//w==\x1b\\"))
+	if pics := term.Placements(); len(pics) != 1 || pics[0].Image.RGBA != "\x00\x00\xff\xff" {
+		t.Fatal("alternate page did not display its own pixels")
+	}
+	term.Feed([]byte("\x1b[?1049l"))
+	if pics := term.Placements(); len(pics) != 1 || pics[0].Image.RGBA != "\xff\x00\x00\xff" {
+		t.Fatal("alternate page replaced primary pixels")
+	}
+	for _, selectPage := range []string{"\x1bc", "\x1b[?47h"} {
+		reply := term.Feed([]byte(selectPage + "\x1b_Ga=p,i=5;\x1b\\"))
+		if len(term.Placements()) != 0 || !strings.Contains(string(reply), ";ENOENT") {
+			t.Fatalf("RIS retained an image on page %q: %q", selectPage, reply)
+		}
+	}
+}
+
+func TestGraphicsCursorUsesCellAspectAndScrollsAtBottom(t *testing.T) {
+	term := newTerm(t, 9, 4)
+	term.Feed([]byte("\x1b_Ga=T,i=1,f=24,s=17,v=17;" + strings.Repeat("AAAA", 17*17) + "\x1b\\"))
+	pics := term.Placements()
+	cursor := picture(t, term).Metadata().Cursor
+	if len(pics) != 1 || pics[0].Columns != 3 || pics[0].Rows != 2 || cursor.Column != 3 || cursor.Row != 1 {
+		t.Fatalf("17px square must occupy three 8px columns and two 16px rows: %+v", cursor)
+	}
+	term.Feed([]byte("\x1b[4;2H\x1b_Ga=p,i=1,c=4;\x1b\\"))
+	pics = term.Placements()
+	cursor = picture(t, term).Metadata().Cursor
+	if len(pics) == 0 || cursor.Column != 5 || cursor.Row != 3 {
+		t.Fatalf("bottom placement failed to scroll: %+v", cursor)
+	}
+	if last := pics[len(pics)-1]; last.Column != 1 || last.Row != 2 || last.Columns != 4 || last.Rows != 2 {
+		t.Fatalf("expected a 32px square anchored one row above the bottom, got (%d,%d) %dx%d", last.Column, last.Row, last.Columns, last.Rows)
+	}
+	term.Feed([]byte("\x1b[2;6H\x1b_Ga=p,i=1,r=2;\x1b\\"))
+	if cursor := picture(t, term).Metadata().Cursor; cursor.Column != 0 || cursor.Row != 3 {
+		t.Fatalf("right edge must wrap once after the last image row: %+v", cursor)
+	}
+}
+
+func TestGraphicsCapacityRejectsNewIDsButAllowsReplacement(t *testing.T) {
+	term := newTerm(t, 4, 2)
+	for i := 1; i <= 256; i++ {
+		reply := term.Feed([]byte($"\x1b_Ga=t,i={i},f=32,s=1,v=1;/wAA/w==\x1b\\"))
+		if !strings.Contains(string(reply), ";OK") {
+			t.Fatalf("asset %d: %q", i, reply)
+		}
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=t,i=257,f=32,s=1,v=1;AAD//w==\x1b\\")); !strings.Contains(string(reply), ";ENOSPC") {
+		t.Fatalf("asset limit: %q", reply)
+	}
+	term.Feed([]byte("\x1b_Ga=T,i=1,p=7,C=1,f=32,s=1,v=1;AAD//w==\x1b\\"))
+	term.Feed([]byte(strings.Repeat("\x1b_Ga=p,i=1,C=1;\x1b\\", 255)))
+	before := term.Placements()
+	if len(before) != 256 || before[0].Image.RGBA != "\x00\x00\xff\xff" {
+		t.Fatal("placing a single replacement asset 256 times failed")
+	}
+	seen := make(map[uint32]bool)
+	for _, pic := range before {
+		if pic.ID == 0 || (seen[pic.ID] ?? false) {
+			t.Fatalf("non-unique local placement ID: %d", pic.ID)
+		}
+		seen[pic.ID] = true
+	}
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=1;\x1b\\")); !strings.Contains(string(reply), ";ENOSPC") {
+		t.Fatalf("placement limit: %q", reply)
+	}
+	term.Feed([]byte("\x1b_Ga=T,i=1,p=7,C=1,f=32,s=1,v=1;/wAA/w==\x1b\\"))
+	if pics := term.Placements(); len(pics) != 1 || pics[0].Image.RGBA != "\xff\x00\x00\xff" || before[0].Image.RGBA != "\x00\x00\xff\xff" {
+		t.Fatal("retransmission must retire every prior placement without mutating old pictures")
+	}
+}
+
+func compressedGraphics(t testing.TB, header string, height int) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	w := zlib.NewWriter(&data)
+	var row [2048*4]byte
+	for range height {
+		if _, err := w.Write(row[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload := base64.StdEncoding.EncodeToString(data.Bytes())
+	prefix := $"\x1b_Ga=T,{header}C=1,c=2,r=2,f=32,s=2048,v={height},o=z,"
+	var input []byte
+	for len(payload) > 4096 {
+		input = append(input, prefix+"m=1;"+payload[:4096]+"\x1b\\"...)
+		prefix = "\x1b_G"
+		payload = payload[4096:]
+	}
+	return append(input, prefix+"m=0;"+payload+"\x1b\\"...)
+}
+
+func TestGraphicsPageBudgetIncludesCropsAndAnonymousPixels(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	term.Feed(compressedGraphics(t, "i=61,", 2048))
+	term.Feed([]byte("\x1b[S"))
+	term.Feed(compressedGraphics(t, "", 1024))
+	pics := term.Placements()
+	if len(pics) != 2 || pics[0].Image.Height != 1024 || pics[1].Image.Height != 1024 {
+		t.Fatal("the cropped and anonymous images must both be visible at the page limit")
+	}
+	// The named source costs 16 MiB, its crop 8 MiB and the anonymous image 8 MiB.
+	tiny := []byte("\x1b_Ga=t,i=62,f=32,s=1,v=1;AAD//w==\x1b\\")
+	if reply := term.Feed(tiny); !strings.Contains(string(reply), ";ENOSPC") {
+		t.Fatalf("accepted four extra bytes: %q", reply)
+	}
+	term.Feed([]byte("\x1b_Ga=d,d=i,i=61;\x1b\\"))
+	if reply := term.Feed(tiny); !strings.Contains(string(reply), ";OK") {
+		t.Fatalf("removing a crop did not free its bytes: %q", reply)
+	}
+	term.Feed([]byte("\x1b_Ga=p,i=61,c=2,r=2,C=1;\x1b\\"))
+	if pics := term.Placements(); len(pics) != 2 || pics[1].Image.Height != 2048 {
+		t.Fatal("scrolling a placement destroyed the original image")
+	}
+	// A second put is free until scrolling would turn both into 8 MiB
+	// crops alongside the 16 MiB source and a 4 MiB anonymous crop.
+	term.Feed([]byte("\x1b_Ga=p,i=61,c=2,r=2,C=1;\x1b\\"))
+	if len(term.Placements()) != 3 {
+		t.Fatal("put charged an already retained source again")
+	}
+	term.Feed([]byte("\x1b[S"))
+	if pics := term.Placements(); len(pics) != 2 || pics[0].Image.Height != 512 || pics[1].Image.Height != 1024 {
+		t.Fatal("scroll must keep the crops that fit without exceeding the page budget")
+	}
+}
+
+func TestGraphicsAbandonsPartialTransferAtPageAndStreamBoundaries(t *testing.T) {
+	for _, boundary := range []string{"\x1b[?47h", "\x1bc", ""} {
+		term := newTerm(t, 4, 2)
+		term.Feed([]byte("\x1b_Ga=T,i=3,f=32,s=1,v=1,m=1;/wAA\x1b\\"))
+		if boundary == "" {
+			term.Finish()
+		} else {
+			term.Feed([]byte(boundary))
+		}
+		term.Feed([]byte("\x1b_Gm=0;/w==\x1b\\"))
+		if len(term.Placements()) != 0 {
+			t.Fatalf("partial image crossed the boundary %q", boundary)
+		}
+	}
+}
+
+func TestGraphicsUppercaseDeleteFreesOnlyTheLastMatchedPlacement(t *testing.T) {
+	term := newTerm(t, 6, 3)
+	term.Feed([]byte("\x1b_Ga=T,i=1,p=1,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\"))
+	term.Feed([]byte("\x1b_Ga=p,i=1,p=2,C=1;\x1b\\\x1b_Ga=d,d=I,i=1,p=1;\x1b\\"))
+	if len(term.Placements()) != 1 {
+		t.Fatal("placement selector removed the wrong number of placements")
+	}
+	term.Feed([]byte("\x1b_Ga=d,d=a;\x1b\\\x1b_Ga=d,d=I,i=1,p=9;\x1b\\"))
+	if len(term.Placements()) != 0 {
+		t.Fatal("delete all left a visible image")
+	}
+	term.Feed([]byte("\x1b_Ga=p,i=1,p=2,C=1;\x1b\\"))
+	if len(term.Placements()) != 1 {
+		t.Fatal("unmatched selector or lowercase all freed a reusable source")
+	}
+	term.Feed([]byte("\x1b_Ga=d,d=A;\x1b\\"))
+	if reply := term.Feed([]byte("\x1b_Ga=p,i=1;\x1b\\")); len(term.Placements()) != 0 || !strings.Contains(string(reply), ";ENOENT") {
+		t.Fatalf("uppercase all did not release visible images: %q", reply)
+	}
+}

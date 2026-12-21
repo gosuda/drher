@@ -1,0 +1,131 @@
+package vt_test
+
+import (
+	"bytes"
+	"compress/zlib"
+	"crypto/sha256"
+	"encoding/base64"
+	"image"
+	"image/png"
+	"strings"
+	"testing"
+)
+
+func kittyPNG(t *testing.T, src image.Image) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := png.Encode(&out, src); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(out.Bytes())
+}
+
+func TestKittyDirectPNGWaitsForLastChunkAndKeepsStraightAlpha(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	const rgba = "\xfe\x07\x63\x11\x10\x20\x30\x00"
+	src := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	copy(src.Pix, rgba)
+	data := kittyPNG(t, src)
+	first := "\x1b_Ga=T,t=d,f=100,i=29,p=7,c=2,r=1,C=1,m=1;" + data[:12] + "\x1b\\" +
+		"\x1b_Gm=1;" + data[12:24] + "\x1b\\"
+	if reply := term.Feed([]byte(first)); len(reply) != 0 || len(term.Placements()) != 0 {
+		t.Fatalf("partial PNG replied %q or displayed", reply)
+	}
+	var reply []byte
+	for _, b := range []byte("\x1b_Gm=0,q=0;" + data[24:] + "\x1b\\") {
+		reply = append(reply, term.Feed([]byte{b})...)
+	}
+	pics := term.Placements()
+	if string(reply) != "\x1b_Gi=29,p=7;OK\x1b\\" || len(pics) != 1 {
+		t.Fatalf("final reply %q, placements %d", reply, len(pics))
+	}
+	img := pics[0].Image
+	key := sha256.Sum256([]byte("\x00\x00\x00\x02\x00\x00\x00\x01" + rgba))
+	if img.Width != 2 || img.Height != 1 || img.RGBA != rgba || img.Key != key {
+		t.Fatalf("PNG returned %dx%d, pixels %x, key %x", img.Width, img.Height, img.RGBA, img.Key)
+	}
+}
+
+func kittyZlib(t *testing.T, raw string) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	writer := zlib.NewWriter(&out)
+	if _, err := writer.Write([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func TestKittyCompressedRGBRequiresExactlyOneIntactStream(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	const start = "\x1b_Ga=T,i=41,f=24,s=1,v=1,o=z;"
+	good := kittyZlib(t, "\x10\x20\x30")
+	bad := bytes.Clone(good)
+	bad[len(bad)-1] ^= 1
+	for _, stream := range [][]byte{bad, good[:len(good)-1], append(bytes.Clone(good), 0), kittyZlib(t, strings.Repeat("x", 8192))} {
+		reply := term.Feed([]byte(start + base64.StdEncoding.EncodeToString(stream) + "\x1b\\"))
+		if string(reply) != "\x1b_Gi=41;EINVAL\x1b\\" || len(term.Placements()) != 0 {
+			t.Fatalf("malformed zlib stream %x replied %q or displayed", stream, reply)
+		}
+	}
+	reply := term.Feed([]byte(start + base64.StdEncoding.EncodeToString(good) + "\x1b\\"))
+	pics := term.Placements()
+	if string(reply) != "\x1b_Gi=41;OK\x1b\\" || len(pics) != 1 || pics[0].Image.RGBA != "\x10\x20\x30\xff" {
+		t.Fatalf("valid compressed RGB replied %q, placements %d", reply, len(pics))
+	}
+}
+
+func TestKittyRejectsInvalidTransmissionsBeforeCommit(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	oversize := kittyPNG(t, image.NewGray(image.Rect(0, 0, 4097, 1)))
+	for _, control := range []string{
+		"s=1,v=1,t=f;AQIDBA==", "s=1,v=1,t=t;AQIDBA==", "s=1,v=1,t=s;AQIDBA==",
+		"s=1,v=1,f=8;AQIDBA==", "s=1,v=1,o=x;AQIDBA==", "s=1,v=1,s=1;AQIDBA==",
+		"s=1,v=1;AQID", "s=1,v=1;AQIDBAU=", "s=1,v=1;AQIDB@==", "s=1,v=1;AQIDBB==",
+		"s=1,v=1;AQID\r\nBA==", "s=1,v=1,p=4294967296;AQIDBA==",
+		"s=4097,v=1,m=1;AQID", "s=2048,v=2049,m=1;AQID", "s=4294967297,v=1;AQIDBA==",
+		"f=100;" + oversize, "f=100;AAAA", "s=1025,v=1,f=24;" + strings.Repeat("AAAA", 1025),
+	} {
+		reply := term.Feed([]byte("\x1b_Ga=T,i=73,q=1," + control + "\x1b\\"))
+		if string(reply) != "\x1b_Gi=73;EINVAL\x1b\\" || len(term.Placements()) != 0 {
+			t.Fatalf("control %.48q replied %q or displayed", control, reply)
+		}
+	}
+	atLimit := "\x1b_Ga=T,i=73,s=1024,v=1,f=24,c=1,r=1;" + strings.Repeat("AAAA", 1024) + "\x1b\\"
+	reply := term.Feed([]byte(atLimit))
+	pics := term.Placements()
+	if string(reply) != "\x1b_Gi=73;OK\x1b\\" || len(pics) != 1 || pics[0].Image.Width != 1024 {
+		t.Fatalf("4096-byte chunk replied %q, placements %d", reply, len(pics))
+	}
+}
+
+func TestKittyFailedContinuationDropsTheWholeTransmission(t *testing.T) {
+	const first = "\x1b_Ga=T,i=31,s=1,v=1,m=1;AQID\x1b\\"
+	for _, last := range []string{"\x1b_Gi=31,m=0;BA==\x1b\\", "\x1b_Gm=0;BA==\x18", "\x1b_Gm=0;!!!!\x1b\\"} {
+		term := newTerm(t, 8, 3)
+		term.Feed([]byte(first + last + "\x1b_Gm=0;BA==\x1b\\"))
+		if len(term.Placements()) != 0 {
+			t.Fatalf("failed continuation %q committed or leaked its prefix", last)
+		}
+		reply := term.Feed([]byte(first + "\x1b_Gm=0,q=1;BA==\x1b\\"))
+		pics := term.Placements()
+		if len(reply) != 0 || len(pics) != 1 || pics[0].Image.RGBA != "\x01\x02\x03\x04" {
+			t.Fatalf("quiet retry replied %q, placements %d", reply, len(pics))
+		}
+	}
+}
+
+func TestKittyQuietAndQueryDoNotPublishOrEchoData(t *testing.T) {
+	term := newTerm(t, 8, 3)
+	input := "\x1b_Ga=q,i=1,s=1,v=1,f=24;AAAA\x1b\\" +
+		"\x1b_Ga=T,i=2,t=f,q=2;L3RtcC9waWM=\x1b\\" +
+		"\x1b_Ga=q,i=3,q=2,s=1,v=1;AQIDBA==\x1b\\" +
+		"\x1b_Gi=4,s=1,v=1;AQIDBA==\x1b\\"
+	reply := term.Feed([]byte(input))
+	if string(reply) != "\x1b_Gi=1;OK\x1b\\\x1b_Gi=4;OK\x1b\\" || len(term.Placements()) != 0 {
+		t.Fatalf("queries, indirect data and default transmit replied %q or displayed", reply)
+	}
+}

@@ -1,0 +1,85 @@
+package vt
+
+// Strict growth grows a page's tables for a reflow write. A growth
+// that Ghostty's grownCapacity refuses reports false before anything
+// mutates, so the caller can split the page instead. The print path
+// keeps increase (terminal_usage.lgo) and its max-limit set growths;
+// neither runs here.
+
+// tryIncrease is increase for a strict write (a reflow cell): it grows
+// table d as grownCapacity allows and reports false, before mutating
+// capacity, sets, usage or cursor references, when that growth is out
+// of space (Ghostty grownCapacity OutOfSpace). The print path keeps
+// increase and its max-limit set growths; neither runs here.
+func (s *span) tryIncrease(d dimension) bool {
+	c, ok := s.grownCapacity(s.capacity, d)
+	if !ok {
+		return false
+	}
+	// resetLinksStrict repacks the live link strings into the string
+	// table at its new size, so grow that field in the candidate
+	// until the repack fits; failing here still mutates nothing.
+	for !s.repackFits(c.stringBytes) {
+		next, ok := s.grownCapacity(c, stringTable)
+		if !ok {
+			return false
+		}
+		c = next
+	}
+	s.capacity = c
+	if len(s.styles.items) != 0 {
+		count := max(s.capacity.styles, len(s.styles.buckets))
+		s.styles.rebuild(count, s.usage.styles)
+	}
+	active := s.cursorLink
+	if active != nil {
+		s.releaseLink(active, 1)
+		s.cursorLink = nil
+	}
+	if temp := s.resizeLink; temp != nil {
+		s.releaseLink(temp, 1)
+		s.resizeLink = nil
+	}
+	if style := s.resizeStyle; style != (ink{}) {
+		s.releaseStyle(style, 1)
+		s.resizeStyle = ink{}
+	}
+	s.resetLinksStrict()
+	// Ghostty's cursorPageReplaced re-adds the cursor hyperlink once
+	// with startHyperlinkOnce and drops it on failure.
+	if active != nil && s.tryLink(active, 0) == tableCount {
+		s.usage.takeLink(active)
+		s.cursorLink = active
+	}
+	return true
+}
+
+// tryInitStyles initializes the styles set for a strict write,
+// growing the styles table first when it has no capacity yet. It
+// reports false when that growth is out of space.
+func (s *span) tryInitStyles() bool {
+	x := &s.styles
+	if len(x.items) != 0 {
+		return true
+	}
+	if s.capacity.styles == 0 && !s.tryIncrease(styleTable) {
+		return false
+	}
+	x.init(s.capacity.styles)
+	return true
+}
+
+// tryInitLinks initializes the links set for a strict write,
+// growing the link table first when it has no capacity yet. It
+// reports false when that growth is out of space.
+func (s *span) tryInitLinks() bool {
+	x := &s.links
+	if len(x.items) != 0 {
+		return true
+	}
+	if s.capacity.linkBytes == 0 && !s.tryIncrease(linkTable) {
+		return false
+	}
+	x.init(s.capacity.linkBytes / linkItem)
+	return true
+}

@@ -1,0 +1,171 @@
+//go:build parity
+
+package vt
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+// Directed witnesses for bitmap-word packing, where a page holds enough
+// chunks in total but no word holds the next allocation. The oracle packs
+// these cells in "PageList resize reflow moves a row that packs worse on
+// its own" (G/PageList.zig:21197-21263): their chunk lengths are
+// packingSequence, and each chunk is four U+0301 marks after a base cell.
+
+// packingSequence is the oracle's 17-cell chunk sequence (233 chunks).
+var packingSequence = []int{16, 13, 13, 13, 13, 13, 13, 16, 16, 16, 13, 10, 16, 10, 13, 16, 13}
+
+// packingCell is one cell holding chunks grapheme chunks: a base cell
+// plus four combining marks per chunk.
+func packingCell(chunks int) string {
+	return "a" + strings.Repeat("\u0301", 4*chunks)
+}
+
+func packingSequenceText() string {
+	var b strings.Builder
+	for _, chunks := range packingSequence {
+		b.WriteString(packingCell(chunks))
+	}
+	return b.String()
+}
+
+// packingSplitFeed is the 200-column feed of the reflow witness. It
+// saturates the first page with 1663 links (see saturatedSplitFeed),
+// pads to row 231, then prints one logical line:
+//
+//   - source row 231: a 12-chunk cell, 159 plain cells, the 17-cell
+//     sequence, 23 plain cells;
+//   - source row 232 (the wrap): sixteen 16-chunk cells, link 1664,
+//     10 plain cells.
+//
+// Reflow to 160 columns puts the 12-chunk cell on the first destination
+// row of the line and the sequence, the 23 plain cells, the sixteen
+// 16-chunk cells and link 1664 on the next. Behind the 12-chunk prefix
+// the 489 grapheme chunks of that row pack into the destination page's
+// eight grapheme words (8192 bytes); the row alone needs nine. Writing
+// link 1664 fails on the saturated destination page, so Ghostty moves
+// the row to a new page and grows that page's grapheme table from the
+// old page (8192 to 16384 bytes, G/PageList.zig:2782-2821).
+func packingSplitFeed() string {
+	var b strings.Builder
+	for range 8 {
+		b.WriteString(strings.Repeat(pageSplitLinkCell, 200) + "\r\n")
+	}
+	b.WriteString(strings.Repeat(pageSplitLinkCell, 63) + pageSplitCloseLink)
+	b.WriteString(strings.Repeat("x", 137) + "\r\n")
+	b.WriteString(strings.Repeat("a\r\n", 221))
+	b.WriteString(packingCell(12))
+	b.WriteString(strings.Repeat("x", 159))
+	b.WriteString(packingSequenceText())
+	b.WriteString(strings.Repeat("x", 23))
+	for range 16 {
+		b.WriteString(packingCell(16))
+	}
+	b.WriteString(pageSplitLinkCell + pageSplitCloseLink + strings.Repeat("x", 10))
+	return b.String()
+}
+
+// TestPageSplitReflowPackedRowGrowsFromOldPage is the directed prefix
+// packing witness above. It differs from the saturated-link tests in
+// terminal_split_parity_test.lgo by the grapheme prefix and the packed
+// row: a count-only fit check passes for the moved row (489 of 512
+// chunks), so only trial packing against the new page, grown from the
+// old page, matches the oracle record.
+func TestPageSplitReflowPackedRowGrowsFromOldPage(t *testing.T) {
+	caps := [2]int{MaxHistoryRows, MaxHistoryCells}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	steps := []pageStep{
+		{text: packingSplitFeed()},
+		{size: screen.Size{Columns: 160, Rows: 232}},
+	}
+	if err := probe.compare(steps, screen.Size{Columns: 200, Rows: 232}, caps); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// packingFixedGrowFeed writes, on the alternate screen at 200 columns,
+// plain rows on the first two pages, the 17-cell sequence as the last
+// row of the second page, and sixteen 16-chunk cells as the first row
+// of the third page. Each of those rows prints alone inside its page's
+// 8192 grapheme bytes.
+func packingFixedGrowFeed() string {
+	var b strings.Builder
+	b.WriteString("\x1b[?47h")
+	for row := 1; row <= 461; row++ {
+		fmt.Fprintf(&b, "\x1b[%d;1Ha", row)
+	}
+	fmt.Fprintf(&b, "\x1b[462;1H%s", packingSequenceText())
+	b.WriteString("\x1b[463;1H")
+	for range 16 {
+		b.WriteString(packingCell(16))
+	}
+	return b.String()
+}
+
+// TestPageSplitFixedGrowBackfillPackingStopsShort grows the alternate
+// screen to 1000 columns. The third page's first row backfills the last
+// cloned page of the second page, which already holds the sequence row:
+// 489 chunks in total fit the grapheme table, but the sixteen 16-chunk
+// cells pack into nine words behind the sequence (see
+// packingSequence), so the backfill stops short and the row starts a
+// fresh page at the same grapheme capacity (G/PageList.zig:3342-3368).
+// The same two rows on one fresh page would fail with no row taken and
+// grow instead; printing them on one source page grows its grapheme
+// table past 8192 bytes, and the clone inherits that larger capacity,
+// so the backfill is the reachable fixed-grow packing failure for this
+// sequence.
+func TestPageSplitFixedGrowBackfillPackingStopsShort(t *testing.T) {
+	caps := [2]int{MaxHistoryRows, MaxHistoryCells}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	steps := []pageStep{
+		{text: packingFixedGrowFeed()},
+		{size: screen.Size{Columns: 1000, Rows: 512}},
+	}
+	if err := probe.compare(steps, screen.Size{Columns: 200, Rows: 512}, caps); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPageSplitFixedGrowBackfillCursorHold(t *testing.T) {
+	caps := [2]int{MaxHistoryRows, MaxHistoryCells}
+	probe := openPageProbe(t, caps)
+	defer probe.close(t)
+	const first = "\x1b]8;id=a;x\a"
+	const second = "\x1b]8;id=b;x\a"
+	const held = "\x1b]8;id=c;x\a"
+	const nextRow = "\x1b[44;1H"
+	const home = "\x1b[H"
+	var styles strings.Builder
+	for i := range 102 {
+		fmt.Fprintf(&styles, "\x1b[38;2;%d;0;2mX", i)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"distinct link", first + "A" + pageSplitCloseLink + nextRow + second + "B" + pageSplitCloseLink + home + held},
+		{"shared link", first + strings.Repeat("A", 101) + pageSplitCloseLink + nextRow + second + "B" + pageSplitCloseLink + home + first},
+		{"replaced page", first + "A" + pageSplitCloseLink + nextRow + second + "B" + pageSplitCloseLink + held},
+		{"link strings", nextRow + "\x1b]8;id=b;" + strings.Repeat("x", 1025) + "\aB" + pageSplitCloseLink + home +
+			"\x1b]8;id=" + strings.Repeat("c", 512) + ";" + strings.Repeat("x", 512) + "\a"},
+		{"style", styles.String() + "\x1b[m" + nextRow + "\x1b[3mB\x1b[m" + home + "\x1b[1m"},
+	} {
+		steps := []pageStep{
+			{text: "\x1b[?7l"},
+			{size: screen.Size{Columns: 1022, Rows: 45}},
+			{text: "\x1b[45;1H\n\n\x1b[3J" + home + tc.body},
+			{size: screen.Size{Columns: 1023, Rows: 45}},
+			{text: pageSplitCloseLink + "\x1b[?7h\x1b[44;1023Hxy\x1b[?7l"},
+			{size: screen.Size{Columns: 1024, Rows: 45}},
+		}
+		if err := probe.compare(steps, screen.Size{Columns: 1024, Rows: 45}, caps); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}

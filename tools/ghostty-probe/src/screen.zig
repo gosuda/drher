@@ -2,10 +2,15 @@ const std = @import("std");
 const vt = @import("ghostty-vt");
 const Writer = std.Io.Writer;
 pub const max_cells: usize = 1 << 20;
+/// A script dump repeats identical rows by reference, so it bounds rows, not cells.
+pub const max_script_rows: usize = 1 << 14;
 const SnapshotError = Writer.Error || error{ MissingRow, MissingCluster, MissingHyperlink, HistoryLimitExceeded };
 
-pub fn write(w: *Writer, s: *const vt.Screen) SnapshotError!void {
-    if (s.pages.total_rows > max_cells / s.pages.cols) return error.HistoryLimitExceeded;
+pub const Format = enum { full, script };
+
+pub fn write(w: *Writer, s: *const vt.Screen, format: Format) SnapshotError!void {
+    const limit = if (format == .script) max_script_rows else max_cells / s.pages.cols;
+    if (s.pages.total_rows > limit) return error.HistoryLimitExceeded;
     const c = s.cursor;
     try w.print("cursor {d} {d} {s} {d} {d}\nprotection {s}\npen", .{
         c.y, c.x, @tagName(c.cursor_style), @intFromBool(c.pending_wrap), @intFromBool(c.protected), @tagName(s.protected_mode),
@@ -44,9 +49,37 @@ pub fn write(w: *Writer, s: *const vt.Screen) SnapshotError!void {
     } else try w.writeAll("saved -\n");
     const history = s.pages.total_rows - s.pages.rows;
     try w.print("history {d}\n", .{history});
+    if (format == .script) {
+        // The backing pages: rows, then the capacity (rows, columns, styles,
+        // grapheme bytes, string bytes, hyperlink bytes, hyperlink cells),
+        // then the table usage that PageList.growCapacity reads, then the
+        // dead styles and hyperlinks the sets have not deleted (their ids
+        // below next_id that no cell uses).
+        try w.writeAll("pages");
+        var node = s.pages.pages.first;
+        while (node) |n| : (node = n.next) {
+            const cap = n.capacity();
+            const page = n.page();
+            const u = page.usage();
+            const dead_styles = @as(usize, page.styles.next_id) - 1 - page.styles.living;
+            const dead_links = @as(usize, page.hyperlink_set.next_id) - 1 - page.hyperlink_set.living;
+            try w.print(" {d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}", .{
+                n.rows(),            cap.rows,             cap.cols,             cap.styles,    cap.grapheme_bytes,
+                cap.string_bytes,    cap.hyperlink_bytes,  cap.hyperlink_cells,  u.styles.used, u.grapheme_bytes.used,
+                u.string_bytes.used, u.hyperlink_set.used, u.hyperlink_map.used, dead_styles,   dead_links,
+            });
+        }
+        try w.writeByte('\n');
+    }
     var rows = s.pages.rowIterator(.right_down, .{ .screen = .{} }, null);
-    for (0..history) |y| try writeRow(w, rows.next() orelse return error.MissingRow, y);
-    for (0..s.pages.rows) |y| try writeRow(w, rows.next() orelse return error.MissingRow, y);
+    for ([_]usize{ history, s.pages.rows }) |count| {
+        var previous: ?WrittenRow = null;
+        for (0..count) |y| {
+            const pin = rows.next() orelse return error.MissingRow;
+            const written = try writeRow(w, pin, y, previous, format);
+            if (format == .script) previous = written;
+        }
+    }
 }
 
 fn writeCharset(w: *Writer, state: vt.Screen.CharsetState) !void {
@@ -57,34 +90,79 @@ fn writeCharset(w: *Writer, state: vt.Screen.CharsetState) !void {
     });
 }
 
-fn writeRow(w: *Writer, pin: vt.Pin, y: usize) !void {
+const WrittenRow = struct {
+    pin: vt.Pin,
+    storage: enum { plain, styled, indirect } = .plain,
+
+    fn include(self: *WrittenRow, cell: *const vt.Cell) void {
+        if (cell.hyperlink or cell.hasGrapheme()) {
+            self.storage = .indirect;
+        } else if (self.storage == .plain and cell.hasStyling()) {
+            self.storage = .styled;
+        }
+    }
+
+    fn repeats(self: WrittenRow, pin: vt.Pin, cells: []const vt.Cell) bool {
+        if (self.storage == .indirect) return false;
+        if (self.storage == .styled and self.pin.node != pin.node) return false;
+        const last = self.pin.node.page().getCells(self.pin.rowAndCell().row);
+        return std.mem.eql(u8, std.mem.sliceAsBytes(cells), std.mem.sliceAsBytes(last));
+    }
+};
+
+fn writeRow(w: *Writer, pin: vt.Pin, y: usize, previous: ?WrittenRow, format: Format) !WrittenRow {
     const page = pin.node.page();
     const row = pin.rowAndCell().row;
     try w.print("row {d} wrap={d} cont={d} {s}\n", .{
         y, @intFromBool(row.wrap), @intFromBool(row.wrap_continuation), @tagName(row.semantic_prompt),
     });
-    for (page.getCells(row), 0..) |*cell, x| {
-        try w.print("c {d} ", .{x});
-        const cp = cell.codepoint();
-        if (cp == 0) try w.writeByte('-') else try w.print("U+{X:0>4}", .{cp});
-        if (cell.hasGrapheme()) {
-            const cluster = page.lookupGrapheme(cell) orelse return error.MissingCluster;
-            for (cluster) |extra| try w.print(",U+{X:0>4}", .{extra});
+    const cells = page.getCells(row);
+    if (previous) |prev| {
+        if (prev.repeats(pin, cells)) {
+            try w.writeAll("same-cells\n");
+            return .{ .pin = pin, .storage = prev.storage };
         }
+    }
+    var written: WrittenRow = .{ .pin = pin };
+    var x: usize = 0;
+    while (x < cells.len) {
+        const cell = &cells[x];
+        written.include(cell);
+        try w.print("c {d} ", .{x});
+        try writeGlyph(w, page, cell);
         try w.print(" {s}", .{@tagName(cell.wide)});
-        const style: vt.Style = if (cell.hasStyling()) page.styles.get(page.memory, cell.style_id).* else .{};
-        try writeStyle(w, style, switch (cell.content_tag) {
-            .bg_color_palette => .{ .palette = cell.content.color_palette.data },
-            .bg_color_rgb => rgb: {
-                const value = cell.content.color_rgb;
-                break :rgb .{ .rgb = .{ .r = value.r, .g = value.g, .b = value.b } };
-            },
-            .codepoint, .codepoint_grapheme => style.bg_color.value(),
-        });
+        try writeCellStyle(w, page, cell);
         try w.writeByte(' ');
         if (cell.hyperlink) try writeLink(w, page, cell) else try w.writeByte('-');
         try w.print(" {d} {s} {d}\n", .{ @intFromBool(cell.protected), @tagName(cell.semantic_content), @backingInt(cell.content_tag) });
+        const start = x;
+        x += 1;
+        if (format == .script and !cell.hyperlink and !cell.hasGrapheme() and cell.wide == .narrow) {
+            while (x < cells.len and std.mem.eql(u8, std.mem.asBytes(cell), std.mem.asBytes(&cells[x]))) x += 1;
+            if (x - start > 1) try w.print("repeat-cells {d} {d}\n", .{ start, x - start });
+        }
     }
+    return written;
+}
+
+fn writeGlyph(w: *Writer, page: *const vt.Page, cell: *const vt.Cell) !void {
+    const cp = cell.codepoint();
+    if (cp == 0) try w.writeByte('-') else try w.print("U+{X:0>4}", .{cp});
+    if (!cell.hasGrapheme()) return;
+    const cluster = page.lookupGrapheme(cell) orelse return error.MissingCluster;
+    for (cluster) |extra| try w.print(",U+{X:0>4}", .{extra});
+}
+
+fn writeCellStyle(w: *Writer, page: *const vt.Page, cell: *const vt.Cell) !void {
+    const style: vt.Style = if (cell.hasStyling()) page.styles.get(page.memory, cell.style_id).* else .{};
+    try writeStyle(w, style, switch (cell.content_tag) {
+        .bg_color_palette => .{ .palette = cell.content.color_palette.data },
+        .bg_color_rgb => rgb: {
+            const value = cell.content.color_rgb;
+            break :rgb .{ .rgb = .{ .r = value.r, .g = value.g, .b = value.b } };
+        },
+        .codepoint, .codepoint_grapheme => style.bg_color.value(),
+    });
 }
 
 fn writeLink(w: *Writer, page: *const vt.Page, cell: *const vt.Cell) !void {

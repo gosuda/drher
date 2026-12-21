@@ -1,0 +1,274 @@
+package vt
+
+import (
+	"strconv"
+
+	"github.com/gosuda/drher/screen"
+)
+
+const (
+	xtgettcapMaxKeyBytes = 8
+	xtgettcapInlineCaps  = 16
+)
+
+type dcsKind byte
+
+const (
+	dcsIgnored dcsKind = iota
+	dcsDECRQSS
+	dcsXTGETTCAP
+)
+
+type dcsRequest struct {
+	kind    dcsKind
+	setting [maxDECRQSSBytes]byte
+	n       int
+	hexHi   byte
+	haveHi  bool
+	key     [xtgettcapMaxKeyBytes]byte
+	keyLen  int
+	keyBad  bool
+	inline  [xtgettcapInlineCaps]uint16
+	stagedN int
+	staged  []uint16
+}
+
+func (e *emulator) DCSHook(s BorrowedSequence) {
+	e.dcs = dcsRequest{}
+	if s.Private != 0 || s.Final != 'q' {
+		return
+	}
+	intermediates := string(s.Intermediates)
+	if intermediates == "$" {
+		e.dcs.kind = dcsDECRQSS
+	}
+	if intermediates == "+" {
+		e.dcs.kind = dcsXTGETTCAP
+	}
+}
+
+func (e *emulator) DCSPut(c byte) {
+	switch e.dcs.kind {
+	case dcsDECRQSS:
+		if e.dcs.n == len(e.dcs.setting) {
+			e.dcs.kind = dcsIgnored
+			return
+		}
+		e.dcs.setting[e.dcs.n] = c
+		e.dcs.n++
+	case dcsXTGETTCAP:
+		e.capabilityByte(c)
+	}
+}
+
+func (e *emulator) DCSUnhook(end Terminator) {
+	if end != Overflow {
+		switch e.dcs.kind {
+		case dcsDECRQSS:
+			e.settingReply()
+		case dcsXTGETTCAP:
+			e.flushCapabilities()
+		}
+	}
+	e.dcs = dcsRequest{}
+}
+
+func (e *emulator) settingReply() {
+	var buf [256]byte
+	dst := append(buf[:0], "\x1bP1$r"...)
+	replies, ok := e.appendSetting(dst, e.dcs.setting[:e.dcs.n])
+	if !ok {
+		e.writeReplyString("\x1bP0$r\x1b\\")
+		return
+	}
+	e.writeReply(append(replies, "\x1b\\"...))
+}
+
+func (e *emulator) appendSetting(dst []byte, setting []byte) ([]byte, bool) {
+	switch string(setting) {
+	case "m":
+		return append(e.appendSGR(dst), 'm'), true
+	case "r":
+		return append(appendRange(dst, e.top, e.bottom), 'r'), true
+	case "s":
+		if !e.dec[69] {
+			return dst, false
+		}
+		return append(appendRange(dst, e.left, e.right), 's'), true
+	case " q":
+		return e.appendCursorStyle(dst), true
+	case ">4m":
+		dst = append(dst, ">4;"...)
+		dst = strconv.AppendUint(dst, uint64(e.modifyKeys), 10)
+		return append(dst, 'm'), true
+	}
+	return dst, false
+}
+
+func appendRange(dst []byte, first, last int) []byte {
+	dst = strconv.AppendInt(dst, int64(first+1), 10)
+	dst = append(dst, ';')
+	return strconv.AppendInt(dst, int64(last+1), 10)
+}
+
+func (e *emulator) appendCursorStyle(dst []byte) []byte {
+	style := 2
+	switch e.shape {
+	case screen.CursorUnderline:
+		style = 4
+	case screen.CursorBar:
+		style = 6
+	}
+	if e.dec[12] {
+		style--
+	}
+	dst = strconv.AppendInt(dst, int64(style), 10)
+	return append(dst, " q"...)
+}
+
+func (e *emulator) appendSGR(dst []byte) []byte {
+	p := &e.pen
+	dst = append(dst, '0')
+	dst = appendFlag(dst, p.Attributes&screen.Bold != 0, "1")
+	dst = appendFlag(dst, p.Attributes&screen.Faint != 0, "2")
+	dst = appendFlag(dst, p.Attributes&screen.Italic != 0, "3")
+	dst = appendUnderline(dst, p.Underline)
+	dst = appendFlag(dst, p.Attributes&screen.Overline != 0, "53")
+	dst = appendFlag(dst, p.Attributes&screen.Blink != 0, "5")
+	dst = appendFlag(dst, p.Attributes&screen.Inverse != 0, "7")
+	dst = appendFlag(dst, p.Attributes&screen.Invisible != 0, "8")
+	dst = appendFlag(dst, p.Attributes&screen.Strikethrough != 0, "9")
+	dst = appendColor(dst, p.Foreground, '3', "9")
+	return appendColor(dst, p.Background, '4', "10")
+}
+
+func appendFlag(dst []byte, on bool, code string) []byte {
+	if !on {
+		return dst
+	}
+	dst = append(dst, ';')
+	return append(dst, code...)
+}
+
+func appendUnderline(dst []byte, u screen.Underline) []byte {
+	switch u {
+	case screen.NoUnderline:
+		return dst
+	case screen.SingleUnderline:
+		return append(dst, ";4"...)
+	}
+	dst = append(dst, ";4:"...)
+	return strconv.AppendUint(dst, uint64(u), 10)
+}
+
+func appendColor(dst []byte, c screen.Color, layer byte, bright string) []byte {
+	switch c.Kind {
+	case screen.Palette:
+		index := int(c.RedOrIndex)
+		switch {
+		case index >= 16:
+			dst = append(dst, ';', layer, '8', ':', '5', ':')
+			return strconv.AppendInt(dst, int64(index), 10)
+		case index >= 8:
+			dst = append(dst, ';')
+			dst = append(dst, bright...)
+			return strconv.AppendInt(dst, int64(index-8), 10)
+		}
+		dst = append(dst, ';', layer)
+		return strconv.AppendInt(dst, int64(index), 10)
+	case screen.RGB:
+		dst = append(dst, ';', layer, '8', ':', '2', ':', ':')
+		dst = strconv.AppendInt(dst, int64(c.RedOrIndex), 10)
+		dst = append(dst, ':')
+		dst = strconv.AppendInt(dst, int64(c.Green), 10)
+		dst = append(dst, ':')
+		return strconv.AppendInt(dst, int64(c.Blue), 10)
+	}
+	return dst
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	}
+	return 0, false
+}
+
+func (e *emulator) capabilityByte(c byte) {
+	if c == ';' {
+		e.stageCapabilityKey()
+		return
+	}
+	if e.dcs.keyBad {
+		return
+	}
+	v, ok := hexNibble(c)
+	if !ok {
+		e.dcs.keyBad = true
+		return
+	}
+	if !e.dcs.haveHi {
+		e.dcs.hexHi, e.dcs.haveHi = v, true
+		return
+	}
+	e.dcs.haveHi = false
+	if e.dcs.keyLen == len(e.dcs.key) {
+		e.dcs.keyBad = true
+		return
+	}
+	e.dcs.key[e.dcs.keyLen] = e.dcs.hexHi<<4 | v
+	e.dcs.keyLen++
+}
+
+func (e *emulator) stageCapabilityKey() {
+	if !e.dcs.keyBad && !e.dcs.haveHi && e.dcs.keyLen > 0 {
+		if idx, ok := lookupTerminfoCap(e.dcs.key[:e.dcs.keyLen]); ok {
+			if e.dcs.stagedN < len(e.dcs.inline) {
+				e.dcs.inline[e.dcs.stagedN] = idx
+				e.dcs.stagedN++
+			} else {
+				e.dcs.staged = append(e.dcs.staged, idx)
+			}
+		}
+	}
+	e.dcs.keyLen, e.dcs.keyBad, e.dcs.haveHi = 0, false, false
+}
+
+func (e *emulator) flushCapabilities() {
+	e.stageCapabilityKey()
+	for i := range e.dcs.stagedN {
+		e.emitCapability(e.dcs.inline[i])
+	}
+	for _, idx := range e.dcs.staged {
+		e.emitCapability(idx)
+	}
+}
+
+func (e *emulator) emitCapability(idx uint16) {
+	if int(idx) >= len(terminfoCaps) {
+		return
+	}
+	c := terminfoCaps[idx]
+	var buf [256]byte
+	dst := append(buf[:0], "\x1bP1+r"...)
+	dst = appendHexString(dst, c.name)
+	if c.value != "" {
+		dst = append(dst, '=')
+		dst = appendHexString(dst, c.value)
+	}
+	dst = append(dst, "\x1b\\"...)
+	e.writeReply(dst)
+}
+
+func appendHexString(dst []byte, s string) []byte {
+	const digits = "0123456789ABCDEF"
+	for i := range len(s) {
+		dst = append(dst, digits[s[i]>>4], digits[s[i]&15])
+	}
+	return dst
+}
