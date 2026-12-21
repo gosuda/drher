@@ -260,10 +260,17 @@ func AppendHello(dst []byte, h const *Hello, sections []Option) ([]byte, error) 
 	if !validPeerMode(h.PeerMode, h.Client) {
 		return dst, Invalid
 	}
+	if err := validateHelloSectionTags(sections, h.Low, h.High); err != nil {
+		return dst, err
+	}
 	keep := len(dst)
 	dst, n := reserveHeader(dst)
 	dst = appendFixed[Hello](dst, *h)
-	dst = appendSections(dst, sections)?
+	next, err := appendSections(dst, n, sections)
+	if err != nil {
+		return dst[:keep], err
+	}
+	dst = next
 	out, err := finishHeader(dst, n, Selected{}, Header{Op: 1})
 	if err != nil {
 		return dst[:keep], err
@@ -275,10 +282,17 @@ func AppendWelcome(dst []byte, w const *Welcome, sections []Option) ([]byte, err
 	if err := w.validate(); err != nil {
 		return dst, err
 	}
+	if err := validateWelcomeSectionTags(sections, w.Version); err != nil {
+		return dst, err
+	}
 	keep := len(dst)
 	dst, n := reserveHeader(dst)
 	dst = appendFixed[Welcome](dst, *w)
-	dst = appendSections(dst, sections)?
+	next, err := appendSections(dst, n, sections)
+	if err != nil {
+		return dst[:keep], err
+	}
+	dst = next
 	out, err := finishHeader(dst, n, Selected{}, Header{Op: 2})
 	if err != nil {
 		return dst[:keep], err
@@ -330,10 +344,38 @@ type Option struct {
 	Value const []byte
 }
 
-func appendSections(dst []byte, sections []Option) ([]byte, error) {
+func validateHelloSectionTags(sections []Option, low, high uint16) error {
+	var last uint16
+	for _, sec := range sections {
+		if sec.Tag <= last || sec.Tag < low || sec.Tag > high {
+			return Invalid
+		}
+		last = sec.Tag
+	}
+	return nil
+}
+
+func validateWelcomeSectionTags(sections []Option, version uint16) error {
+	if len(sections) > 1 {
+		return Invalid
+	}
+	for _, sec := range sections {
+		if sec.Tag != version {
+			return Invalid
+		}
+	}
+	return nil
+}
+
+func appendSections(dst []byte, n int, sections []Option) ([]byte, error) {
 	var o optionalFields
 	for _, sec := range sections {
-		dst = o.append(dst, sec.Tag, sec.Value, NegotiationLimit-uint32(len(dst)))?
+		frameLen := uint32(len(dst) - n)
+		space := uint32(0)
+		if frameLen < NegotiationLimit {
+			space = uint32(NegotiationLimit) - frameLen
+		}
+		dst = o.append(dst, sec.Tag, sec.Value, space)?
 	}
 	return dst, nil
 }
