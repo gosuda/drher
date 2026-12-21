@@ -28,6 +28,7 @@ INVARIANT ReachStallClosesWriter
 PROPERTY ReachSilentCloseAfterWelcomeFinish
 PROPERTY ReachJudgeLengthWithWelcomeWriter
 PROPERTY ReachAdmitWhileWriterBusy
+PROPERTY ReachStartTreeWithPartialInput
 PROPERTY ReachEofBeforeWelcomeFinishes
 PROPERTY ReachReversedWelcomes
 PROPERTY ReachLateArrivalDiscarded

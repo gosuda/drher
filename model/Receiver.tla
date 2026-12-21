@@ -136,6 +136,8 @@ FinishFrame ==
 StartTree ==
     /\ wframe = "none" /\ welcome = 1 /\ latched = "none" /\ state # "closed" /\ state # "reconnect"
     /\ ~(state = "empty" /\ received = 4) \* A held or buffered length is judged before any other normal start.
+    /\ state # "checking" \* A complete buffered answer is processed before any other normal start.
+    /\ ~(state = "ready" /\ bytes = 46) \* A complete buffered Input is admitted before any other normal start.
     /\ wframe' = "tree" /\ stall' = 0
     /\ UNCHANGED <<header, timer, elapsed, progress, state, cause, latched, replied, bytes, received, consumed, trace>>
 StartFailure ==
@@ -270,6 +272,7 @@ FailureWaitsForWriter == [][(wframe # "failure" /\ wframe' = "failure") => wfram
 NoNormalFrameAfterFatal == [][(wframe = "none" /\ wframe' \in {"welcome", "tree"}) => latched = "none"]_vars
 CompleteBeforeTerminal == [][state = "checking" => state' \in {"checking", "ready"} /\ cause' = "none"]_vars
 CompleteReadyBeforeTerminal == [][(state = "ready" /\ bytes = 46) => (state' \in {"ready", "admitted"} /\ cause' = "none")]_vars
+NoTreeStartWithUnprocessedFrame == [][(wframe = "none" /\ wframe' = "tree") => /\ state # "checking" /\ ~(state = "ready" /\ bytes = 46) /\ ~(state = "empty" /\ received = 4)]_vars
 ReceiveClockEndsAtRejection == [][state = "stopped" => UNCHANGED <<timer, elapsed>>]_vars
 RestartRetiresHandshakes ==
     [][instance' # instance =>

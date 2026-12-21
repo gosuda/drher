@@ -30,6 +30,7 @@ ReachStallClosesWriter == ~(cause = "stall" /\ latched = "none" /\ state = "clos
 ReachSilentCloseAfterWelcomeFinish == [][~(wframe = "welcome" /\ welcome = 1 /\ state = "empty" /\ received = 4 /\ length' = 0 /\ JudgeLength /\ cause' = "silent")]_vars
 ReachJudgeLengthWithWelcomeWriter == [][~(wframe = "welcome" /\ welcome = 1 /\ state = "empty" /\ received = 4 /\ JudgeLength)]_vars
 ReachAdmitWhileWriterBusy == [][~(state = "ready" /\ bytes = 46 /\ wframe = "tree" /\ AdmitInput /\ state' = "admitted")]_vars
+ReachStartTreeWithPartialInput == [][~(state = "ready" /\ bytes = 1 /\ wframe = "none" /\ wframe' = "tree")]_vars
 ReachEofBeforeWelcomeFinishes == [][~(wframe = "welcome" /\ Eof /\ cause' = "eof" /\ trace' = <<>>)]_vars
 
 ReachReversedWelcomes == [][~(owner = 2 /\ att[2].clientPhase = "installed" /\ att[1].epoch = 1 /\ att[2].epoch = 2 /\ att[1].clientPhase = "waiting" /\ att'[1].clientPhase = "arrived")]_vars
