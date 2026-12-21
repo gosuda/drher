@@ -237,6 +237,14 @@ func (s *idSet) match(id uint64) error {
 	return Invalid
 }
 
+// scope limits cap Views at 128 and Panes at 512 (checkCounts and the session
+// shares in AppendTree/DecodeTree), inside idSet's 512-slot list and its 8x64
+// seen bits, so one scope-wide set per kind holds every disclosed ID.
+type scopeIDs struct {
+	views idSet
+	panes idSet
+}
+
 func checkNodeEnc(n NodeEnc, depth int, scope uint8, leaves *idSet) error {
 	if depth > 32 || n.Tag > 1 {
 		return Invalid
@@ -326,11 +334,23 @@ func checkViewEnc(v ViewEnc, scope uint8, leaves *idSet) error {
 	return checkNodeEnc(v.Root, 0, scope, leaves)
 }
 
-func checkProjectEnc(p ProjectEnc, scope uint8, scopeRem *Counts) error {
+func validProjectName(b const []byte) bool {
+	if uint64(len(b)) > 255 || !validUTF8(b) {
+		return false
+	}
+	for _, c := range b {
+		if c == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func checkProjectEnc(p ProjectEnc, scope uint8, scopeRem *Counts, ids *scopeIDs) error {
 	if !validHandle(p.ID) || scopeOf(p.ID) != scope {
 		return Invalid
 	}
-	if uint64(len(p.Name)) > 255 || !validUTF8(p.Name) || !forbidControls(p.Name) {
+	if !validProjectName(p.Name) {
 		return Invalid
 	}
 	if len(p.Views) > int(scopeRem.Views) || len(p.Panes) > int(scopeRem.Panes) {
@@ -338,26 +358,18 @@ func checkProjectEnc(p ProjectEnc, scope uint8, scopeRem *Counts) error {
 	}
 	scopeRem.Views -= uint16(len(p.Views))
 	scopeRem.Panes -= uint16(len(p.Panes))
-	views := idSet{max: 128}
 	leaves := idSet{max: 512}
 	for _, v := range p.Views {
-		if err := views.add(v.ID); err != nil {
-			return err
-		}
-		if err := checkViewEnc(v, scope, &leaves); err != nil {
-			return err
-		}
+		ids.views.add(v.ID)?
+		checkViewEnc(v, scope, &leaves)?
 	}
 	if len(p.Panes) != leaves.n {
 		return Invalid
 	}
 	for _, pn := range p.Panes {
-		if err := checkPaneEnc(pn, scope); err != nil {
-			return err
-		}
-		if err := leaves.match(pn.ID); err != nil {
-			return err
-		}
+		checkPaneEnc(pn, scope)?
+		ids.panes.add(pn.ID)?
+		leaves.match(pn.ID)?
 	}
 	return nil
 }
@@ -376,11 +388,12 @@ func checkScopeEnc(sc ScopeEnc, shareRem *Counts) error {
 	scopeRem.Projects -= uint16(len(sc.Projects))
 	scopeRem.Parks -= uint16(len(sc.Parks))
 	projIDs := idSet{max: 64}
+	ids := scopeIDs{views: idSet{max: 128}, panes: idSet{max: 512}}
 	for _, p := range sc.Projects {
 		if err := projIDs.add(p.ID); err != nil {
 			return err
 		}
-		if err := checkProjectEnc(p, scope, &scopeRem); err != nil {
+		if err := checkProjectEnc(p, scope, &scopeRem, &ids); err != nil {
 			return err
 		}
 	}

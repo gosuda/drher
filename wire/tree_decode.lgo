@@ -102,20 +102,23 @@ func DecodeTree(frame const []byte, s Selected) (TreeView, error) {
 }
 
 // scopeState carries one scope's shares, the budget the scope has left, and
-// the ID lists of the scope and of the project being read.
+// the ID lists for the scope being read. proj, view, pane, and park are
+// scope-wide for the scope being read; leaf is reset per project in
+// validateProject for the exact leaf-to-pane check.
 type scopeState struct {
 	scope uint8
 	share Counts
 	rem   Counts
 	proj  idSet
 	view  idSet
+	pane  idSet
 	leaf  idSet
 	park  idSet
 }
 
 func validateScope(f *fields, shareRem *Counts) (uint64, error) {
 	layout := scopeHandle.readID(f)?
-	st := scopeState{scope: scopeOf(layout), proj: idSet{max: 64}, view: idSet{max: 128}, leaf: idSet{max: 512}, park: idSet{max: 512}}
+	st := scopeState{scope: scopeOf(layout), proj: idSet{max: 64}, view: idSet{max: 128}, pane: idSet{max: 512}, leaf: idSet{max: 512}, park: idSet{max: 512}}
 	readFixed[Counts](f, &st.share)?
 	checkCounts(st.share)?
 	deductCounts(shareRem, st.share)?
@@ -149,10 +152,9 @@ func validateProject(f *fields, st *scopeState) error {
 	}
 	st.proj.add(id)?
 	name := f.text(255)?
-	if !forbidControls(name) {
+	if !validProjectName(name) {
 		return Invalid
 	}
-	st.view = idSet{max: 128}
 	st.leaf = idSet{max: 512}
 	nviews := f.listCount(128, 21)?
 	if nviews > st.rem.Views {
@@ -173,6 +175,7 @@ func validateProject(f *fields, st *scopeState) error {
 		if scopeOf(pn.ID) != st.scope {
 			return Invalid
 		}
+		st.pane.add(pn.ID)?
 		st.leaf.match(pn.ID)?
 	}
 	return nil
