@@ -315,7 +315,7 @@ func TestModuleImports(t *testing.T) {
 		"internal/parity", "internal/boundary", "internal/sigexec", "internal/wayland/ui",
 		"cmd/drher", "cmd/drher-gui",
 	}
-	if err := checkMatrix(t.Context(), "../..", roots, nil) != nil {
+	if err := checkMatrix(t.Context(), "../..", roots, nil); err != nil {
 		t.Fatal(err)
 	}
 }
