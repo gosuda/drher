@@ -54,12 +54,13 @@ func defaultAttachRunner(peer *client.Peer, folder string, dest Destination, std
 		return mapWireError(err, fallbackUnreached(dest))
 	}
 
-	if isInTTY {
-		orig, rerr := enterAttachRaw(int(inFile.Fd()))
+	if isInTTY && inFile != nil {
+		inFD := int(inFile.Fd())
+		orig, rerr := enterAttachRaw(inFD)
 		if rerr != nil {
 			return diagnostic{ExitFailed, "Failed", "cannot configure terminal"}
 		}
-		defer restoreAttachRaw(int(inFile.Fd()), orig)
+		defer restoreAttachRaw(inFD, orig)
 	}
 	if isOutTTY {
 		_, _ = io.WriteString(o.stdout, "\x1b[?1049h\x1b[?25l\x1b[2J")
@@ -78,16 +79,16 @@ func defaultAttachRunner(peer *client.Peer, folder string, dest Destination, std
 	return diagnostic{}
 }
 
-func asTerminalFile(rw any) (*os.File, bool) {
+func asTerminalFile(rw any) (*os.File?, bool) {
 	f, ok := rw.(*os.File)
-	if !ok || f == nil {
+	if !ok {
 		return nil, false
 	}
 	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
 	return f, err == nil
 }
 
-func attachTermSize(outFile *os.File, isTTY bool) wire.Size {
+func attachTermSize(outFile *os.File?, isTTY bool) wire.Size {
 	if !isTTY || outFile == nil {
 		return defaultPaneSize()
 	}
@@ -116,7 +117,7 @@ func enterAttachRaw(fd int) (*unix.Termios, error) {
 	return orig, nil
 }
 
-func restoreAttachRaw(fd int, orig *unix.Termios) {
+func restoreAttachRaw(fd int, orig *unix.Termios?) {
 	if orig != nil {
 		_ = unix.IoctlSetTermios(fd, unix.TCSETS, orig)
 	}
@@ -207,9 +208,9 @@ func runAttachedSession(
 	peer *client.Peer,
 	paneID, watchID uint64,
 	stdin io.Reader,
-	inFile *os.File,
+	inFile *os.File?,
 	isInTTY bool,
-	outFile *os.File,
+	outFile *os.File?,
 	isOutTTY bool,
 	stdout io.Writer,
 ) error {
@@ -226,7 +227,7 @@ func runAttachedSession(
 	return nil
 }
 
-func pumpAttachInput(ctx context.Context, stdin io.Reader, inFile *os.File, isInTTY bool, out chan<- []byte) {
+func pumpAttachInput(ctx context.Context, stdin io.Reader, inFile *os.File?, isInTTY bool, out chan<- []byte) {
 	defer close(out)
 	if stdin == nil {
 		return
@@ -277,7 +278,7 @@ func driveAttachedLoop(
 	peer *client.Peer,
 	paneID, watchID uint64,
 	inCh <-chan []byte,
-	outFile *os.File,
+	outFile *os.File?,
 	isOutTTY bool,
 	stdout io.Writer,
 ) {
