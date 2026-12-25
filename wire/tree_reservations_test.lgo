@@ -10,8 +10,8 @@ import (
 
 func buildReservationTreeFrame(t *testing.T, scopes []ScopeEnc) []byte {
 	t.Helper()
-	hostSel := Selected{Role: Host, Version: 1, Epoch: 1, Limits: DefaultLimits()}
-	frame, err := AppendTree(nil, hostSel, scopes)
+	sel := Selected{Version: 1, Epoch: 1, Limits: MaxLimits}
+	frame, err := AppendTree(nil, sel, scopes)
 	if err != nil {
 		t.Fatalf("AppendTree: %v", err)
 	}
@@ -66,12 +66,12 @@ func baselineReservedScope() ScopeEnc {
 }
 
 func TestTreeSnapshotValidatesReservationsAndPreservesPriorSnapshot(t *testing.T) {
-	clientSel := Selected{Role: Client, Version: 1, Epoch: 1, Limits: DefaultLimits()}
+	sel := Selected{Version: 1, Epoch: 1, Limits: MaxLimits}
 	var snap TreeSnapshot
 
 	good := baselineReservedScope()
 	goodFrame := buildReservationTreeFrame(t, []ScopeEnc{good})
-	if err := snap.Apply(goodFrame, clientSel); err != nil {
+	if err := snap.Apply(goodFrame, sel); err != nil {
 		t.Fatalf("Apply(valid pane reservation): %v", err)
 	}
 	beforeView, ok := snap.View()
@@ -80,23 +80,18 @@ func TestTreeSnapshotValidatesReservationsAndPreservesPriorSnapshot(t *testing.T
 	}
 	savedRaw := bytes.Clone([]byte(beforeView.Raw))
 
-	// 1. Wrong owner project (reservation claims project 10 owns pane 3).
 	wrongOwner := baselineReservedScope()
 	wrongOwner.Parks[0].Project = 10
 
-	// 2. Missing target pane (reservation targets nonexistent pane 99).
 	missingTarget := baselineReservedScope()
 	missingTarget.Parks[0].Target = 99
 
-	// 3. Omitted pane charge (0,0,0,1 instead of 0,0,1,1).
 	omittedCharge := baselineReservedScope()
 	omittedCharge.Parks[0].Charge = Counts{Projects: 0, Views: 0, Panes: 0, Parks: 1}
 
-	// 4. Retained active watch on reserved pane 3.
 	retainedWatch := baselineReservedScope()
 	retainedWatch.Projects[0].Panes[0].Watch = 7
 
-	// 5. Second reservation affecting the same view 2.
 	doubleView := baselineReservedScope()
 	doubleView.Parks = append(doubleView.Parks, ParkEnc{
 		ID:          5,
@@ -115,11 +110,10 @@ func TestTreeSnapshotValidatesReservationsAndPreservesPriorSnapshot(t *testing.T
 		"double_view":    doubleView,
 	} {
 		frame := buildReservationTreeFrame(t, []ScopeEnc{bad})
-		// Structural codec decode still succeeds independently.
-		if _, err := DecodeTree(frame, clientSel); err != nil {
+		if _, err := DecodeTree(frame, sel); err != nil {
 			t.Fatalf("%s unexpectedly failed structural DecodeTree: %v", name, err)
 		}
-		if err := snap.Apply(frame, clientSel); !errors.Is(err, Invalid) {
+		if err := snap.Apply(frame, sel); !errors.Is(err, Invalid) {
 			t.Fatalf("%s: snap.Apply = %v, want Invalid", name, err)
 		}
 		afterView, stillOK := snap.View()
@@ -130,7 +124,7 @@ func TestTreeSnapshotValidatesReservationsAndPreservesPriorSnapshot(t *testing.T
 }
 
 func TestTreeSnapshotAcceptsViewAndProjectSubtreeCharges(t *testing.T) {
-	clientSel := Selected{Role: Client, Version: 1, Epoch: 1, Limits: DefaultLimits()}
+	sel := Selected{Version: 1, Epoch: 1, Limits: MaxLimits}
 	sc := ScopeEnc{
 		Layout: 1,
 		Limits: Counts{Projects: 2, Views: 3, Panes: 4, Parks: 2},
@@ -188,7 +182,7 @@ func TestTreeSnapshotAcceptsViewAndProjectSubtreeCharges(t *testing.T) {
 	}
 	var snap TreeSnapshot
 	frame := buildReservationTreeFrame(t, []ScopeEnc{sc})
-	if err := snap.Apply(frame, clientSel); err != nil {
+	if err := snap.Apply(frame, sel); err != nil {
 		t.Fatalf("Apply(view + project parks): %v", err)
 	}
 }

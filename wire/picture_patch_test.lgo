@@ -2,28 +2,28 @@ package wire
 
 import (
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gosuda/drher/screen"
 )
 
 func TestFullPictureRoundTripsBlankUnitInitialWatchAndPostRejectRecovery(t *testing.T) {
-	hostSel := Selected{Role: Host, Version: 1, Epoch: 1, Limits: DefaultLimits()}
-	clientSel := Selected{Role: Client, Version: 1, Epoch: 1, Limits: DefaultLimits()}
+	sel := Selected{Version: 1, Epoch: 1, Limits: MaxLimits}
 
 	blank, err := screen.New(screen.Size{Columns: 1, Rows: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Initial watch full picture on a blank 1x1 grid.
-	enc := FullPicture(7, 1, 1, blank, hostSel.Limits)
+	enc := FullPicture(7, 1, 1, blank, sel.Limits)
 	if enc.Head.Base != 0 || enc.Head.From != (SourceSize{}) || len(enc.Moves) != 0 || len(enc.Spans) != 1 {
 		t.Fatalf("initial FullPicture head/spans invalid: head=%+v spans=%d", enc.Head, len(enc.Spans))
 	}
-	frame, err := AppendPicture(nil, hostSel, enc)
+	frame, err := AppendPicture(nil, sel, enc)
 	if err != nil {
 		t.Fatalf("AppendPicture(blank 1x1 initial): %v", err)
 	}
-	decoded, err := DecodePicture(frame, clientSel)
+	decoded, err := DecodePicture(frame, sel)
 	if err != nil {
 		t.Fatalf("DecodePicture(blank 1x1 initial): %v", err)
 	}
@@ -37,19 +37,19 @@ func TestFullPictureRoundTripsBlankUnitInitialWatchAndPostRejectRecovery(t *test
 
 	// Simulate positive-base Reject recovery: host must emit a fresh base-0 full picture
 	// at revision 3 even when the target screen is still a blank 1x1 grid.
-	rejFrame, err := AppendReject(nil, clientSel, RejectReq{Pane: 7, Watch: 1, Base: 1, Target: 2})
+	rejFrame, err := AppendReject(nil, sel, RejectReq{Pane: 7, Watch: 1, Base: 1, Target: 2})
 	if err != nil {
 		t.Fatalf("AppendReject: %v", err)
 	}
-	if _, _, base, _, err := DecodeAckOrRejectForTest(rejFrame, hostSel); err != nil || base != 1 {
+	if _, _, base, _, err := DecodeReject(rejFrame, sel); err != nil || base != 1 {
 		t.Fatalf("DecodeReject = (base=%d, err=%v), want (1, nil)", base, err)
 	}
-	recovery := FullPicture(7, 1, 3, screen.State{}, hostSel.Limits)
-	recFrame, err := AppendPicture(nil, hostSel, recovery)
+	recovery := FullPicture(7, 1, 3, screen.State{}, sel.Limits)
+	recFrame, err := AppendPicture(nil, sel, recovery)
 	if err != nil {
 		t.Fatalf("AppendPicture(post-Reject blank 1x1): %v", err)
 	}
-	recHead, err := DecodePicture(recFrame, clientSel)
+	recHead, err := DecodePicture(recFrame, sel)
 	if err != nil {
 		t.Fatalf("DecodePicture(post-Reject blank 1x1): %v", err)
 	}
@@ -62,12 +62,8 @@ func TestFullPictureRoundTripsBlankUnitInitialWatchAndPostRejectRecovery(t *test
 	}
 }
 
-func DecodeAckOrRejectForTest(frame const []byte, s Selected) (uint64, uint64, uint64, uint64, error) {
-	return DecodeReject(frame, s)
-}
-
 func TestCanonicalTitleStripsIncompleteUTF8SuffixAndRespectsPeerLimits(t *testing.T) {
-	fourByte := "\U0001f680" // 4-byte UTF-8 scalar
+	fourByte := "\U0001f680"
 	var ascii1023, ascii1020 [1023]byte
 	for i := range ascii1023 {
 		ascii1023[i] = 'a'
@@ -76,7 +72,7 @@ func TestCanonicalTitleStripsIncompleteUTF8SuffixAndRespectsPeerLimits(t *testin
 
 	raw1023Plus1 := (string(ascii1023[:]) + fourByte)[:1024]
 	canon1 := CanonicalTitle(raw1023Plus1)
-	if len(canon1) != 1023 || !utf8ValidBytes([]byte(canon1)) {
+	if len(canon1) != 1023 || !utf8.ValidString(canon1) {
 		t.Fatalf("1023+4[:1024] canonical len = %d, want 1023", len(canon1))
 	}
 
@@ -86,7 +82,6 @@ func TestCanonicalTitleStripsIncompleteUTF8SuffixAndRespectsPeerLimits(t *testin
 		t.Fatalf("1020+4[:1024] canonical len = %d, want 1024 ending in scalar", len(canon2))
 	}
 
-	// Smaller peer limit truncates at scalar boundary without mutating canon2.
 	small := TruncateUTF8(canon2, 1022)
 	if len(small) != 1020 {
 		t.Fatalf("TruncateUTF8(1020+4, 1022) len = %d, want 1020", len(small))
@@ -94,8 +89,4 @@ func TestCanonicalTitleStripsIncompleteUTF8SuffixAndRespectsPeerLimits(t *testin
 	if len(canon2) != 1024 {
 		t.Fatal("peer truncation mutated canonical title")
 	}
-}
-
-func utf8ValidBytes(b []byte) bool {
-	return validUTF8(b)
 }
