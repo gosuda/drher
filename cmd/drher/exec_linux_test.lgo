@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +62,6 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. drher open
 	code, out, errOut := runLiveCLI(t, "", "open", workDir)
 	if code != 0 || errOut != "" {
 		t.Fatalf("open: code=%d out=%q err=%q", code, out, errOut)
@@ -71,7 +71,6 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 		t.Fatalf("unexpected project handle %q", projHandle)
 	}
 
-	// 2. drher list --json -> extract initial pane handle
 	code, out, errOut = runLiveCLI(t, "", "list", "--json")
 	if code != 0 || errOut != "" {
 		t.Fatalf("list --json: code=%d out=%q err=%q", code, out, errOut)
@@ -94,7 +93,6 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 	}
 	pane1 := listed.Projects[0].Panes[0].Handle
 
-	// 3. drher view + drher split --down
 	code, out, errOut = runLiveCLI(t, "", "view", projHandle)
 	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "view-") {
 		t.Fatalf("view: code=%d out=%q err=%q", code, out, errOut)
@@ -105,7 +103,6 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 	}
 	pane2 := strings.TrimSpace(out)
 
-	// 4. drher send (TEXT + --paste + --key Enter + --json)
 	markerFile := filepath.Join(workDir, "cli-marker.txt")
 	code, out, errOut = runLiveCLI(t, "PASTE-OK",
 		"send", pane1, "--json",
@@ -126,7 +123,6 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// 5. drher close -> park handle -> drher restore -> pane2 handle
 	code, out, errOut = runLiveCLI(t, "", "close", pane2)
 	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "park-") {
 		t.Fatalf("close: code=%d out=%q err=%q", code, out, errOut)
@@ -138,16 +134,13 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 		t.Fatalf("restore: code=%d out=%q (want %q) err=%q", code, strings.TrimSpace(out), pane2, errOut)
 	}
 
-	// 6. Wrong daemon instance handle returns ExitNotReady (4)
 	code, _, errOut = runLiveCLI(t, "", "close", testPane1)
 	if code != int(ExitNotReady) {
 		t.Fatalf("wrong-instance close: code=%d err=%q, want 4", code, errOut)
 	}
 
-	// 7. Remote -m execution through drher connect bridge over in-memory pipe!
 	testRemoteBridgeViaConnect(t, host)
 
-	// 8. drher stop shuts down daemon cleanly
 	code, out, errOut = runLiveCLI(t, "", "stop")
 	if code != 0 || out != "" || errOut != "" {
 		t.Fatalf("stop: code=%d out=%q err=%q", code, out, errOut)
@@ -195,6 +188,8 @@ func TestCLIMachinesEscapesDisplayTextInPlainAndJSON(t *testing.T) {
 	t.Setenv("DRHER_TAILNET_SOCKET", sockPath)
 
 	body := `{"BackendState":"Running","Self":{"HostName":"dev\u001bbox","DNSName":"dev.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.1"],"Online":true,"InNetworkMap":true},"Peer":{"nodekey:1":{"HostName":"peer-1","DNSName":"peer1.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.2"],"Online":true}}}`
+	resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+		strconv.Itoa(len(body)) + "\r\n\r\n" + body
 	go func() {
 		for range 2 {
 			conn, aerr := ln.AcceptUnix()
@@ -203,7 +198,6 @@ func TestCLIMachinesEscapesDisplayTextInPlainAndJSON(t *testing.T) {
 			}
 			var reqBuf [256]byte
 			_, _ = conn.Read(reqBuf[:])
-			resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + body
 			_, _ = io.WriteString(conn, resp)
 			_ = conn.Close()
 		}
