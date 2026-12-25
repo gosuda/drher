@@ -271,7 +271,8 @@ func (t *Tracker) ObserveMark(now time.Duration) bool {
 		return false
 	}
 	if t.slot.Label == Working || t.slot.Label == NeedsYou {
-		t.slot.Label = Unknown
+		t.owner = ownerNone
+		t.slot = View{}
 	}
 	return t.settleDisplay(now)
 }
@@ -425,7 +426,7 @@ func (t *Tracker) Seen(person uint8, run, completion uint64) bool {
 	if t.exited || person >= MaxPersons || t.owner != ownerChannel {
 		return false
 	}
-	if t.slot.Label != Done || t.slot.Completion == 0 || run != t.slot.Run || completion != t.slot.Completion {
+	if t.slot.Label != Done && t.slot.Completion == 0 || t.slot.Label != Done || t.slot.Completion == 0 || run != t.slot.Run || completion != t.slot.Completion {
 		return false
 	}
 	bit := uint64(1) << person
