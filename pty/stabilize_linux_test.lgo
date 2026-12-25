@@ -1,0 +1,319 @@
+//go:build linux
+
+package pty
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestPTYStabilizeHelper(t *testing.T) {
+	mode := os.Getenv("DRHER_PTY_STABILIZE_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "inspect":
+		runInspectHelper()
+	case "hold":
+		runHoldHelper()
+	}
+	os.Exit(0)
+}
+
+func runInspectHelper() {
+	wd, err := os.Getwd()
+	if err != nil {
+		os.Exit(2)
+	}
+	ws, err := unix.IoctlGetWinsize(0, unix.TIOCGWINSZ)
+	if err != nil {
+		os.Exit(3)
+	}
+	marker := os.Getenv("DRHER_PARENT_MARKER")
+	_, _ = fmt.Fprintf(os.Stdout, "%s\n%dx%d\n%s\n", wd, ws.Col, ws.Row, marker)
+}
+
+func runHoldHelper() {
+	term, err := unix.IoctlGetTermios(0, unix.TCGETS)
+	if err != nil {
+		os.Exit(2)
+	}
+	term.Iflag &^= unix.IGNBRK | unix.BRKINT | unix.PARMRK | unix.ISTRIP | unix.INLCR | unix.IGNCR | unix.ICRNL | unix.IXON
+	term.Oflag &^= unix.OPOST
+	term.Lflag &^= unix.ECHO | unix.ECHONL | unix.ICANON | unix.ISIG | unix.IEXTEN
+	term.Cflag &^= unix.CSIZE | unix.PARENB
+	term.Cflag |= unix.CS8
+	if err := unix.IoctlSetTermios(0, unix.TCSETS, term); err != nil {
+		os.Exit(3)
+	}
+	gatePath := os.Getenv("DRHER_PTY_GATE")
+	outPath := os.Getenv("DRHER_PTY_OUT")
+	wantBytes, _ := strconv.Atoi(os.Getenv("DRHER_PTY_WANT"))
+	_, _ = os.Stdout.Write([]byte("R"))
+	for {
+		if _, err := os.Stat(gatePath); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h := sha256.New()
+	got := 0
+	buf := make([]byte, 4096)
+	for got < wantBytes {
+		n, rerr := os.Stdin.Read(buf[:min(len(buf), wantBytes-got)])
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			got += n
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	summary := fmt.Sprintf("%d:%s", got, hex.EncodeToString(h.Sum(nil)))
+	_ = os.WriteFile(outPath, []byte(summary), 0o600)
+}
+
+func TestStartConfigAppliesDirSizeAndEnv(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRHER_PARENT_MARKER", "inherited-marker")
+	t.Setenv("DRHER_PTY_STABILIZE_HELPER", "inspect")
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	args := []string{"-test.run=^TestPTYStabilizeHelper$"}
+
+	sessA, err := StartConfig(Config{
+		Name: exe,
+		Args: args,
+		Dir:  dirA,
+		Env:  nil,
+		Cols: 132,
+		Rows: 43,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sessA.Close() }()
+
+	sessB, err := StartConfig(Config{
+		Name: exe,
+		Args: args,
+		Dir:  dirB,
+		Env:  []string{"DRHER_PTY_STABILIZE_HELPER=inspect"},
+		Cols: 91,
+		Rows: 29,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sessB.Close() }()
+
+	outA := readAllPTY(t, sessA)
+	outB := readAllPTY(t, sessB)
+	checkInspectOutput(t, outA, dirA, "132x43", "inherited-marker")
+	checkInspectOutput(t, outB, dirB, "91x29", "")
+}
+
+func TestStartConfigRejectsInvalidBounds(t *testing.T) {
+	for _, tc := range [][2]uint16{{0, 24}, {80, 0}, {MaxCols + 1, 24}, {80, MaxRows + 1}} {
+		_, err := StartConfig(Config{Name: "/bin/true", Cols: tc[0], Rows: tc[1]})
+		var sizeErr *InvalidSizeError?
+		if !errors.As(err, &sizeErr) {
+			t.Fatalf("StartConfig(%dx%d): got %v, want *InvalidSizeError", tc[0], tc[1], err)
+		}
+	}
+}
+
+func readAllPTY(t *testing.T, sess *Session) string {
+	t.Helper()
+	data, err := io.ReadAll(sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, werr := sess.Wait()
+	if werr != nil || code != 0 {
+		t.Fatalf("Wait() = (%d, %v), want (0, nil)", code, werr)
+	}
+	return strings.ReplaceAll(string(data), "\r\n", "\n")
+}
+
+func checkInspectOutput(t *testing.T, got, wantDir, wantSize, wantMarker string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("short inspect output %q", got)
+	}
+	if lines[0] != wantDir || lines[1] != wantSize || lines[2] != wantMarker {
+		t.Fatalf("inspect output = %q, want dir=%q size=%q marker=%q", lines, wantDir, wantSize, wantMarker)
+	}
+}
+
+func TestWriteOnceAndWaitWritable(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	gatePath := filepath.Join(dir, "gate")
+	outPath := filepath.Join(dir, "out")
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 16384)
+	sum := sha256.Sum256(payload)
+	wantHash := hex.EncodeToString(sum[:])
+
+	sess, err := StartConfig(Config{
+		Name: exe,
+		Args: []string{"-test.run=^TestPTYStabilizeHelper$"},
+		Dir:  dir,
+		Env: []string{
+			"DRHER_PTY_STABILIZE_HELPER=hold",
+			"DRHER_PTY_GATE=" + gatePath,
+			"DRHER_PTY_OUT=" + outPath,
+			"DRHER_PTY_WANT=" + strconv.Itoa(len(payload)),
+		},
+		Cols: 80,
+		Rows: 24,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	var ready [1]byte
+	if _, err := io.ReadFull(sess, ready[:]); err != nil || ready[0] != 'R' {
+		t.Fatalf("ready handshake = (%q, %v)", ready, err)
+	}
+
+	sent, sawBlocked := floodUntilBlocked(t, sess, payload)
+	if !sawBlocked {
+		t.Fatalf("256 KiB payload accepted without blocking (%d bytes)", sent)
+	}
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancelShort()
+	if err := sess.WaitWritable(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitWritable while held = %v, want DeadlineExceeded", err)
+	}
+
+	if err := os.WriteFile(gatePath, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flushRemaining(t, sess, payload[sent:])
+	code, werr := sess.Wait()
+	if werr != nil || code != 0 {
+		t.Fatalf("Wait() = (%d, %v), want (0, nil)", code, werr)
+	}
+	gotSummary, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSummary := fmt.Sprintf("%d:%s", len(payload), wantHash)
+	if string(gotSummary) != wantSummary {
+		t.Fatalf("received %q, want %q", string(gotSummary), wantSummary)
+	}
+}
+
+func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) (int, bool) {
+	t.Helper()
+	sent := 0
+	for sent < len(payload) {
+		step := min(4096, len(payload)-sent)
+		n, blocked, err := sess.WriteOnce(payload[sent : sent+step])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent += n
+		if blocked {
+			return sent, true
+		}
+	}
+	return sent, false
+}
+
+func flushRemaining(t *testing.T, sess *Session, rest []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for len(rest) > 0 {
+		if err := sess.WaitWritable(ctx); err != nil {
+			t.Fatal(err)
+		}
+		n, blocked, err := sess.WriteOnce(rest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rest = rest[n:]
+		if !blocked && n == 0 {
+			t.Fatal("WriteOnce made zero progress without reporting blocked")
+		}
+	}
+}
+
+func TestFailedWaitFallbackReapsChildAndReleasesHandle(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origWait := waitChild
+	waitChild = func(_ *exec.Cmd) error {
+		return unix.EPERM
+	}
+	defer func() { waitChild = origWait }()
+
+	sess, err := StartConfig(Config{
+		Name: exe,
+		Args: []string{"-test.run=^TestPTYStabilizeHelper$"},
+		Dir:  t.TempDir(),
+		Env:  []string{"DRHER_PTY_STABILIZE_HELPER=inspect"},
+		Cols: 80,
+		Rows: 24,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(sess)
+	code, werr := sess.Wait()
+	if code != -1 || !errors.Is(werr, unix.EPERM) {
+		t.Fatalf("Wait() = (%d, %v), want (-1, EPERM)", code, werr)
+	}
+	var status unix.WaitStatus
+	if _, err := unix.Wait4(sess.Pid(), &status, unix.WNOHANG, nil); !errors.Is(err, unix.ECHILD) {
+		t.Fatalf("Wait4(%d) after fallback = %v, want ECHILD", sess.Pid(), err)
+	}
+	if err := sess.Close(); !errors.Is(err, unix.EPERM) {
+		t.Fatalf("Close() = %v, want EPERM", err)
+	}
+	checkNoPidfdOpen(t)
+	runtime.KeepAlive(sess)
+}
+
+func checkNoPidfdOpen(t *testing.T) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		target, lerr := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if lerr == nil && strings.Contains(target, "pidfd") {
+			t.Fatalf("unreleased pidfd descriptor %s -> %s", entry.Name(), target)
+		}
+	}
+}
