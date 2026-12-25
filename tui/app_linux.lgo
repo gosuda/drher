@@ -4,6 +4,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/signal"
@@ -21,6 +22,15 @@ import (
 	"github.com/gosuda/drher/session"
 	"github.com/gosuda/drher/wire"
 )
+
+const escapeIdleTimeout = 35 * time.Millisecond
+
+type pendingProportion struct {
+	first  uint64
+	second uint64
+	ratio  uint16
+	valid  bool
+}
 
 // Options configures an interactive TUI attachment session.
 type Options struct {
@@ -65,6 +75,7 @@ type App struct {
 	watches        map[uint64]uint64
 	watchInFlight  map[uint64]bool
 	resizeInFlight map[uint64]bool
+	desiredSizes   map[uint64]wire.Size
 	lastTreeSeq    uint64
 	parkReceipts   map[uint64]ParkReceipt
 
@@ -72,6 +83,7 @@ type App struct {
 	dragDiv       SplitDivider
 	dragOverrides map[[2]uint64]uint16
 	propInFlight  bool
+	propPending   pendingProportion
 }
 
 // Run enters raw alternate-screen mode with SGR mouse tracking on opts.Stdin/Stdout
@@ -111,6 +123,7 @@ func Run(ctx context.Context, peer *client.Peer, opts Options) error {
 		watches:        make(map[uint64]uint64),
 		watchInFlight:  make(map[uint64]bool),
 		resizeInFlight: make(map[uint64]bool),
+		desiredSizes:   make(map[uint64]wire.Size),
 		parkReceipts:   make(map[uint64]ParkReceipt),
 		dragOverrides:  make(map[[2]uint64]uint16),
 	}
@@ -217,6 +230,11 @@ func (a *App) driveEvents(
 	defer cancel()
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
+
+	escTimer := time.NewTimer(time.Hour)
+	escTimer.Stop()
+	defer escTimer.Stop()
+
 	a.triggerRedraw()
 
 	for {
@@ -240,10 +258,23 @@ func (a *App) driveEvents(
 			if !ok {
 				return nil
 			}
+			if !escTimer.Stop() {
+				select {
+				case <-escTimer.C:
+				default:
+				}
+			}
 			if a.handleInputChunk(ctx, chunk) {
-				dCtx, dCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = a.peer.Detach(dCtx)
-				dCancel()
+				a.detachGracefully()
+				return nil
+			}
+			if a.hasPendingEscape() {
+				escTimer.Reset(escapeIdleTimeout)
+			}
+			a.triggerRedraw()
+		case <-escTimer.C:
+			if a.flushPendingEscape(ctx) {
+				a.detachGracefully()
 				return nil
 			}
 			a.triggerRedraw()
@@ -252,6 +283,40 @@ func (a *App) driveEvents(
 			a.paint(out)
 		case <-a.redraw:
 			a.paint(out)
+		}
+	}
+}
+
+func (a *App) detachGracefully() {
+	dCtx, dCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = a.peer.Detach(dCtx)
+	dCancel()
+}
+
+func (a *App) hasPendingEscape() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.decoder.HasPendingEscape()
+}
+
+func (a *App) flushPendingEscape(ctx context.Context) bool {
+	for {
+		a.mu.Lock()
+		if !a.decoder.HasPendingEscape() {
+			a.mu.Unlock()
+			return false
+		}
+		a.decoder.PrefixArmed = a.prefixArmed
+		a.decoder.PaletteOpen = a.paletteOpen
+		a.decoder.ScrollMode = a.scrollMode
+		act, ok := a.decoder.FlushEscape()
+		a.prefixArmed = a.decoder.PrefixArmed
+		a.mu.Unlock()
+		if !ok {
+			return false
+		}
+		if a.executeAction(ctx, act) {
+			return true
 		}
 	}
 }
@@ -408,6 +473,7 @@ func (a *App) runAsyncWatch(ctx context.Context, paneID uint64, wantCols, wantRo
 
 func (a *App) scheduleAsyncResize(ctx context.Context, paneID uint64, cols, rows uint16) {
 	a.mu.Lock()
+	a.desiredSizes[paneID] = wire.Size{Columns: cols, Rows: rows}
 	rBusy, _ := a.resizeInFlight[paneID]
 	if rBusy {
 		a.mu.Unlock()
@@ -422,18 +488,51 @@ func (a *App) scheduleAsyncResize(ctx context.Context, paneID uint64, cols, rows
 			delete(a.resizeInFlight, paneID)
 			a.mu.Unlock()
 		}()
-		lCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		grant, err := a.peer.Acquire(lCtx, paneID)
-		cancel()
-		if err != nil {
-			return
-		}
-		rCtx, rCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		_ = a.peer.Resize(rCtx, paneID, grant.Lease, wire.Size{Columns: cols, Rows: rows})
-		_ = a.peer.Release(rCtx, paneID, grant.Lease)
-		rCancel()
-		a.triggerRedraw()
+		a.applyOwnedSizeLease(ctx, paneID)
 	})
+}
+
+func (a *App) applyOwnedSizeLease(ctx context.Context, paneID uint64) {
+	var leaseID uint64
+	if ls, ok := a.peer.Lease(paneID); ok && ls.Lease != 0 {
+		leaseID = ls.Lease
+	} else {
+		grant, err := a.peer.Acquire(ctx, paneID)
+		if err != nil {
+			if ls2, ok2 := a.peer.Lease(paneID); ok2 && ls2.Lease != 0 {
+				leaseID = ls2.Lease
+			} else {
+				return
+			}
+		} else {
+			leaseID = grant.Lease
+		}
+	}
+
+	for {
+		a.mu.Lock()
+		want, hasWant := a.desiredSizes[paneID]
+		a.mu.Unlock()
+		if !hasWant {
+			break
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = a.peer.Resize(rCtx, paneID, leaseID, want)
+		rCancel()
+
+		a.mu.Lock()
+		latest, _ := a.desiredSizes[paneID]
+		same := latest == want
+		a.mu.Unlock()
+		if same {
+			break
+		}
+	}
+
+	relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = a.peer.Release(relCtx, paneID, leaseID)
+	relCancel()
+	a.triggerRedraw()
 }
 
 func (a *App) handleInputChunk(ctx context.Context, chunk []byte) bool {
@@ -565,7 +664,7 @@ func (a *App) handleMouseEvent(ctx context.Context, ev MouseEvent) {
 		a.dragOverrides[[2]uint64{div.FirstPane, div.SecondPane}] = ratio
 		a.toast = formatRatioToast(ratio)
 		a.mu.Unlock()
-		a.dispatchProportionAsync(ctx, div.FirstPane, div.SecondPane, ratio, false)
+		a.enqueueProportionAsync(ctx, div.FirstPane, div.SecondPane, ratio)
 	case MouseRelease:
 		if !a.dragActive {
 			a.mu.Unlock()
@@ -577,7 +676,7 @@ func (a *App) handleMouseEvent(ctx context.Context, ev MouseEvent) {
 		a.dragOverrides[[2]uint64{div.FirstPane, div.SecondPane}] = ratio
 		a.toast = formatRatioToast(ratio)
 		a.mu.Unlock()
-		a.dispatchProportionAsync(ctx, div.FirstPane, div.SecondPane, ratio, true)
+		a.enqueueProportionAsync(ctx, div.FirstPane, div.SecondPane, ratio)
 	default:
 		a.mu.Unlock()
 	}
@@ -588,9 +687,10 @@ func formatRatioToast(ratio uint16) string {
 	return "Split ratio: " + strconv.Itoa(pct) + "% / " + strconv.Itoa(100-pct) + "%"
 }
 
-func (a *App) dispatchProportionAsync(ctx context.Context, first, second uint64, ratio uint16, final bool) {
+func (a *App) enqueueProportionAsync(ctx context.Context, first, second uint64, ratio uint16) {
 	a.mu.Lock()
-	if !final && a.propInFlight {
+	a.propPending = pendingProportion{first: first, second: second, ratio: ratio, valid: true}
+	if a.propInFlight {
 		a.mu.Unlock()
 		return
 	}
@@ -598,24 +698,52 @@ func (a *App) dispatchProportionAsync(ctx context.Context, first, second uint64,
 	a.mu.Unlock()
 
 	a.spawnAsync(func() {
-		defer func() {
+		for {
 			a.mu.Lock()
-			a.propInFlight = false
+			req := a.propPending
+			if !req.valid {
+				a.propInFlight = false
+				a.mu.Unlock()
+				a.syncSelectionAndWatches(ctx)
+				a.triggerRedraw()
+				return
+			}
+			a.propPending.valid = false
 			a.mu.Unlock()
-		}()
+
+			a.sendProportionWithFreshSerial(ctx, req)
+			a.triggerRedraw()
+		}
+	})
+}
+
+func (a *App) sendProportionWithFreshSerial(ctx context.Context, req pendingProportion) {
+	scopeIdx := int(req.first >> 58)
+	for attempt := range 2 {
+		prevSeq := a.peer.TreeSeq()
 		ts, ok := a.peer.Tree()
 		if !ok {
 			return
 		}
-		scopeIdx := int(first >> 58)
 		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := a.peer.Proportion(pCtx, ts.ScopeLayout(scopeIdx), first, second, ratio)
+		err := a.peer.Proportion(pCtx, ts.ScopeLayout(scopeIdx), req.first, req.second, req.ratio)
 		cancel()
-		if err == nil && final {
-			a.syncSelectionAndWatches(ctx)
+		if err == nil {
+			wCtx, wCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			_, _ = a.peer.WaitTreeAfter(wCtx, prevSeq)
+			wCancel()
+			return
 		}
-		a.triggerRedraw()
-	})
+		if attempt == 0 && errors.Is(err, wire.Conflict) {
+			if a.peer.TreeSeq() == prevSeq {
+				wCtx, wCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+				_, _ = a.peer.WaitTreeAfter(wCtx, prevSeq)
+				wCancel()
+			}
+			continue
+		}
+		return
+	}
 }
 
 func (a *App) cycleNavigation(kind ActionKind) {

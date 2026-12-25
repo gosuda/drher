@@ -8,6 +8,7 @@ import (
 	"github.com/gosuda/drher/agent"
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
 	"github.com/gosuda/drher/wire"
 )
 
@@ -15,8 +16,8 @@ func TestComputeLayoutSplitsDividersAndDragProportionOverrides(t *testing.T) {
 	leafA := client.NodeState{Pane: 3}
 	leafB := client.NodeState{Pane: 4}
 	view := client.ViewState{
-		ID:   2,
-		Name: "dev",
+		ID:   10,
+		Name: "main",
 		Root: client.NodeState{
 			Split:  true,
 			Axis:   0,
@@ -87,12 +88,13 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 	ts := client.TreeState{
 		Scopes: []client.ScopeState{{
 			Layout: 1,
+			Limits: wire.Counts{Projects: 64, Views: 128, Panes: 512, Parks: 512},
 			Projects: []client.ProjectState{{
 				ID:   1,
-				Name: "/workspace/drher",
+				Name: "/home/dev/drher",
 				Views: []client.ViewState{{
 					ID:   2,
-					Name: "studio",
+					Name: "main",
 					Root: client.NodeState{Pane: 3},
 				}},
 				Panes: []client.PaneState{{
@@ -122,16 +124,13 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 		}},
 	}
 
-	out := string(RenderFrame(ViewModel{
-		Cols:        110,
-		Rows:        28,
-		TargetLabel: "prod-box",
-		ThemeIndex:  0,
-		LayoutMode:  LayoutRail,
-		Tree:        ts,
-		Screens: map[uint64]client.WatchedPane{
-			3: {Pane: 3, Watch: 1, Revision: 1, Screen: st, Ready: true},
-		},
+	raw := RenderFrame(ViewModel{
+		Cols:          110,
+		Rows:          28,
+		TargetLabel:   "prod-box",
+		LayoutMode:    LayoutRail,
+		Tree:          ts,
+		Screens:       map[uint64]client.WatchedPane{3: {Pane: 3, Watch: 1, Revision: 1, Screen: st, Ready: true}},
 		ActiveProject: 1,
 		ActiveView:    2,
 		FocusedPane:   3,
@@ -140,7 +139,30 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 		ParkReceipts: map[uint64]ParkReceipt{
 			9: {InitialMs: 7400, ReceivedAt: baseTime},
 		},
-	}))
+	})
+
+	term, err := vt.New(screen.Size{Columns: 110, Rows: 28})
+	if err != nil {
+		t.Fatalf("vt.New: %v", err)
+	}
+	term.Feed(raw)
+	parsed := term.Screen()
+
+	var screenText strings.Builder
+	for r := range parsed.Size().Rows {
+		for _, c := range parsed.Row(r) {
+			if c.Width == screen.WideTail {
+				continue
+			}
+			if c.Cluster == "" {
+				screenText.WriteByte(' ')
+			} else {
+				screenText.WriteString(c.Cluster)
+			}
+		}
+		screenText.WriteByte('\n')
+	}
+	visible := screenText.String()
 
 	for _, want := range []string{
 		"drher @prod-box",
@@ -149,18 +171,21 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 		"[AUTH] Apply migration?",
 		"5.2s",
 	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("rendered TUI frame missing %q", want)
+		if !strings.Contains(visible, want) {
+			t.Fatalf("parsed terminal screen missing %q:\n%s", want, visible)
 		}
 	}
 }
 
-func TestStatefulInputDecoderHandlesSplitReadsPaletteModeAndSGRMouse(t *testing.T) {
+func TestStatefulInputDecoderHandlesSplitReadsPaletteModeIdleEscapeAndSGRMouse(t *testing.T) {
 	var dec InputDecoder
 
-	// 1. Split 3-byte UTF-8 rune ("한" = E D 95 9C -> 0xed 0x95 | 0x9c) across two reads.
+	// 1. Split 3-byte UTF-8 rune ("한") across two reads: must NOT report pending Escape.
 	utf8Bytes := []byte("한")
 	dec.Feed(utf8Bytes[:2])
+	if dec.HasPendingEscape() {
+		t.Fatal("incomplete UTF-8 must not report HasPendingEscape")
+	}
 	if act, ok := dec.Next(); ok {
 		t.Fatalf("expected incomplete UTF-8 to wait for final byte, got %+v", act)
 	}
@@ -181,7 +206,8 @@ func TestStatefulInputDecoderHandlesSplitReadsPaletteModeAndSGRMouse(t *testing.
 		t.Fatalf("reassembled CSI A expected ArrowUp, got (%+v, %v)", act, ok)
 	}
 
-	// 3. Ctrl+P followed immediately by "park" in the SAME read must route "park" into palette!
+	// 3. Ctrl+P followed immediately by "park" in the SAME read routes "park" into palette,
+	// and standalone Esc flushes via FlushEscape after the idle interval.
 	dec.Feed([]byte("\x10park"))
 	toggle, ok := dec.Next()
 	if !ok || toggle.Kind != ActionPaletteToggle || !dec.PaletteOpen {
@@ -199,9 +225,12 @@ func TestStatefulInputDecoderHandlesSplitReadsPaletteModeAndSGRMouse(t *testing.
 		t.Fatalf("palette typed = %q, want %q", typed.String(), "park")
 	}
 	dec.Feed([]byte("\x1b"))
-	cancelAct, ok := dec.FlushNext()
+	if !dec.HasPendingEscape() {
+		t.Fatal("standalone Esc must report HasPendingEscape")
+	}
+	cancelAct, ok := dec.FlushEscape()
 	if !ok || cancelAct.Kind != ActionPaletteCancel || dec.PaletteOpen {
-		t.Fatalf("Esc in palette expected ActionPaletteCancel, got (%+v, %v)", cancelAct, ok)
+		t.Fatalf("FlushEscape in palette expected ActionPaletteCancel, got (%+v, %v)", cancelAct, ok)
 	}
 
 	// 4. Split SGR mouse drag sequence "\x1b[<32;45;10M" across reads.

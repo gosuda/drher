@@ -74,11 +74,11 @@ func runGUI(argv []string, stdout, stderr io.Writer) int {
 
 func guiAffinityPrefix(rawTarget string) string {
 	if rawTarget == "" {
-		return "gui-local"
+		return "pool-local"
 	}
 	h := fnv.New32a()
 	_, _ = io.WriteString(h, rawTarget)
-	return fmt.Sprintf("gui-m%08x", h.Sum32())
+	return fmt.Sprintf("pool-m%08x", h.Sum32())
 }
 
 func connectGUIPeer(ctx context.Context, rawTarget string) (*client.Peer, error) {

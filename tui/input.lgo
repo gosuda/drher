@@ -12,13 +12,13 @@ type ActionKind uint8
 
 const (
 	ActionNone ActionKind = iota
-	ActionForwardKey
 	ActionPrefixArm
 	ActionPaletteToggle
-	ActionPaletteBackspace
-	ActionPaletteType
-	ActionPaletteRun
 	ActionPaletteCancel
+	ActionPaletteBackspace
+	ActionPaletteRun
+	ActionPaletteType
+	ActionForwardKey
 	ActionFocusNext
 	ActionNextProject
 	ActionNextView
@@ -86,8 +86,23 @@ func (d *InputDecoder) Next() (DecodedAction, bool) {
 	return d.next(false)
 }
 
-// FlushNext consumes remaining buffered bytes at EOF or idle flush boundaries.
+// FlushNext consumes remaining buffered bytes at EOF boundaries.
 func (d *InputDecoder) FlushNext() (DecodedAction, bool) {
+	return d.next(true)
+}
+
+// HasPendingEscape reports whether the buffer starts with an incomplete Escape
+// sequence (0x1b) waiting for an idle timeout, returning false for incomplete UTF-8.
+func (d *InputDecoder) HasPendingEscape() bool {
+	return len(d.buf) > 0 && d.buf[0] == 0x1b
+}
+
+// FlushEscape resolves a buffered ambiguous Escape sequence after an idle interval
+// without flushing incomplete multi-byte UTF-8 runes.
+func (d *InputDecoder) FlushEscape() (DecodedAction, bool) {
+	if !d.HasPendingEscape() {
+		return DecodedAction{}, false
+	}
 	return d.next(true)
 }
 
@@ -520,17 +535,19 @@ func MapPaletteCommand(key string) ActionKind {
 		return ActionNewView
 	case "park-pane":
 		return ActionParkPane
-	case "restore-park":
+	case "restore":
 		return ActionRestorePark
-	case "approve-agent":
+	case "approve":
 		return ActionApprovePrompt
-	case "mark-seen":
+	case "reject":
+		return ActionRejectPrompt
+	case "seen":
 		return ActionMarkSeen
 	case "scrollback":
 		return ActionToggleScrollback
-	case "cycle-layout":
+	case "layout":
 		return ActionCycleLayout
-	case "cycle-theme":
+	case "theme":
 		return ActionCycleTheme
 	case "detach":
 		return ActionDetach
