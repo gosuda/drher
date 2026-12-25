@@ -404,7 +404,9 @@ func (s *Session) WaitWritable(ctx context.Context) error {
 		}
 		return wrapOp("wait-writable", "/dev/ptmx", err)
 	}
+	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
+		defer close(fired)
 		_ = s.master.SetWriteDeadline(time.Unix(0, 1))
 	})
 	var pollErr error
@@ -415,6 +417,7 @@ func (s *Session) WaitWritable(ctx context.Context) error {
 		return pollWritable(int(fd), &pollErr)
 	})
 	if !stop() {
+		<-fired
 		_ = s.master.SetWriteDeadline(time.Time{})
 	}
 	if err := ctx.Err(); err != nil {

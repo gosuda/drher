@@ -1,6 +1,10 @@
 package wire
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
 
 // ConnStateError reports an operation on a retired or ended Wayland connection.
 type ConnStateError struct {
@@ -176,6 +180,9 @@ func (c *Conn) Flush(send SendFunc) error {
 		data, fds := c.out.Offer()
 		n, retry, err := send(data, fds)
 		if err != nil {
+			if n > 0 {
+				_ = c.out.Sent(min(n, len(data)))
+			}
 			return c.retire(err)
 		}
 		if retry && n == 0 {
@@ -276,7 +283,15 @@ func (c *Conn) deliverPending(handler EventHandler) error {
 	if err != nil {
 		return c.retire(err)
 	}
-	if dropped || handler == nil {
+	if dropped {
+		return nil
+	}
+	if handler == nil {
+		for _, v := range out {
+			if v.Kind == proto.TFd {
+				c.closer(v.Fd())
+			}
+		}
 		return nil
 	}
 	delivered := ReceivedEvent{

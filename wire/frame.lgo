@@ -318,7 +318,10 @@ func (r *Reader) NextChecked(s Selected, from Sender, checkHeader func(Header) e
 			r.err = err
 			return Header{}, nil, err
 		}
-		r.inProgress = 0
+		if err := r.completeFrame(); err != nil {
+			r.err = err
+			return Header{}, nil, err
+		}
 		return Header{}, nil, ErrEpoch
 	}
 	if s.Epoch != 0 && h.Op == 3 && (from == Client || from == Host && h.Request == 0) {
@@ -348,10 +351,6 @@ func AppendFatalReply(dst []byte, s Selected, receiver Sender, err error) ([]byt
 	}
 	if code, ok := errors.AsType[Code](err); ok && code != 0 {
 		out, encErr := AppendFailure(dst, s, 0, code)
-		return out, encErr == nil
-	}
-	if errors.Is(err, ErrLength) {
-		out, encErr := AppendFailure(dst, s, 0, Limit)
 		return out, encErr == nil
 	}
 	return dst, false
