@@ -1,0 +1,768 @@
+//go:build linux
+
+package ui
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/internal/wayland/proto"
+	wlwire "github.com/gosuda/drher/internal/wayland/wire"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+// WindowConfig configures a pure-LoGOs Wayland XDG-shell desktop GUI session.
+type WindowConfig struct {
+	Width         int
+	Height        int
+	Title         string
+	TargetLabel   string
+	InitialFolder string
+	WaylandSocket string
+}
+
+// Window drives one Wayland XDG-shell window connected to a drher client.Peer.
+type Window struct {
+	peer   *client.Peer
+	cfg    WindowConfig
+	sockFD int
+	conn   *wlwire.Conn
+
+	registryID   uint32
+	compositorID uint32
+	shmID        uint32
+	wmBaseID     uint32
+	seatID       uint32
+	keyboardID   uint32
+	pointerID    uint32
+	surfaceID    uint32
+	xdgSurfaceID uint32
+	toplevelID   uint32
+
+	width      int
+	height     int
+	configured bool
+	closed     bool
+	dirty      bool
+	buffers    [2]*ShmBuffer?
+
+	pointerX int
+	pointerY int
+	hits     []HitZone
+	slots    []PixelPaneSlot
+	watches  map[uint64]uint64
+
+	themeIdx    int
+	layoutIdx   int
+	activeProj  uint64
+	activeView  uint64
+	focusedPane uint64
+	statusNote  string
+}
+
+func ResolveWaylandSocketPath(explicit string) (string, error) {
+	if explicit != "" {
+		return explicit, nil
+	}
+	disp := os.Getenv("WAYLAND_DISPLAY")
+	if disp == "" {
+		disp = "wayland-0"
+	}
+	if filepath.IsAbs(disp) {
+		return disp, nil
+	}
+	xdg := os.Getenv("XDG_RUNTIME_DIR")
+	if xdg == "" {
+		return "", errors.New("wayland: XDG_RUNTIME_DIR is not set")
+	}
+	return filepath.Join(xdg, disp), nil
+}
+
+// RunWindow connects to the Wayland compositor, binds XDG-shell + wl_shm +
+// wl_seat, and runs the interactive desktop workspace loop.
+func RunWindow(ctx context.Context, peer *client.Peer, cfg WindowConfig) error {
+	sockPath, err := ResolveWaylandSocketPath(cfg.WaylandSocket)
+	if err != nil {
+		return err
+	}
+	fd, err := dialWaylandSocket(sockPath)
+	if err != nil {
+		return err
+	}
+	w := newWindow(peer, cfg, fd)
+	defer w.cleanup()
+
+	if err := w.initProtocol(ctx); err != nil {
+		return err
+	}
+	return w.loop(ctx)
+}
+
+func newWindow(peer *client.Peer, cfg WindowConfig, fd int) *Window {
+	width := cfg.Width
+	if width <= 0 {
+		width = 1180
+	}
+	height := cfg.Height
+	if height <= 0 {
+		height = 740
+	}
+	return &Window{
+		peer:   peer,
+		cfg:    cfg,
+		sockFD: fd,
+		conn: wlwire.NewConn(1<<20, 64, 1<<20, 64, func(cfd int) {
+			_ = unix.Close(cfd)
+		}),
+		width:   width,
+		height:  height,
+		dirty:   true,
+		watches: make(map[uint64]uint64),
+	}
+}
+
+func dialWaylandSocket(path string) (int, error) {
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	if err := unix.Connect(fd, &unix.SockaddrUnix{Name: path}); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func (w *Window) cleanup() {
+	for i := range w.buffers {
+		buf := w.buffers[i]
+		if buf != nil {
+			buf.Close()
+			w.buffers[i] = nil
+		}
+	}
+	if w.sockFD >= 0 {
+		_ = unix.Close(w.sockFD)
+		w.sockFD = -1
+	}
+}
+
+func (w *Window) initProtocol(ctx context.Context) error {
+	reg, err := w.conn.NextClientID()
+	if err != nil {
+		return err
+	}
+	w.registryID = reg
+	// wl_display.get_registry (opcode 1) + wl_display.sync (opcode 0)
+	if err := w.conn.Request(wlwire.DisplayID, 1, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(reg)}}); err != nil {
+		return err
+	}
+	syncID, err := w.conn.NextClientID()
+	if err != nil {
+		return err
+	}
+	if err := w.conn.Request(wlwire.DisplayID, 0, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(syncID)}}); err != nil {
+		return err
+	}
+	if err := w.flushOut(); err != nil {
+		return err
+	}
+	for w.compositorID == 0 || w.shmID == 0 || w.wmBaseID == 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := w.pumpOnce(500); err != nil {
+			return err
+		}
+	}
+	return w.createXDGSurface(ctx)
+}
+
+func (w *Window) createXDGSurface(ctx context.Context) error {
+	surf, err := w.conn.NextClientID()
+	if err != nil {
+		return err
+	}
+	w.surfaceID = surf
+	if err := w.conn.Request(w.compositorID, 0, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(surf)}}); err != nil {
+		return err
+	}
+	xdgSurf, err := w.conn.NextClientID()
+	if err != nil {
+		return err
+	}
+	w.xdgSurfaceID = xdgSurf
+	if err := w.conn.Request(w.wmBaseID, 2, []wlwire.Value{
+		{Kind: proto.TNewID, Num: uint64(xdgSurf)},
+		{Kind: proto.TObject, Num: uint64(surf)},
+	}); err != nil {
+		return err
+	}
+	top, err := w.conn.NextClientID()
+	if err != nil {
+		return err
+	}
+	w.toplevelID = top
+	if err := w.conn.Request(xdgSurf, 1, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(top)}}); err != nil {
+		return err
+	}
+	title := w.cfg.Title
+	if title == "" {
+		title = "drher Studio"
+	}
+	_ = w.conn.Request(top, 2, []wlwire.Value{{Kind: proto.TString, Bytes: []byte(title)}})
+	_ = w.conn.Request(top, 3, []wlwire.Value{{Kind: proto.TString, Bytes: []byte("com.gosuda.drher")}})
+	_ = w.conn.Request(surf, 6, nil) // wl_surface.commit
+	if err := w.flushOut(); err != nil {
+		return err
+	}
+	if w.peer != nil {
+		ts, err := w.peer.WaitTree(ctx)
+		if err == nil && w.cfg.InitialFolder != "" {
+			if pid, oerr := w.peer.Open(ctx, ts.ScopeLayout(0), w.cfg.InitialFolder, "", wire.Size{Columns: 80, Rows: 24}); oerr == nil {
+				w.activeProj = pid
+			}
+		}
+	}
+	return nil
+}
+
+func (w *Window) loop(ctx context.Context) error {
+	lastSync := time.Time{}
+	for !w.closed {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if w.peer != nil {
+			select {
+			case <-w.peer.Done():
+				return nil
+			default:
+			}
+		}
+		if err := w.pumpOnce(32); err != nil {
+			return err
+		}
+		if time.Since(lastSync) >= 64*time.Millisecond {
+			w.syncPanes(ctx)
+			w.dirty = true
+			lastSync = time.Now()
+		}
+		if w.configured && w.dirty {
+			if err := w.presentFrame(); err != nil {
+				return err
+			}
+			w.dirty = false
+		}
+	}
+	return nil
+}
+
+func (w *Window) flushOut() error {
+	return w.conn.Flush(func(data []byte, fds []int) (int, bool, error) {
+		var oob []byte
+		if len(fds) > 0 {
+			oob = unix.UnixRights(fds...)
+		}
+		n, err := unix.SendmsgN(w.sockFD, data, oob, nil, unix.MSG_DONTWAIT)
+		if err != nil {
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) {
+				return 0, true, nil
+			}
+			return 0, false, err
+		}
+		for _, fd := range fds {
+			_ = unix.Close(fd)
+		}
+		return n, false, nil
+	})
+}
+
+func (w *Window) pumpOnce(timeoutMs int) error {
+	if err := w.flushOut(); err != nil {
+		return err
+	}
+	pfd := []unix.PollFd{{Fd: int32(w.sockFD), Events: unix.POLLIN}}
+	n, err := unix.Poll(pfd, timeoutMs)
+	if err != nil {
+		if errors.Is(err, syscall.EINTR) {
+			return nil
+		}
+		return err
+	}
+	if n == 0 || pfd[0].Revents&unix.POLLIN == 0 {
+		return nil
+	}
+	var data [4096]byte
+	var oob [256]byte
+	nr, oobn, flags, _, rerr := unix.Recvmsg(w.sockFD, data[:], oob[:], unix.MSG_CMSG_CLOEXEC)
+	if rerr != nil {
+		if errors.Is(rerr, syscall.EINTR) || errors.Is(rerr, syscall.EAGAIN) {
+			return nil
+		}
+		return rerr
+	}
+	fds := parseRightsFds(oob[:oobn])
+	if nr == 0 && len(fds) == 0 {
+		w.closed = true
+		return w.conn.Finish(w.handleEvent)
+	}
+	trunc := flags&unix.MSG_CTRUNC != 0
+	if err := w.conn.PushIn(data[:nr], fds, trunc); err != nil {
+		return err
+	}
+	if err := w.conn.Drain(w.handleEvent); err != nil {
+		return err
+	}
+	return w.flushOut()
+}
+
+func parseRightsFds(oob []byte) []int {
+	if len(oob) == 0 {
+		return nil
+	}
+	msgs, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return nil
+	}
+	var out []int
+	for i := range msgs {
+		fds, ferr := unix.ParseUnixRights(&msgs[i])
+		if ferr == nil {
+			out = append(out, fds...)
+		}
+	}
+	return out
+}
+
+func (w *Window) handleEvent(ev wlwire.ReceivedEvent) error {
+	switch ev.Interface {
+	case "wl_registry":
+		return w.onRegistryEvent(ev)
+	case "xdg_wm_base":
+		if ev.Name == "ping" && len(ev.Args) == 1 {
+			return w.conn.Request(w.wmBaseID, 3, []wlwire.Value{{Kind: proto.TUint, Num: uint64(ev.Args[0].Uint())}})
+		}
+	case "xdg_toplevel":
+		return w.onToplevelEvent(ev)
+	case "xdg_surface":
+		if ev.Name == "configure" && len(ev.Args) == 1 {
+			_ = w.conn.Request(w.xdgSurfaceID, 4, []wlwire.Value{{Kind: proto.TUint, Num: uint64(ev.Args[0].Uint())}})
+			w.configured = true
+			w.dirty = true
+		}
+	case "wl_seat":
+		return w.onSeatEvent(ev)
+	case "wl_keyboard":
+		return w.onKeyboardEvent(ev)
+	case "wl_pointer":
+		return w.onPointerEvent(ev)
+	case "wl_buffer":
+		if ev.Name == "release" {
+			for i := range w.buffers {
+				b := w.buffers[i]
+				if b != nil && b.BufID == ev.ID {
+					b.Busy = false
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (w *Window) onRegistryEvent(ev wlwire.ReceivedEvent) error {
+	if ev.Name != "global" || len(ev.Args) < 3 {
+		return nil
+	}
+	nameNum := ev.Args[0].Uint()
+	iface := string(ev.Args[1].Bytes)
+	ver := ev.Args[2].Uint()
+	switch iface {
+	case "wl_compositor":
+		id, err := w.bindGlobal(nameNum, iface, min(ver, 4))
+		w.compositorID = id
+		return err
+	case "wl_shm":
+		id, err := w.bindGlobal(nameNum, iface, 1)
+		w.shmID = id
+		return err
+	case "xdg_wm_base":
+		id, err := w.bindGlobal(nameNum, iface, min(ver, 2))
+		w.wmBaseID = id
+		return err
+	case "wl_seat":
+		id, err := w.bindGlobal(nameNum, iface, min(ver, 5))
+		w.seatID = id
+		return err
+	}
+	return nil
+}
+
+func (w *Window) bindGlobal(name uint32, iface string, ver uint32) (uint32, error) {
+	id, err := w.conn.NextClientID()
+	if err != nil {
+		return 0, err
+	}
+	err = w.conn.Request(w.registryID, 0, []wlwire.Value{
+		{Kind: proto.TUint, Num: uint64(name)},
+		{Kind: proto.TNewID, Bytes: []byte(iface), Ver: ver, Num: uint64(id)},
+	})
+	return id, err
+}
+
+func (w *Window) onToplevelEvent(ev wlwire.ReceivedEvent) error {
+	switch ev.Name {
+	case "configure":
+		if len(ev.Args) >= 2 {
+			nw := int(ev.Args[0].Int())
+			nh := int(ev.Args[1].Int())
+			if nw > 0 && nh > 0 && (nw != w.width || nh != w.height) {
+				w.width = nw
+				w.height = nh
+				w.releaseBuffers()
+			}
+		}
+	case "close":
+		w.closed = true
+	}
+	return nil
+}
+
+func (w *Window) onSeatEvent(ev wlwire.ReceivedEvent) error {
+	if ev.Name != "capabilities" || len(ev.Args) < 1 {
+		return nil
+	}
+	caps := ev.Args[0].Uint()
+	if caps&1 != 0 && w.pointerID == 0 {
+		id, err := w.conn.NextClientID()
+		if err != nil {
+			return err
+		}
+		w.pointerID = id
+		_ = w.conn.Request(w.seatID, 0, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(id)}})
+	}
+	if caps&2 != 0 && w.keyboardID == 0 {
+		id, err := w.conn.NextClientID()
+		if err != nil {
+			return err
+		}
+		w.keyboardID = id
+		_ = w.conn.Request(w.seatID, 1, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(id)}})
+	}
+	return nil
+}
+
+func (w *Window) onKeyboardEvent(ev wlwire.ReceivedEvent) error {
+	if ev.Name == "keymap" && len(ev.Args) >= 2 {
+		_ = unix.Close(ev.Args[1].Fd())
+		return nil
+	}
+	if ev.Name == "key" && len(ev.Args) >= 4 && ev.Args[3].Uint() == 1 {
+		w.forwardEvdevKey(ev.Args[2].Uint())
+	}
+	return nil
+}
+
+func (w *Window) onPointerEvent(ev wlwire.ReceivedEvent) error {
+	switch ev.Name {
+	case "enter":
+		if len(ev.Args) >= 4 {
+			w.pointerX = int(ev.Args[2].Fixed().Float())
+			w.pointerY = int(ev.Args[3].Fixed().Float())
+		}
+	case "motion":
+		if len(ev.Args) >= 3 {
+			w.pointerX = int(ev.Args[1].Fixed().Float())
+			w.pointerY = int(ev.Args[2].Fixed().Float())
+		}
+	case "button":
+		if len(ev.Args) >= 4 && ev.Args[3].Uint() == 1 {
+			w.handleClick(w.pointerX, w.pointerY)
+		}
+	}
+	return nil
+}
+
+func (w *Window) releaseBuffers() {
+	for i := range w.buffers {
+		b := w.buffers[i]
+		if b != nil {
+			if b.BufID != 0 {
+				_ = w.conn.Request(b.BufID, 0, nil)
+			}
+			if b.PoolID != 0 {
+				_ = w.conn.Request(b.PoolID, 1, nil)
+			}
+			b.Close()
+			w.buffers[i] = nil
+		}
+	}
+}
+
+func (w *Window) acquireSlotBuffer() (*ShmBuffer, error) {
+	for i := range w.buffers {
+		b := w.buffers[i]
+		if b != nil && !b.Busy && b.Width == w.width && b.Height == w.height {
+			return b, nil
+		}
+	}
+	for i := range w.buffers {
+		if w.buffers[i] == nil {
+			sb, err := AllocateShmBuffer(w.width, w.height)
+			if err != nil {
+				return nil, err
+			}
+			dupFD, err := unix.Dup(sb.Fd)
+			if err != nil {
+				sb.Close()
+				return nil, err
+			}
+			poolID, err := w.conn.NextClientID()
+			if err != nil {
+				_ = unix.Close(dupFD)
+				sb.Close()
+				return nil, err
+			}
+			if err := w.conn.Request(w.shmID, 0, []wlwire.Value{
+				{Kind: proto.TNewID, Num: uint64(poolID)},
+				{Kind: proto.TFd, Num: uint64(dupFD)},
+				{Kind: proto.TInt, Num: uint64(uint32(sb.Size))},
+			}); err != nil {
+				sb.Close()
+				return nil, err
+			}
+			bufID, err := w.conn.NextClientID()
+			if err != nil {
+				sb.Close()
+				return nil, err
+			}
+			if err := w.conn.Request(poolID, 0, []wlwire.Value{
+				{Kind: proto.TNewID, Num: uint64(bufID)},
+				{Kind: proto.TInt, Num: 0},
+				{Kind: proto.TInt, Num: uint64(uint32(sb.Width))},
+				{Kind: proto.TInt, Num: uint64(uint32(sb.Height))},
+				{Kind: proto.TInt, Num: uint64(uint32(sb.Stride))},
+				{Kind: proto.TUint, Num: 0}, // WL_SHM_FORMAT_ARGB8888
+			}); err != nil {
+				sb.Close()
+				return nil, err
+			}
+			sb.PoolID = poolID
+			sb.BufID = bufID
+			w.buffers[i] = sb
+			return sb, nil
+		}
+	}
+	b0 := w.buffers[0]
+	if b0 != nil {
+		return b0, nil
+	}
+	return nil, errors.New("wayland: no shm buffer available")
+}
+
+func (w *Window) presentFrame() error {
+	sb, err := w.acquireSlotBuffer()
+	if err != nil {
+		return err
+	}
+	cv := sb.Canvas()
+	var ts client.TreeState
+	screens := make(map[uint64]client.WatchedPane)
+	if w.peer != nil {
+		ts, _ = w.peer.Tree()
+		for pid := range w.watches {
+			if wp, ok := w.peer.Screen(pid); ok {
+				screens[pid] = wp
+			}
+		}
+	}
+	w.hits, w.slots = PaintWorkspace(&cv, GUIState{
+		Width:         w.width,
+		Height:        w.height,
+		TargetLabel:   w.cfg.TargetLabel,
+		ThemeIndex:    w.themeIdx,
+		LayoutIndex:   w.layoutIdx,
+		Tree:          ts,
+		Screens:       screens,
+		ActiveProject: w.activeProj,
+		ActiveView:    w.activeView,
+		FocusedPane:   w.focusedPane,
+		StatusNote:    w.statusNote,
+	})
+	sb.Busy = true
+	_ = w.conn.Request(w.surfaceID, 1, []wlwire.Value{
+		{Kind: proto.TObject, Num: uint64(sb.BufID)},
+		{Kind: proto.TInt, Num: 0},
+		{Kind: proto.TInt, Num: 0},
+	})
+	_ = w.conn.Request(w.surfaceID, 2, []wlwire.Value{
+		{Kind: proto.TInt, Num: 0},
+		{Kind: proto.TInt, Num: 0},
+		{Kind: proto.TInt, Num: uint64(uint32(w.width))},
+		{Kind: proto.TInt, Num: uint64(uint32(w.height))},
+	})
+	_ = w.conn.Request(w.surfaceID, 6, nil)
+	return w.flushOut()
+}
+
+func (w *Window) syncPanes(ctx context.Context) {
+	if w.peer == nil {
+		return
+	}
+	ts, ok := w.peer.Tree()
+	if !ok {
+		return
+	}
+	pr, vw, hasView := selectActiveWorkspace(ts, w.activeProj, w.activeView)
+	if pr.ID != 0 {
+		w.activeProj = pr.ID
+	}
+	if hasView {
+		w.activeView = vw.ID
+	}
+	for _, sl := range w.slots {
+		if _, watched := w.watches[sl.Pane]; !watched {
+			if wid, err := w.peer.Watch(ctx, sl.Pane); err == nil {
+				w.watches[sl.Pane] = wid
+			}
+		}
+		if w.focusedPane == 0 {
+			w.focusedPane = sl.Pane
+		}
+	}
+}
+
+func (w *Window) handleClick(px, py int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for i := len(w.hits) - 1; i >= 0; i-- {
+		hz := w.hits[i]
+		if !hz.Contains(px, py) {
+			continue
+		}
+		w.dispatchHit(ctx, hz)
+		w.dirty = true
+		return
+	}
+}
+
+func (w *Window) dispatchHit(ctx context.Context, hz HitZone) {
+	switch hz.Kind {
+	case HitSelectProject:
+		w.activeProj = hz.TargetID
+		w.activeView = 0
+	case HitSelectView:
+		w.activeView = hz.TargetID
+	case HitFocusPane:
+		w.focusedPane = hz.TargetID
+	case HitCycleLayout:
+		w.layoutIdx = (w.layoutIdx + 1) % 4
+	case HitCycleTheme:
+		w.themeIdx = (w.themeIdx + 1) % len(GUIThemes)
+	case HitSplitRight:
+		if w.peer != nil && w.focusedPane != 0 {
+			ts, _ := w.peer.Tree()
+			if id, err := w.peer.Divide(ctx, ts.ScopeLayout(0), w.focusedPane, session.LeftRight, "", wire.Size{Columns: 80, Rows: 24}); err == nil {
+				w.focusedPane = id
+			}
+		}
+	case HitParkPane:
+		if w.peer != nil && hz.TargetID != 0 {
+			ts, _ := w.peer.Tree()
+			_, _ = w.peer.CloseTarget(ctx, ts.ScopeLayout(0), session.PaneKind, hz.TargetID)
+		}
+	case HitRestorePark:
+		if w.peer != nil && hz.TargetID != 0 {
+			ts, _ := w.peer.Tree()
+			_, _ = w.peer.Restore(ctx, ts.ScopeLayout(0), hz.TargetID)
+		}
+	case HitApprovePrompt, HitRejectPrompt:
+		w.replyPrompt(ctx, hz.TargetID, hz.Kind == HitRejectPrompt)
+	}
+}
+
+func (w *Window) replyPrompt(ctx context.Context, paneID uint64, reject bool) {
+	if w.peer == nil {
+		return
+	}
+	ts, ok := w.peer.Tree()
+	if !ok {
+		return
+	}
+	pn, _, _, found := ts.FindPane(paneID)
+	wid, watched := w.watches[paneID]
+	if !found || !watched || pn.Agent.Prompt.Serial == 0 {
+		return
+	}
+	act := uint8(0)
+	if reject {
+		act = 1
+	}
+	_ = w.peer.Reply(ctx, wire.ReplyReq{
+		Pane:   paneID,
+		Watch:  wid,
+		Run:    pn.Agent.Run,
+		Prompt: pn.Agent.Prompt.Serial,
+		Action: act,
+		Kind:   pn.Agent.Prompt.Kind,
+	})
+}
+
+func (w *Window) forwardEvdevKey(evdev uint32) {
+	if w.peer == nil || w.focusedPane == 0 {
+		return
+	}
+	wid, ok := w.watches[w.focusedPane]
+	if !ok {
+		return
+	}
+	ev, mapped := mapEvdevKey(evdev)
+	if !mapped {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = w.peer.SendInput(ctx, wire.Input{Pane: w.focusedPane, Watch: wid, Event: ev})
+}
+
+var evdevLetters = map[uint32]string{
+	16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "y", 22: "u", 23: "i", 24: "o", 25: "p",
+	30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h", 36: "j", 37: "k", 38: "l",
+	44: "z", 45: "x", 46: "c", 47: "v", 48: "b", 49: "n", 50: "m", 57: " ",
+	2: "1", 3: "2", 4: "3", 5: "4", 6: "5", 7: "6", 8: "7", 9: "8", 10: "9", 11: "0",
+	12: "-", 13: "=", 52: ".", 53: "/",
+}
+
+func mapEvdevKey(code uint32) (wire.Event, bool) {
+	switch code {
+	case 28:
+		return wire.Event{Tag: 0, Key: wire.Key{Action: uint8(vt.Press), Key: const []byte("Enter")}}, true
+	case 14:
+		return wire.Event{Tag: 0, Key: wire.Key{Action: uint8(vt.Press), Key: const []byte("Backspace")}}, true
+	case 15:
+		return wire.Event{Tag: 0, Key: wire.Key{Action: uint8(vt.Press), Key: const []byte("Tab")}}, true
+	case 1:
+		return wire.Event{Tag: 0, Key: wire.Key{Action: uint8(vt.Press), Key: const []byte("Escape")}}, true
+	case 103:
+		return wire.Event{Tag: 0, Key: wire.Key{Action: uint8(vt.Press), Key: const []byte("ArrowUp")}}, true
+	case 108:
+		return wire.Event{Tag: 0, Key: wire.Key{Action: uint8(vt.Press), Key: const []byte("ArrowDown")}}, true
+	case 105:
+		return wire.Event{Tag: 0, Key: wire.Key{Action: uint8(vt.Press), Key: const []byte("ArrowLeft")}}, true
+	case 106:
+		return wire.Event{Tag: 0, Key: wire.Key{Action: uint8(vt.Press), Key: const []byte("ArrowRight")}}, true
+	}
+	if txt, ok := evdevLetters[code]; ok {
+		return wire.Event{Tag: 3, Commit: const []byte(txt)}, true
+	}
+	return wire.Event{}, false
+}

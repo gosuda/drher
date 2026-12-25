@@ -1,0 +1,426 @@
+package ui
+
+import (
+	"path/filepath"
+	"strconv"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+)
+
+// HitActionKind identifies an interactive GUI click target.
+type HitActionKind uint8
+
+const (
+	HitNone HitActionKind = iota
+	HitSelectProject
+	HitSelectView
+	HitFocusPane
+	HitCycleLayout
+	HitCycleTheme
+	HitSplitRight
+	HitSplitDown
+	HitParkPane
+	HitRestorePark
+	HitApprovePrompt
+	HitRejectPrompt
+	HitMarkSeen
+)
+
+type HitZone struct {
+	X, Y, W, H int
+	Kind       HitActionKind
+	TargetID   uint64
+}
+
+func (z HitZone) Contains(px, py int) bool {
+	return px >= z.X && py >= z.Y && px < z.X+z.W && py < z.Y+z.H
+}
+
+type PixelPaneSlot struct {
+	Pane                  uint64
+	X, Y, W, H            int
+	TermX, TermY          int
+	TermCols, TermRows    int
+}
+
+type GUIState struct {
+	Width         int
+	Height        int
+	TargetLabel   string
+	ThemeIndex    int
+	LayoutIndex   int // 0=Rail, 1=Tiles, 2=Studio, 3=Focus
+	Tree          client.TreeState
+	Screens       map[uint64]client.WatchedPane
+	ActiveProject uint64
+	ActiveView    uint64
+	FocusedPane   uint64
+	StatusNote    string
+}
+
+var guiLayoutNames = [...]string{"Rail", "Tiles", "Studio", "Focus"}
+
+// PaintWorkspace renders the complete desktop GUI frame into cv and returns
+// clickable hit zones and computed terminal cell dimensions per visible pane.
+func PaintWorkspace(cv *Canvas, st GUIState) ([]HitZone, []PixelPaneSlot) {
+	th := GUIThemes[st.ThemeIndex%len(GUIThemes)]
+	cv.FillRect(0, 0, cv.Width, cv.Height, th.Ground)
+
+	var hits []HitZone
+	pr, vw, hasView := selectActiveWorkspace(st.Tree, st.ActiveProject, st.ActiveView)
+	hits = paintHeaderBar(cv, st, th, pr, hits)
+
+	topY := 44
+	bottomH := 30
+	bodyH := max(cv.Height-topY-bottomH, 60)
+
+	sidebarW := 0
+	if st.LayoutIndex == 0 && cv.Width >= 640 {
+		sidebarW = 240
+	} else if st.LayoutIndex == 2 && cv.Width >= 760 {
+		sidebarW = 280
+	}
+	if sidebarW > 0 {
+		hits = paintSidebar(cv, st, th, 0, topY, sidebarW, bodyH, hits)
+	}
+	canvasX := sidebarW + 10
+	canvasW := max(cv.Width-canvasX-10, 80)
+	var slots []PixelPaneSlot
+	hits, slots = paintPaneGrid(cv, st, th, pr, vw, hasView, canvasX, topY+8, canvasW, bodyH-16, hits)
+	paintFooterBar(cv, st, th, 0, cv.Height-bottomH, cv.Width, bottomH)
+	return hits, slots
+}
+
+func selectActiveWorkspace(ts client.TreeState, projID, viewID uint64) (client.ProjectState, client.ViewState, bool) {
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			if projID == 0 || pr.ID == projID {
+				for _, vw := range pr.Views {
+					if viewID == 0 || vw.ID == viewID {
+						return pr, vw, true
+					}
+				}
+				if len(pr.Views) > 0 {
+					return pr, pr.Views[0], true
+				}
+				return pr, client.ViewState{}, false
+			}
+		}
+	}
+	return client.ProjectState{}, client.ViewState{}, false
+}
+
+func paintHeaderBar(cv *Canvas, st GUIState, th GUITheme, pr client.ProjectState, hits []HitZone) []HitZone {
+	cv.FillRect(0, 0, cv.Width, 44, th.Header)
+	cv.FillRect(0, 43, cv.Width, 1, th.Border)
+
+	host := st.TargetLabel
+	if host == "" {
+		host = "local"
+	}
+	x := 14
+	x += cv.DrawPill(x, 11, 10, "drher @"+host, th.Focus, RGBColor(10, 14, 20)) + 12
+
+	for _, vw := range pr.Views {
+		active := vw.ID == st.ActiveView || (st.ActiveView == 0 && len(pr.Views) > 0 && vw.ID == pr.Views[0].ID)
+		bg := th.Card
+		fg := th.Muted
+		if active {
+			bg = th.CardHover
+			fg = th.Ink
+		}
+		name := vw.Name
+		if name == "" {
+			name = "view-" + strconv.FormatUint(vw.ID&((1<<16)-1), 10)
+		}
+		pw := cv.DrawPill(x, 11, 10, name, bg, fg)
+		hits = append(hits, HitZone{X: x, Y: 11, W: pw, H: 22, Kind: HitSelectView, TargetID: vw.ID})
+		x += pw + 8
+	}
+
+	rx := cv.Width - 14
+	themeLabel := th.Name
+	tw := len([]rune(themeLabel))*GlyphW + 20
+	rx -= tw
+	cv.DrawPill(rx, 11, 10, themeLabel, th.Card, th.Ink)
+	hits = append(hits, HitZone{X: rx, Y: 11, W: tw, H: 22, Kind: HitCycleTheme})
+
+	rx -= 8
+	layoutLabel := "Layout: " + guiLayoutNames[st.LayoutIndex%4]
+	lw := len([]rune(layoutLabel))*GlyphW + 20
+	rx -= lw
+	cv.DrawPill(rx, 11, 10, layoutLabel, th.Card, th.Focus)
+	hits = append(hits, HitZone{X: rx, Y: 11, W: lw, H: 22, Kind: HitCycleLayout})
+
+	rx -= 8
+	splitW := cv.DrawPill(rx-76, 11, 10, "+ Split", th.Card, th.Ink)
+	hits = append(hits, HitZone{X: rx - 76, Y: 11, W: splitW, H: 22, Kind: HitSplitRight})
+	return hits
+}
+
+func paintSidebar(cv *Canvas, st GUIState, th GUITheme, x, y, w, h int, hits []HitZone) []HitZone {
+	cv.FillRect(x, y, w, h, th.Sidebar)
+	cv.FillRect(x+w-1, y, 1, h, th.Border)
+
+	cy := y + 14
+	cv.DrawText(x+14, cy, w-28, "WORKTREES & THREADS", th.Muted)
+	cy += 26
+
+	for _, sc := range st.Tree.Scopes {
+		for _, pr := range sc.Projects {
+			if cy+32 > y+h {
+				break
+			}
+			active := pr.ID == st.ActiveProject || (st.ActiveProject == 0 && pr.ID == sc.Projects[0].ID)
+			bg := th.Card
+			if active {
+				bg = th.CardHover
+			}
+			cv.FillRoundedRect(x+10, cy, w-20, 28, 6, bg)
+			if active {
+				cv.StrokeRoundedRect(x+10, cy, w-20, 28, 6, 1, th.Focus)
+			}
+			name := filepath.Base(pr.Name)
+			if name == "" || name == "." {
+				name = pr.Name
+			}
+			cv.DrawText(x+20, cy+6, w-40, name, th.Ink)
+			hits = append(hits, HitZone{X: x + 10, Y: cy, W: w - 20, H: 28, Kind: HitSelectProject, TargetID: pr.ID})
+			cy += 34
+
+			for _, pn := range pr.Panes {
+				if cy+22 > y+h {
+					break
+				}
+				dotCol := th.Muted
+				if pn.Agent.Label == 2 {
+					dotCol = th.NeedsYou
+				} else if pn.Agent.Label == 1 {
+					dotCol = th.Working
+				} else if pn.Agent.Label == 3 {
+					dotCol = th.Done
+				}
+				cv.DrawGlyph(x+20, cy+2, '●', dotCol)
+				lbl := "pane-" + strconv.FormatUint(pn.ID&((1<<16)-1), 10)
+				if pn.Agent.Name != "" {
+					lbl += " · " + pn.Agent.Name
+				}
+				fg := th.Muted
+				if pn.ID == st.FocusedPane {
+					fg = th.Ink
+				}
+				cv.DrawText(x+34, cy+2, w-48, lbl, fg)
+				hits = append(hits, HitZone{X: x + 16, Y: cy, W: w - 28, H: 20, Kind: HitFocusPane, TargetID: pn.ID})
+				cy += 22
+			}
+			cy += 6
+		}
+		if len(sc.Parks) > 0 && cy+44 < y+h {
+			pk := sc.Parks[len(sc.Parks)-1]
+			cv.FillRoundedRect(x+10, cy, w-20, 34, 8, th.Card)
+			cv.StrokeRoundedRect(x+10, cy, w-20, 34, 8, 1, th.ParkAccent)
+			secs := strconv.Itoa(int(pk.RemainingMs)/1000) + "s"
+			cv.DrawText(x+18, cy+9, w-36, "⟲ Undo Park ("+secs+")", th.ParkAccent)
+			hits = append(hits, HitZone{X: x + 10, Y: cy, W: w - 20, H: 34, Kind: HitRestorePark, TargetID: pk.ID})
+		}
+	}
+	return hits
+}
+
+func paintPaneGrid(
+	cv *Canvas,
+	st GUIState,
+	th GUITheme,
+	pr client.ProjectState,
+	vw client.ViewState,
+	hasView bool,
+	x, y, w, h int,
+	hits []HitZone,
+) ([]HitZone, []PixelPaneSlot) {
+	if !hasView {
+		cv.FillRoundedRect(x, y, w, h, 10, th.Card)
+		cv.StrokeRoundedRect(x, y, w, h, 10, 1, th.Border)
+		cv.DrawText(x+24, y+h/2-8, w-48, "No open workspace project — launch with a folder argument", th.Muted)
+		return hits, nil
+	}
+	paneStates := make(map[uint64]client.PaneState, len(pr.Panes))
+	for _, p := range pr.Panes {
+		paneStates[p.ID] = p
+	}
+	var boxes []PixelPaneSlot
+	if st.LayoutIndex == 3 && st.FocusedPane != 0 {
+		boxes = []PixelPaneSlot{{Pane: st.FocusedPane, X: x, Y: y, W: w, H: h}}
+	} else {
+		boxes = solvePixelNode(vw.Root, x, y, w, h, 8, nil)
+	}
+	for i := range boxes {
+		ps, _ := paneStates[boxes[i].Pane]
+		hits = paintSinglePaneCard(cv, st, th, &boxes[i], ps, hits)
+	}
+	return hits, boxes
+}
+
+func solvePixelNode(n client.NodeState, x, y, w, h, gap int, dst []PixelPaneSlot) []PixelPaneSlot {
+	if !n.Split {
+		if n.Pane != 0 && w > 0 && h > 0 {
+			dst = append(dst, PixelPaneSlot{Pane: n.Pane, X: x, Y: y, W: w, H: h})
+		}
+		return dst
+	}
+	first := n.First
+	second := n.Second
+	if first == nil || second == nil {
+		return dst
+	}
+	ratio := int(n.Ratio)
+	if ratio <= 0 || ratio >= 10000 {
+		ratio = 5000
+	}
+	if n.Axis == 0 {
+		avail := max(w-gap, 2)
+		w1 := max((avail*ratio)/10000, 1)
+		w2 := max(avail-w1, 1)
+		dst = solvePixelNode(*first, x, y, w1, h, gap, dst)
+		return solvePixelNode(*second, x+w1+gap, y, w2, h, gap, dst)
+	}
+	avail := max(h-gap, 2)
+	h1 := max((avail*ratio)/10000, 1)
+	h2 := max(avail-h1, 1)
+	dst = solvePixelNode(*first, x, y, w, h1, gap, dst)
+	return solvePixelNode(*second, x, y+h1+gap, w, h2, gap, dst)
+}
+
+func paintSinglePaneCard(cv *Canvas, st GUIState, th GUITheme, slot *PixelPaneSlot, ps client.PaneState, hits []HitZone) []HitZone {
+	focused := slot.Pane == st.FocusedPane
+	border := th.Border
+	thickness := 1
+	if ps.Agent.Label == 2 {
+		border = th.NeedsYou
+		thickness = 2
+	} else if focused {
+		border = th.Focus
+		thickness = 2
+	}
+	cv.FillRoundedRect(slot.X, slot.Y, slot.W, slot.H, 10, th.Ground)
+	cv.FillRoundedRect(slot.X+1, slot.Y+1, max(slot.W-2, 0), 28, 9, th.Card)
+	cv.StrokeRoundedRect(slot.X, slot.Y, slot.W, slot.H, 10, thickness, border)
+
+	hits = append(hits, HitZone{X: slot.X, Y: slot.Y, W: slot.W, H: slot.H, Kind: HitFocusPane, TargetID: slot.Pane})
+
+	title := "pane-" + strconv.FormatUint(slot.Pane&((1<<16)-1), 10)
+	cv.DrawText(slot.X+12, slot.Y+7, max(slot.W-120, 40), title, th.Ink)
+
+	if ps.Agent.Label != 0 || ps.Agent.Run != 0 {
+		pCol, pTxt := guiAgentBadge(ps.Agent, th)
+		cv.DrawPill(slot.X+92, slot.Y+4, 8, pTxt, pCol, RGBColor(12, 14, 18))
+	}
+
+	closeX := slot.X + slot.W - 34
+	cv.DrawPill(closeX, slot.Y+4, 7, "x", th.CardHover, th.Muted)
+	hits = append(hits, HitZone{X: closeX, Y: slot.Y + 4, W: 22, H: 22, Kind: HitParkPane, TargetID: slot.Pane})
+
+	promptH := 0
+	if ps.Agent.Label == 2 && ps.Agent.Prompt.Serial != 0 && slot.H >= 96 {
+		promptH = 34
+		by := slot.Y + slot.H - promptH - 4
+		cv.FillRoundedRect(slot.X+6, by, max(slot.W-12, 0), 30, 6, th.Card)
+		cv.StrokeRoundedRect(slot.X+6, by, max(slot.W-12, 0), 30, 6, 1, th.NeedsYou)
+		q := ps.Agent.Prompt.Question
+		if q == "" {
+			q = "Approve agent action?"
+		}
+		cv.DrawText(slot.X+14, by+7, max(slot.W-190, 20), "▲ "+q, th.NeedsYou)
+		ax := slot.X + slot.W - 164
+		aw := cv.DrawPill(ax, by+4, 8, "Approve", th.Done, RGBColor(10, 16, 12))
+		hits = append(hits, HitZone{X: ax, Y: by + 4, W: aw, H: 22, Kind: HitApprovePrompt, TargetID: slot.Pane})
+		rx := ax + aw + 6
+		rw := cv.DrawPill(rx, by+4, 8, "Reject", th.Alert, RGBColor(255, 255, 255))
+		hits = append(hits, HitZone{X: rx, Y: by + 4, W: rw, H: 22, Kind: HitRejectPrompt, TargetID: slot.Pane})
+	}
+
+	slot.TermX = slot.X + 10
+	slot.TermY = slot.Y + 34
+	availW := max(slot.W-20, GlyphW)
+	availH := max(slot.H-42-promptH, GlyphH)
+	slot.TermCols = max(availW/GlyphW, 1)
+	slot.TermRows = max(availH/GlyphH, 1)
+
+	wp, ok := st.Screens[slot.Pane]
+	if ok && wp.Ready {
+		paintTerminalGrid(cv, slot.TermX, slot.TermY, slot.TermCols, slot.TermRows, wp.Screen, th, focused)
+	} else {
+		cv.DrawText(slot.TermX, slot.TermY+4, availW, "synchronizing pane picture...", th.Muted)
+	}
+	return hits
+}
+
+func paintTerminalGrid(cv *Canvas, x0, y0, cols, rows int, st screen.State, th GUITheme, focused bool) {
+	sz := st.Size()
+	for r := range min(rows, sz.Rows) {
+		rowCells := st.Row(r)
+		py := y0 + r*GlyphH
+		for c := range min(cols, len(rowCells)) {
+			cell := rowCells[c]
+			if cell.Width == 0 {
+				continue
+			}
+			px := x0 + c*GlyphW
+			fg := mapScreenColor(cell.Style.Foreground, th.Ink)
+			bg := mapScreenColor(cell.Style.Background, th.Ground)
+			if cell.Style.Attributes&screen.AttrInverse != 0 {
+				fg, bg = bg, fg
+			}
+			if bg != th.Ground {
+				cv.FillRect(px, py, GlyphW*max(int(cell.Width), 1), GlyphH, bg)
+			}
+			if cell.Cluster != "" && cell.Cluster != " " {
+				for _, ch := range cell.Cluster {
+					cv.DrawGlyph(px, py, ch, fg)
+					break
+				}
+			}
+		}
+	}
+	cur := st.Cursor()
+	if focused && cur.Visible && cur.Column < cols && cur.Row < rows {
+		cx := x0 + cur.Column*GlyphW
+		cy := y0 + cur.Row*GlyphH
+		cv.FillRect(cx, cy+GlyphH-3, GlyphW, 2, th.Focus)
+	}
+}
+
+func mapScreenColor(c screen.Color, fallback ColorARGB) ColorARGB {
+	if c.Kind == screen.ColorRGB {
+		return RGBColor(c.RedOrIndex, c.Green, c.Blue)
+	}
+	return fallback
+}
+
+func guiAgentBadge(ag client.AgentState, th GUITheme) (ColorARGB, string) {
+	prefix := ""
+	if ag.Authenticated {
+		prefix = "✓ "
+	}
+	switch ag.Label {
+	case 1:
+		return th.Working, prefix + "WORKING"
+	case 2:
+		return th.NeedsYou, prefix + "NEEDS YOU"
+	case 3:
+		return th.Done, prefix + "DONE"
+	case 4:
+		return th.Alert, prefix + "ERROR"
+	default:
+		return th.Muted, prefix + "IDLE"
+	}
+}
+
+func paintFooterBar(cv *Canvas, st GUIState, th GUITheme, x, y, w, h int) {
+	cv.FillRect(x, y, w, h, th.Header)
+	cv.FillRect(x, y, w, 1, th.Border)
+	note := st.StatusNote
+	if note == "" {
+		note = "Wayland XDG-Shell · Pure LoGOs wl_shm ARGB8888 · Click panes to focus or approve prompts"
+	}
+	cv.DrawText(x+14, y+7, w-28, note, th.Muted)
+}

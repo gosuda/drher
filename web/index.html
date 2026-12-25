@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="obsidian">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>drher Studio — Multiplexer Workspace &amp; v1 Wire Inspector</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand-badge">◆ drher</span>
+      <div class="machine-pills" id="machinePills"></div>
+      <span class="divider"></span>
+      <div class="view-tabs" id="viewTabs"></div>
+    </div>
+    <div class="topbar-right">
+      <span class="attention-pill" id="needsYouBadge">▲ 1 NeedsYou</span>
+      <div class="segmented" id="layoutSwitcher" role="tablist" aria-label="Layout Preset">
+        <button data-layout="rail" class="active">Rail</button>
+        <button data-layout="tiles">Tiles</button>
+        <button data-layout="studio">Studio</button>
+        <button data-layout="focus">Focus</button>
+      </div>
+      <select id="themeSelect" aria-label="Color Theme">
+        <option value="obsidian">Obsidian Geist</option>
+        <option value="tokyo">Tokyo Night</option>
+        <option value="mocha">Catppuccin Mocha</option>
+        <option value="daylight">Solar Daylight</option>
+      </select>
+      <button class="btn-ghost" id="openPaletteBtn" title="Command Palette (Ctrl+K)">⌘K Palette</button>
+    </div>
+  </header>
+
+  <main class="workspace layout-rail" id="workspaceRoot">
+    <aside class="rail" id="leftRail">
+      <div class="rail-section">
+        <div class="rail-heading">
+          <span>WORKTREES &amp; THREADS</span>
+          <button class="icon-btn" id="newProjectBtn" title="Open Worktree">+</button>
+        </div>
+        <div id="projectTree"></div>
+      </div>
+
+      <div class="rail-section" id="parkSection">
+        <div class="rail-heading">
+          <span>PARKED (8s UNDO)</span>
+        </div>
+        <div id="parkList"></div>
+      </div>
+    </aside>
+
+    <section class="canvas-stage">
+      <div class="pane-toolbar">
+        <div class="crumb" id="activeCrumb"></div>
+        <div class="toolbar-actions">
+          <button class="btn-subtle" id="splitRightBtn">Split Right (%)</button>
+          <button class="btn-subtle" id="splitDownBtn">Split Down (&quot;)</button>
+          <button class="btn-subtle" id="simPromptBtn">Simulate OSC 7501 Prompt</button>
+        </div>
+      </div>
+      <div class="pane-grid" id="paneGrid"></div>
+    </section>
+
+    <aside class="inspector" id="rightInspector">
+      <div class="inspector-tabs">
+        <button data-tab="wire" class="active">v1 Wire Inspector</button>
+        <button data-tab="theme">Theme Export</button>
+      </div>
+
+      <div class="inspector-pane" id="wireTab">
+        <p class="inspector-desc">
+          Zero-<code>net/http</code> binary protocol v1 frame decoder &amp; live session log (24-byte header + typed payload).
+        </p>
+        <div class="preset-row">
+          <select id="frameSampleSelect" aria-label="Sample Wire Frame">
+            <option value="hello">Op 1 · Hello (70 B)</option>
+            <option value="welcome">Op 2 · Welcome (84 B)</option>
+            <option value="open">Op 10 · Open Project</option>
+            <option value="reply">Op 28 · Agent Reply (Authenticated)</option>
+          </select>
+          <button class="btn-subtle" id="loadSampleBtn">Decode</button>
+        </div>
+        <textarea id="hexInput" spellcheck="false" rows="4" aria-label="Hex Frame Bytes"></textarea>
+        <div class="decoded-card" id="decodedFields"></div>
+        <div class="rail-heading" style="margin-top:14px;"><span>LIVE PROTOCOL STREAM</span></div>
+        <div class="wire-log" id="wireLog"></div>
+      </div>
+
+      <div class="inspector-pane hidden" id="themeTab">
+        <p class="inspector-desc">
+          Ground &amp; ink tokens synchronized across <code>drher attach</code> (TUI), <code>drher-gui</code> (Wayland), and Web Studio.
+        </p>
+        <div class="swatch-grid" id="swatchGrid"></div>
+        <pre class="code-export" id="themeExportCode"></pre>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="statusbar">
+    <div class="status-left">
+      <span class="status-dot online"></span>
+      <span id="statusSummary">Connected · v1 Epoch 1 · 64-slot command window (0/64 in-flight)</span>
+    </div>
+    <div class="status-right">
+      <span>cgo=forbid · zero net/http · LoGOs (.lgo)</span>
+    </div>
+  </footer>
+
+  <div class="modal-backdrop hidden" id="paletteModal">
+    <div class="palette-box">
+      <input type="text" id="paletteInput" placeholder="Type a workspace command (split, park, restore, layout, theme)..." />
+      <div class="palette-results" id="paletteResults"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

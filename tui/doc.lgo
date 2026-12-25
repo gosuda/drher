@@ -1,0 +1,5 @@
+// Package tui implements the full-screen interactive terminal multiplexer UI
+// for drher, combining multi-project worktree rails, split-pane borders, live
+// authenticated OSC 7501 agent prompt bars, 8-second park undo toasts,
+// scrollback history browsing, and theme/layout presets.
+package tui

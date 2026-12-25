@@ -1,0 +1,251 @@
+package tui
+
+import (
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+// ActionKind identifies a workspace-level TUI command triggered by prefix or palette.
+type ActionKind uint8
+
+const (
+	ActionNone ActionKind = iota
+	ActionForwardKey
+	ActionPrefixArm
+	ActionPaletteToggle
+	ActionPaletteBackspace
+	ActionPaletteType
+	ActionPaletteRun
+	ActionPaletteCancel
+	ActionFocusNext
+	ActionNextProject
+	ActionNextView
+	ActionSplitRight
+	ActionSplitDown
+	ActionNewView
+	ActionParkPane
+	ActionRestorePark
+	ActionApprovePrompt
+	ActionRejectPrompt
+	ActionMarkSeen
+	ActionToggleScrollback
+	ActionCycleLayout
+	ActionCycleTheme
+	ActionDetach
+)
+
+// DecodedAction represents one parsed keyboard action from raw terminal stdin.
+type DecodedAction struct {
+	Kind  ActionKind
+	Event wire.Event
+	Text  string
+}
+
+// DecodeRawInput parses a raw terminal read chunk into TUI or forwarded pane events.
+func DecodeRawInput(data []byte, prefixArmed, paletteOpen, scrollMode bool) ([]DecodedAction, bool) {
+	var out []DecodedAction
+	armed := prefixArmed
+	i := 0
+	for i < len(data) {
+		if paletteOpen {
+			act, step := decodePaletteByte(data[i:])
+			out = append(out, act)
+			i += step
+			continue
+		}
+		if scrollMode {
+			if data[i] == 0x1b || data[i] == 'q' || data[i] == 'Q' {
+				out = append(out, DecodedAction{Kind: ActionToggleScrollback})
+			}
+			i++
+			continue
+		}
+		if armed {
+			act, step := decodePrefixCommand(data[i:])
+			armed = false
+			if act.Kind != ActionNone {
+				out = append(out, act)
+			}
+			i += step
+			continue
+		}
+		if data[i] == 0x02 { // Ctrl+B prefix
+			armed = true
+			out = append(out, DecodedAction{Kind: ActionPrefixArm})
+			i++
+			continue
+		}
+		if data[i] == 0x10 { // Direct Ctrl+P command palette shortcut
+			out = append(out, DecodedAction{Kind: ActionPaletteToggle})
+			i++
+			continue
+		}
+		ev, step := decodeTerminalEvent(data[i:])
+		out = append(out, DecodedAction{Kind: ActionForwardKey, Event: ev})
+		i += step
+	}
+	return out, armed
+}
+
+func decodePaletteByte(data []byte) (DecodedAction, int) {
+	b := data[0]
+	switch {
+	case b == 0x1b:
+		return DecodedAction{Kind: ActionPaletteCancel}, len(data)
+	case b == '\r' || b == '\n':
+		return DecodedAction{Kind: ActionPaletteRun}, 1
+	case b == 0x7f || b == 0x08:
+		return DecodedAction{Kind: ActionPaletteBackspace}, 1
+	case b >= 0x20 && b < 0x7f:
+		return DecodedAction{Kind: ActionPaletteType, Text: string(b)}, 1
+	default:
+		r, n := utf8.DecodeRune(data)
+		if r != utf8.RuneError && r >= 0x20 {
+			return DecodedAction{Kind: ActionPaletteType, Text: string(r)}, n
+		}
+		return DecodedAction{Kind: ActionNone}, 1
+	}
+}
+
+func decodePrefixCommand(data []byte) (DecodedAction, int) {
+	switch data[0] {
+	case 0x02:
+		return DecodedAction{Kind: ActionForwardKey, Event: ctrlKeyEvent('b', "KeyB")}, 1
+	case 'p', 'P', ':':
+		return DecodedAction{Kind: ActionPaletteToggle}, 1
+	case 'o', '\t':
+		return DecodedAction{Kind: ActionFocusNext}, 1
+	case 'j':
+		return DecodedAction{Kind: ActionNextProject}, 1
+	case 'n':
+		return DecodedAction{Kind: ActionNextView}, 1
+	case '%', 'v':
+		return DecodedAction{Kind: ActionSplitRight}, 1
+	case '"', 's':
+		return DecodedAction{Kind: ActionSplitDown}, 1
+	case 'c':
+		return DecodedAction{Kind: ActionNewView}, 1
+	case 'x':
+		return DecodedAction{Kind: ActionParkPane}, 1
+	case 'u':
+		return DecodedAction{Kind: ActionRestorePark}, 1
+	case 'y':
+		return DecodedAction{Kind: ActionApprovePrompt}, 1
+	case 'N':
+		return DecodedAction{Kind: ActionRejectPrompt}, 1
+	case 'm':
+		return DecodedAction{Kind: ActionMarkSeen}, 1
+	case '[':
+		return DecodedAction{Kind: ActionToggleScrollback}, 1
+	case 'l':
+		return DecodedAction{Kind: ActionCycleLayout}, 1
+	case 't':
+		return DecodedAction{Kind: ActionCycleTheme}, 1
+	case 'd', 'q':
+		return DecodedAction{Kind: ActionDetach}, 1
+	default:
+		return DecodedAction{Kind: ActionNone}, 1
+	}
+}
+
+func decodeTerminalEvent(data []byte) (wire.Event, int) {
+	b := data[0]
+	switch {
+	case b == '\r' || b == '\n':
+		return namedKeyEvent("Enter", 0), 1
+	case b == '\t':
+		return namedKeyEvent("Tab", 0), 1
+	case b == 0x7f || b == 0x08:
+		return namedKeyEvent("Backspace", 0), 1
+	case b == 0x1b:
+		return decodeEscapeSeq(data)
+	case b >= 1 && b <= 26:
+		letter := 'a' + rune(b-1)
+		w3c := "Key" + string('A'+byte(b-1))
+		return ctrlKeyEvent(letter, w3c), 1
+	default:
+		r, n := utf8.DecodeRune(data)
+		if r == utf8.RuneError || r < 0x20 {
+			return namedKeyEvent("Unidentified", 0), 1
+		}
+		return wire.Event{Tag: 3, Commit: const []byte(string(r))}, n
+	}
+}
+
+func decodeEscapeSeq(data []byte) (wire.Event, int) {
+	if len(data) >= 3 && data[1] == '[' {
+		switch data[2] {
+		case 'A':
+			return namedKeyEvent("ArrowUp", 0), 3
+		case 'B':
+			return namedKeyEvent("ArrowDown", 0), 3
+		case 'C':
+			return namedKeyEvent("ArrowRight", 0), 3
+		case 'D':
+			return namedKeyEvent("ArrowLeft", 0), 3
+		case 'H':
+			return namedKeyEvent("Home", 0), 3
+		case 'F':
+			return namedKeyEvent("End", 0), 3
+		case 'Z':
+			return namedKeyEvent("Tab", uint16(vt.Shift)), 3
+		}
+	}
+	return namedKeyEvent("Escape", 0), 1
+}
+
+func namedKeyEvent(w3c string, mods uint16) wire.Event {
+	return wire.Event{
+		Tag: 0,
+		Key: wire.Key{
+			Action: uint8(vt.Press),
+			Key:    const []byte(w3c),
+			Mods:   mods,
+		},
+	}
+}
+
+func ctrlKeyEvent(ch rune, w3c string) wire.Event {
+	s := string(ch)
+	return wire.Event{
+		Tag: 0,
+		Key: wire.Key{
+			Action:    uint8(vt.Press),
+			Key:       const []byte(w3c),
+			Mods:      uint16(vt.Ctrl),
+			Text:      const []byte(s),
+			Unshifted: uint32(ch),
+		},
+	}
+}
+
+func MapPaletteCommand(key string) ActionKind {
+	switch key {
+	case "split-right":
+		return ActionSplitRight
+	case "split-down":
+		return ActionSplitDown
+	case "new-view":
+		return ActionNewView
+	case "park-pane":
+		return ActionParkPane
+	case "restore-park":
+		return ActionRestorePark
+	case "approve-agent":
+		return ActionApprovePrompt
+	case "mark-seen":
+		return ActionMarkSeen
+	case "scrollback":
+		return ActionToggleScrollback
+	case "cycle-layout":
+		return ActionCycleLayout
+	case "cycle-theme":
+		return ActionCycleTheme
+	case "detach":
+		return ActionDetach
+	default:
+		return ActionNone
+	}
+}

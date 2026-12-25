@@ -1,0 +1,134 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/wire"
+)
+
+func TestComputeLayoutSplitsAndFocusModes(t *testing.T) {
+	leafA := client.NodeState{Pane: 3}
+	leafB := client.NodeState{Pane: 4}
+	view := client.ViewState{
+		ID:   2,
+		Name: "dev",
+		Root: client.NodeState{
+			Split:  true,
+			Axis:   0,
+			Ratio:  5000,
+			First:  &leafA,
+			Second: &leafB,
+		},
+	}
+
+	lyRail := ComputeLayout(120, 32, LayoutRail, view, true, 3)
+	if lyRail.Rail.W <= 0 || len(lyRail.Panes) != 2 {
+		t.Fatalf("LayoutRail expected rail + 2 split panes, got rail=%+v panes=%d", lyRail.Rail, len(lyRail.Panes))
+	}
+	if lyRail.Panes[0].Outer.W+lyRail.Panes[1].Outer.W != lyRail.Canvas.W {
+		t.Fatalf("split widths %d + %d != canvas %d", lyRail.Panes[0].Outer.W, lyRail.Panes[1].Outer.W, lyRail.Canvas.W)
+	}
+
+	lyFocus := ComputeLayout(120, 32, LayoutFocus, view, true, 4)
+	if lyFocus.Rail.W != 0 || len(lyFocus.Panes) != 1 || lyFocus.Panes[0].Pane != 4 {
+		t.Fatalf("LayoutFocus expected fullscreen pane 4 without rail, got %+v", lyFocus)
+	}
+}
+
+func TestRenderFrameIncludesAgentPromptParkToastAndPalette(t *testing.T) {
+	st, err := screen.New(screen.Size{Columns: 40, Rows: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := st.Edit()
+	patch.Spans = []screen.Span{{Row: 0, Column: 0, Cells: []screen.Cell{{Cluster: "H"}, {Cluster: "I"}}}}
+	st, err = screen.Apply(st, patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := client.TreeState{
+		Scopes: []client.ScopeState{{
+			Layout: 1,
+			Projects: []client.ProjectState{{
+				ID:   1,
+				Name: "/workspace/drher",
+				Views: []client.ViewState{{
+					ID:   2,
+					Name: "studio",
+					Root: client.NodeState{Pane: 3},
+				}},
+				Panes: []client.PaneState{{
+					ID: 3,
+					Agent: client.AgentState{
+						Run:           11,
+						Name:          "claude",
+						Label:         2,
+						Authenticated: true,
+						Prompt: client.PromptState{
+							Serial:   5,
+							Kind:     2,
+							Actions:  3,
+							Question: "Apply migration?",
+						},
+					},
+				}},
+			}},
+			Parks: []client.ParkState{{
+				ID:          9,
+				Project:     1,
+				Kind:        0,
+				Target:      7,
+				RemainingMs: 7400,
+				Charge:      wire.Counts{Panes: 1, Parks: 1},
+			}},
+		}},
+	}
+
+	out := string(RenderFrame(ViewModel{
+		Cols:        110,
+		Rows:        28,
+		TargetLabel: "prod-box",
+		ThemeIndex:  0,
+		LayoutMode:  LayoutRail,
+		Tree:        ts,
+		Screens: map[uint64]client.WatchedPane{
+			3: {Pane: 3, Watch: 1, Revision: 1, Screen: st, Ready: true},
+		},
+		ActiveProject: 1,
+		ActiveView:    2,
+		FocusedPane:   3,
+		PaletteOpen:   true,
+		PaletteQuery:  "park",
+	}))
+
+	for _, want := range []string{
+		"drher @prod-box",
+		"1 NeedsYou",
+		"[AUTH] Apply migration?",
+		"7.4s",
+		"Command Palette",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rendered TUI frame missing %q", want)
+		}
+	}
+}
+
+func TestDecodeRawInputPrefixAndPalette(t *testing.T) {
+	acts, armed := DecodeRawInput([]byte{0x02}, false, false, false)
+	if !armed || len(acts) != 1 || acts[0].Kind != ActionPrefixArm {
+		t.Fatalf("Ctrl+B did not arm prefix: acts=%+v armed=%v", acts, armed)
+	}
+	acts, armed = DecodeRawInput([]byte{'u'}, armed, false, false)
+	if armed || len(acts) != 1 || acts[0].Kind != ActionRestorePark {
+		t.Fatalf("^B u expected ActionRestorePark, got acts=%+v armed=%v", acts, armed)
+	}
+	acts, _ = DecodeRawInput([]byte("\x1b[A"), false, false, false)
+	if len(acts) != 1 || acts[0].Kind != ActionForwardKey || string(acts[0].Event.Key.Key) != "ArrowUp" {
+		t.Fatalf("CSI A expected ArrowUp forward key, got %+v", acts)
+	}
+}

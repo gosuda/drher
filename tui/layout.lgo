@@ -1,0 +1,120 @@
+package tui
+
+import "github.com/gosuda/drher/client"
+
+// Rect represents a 0-indexed terminal character rectangle.
+type Rect struct {
+	X, Y, W, H int
+}
+
+func (r Rect) Inner() Rect {
+	if r.W <= 2 || r.H <= 2 {
+		return Rect{X: r.X, Y: r.Y, W: max(r.W, 0), H: max(r.H, 0)}
+	}
+	return Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H - 2}
+}
+
+// PaneBox pairs a resolved Pane ID with its outer and inner terminal coordinates.
+type PaneBox struct {
+	Pane  uint64
+	Outer Rect
+	Inner Rect
+}
+
+// WorkspaceLayout holds computed coordinates for one rendered TUI frame.
+type WorkspaceLayout struct {
+	TopBar    Rect
+	Rail      Rect
+	Canvas    Rect
+	BottomBar Rect
+	Panes     []PaneBox
+}
+
+// ComputeLayout partitions cols x rows according to mode and activeView.
+func ComputeLayout(cols, rows int, mode LayoutMode, activeView client.ViewState, hasView bool, focusedPane uint64) WorkspaceLayout {
+	w := max(cols, 20)
+	h := max(rows, 6)
+	out := WorkspaceLayout{
+		TopBar:    Rect{X: 0, Y: 0, W: w, H: 1},
+		BottomBar: Rect{X: 0, Y: h - 1, W: w, H: 1},
+	}
+	bodyY := 1
+	bodyH := max(h-2, 1)
+
+	railW := 0
+	switch mode {
+	case LayoutRail:
+		if w >= 72 {
+			railW = min(26, w/4)
+		}
+	case LayoutStudio:
+		if w >= 84 {
+			railW = min(30, w/3)
+		}
+	}
+	if railW > 0 {
+		out.Rail = Rect{X: 0, Y: bodyY, W: railW, H: bodyH}
+	}
+	out.Canvas = Rect{X: railW, Y: bodyY, W: max(w-railW, 1), H: bodyH}
+	if !hasView {
+		return out
+	}
+	if mode == LayoutFocus && focusedPane != 0 {
+		out.Panes = []PaneBox{{Pane: focusedPane, Outer: out.Canvas, Inner: out.Canvas.Inner()}}
+		return out
+	}
+	out.Panes = solveNodeRects(activeView.Root, out.Canvas, nil)
+	return out
+}
+
+func solveNodeRects(n client.NodeState, box Rect, dst []PaneBox) []PaneBox {
+	if !n.Split {
+		if n.Pane == 0 || box.W <= 0 || box.H <= 0 {
+			return dst
+		}
+		return append(dst, PaneBox{Pane: n.Pane, Outer: box, Inner: box.Inner()})
+	}
+	first := n.First
+	second := n.Second
+	if first == nil || second == nil {
+		return dst
+	}
+	ratio := int(n.Ratio)
+	if ratio <= 0 || ratio >= 10000 {
+		ratio = 5000
+	}
+	if n.Axis == 0 {
+		w1 := max((box.W*ratio)/10000, 1)
+		if w1 >= box.W && box.W > 1 {
+			w1 = box.W - 1
+		}
+		w2 := max(box.W-w1, 0)
+		dst = solveNodeRects(*first, Rect{X: box.X, Y: box.Y, W: w1, H: box.H}, dst)
+		return solveNodeRects(*second, Rect{X: box.X + w1, Y: box.Y, W: w2, H: box.H}, dst)
+	}
+	h1 := max((box.H*ratio)/10000, 1)
+	if h1 >= box.H && box.H > 1 {
+		h1 = box.H - 1
+	}
+	h2 := max(box.H-h1, 0)
+	dst = solveNodeRects(*first, Rect{X: box.X, Y: box.Y, W: box.W, H: h1}, dst)
+	return solveNodeRects(*second, Rect{X: box.X, Y: box.Y + h1, W: box.W, H: h2}, dst)
+}
+
+func CollectViewPanes(n client.NodeState, dst []uint64) []uint64 {
+	if !n.Split {
+		if n.Pane != 0 {
+			dst = append(dst, n.Pane)
+		}
+		return dst
+	}
+	first := n.First
+	second := n.Second
+	if first != nil {
+		dst = CollectViewPanes(*first, dst)
+	}
+	if second != nil {
+		dst = CollectViewPanes(*second, dst)
+	}
+	return dst
+}

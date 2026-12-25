@@ -1,0 +1,66 @@
+//go:build linux
+
+package ui
+
+import "golang.org/x/sys/unix"
+
+// ShmBuffer manages one anonymous memfd-backed ARGB8888 shared-memory buffer.
+type ShmBuffer struct {
+	Fd     int
+	Width  int
+	Height int
+	Stride int
+	Size   int
+	Data   []byte
+	PoolID uint32
+	BufID  uint32
+	Busy   bool
+}
+
+func AllocateShmBuffer(width, height int) (*ShmBuffer, error) {
+	w := max(width, 1)
+	h := max(height, 1)
+	stride := w * 4
+	size := stride * h
+	fd, err := unix.MemfdCreate("drher-wl-shm", unix.MFD_CLOEXEC)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Ftruncate(fd, int64(size)); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	data, err := unix.Mmap(fd, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	return &ShmBuffer{
+		Fd:     fd,
+		Width:  w,
+		Height: h,
+		Stride: stride,
+		Size:   size,
+		Data:   data,
+	}, nil
+}
+
+func (b *ShmBuffer) Canvas() Canvas {
+	return Canvas{
+		Pixels: b.Data,
+		Width:  b.Width,
+		Height: b.Height,
+		Stride: b.Stride,
+	}
+}
+
+func (b *ShmBuffer) Close() {
+	if len(b.Data) > 0 {
+		_ = unix.Munmap(b.Data)
+		b.Data = nil
+	}
+	if b.Fd >= 0 {
+		_ = unix.Close(b.Fd)
+		b.Fd = -1
+	}
+}

@@ -3,16 +3,22 @@ package main
 import (
 	"context"
 	"io"
+	"os"
 
 	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/tui"
 )
 
 var attachRunner = defaultAttachRunner
 
 func execAttach(r ReqAttach, stdin io.Reader, o output) ExitCode {
-	folder, ok := resolveOpenFolder(r.Folder, r.Target.Present())
-	if !ok {
-		return o.fail(diagnostic{ExitFailed, "Failed", "cannot resolve folder"})
+	folder := ""
+	if r.Folder != "" {
+		resolved, ok := resolveOpenFolder(r.Folder, r.Target.Present())
+		if !ok {
+			return o.fail(diagnostic{ExitFailed, "Failed", "cannot resolve folder"})
+		}
+		folder = resolved
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
 	peer, diag := dialTargetPeer(ctx, r.Target, client.ModePersistent, nil)
@@ -28,6 +34,20 @@ func execAttach(r ReqAttach, stdin io.Reader, o output) ExitCode {
 }
 
 func defaultAttachRunner(peer *client.Peer, folder string, dest Destination, stdin io.Reader, o output) diagnostic {
+	inFile, inOK := stdin.(*os.File)
+	outFile, outOK := o.stdout.(*os.File)
+	if inOK && outOK && tui.IsTerminal(inFile) && tui.IsTerminal(outFile) {
+		err := tui.Run(context.Background(), peer, tui.Options{
+			TargetLabel:   dest.String(),
+			InitialFolder: folder,
+			Stdin:         inFile,
+			Stdout:        outFile,
+		})
+		if err != nil {
+			return mapWireError(err, fallbackUnreached(dest))
+		}
+		return diagnostic{}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
 	defer cancel()
 	ts, err := peer.WaitTree(ctx)
@@ -39,8 +59,6 @@ func defaultAttachRunner(peer *client.Peer, folder string, dest Destination, std
 			return mapWireError(err, fallbackUnreached(dest))
 		}
 	}
-	_ = stdin
-	_ = o
 	_ = peer.Detach(ctx)
 	return diagnostic{}
 }

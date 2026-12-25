@@ -1,0 +1,88 @@
+//go:build linux
+
+package ui
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/wire"
+)
+
+func TestPaintWorkspaceRendersARGB8888AndHitZones(t *testing.T) {
+	sb, err := AllocateShmBuffer(960, 600)
+	if err != nil {
+		t.Fatalf("AllocateShmBuffer: %v", err)
+	}
+	defer sb.Close()
+
+	st, err := screen.New(screen.Size{Columns: 32, Rows: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := st.Edit()
+	p.Spans = []screen.Span{{Row: 0, Column: 0, Cells: []screen.Cell{{Cluster: "O"}, {Cluster: "K"}}}}
+	st, err = screen.Apply(st, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := client.TreeState{
+		Scopes: []client.ScopeState{{
+			Layout: 1,
+			Projects: []client.ProjectState{{
+				ID:    1,
+				Name:  "/work/drher",
+				Views: []client.ViewState{{ID: 2, Name: "main", Root: client.NodeState{Pane: 3}}},
+				Panes: []client.PaneState{{
+					ID: 3,
+					Agent: client.AgentState{
+						Run:           1,
+						Name:          "codex",
+						Label:         2,
+						Authenticated: true,
+						Prompt:        client.PromptState{Serial: 1, Kind: 2, Actions: 3, Question: "Run tests?"},
+					},
+				}},
+			}},
+			Parks: []client.ParkState{{
+				ID: 9, Project: 1, Kind: 0, Target: 4, RemainingMs: 6500,
+				Charge: wire.Counts{Panes: 1, Parks: 1},
+			}},
+		}},
+	}
+
+	cv := sb.Canvas()
+	hits, slots := PaintWorkspace(&cv, GUIState{
+		Width:         960,
+		Height:        600,
+		TargetLabel:   "local",
+		ThemeIndex:    0,
+		LayoutIndex:   0,
+		Tree:          ts,
+		Screens:       map[uint64]client.WatchedPane{3: {Pane: 3, Watch: 1, Revision: 1, Screen: st, Ready: true}},
+		ActiveProject: 1,
+		ActiveView:    2,
+		FocusedPane:   3,
+	})
+	if len(slots) != 1 || slots[0].Pane != 3 || slots[0].TermCols <= 0 {
+		t.Fatalf("expected 1 rendered pane slot, got %+v", slots)
+	}
+	hasApprove := false
+	hasRestore := false
+	for _, hz := range hits {
+		if hz.Kind == HitApprovePrompt {
+			hasApprove = true
+		}
+		if hz.Kind == HitRestorePark {
+			hasRestore = true
+		}
+	}
+	if !hasApprove || !hasRestore {
+		t.Fatalf("missing interactive hit zones: approve=%v restore=%v (total=%d)", hasApprove, hasRestore, len(hits))
+	}
+	if cv.PixelAt(0, 0) != GUIThemes[0].Header {
+		t.Fatalf("top-left pixel = %#x, want header %#x", cv.PixelAt(0, 0), GUIThemes[0].Header)
+	}
+}
