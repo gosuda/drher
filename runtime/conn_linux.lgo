@@ -67,12 +67,13 @@ type connEpoch struct {
 	welcomeAt     time.Time
 	idleSince     time.Time
 
-	outMu       sync.Mutex
-	outCond     *sync.Cond
-	outQ        []outItem
-	treeDirty   bool
-	treeInQueue bool
-	outStop     bool
+	outMu        sync.Mutex
+	outCond      *sync.Cond
+	outQ         []outItem
+	treeDirtyGen uint64
+	treeSentGen  uint64
+	treeInQueue  bool
+	outStop      bool
 }
 
 func (h *Host) serveConn(uconn *net.UnixConn) {
@@ -170,7 +171,7 @@ func (h *Host) handshakeConn(c *connEpoch) (*wire.Reader?, bool) {
 
 	h.mu.Lock()
 	if !c.closed {
-		h.queueTreeForConnLocked(c, h.nowDur())
+		h.enqueueInitialTreeLocked(c, h.nowDur())
 		h.resumePersistentWatchesLocked(c)
 	}
 	h.mu.Unlock()
@@ -324,7 +325,7 @@ func (c *connEpoch) stopWriter(discard bool) {
 	c.outMu.Lock()
 	if discard {
 		c.outQ = nil
-		c.treeDirty = false
+		c.treeSentGen = c.treeDirtyGen
 		c.treeInQueue = false
 	}
 	c.outStop = true
@@ -333,12 +334,12 @@ func (c *connEpoch) stopWriter(discard bool) {
 }
 
 // markTreeDirty coalesces pending Tree updates into a single marker placed at
-// the tail of outQ so command results (such as Watch OK) queued earlier are
-// never overtaken by a later watch cancellation folded into the snapshot.
+// the tail of outQ so command results (such as Watch OK and Picture) queued
+// earlier are never overtaken by a later watch cancellation folded into the snapshot.
 func (c *connEpoch) markTreeDirty() {
 	c.outMu.Lock()
 	if !c.outStop {
-		c.treeDirty = true
+		c.treeDirtyGen++
 		if c.treeInQueue {
 			kept := c.outQ[:0]
 			for _, it := range c.outQ {
@@ -457,12 +458,26 @@ func (c *connEpoch) buildLatestTreeFrame() ([]byte, bool) {
 		return nil, false
 	}
 	c.outMu.Lock()
-	if !c.treeDirty {
+	if c.treeInQueue {
+		if len(c.outQ) == 1 && c.outQ[0].isTree {
+			c.outQ[0] = outItem{}
+			c.outQ = c.outQ[:0]
+			c.treeInQueue = false
+		} else {
+			// Another state change re-queued a Tree marker behind intervening
+			// frames (such as Watch OK and Picture) after this marker was popped.
+			// Defer materialization to that tail marker so causal ordering holds.
+			c.outMu.Unlock()
+			h.mu.Unlock()
+			return nil, false
+		}
+	}
+	if c.treeSentGen >= c.treeDirtyGen {
 		c.outMu.Unlock()
 		h.mu.Unlock()
 		return nil, false
 	}
-	c.treeDirty = false
+	c.treeSentGen = c.treeDirtyGen
 	c.outMu.Unlock()
 
 	scopes := h.buildScopesForConnLocked(c, h.nowDur())

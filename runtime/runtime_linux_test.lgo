@@ -244,6 +244,103 @@ func TestIncompleteSessionFrameTimesOutAfterFirstByte(t *testing.T) {
 	}
 }
 
+func TestTreeCoalescingPreservesWatchResultBeforeParkCancellation(t *testing.T) {
+	host := startTestHost(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	tokA, _ := runtime.RandomToken()
+	tokB, _ := runtime.RandomToken()
+	peerA, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: tokA})
+	if err != nil {
+		t.Fatalf("peerA DialUnix: %v", err)
+	}
+	defer peerA.Close()
+	peerB, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: tokB})
+	if err != nil {
+		t.Fatalf("peerB DialUnix: %v", err)
+	}
+	defer peerB.Close()
+
+	ts, err := peerA.WaitTree(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(t.TempDir(), "watch-order")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	projID, err := peerA.Open(ctx, ts.ScopeLayout(0), workDir, "", wire.Size{Columns: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var pane1 uint64
+	for pane1 == 0 {
+		seq := peerA.TreeSeq()
+		ts, _ = peerA.Tree()
+		if pr, _, ok := ts.FindProject(projID); ok && len(pr.Panes) > 0 {
+			pane1 = pr.Panes[0].ID
+			break
+		}
+		if _, err := peerA.WaitTreeAfter(ctx, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ts, _ = peerA.Tree()
+	pane2, err := peerA.Divide(ctx, ts.ScopeLayout(0), pane1, session.LeftRight, "", wire.Size{Columns: 40, Rows: 24})
+	if err != nil {
+		t.Fatalf("Divide: %v", err)
+	}
+	for range 12 {
+		tsB, err := peerB.WaitTree(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, found := tsB.FindPane(pane2); !found {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		wID, werr := peerA.Watch(ctx, pane2)
+		if werr != nil {
+			continue
+		}
+		tsB, _ = peerB.Tree()
+		parkID, cerr := peerB.CloseTarget(ctx, tsB.ScopeLayout(0), session.PaneKind, pane2)
+		if cerr != nil {
+			t.Fatalf("CloseTarget(pane2): %v (watch=%d)", cerr, wID)
+		}
+		// Wait until peerA settles on the park state; peerA must never retain a ghost watch on parked pane2.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			tsA, _ := peerA.Tree()
+			hasPark := len(tsA.Scopes) > 0 && len(tsA.Scopes[0].Parks) > 0
+			_, hasGhostScreen := peerA.Screen(pane2)
+			if hasPark && !hasGhostScreen {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("peerA retained ghost screen=%v (hasPark=%v) after park cancellation", hasGhostScreen, hasPark)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		tsB, _ = peerB.Tree()
+		if _, rerr := peerB.Restore(ctx, tsB.ScopeLayout(0), parkID); rerr != nil {
+			t.Fatalf("Restore: %v", rerr)
+		}
+		deadline = time.Now().Add(2 * time.Second)
+		for {
+			tsB, _ = peerB.Tree()
+			if len(tsB.Scopes) > 0 && len(tsB.Scopes[0].Parks) == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for restore")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
 func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 	host := startTestHost(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

@@ -10,6 +10,15 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
+func (h *Host) enqueueInitialTreeLocked(c *connEpoch, now time.Duration) {
+	scopes := h.buildScopesForConnLocked(c, now)
+	frame, err := wire.AppendTree(nil, c.selected, scopes)
+	if err != nil {
+		return
+	}
+	c.enqueueFrame(frame, nil, false)
+}
+
 func (h *Host) broadcastTreeLocked(now time.Duration) {
 	_ = now
 	for c := range h.conns {
