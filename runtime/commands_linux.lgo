@@ -115,9 +115,10 @@ func (c *connEpoch) executeSessionCommand(req uint64, cmd session.Command) {
 	now := h.nowDur()
 	prep, plan := c.sessEpoch.Prepare(cmd, now)
 	h.applyEffectsLocked(prep.Effects, now)
+	prepChanged := len(prep.Effects.Disposed) > 0 || len(prep.Effects.Parked) > 0
 	if prep.Refusal != 0 {
 		c.sendFailureLocked(req, mapRefusal(prep.Refusal))
-		if len(prep.Effects.Disposed) > 0 || len(prep.Effects.Parked) > 0 {
+		if prepChanged {
 			h.broadcastTreeLocked(now)
 		}
 		h.mu.Unlock()
@@ -130,6 +131,9 @@ func (c *connEpoch) executeSessionCommand(req uint64, cmd session.Command) {
 		if !c.closed && launchCode != 0 {
 			c.sendFailureLocked(req, launchCode)
 		}
+		if prepChanged {
+			h.broadcastTreeLocked(h.nowDur())
+		}
 		h.mu.Unlock()
 		return
 	}
@@ -139,6 +143,9 @@ func (c *connEpoch) executeSessionCommand(req uint64, cmd session.Command) {
 	if step.Refusal != 0 {
 		h.closeSpawnedAsync(spawned)
 		c.sendFailureLocked(req, mapRefusal(step.Refusal))
+		if prepChanged || len(step.Effects.Disposed) > 0 || len(step.Effects.Parked) > 0 {
+			h.broadcastTreeLocked(now)
+		}
 		h.mu.Unlock()
 		return
 	}
@@ -369,8 +376,11 @@ func (c *connEpoch) handleWatch(frame const []byte) error {
 		slot.watches[lp.id] = true
 	}
 	c.sendOKLocked(req, 0)
+	if !lp.sendNextPictureLocked(c, sub) {
+		delete(lp.watches, c)
+		lp.adapter.EndWatch(c.peerID)
+	}
 	h.broadcastTreeLocked(now)
-	_ = lp.sendNextPictureLocked(c, sub)
 	return nil
 }
 
