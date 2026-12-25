@@ -1,0 +1,91 @@
+package main
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/machine"
+	"github.com/gosuda/drher/runtime"
+	"github.com/gosuda/drher/tailnet"
+	"github.com/gosuda/drher/wire"
+)
+
+const cliCommandTimeout = 15 * time.Second
+
+var (
+	dialRemoteBridge = defaultDialRemoteBridge
+	runRemoteStop    = defaultRunRemoteStop
+	readTailnet      = defaultReadTailnet
+)
+
+func defaultTrustPath() string {
+	if custom := os.Getenv("DRHER_SSH_TRUST"); custom != "" {
+		return custom
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "drher", "known_hosts")
+	}
+	dir, err := runtime.DefaultRuntimeDir()
+	if err != nil {
+		return "/tmp/drher-known_hosts"
+	}
+	return filepath.Join(dir, "known_hosts")
+}
+
+func defaultDialRemoteBridge(ctx context.Context, dest Destination) (io.ReadWriteCloser, error) {
+	return machine.ConnectBridge(ctx, dest.String(), defaultTrustPath(), os.Getenv("SSH_AUTH_SOCK"), "drher connect")
+}
+
+func defaultRunRemoteStop(ctx context.Context, dest Destination) error {
+	return machine.RunRemoteCommand(ctx, dest.String(), defaultTrustPath(), os.Getenv("SSH_AUTH_SOCK"), "drher stop")
+}
+
+func defaultReadTailnet(ctx context.Context) (tailnet.Status, error) {
+	return tailnet.Read(ctx, os.Getenv("DRHER_TAILNET_SOCKET"))
+}
+
+func dialTargetPeer(ctx context.Context, dest Destination, mode uint8, onUpdate func()) (*client.Peer, diagnostic) {
+	var tok wire.Token
+	if mode == client.ModePersistent {
+		dir, err := runtime.DefaultRuntimeDir()
+		if err != nil {
+			return nil, diagnostic{ExitFailed, "Failed", "cannot resolve runtime directory"}
+		}
+		t, err := runtime.LoadOrCreateToken(runtime.TokenFilePath(dir))
+		if err != nil {
+			return nil, diagnostic{ExitFailed, "Failed", "cannot load client token"}
+		}
+		tok = t
+	}
+	cfg := client.Config{
+		Mode:     mode,
+		Token:    tok,
+		Limits:   wire.MaxLimits,
+		OnUpdate: onUpdate,
+	}
+	if dest.Present() {
+		stream, err := dialRemoteBridge(ctx, dest)
+		if err != nil {
+			return nil, diagnostic{ExitUnreached, "Unreached", "cannot reach machine target"}
+		}
+		peer, err := client.Dial(ctx, stream, cfg)
+		if err != nil {
+			_ = stream.Close()
+			return nil, mapWireError(err, "cannot reach machine target")
+		}
+		return peer, diagnostic{}
+	}
+	dir, err := runtime.DefaultRuntimeDir()
+	if err != nil {
+		return nil, diagnostic{ExitUnreached, "Unreached", "daemon is not running"}
+	}
+	peer, err := client.DialUnix(ctx, runtime.SocketPath(dir), cfg)
+	if err != nil {
+		return nil, mapWireError(err, "daemon is not running")
+	}
+	return peer, diagnostic{}
+}

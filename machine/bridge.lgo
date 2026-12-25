@@ -98,7 +98,10 @@ func ConnectBridge(ctx context.Context, rawDest, ownTrustPath, agentSocket, remo
 		_ = signers.Close()
 		return nil, err
 	}
-	sshClient := ssh.NewClient(cc, chans, reqs)
+	return startBridgeSession(ssh.NewClient(cc, chans, reqs), netConn, signers, remoteCmd)
+}
+
+func startBridgeSession(sshClient *ssh.Client, netConn net.Conn, signers *IdentitySet, remoteCmd string) (io.ReadWriteCloser, error) {
 	sess, err := sshClient.NewSession()
 	if err != nil {
 		_ = sshClient.Close()
@@ -137,7 +140,7 @@ func ConnectBridge(ctx context.Context, rawDest, ownTrustPath, agentSocket, remo
 		sess:      sess,
 		sshClient: sshClient,
 		netConn:   netConn,
-		signers:   &signers,
+		signers:   signers,
 	}, nil
 }
 

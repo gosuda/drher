@@ -1,9 +1,462 @@
 package main
 
-func execute(inv Invocation, o output) ExitCode {
-	message := "not available in this build"
-	if destOf(inv.Request).Present() {
-		message = "machine targets are not available in this build"
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/runtime"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+func defaultPaneSize() wire.Size {
+	return wire.Size{Columns: 80, Rows: 24}
+}
+
+func execute(inv Invocation, stdin io.Reader, o output) ExitCode {
+	switch r := inv.Request.(type) {
+	case ReqAttach:
+		return execAttach(r, stdin, o)
+	case ReqOpen:
+		return execOpen(r, o)
+	case ReqView:
+		return execView(r, o)
+	case ReqSplit:
+		return execSplit(r, o)
+	case ReqList:
+		return execList(r, o)
+	case ReqSend:
+		return execSend(r, stdin, o)
+	case ReqClose:
+		return execClose(r, o)
+	case ReqRestore:
+		return execRestore(r, o)
+	case ReqStop:
+		return execStop(r, o)
+	case ReqMachines:
+		return execMachines(o)
+	case ReqServe:
+		return execServe(o)
+	case ReqConnect:
+		return execConnect(stdin, o)
+	default:
+		return o.fail(diagnostic{ExitFailed, "Failed", "unknown request"})
 	}
-	return o.fail(diagnostic{ExitUnreached, "Unreached", message})
+}
+
+func resolveOpenFolder(raw string, remote bool) (string, bool) {
+	if raw == "" {
+		if remote {
+			return "/", true
+		}
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", false
+		}
+		return wd, true
+	}
+	if remote {
+		return raw, true
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", false
+	}
+	return abs, true
+}
+
+func connectCommandPeer(ctx context.Context, dest Destination) (*client.Peer, client.TreeState, diagnostic) {
+	peer, diag := dialTargetPeer(ctx, dest, client.ModeCommand, nil)
+	if diag.name != "" {
+		return nil, client.TreeState{}, diag
+	}
+	ts, err := peer.WaitTree(ctx)
+	if err != nil {
+		_ = peer.Close()
+		return nil, client.TreeState{}, mapWireError(err, fallbackUnreached(dest))
+	}
+	return peer, ts, diagnostic{}
+}
+
+func fallbackUnreached(dest Destination) string {
+	if dest.Present() {
+		return "cannot reach machine target"
+	}
+	return "daemon is not running"
+}
+
+func checkHandleInstance(h Handle, peer *client.Peer) (diagnostic, bool) {
+	if h.Instance != [16]byte(peer.Instance()) {
+		return diagnostic{ExitNotReady, "NotReady", "handle belongs to a different daemon instance"}, false
+	}
+	return diagnostic{}, true
+}
+
+func execOpen(r ReqOpen, o output) ExitCode {
+	folder, ok := resolveOpenFolder(r.Folder, r.Target.Present())
+	if !ok {
+		return o.fail(diagnostic{ExitFailed, "Failed", "cannot resolve folder"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	peer, ts, diag := connectCommandPeer(ctx, r.Target)
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	id, err := peer.Open(ctx, ts.ScopeLayout(0), folder, r.Program, defaultPaneSize())
+	if err != nil {
+		return o.fail(mapWireError(err, fallbackUnreached(r.Target)))
+	}
+	return o.write(FormatHandle(makeHandle(KindProject, id, peer.Instance(), r.Target)) + "\n")
+}
+
+func execView(r ReqView, o output) ExitCode {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	peer, ts, diag := connectCommandPeer(ctx, r.Target)
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	if d, ok := checkHandleInstance(r.Project, peer); !ok {
+		return o.fail(d)
+	}
+	scopeIdx := int(r.Project.ID >> 58)
+	id, err := peer.NewView(ctx, ts.ScopeLayout(scopeIdx), r.Project.ID, r.Program, defaultPaneSize())
+	if err != nil {
+		return o.fail(mapWireError(err, fallbackUnreached(r.Target)))
+	}
+	return o.write(FormatHandle(makeHandle(KindView, id, peer.Instance(), r.Target)) + "\n")
+}
+
+func execSplit(r ReqSplit, o output) ExitCode {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	peer, ts, diag := connectCommandPeer(ctx, r.Target)
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	if d, ok := checkHandleInstance(r.Pane, peer); !ok {
+		return o.fail(d)
+	}
+	axis := session.LeftRight
+	if r.Down {
+		axis = session.TopBottom
+	}
+	scopeIdx := int(r.Pane.ID >> 58)
+	id, err := peer.Divide(ctx, ts.ScopeLayout(scopeIdx), r.Pane.ID, axis, r.Program, defaultPaneSize())
+	if err != nil {
+		return o.fail(mapWireError(err, fallbackUnreached(r.Target)))
+	}
+	return o.write(FormatHandle(makeHandle(KindPane, id, peer.Instance(), r.Target)) + "\n")
+}
+
+func execList(r ReqList, o output) ExitCode {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	peer, ts, diag := connectCommandPeer(ctx, r.Target)
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	if o.mode == OutputJSON {
+		return o.write(renderListJSON(ts, peer.Instance(), r.Target))
+	}
+	return o.write(renderListPlain(ts, peer.Instance(), r.Target))
+}
+
+func execClose(r ReqClose, o output) ExitCode {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	peer, ts, diag := connectCommandPeer(ctx, r.Target)
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	if d, ok := checkHandleInstance(r.Handle, peer); !ok {
+		return o.fail(d)
+	}
+	kind := session.PaneKind
+	switch r.Handle.Kind {
+	case KindProject:
+		kind = session.ProjectKind
+	case KindView:
+		kind = session.ViewKind
+	}
+	scopeIdx := int(r.Handle.ID >> 58)
+	parkID, err := peer.CloseTarget(ctx, ts.ScopeLayout(scopeIdx), kind, r.Handle.ID)
+	if err != nil {
+		return o.fail(mapWireError(err, fallbackUnreached(r.Target)))
+	}
+	return o.write(FormatHandle(makeHandle(KindPark, parkID, peer.Instance(), r.Target)) + "\n")
+}
+
+func execRestore(r ReqRestore, o output) ExitCode {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	peer, ts, diag := connectCommandPeer(ctx, r.Target)
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	if d, ok := checkHandleInstance(r.Park, peer); !ok {
+		return o.fail(d)
+	}
+	scopeIdx := int(r.Park.ID >> 58)
+	pk, hasPark := findParkKind(ts, r.Park.ID)
+	restoredID, err := peer.Restore(ctx, ts.ScopeLayout(scopeIdx), r.Park.ID)
+	if err != nil {
+		return o.fail(mapWireError(err, fallbackUnreached(r.Target)))
+	}
+	kind := KindPane
+	if hasPark {
+		kind = sessionKindToHandle(pk.Kind)
+	}
+	return o.write(FormatHandle(makeHandle(kind, restoredID, peer.Instance(), r.Target)) + "\n")
+}
+
+func findParkKind(ts client.TreeState, parkID uint64) (client.ParkState, bool) {
+	pk, _, ok := ts.FindPark(parkID)
+	return pk, ok
+}
+
+func sessionKindToHandle(k uint8) HandleKind {
+	switch session.Kind(k) {
+	case session.ProjectKind:
+		return KindProject
+	case session.ViewKind:
+		return KindView
+	default:
+		return KindPane
+	}
+}
+
+func execSend(r ReqSend, stdin io.Reader, o output) ExitCode {
+	pasteData, pDiag := readOptionalPaste(r.Events, stdin)
+	if pDiag.name != "" {
+		return o.fail(pDiag)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	peer, _, diag := connectCommandPeer(ctx, r.Target)
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	if d, ok := checkHandleInstance(r.Pane, peer); !ok {
+		return o.fail(d)
+	}
+	watchID, err := peer.Watch(ctx, r.Pane.ID)
+	if err != nil {
+		return o.fail(mapWireError(err, fallbackUnreached(r.Target)))
+	}
+	if _, err := peer.WaitPicture(ctx, r.Pane.ID); err != nil {
+		return o.fail(mapWireError(err, fallbackUnreached(r.Target)))
+	}
+	if err := dispatchSendEvents(ctx, peer, r.Pane.ID, watchID, r.Events, pasteData); err != nil {
+		return o.fail(mapWireError(err, fallbackUnreached(r.Target)))
+	}
+	_ = peer.Unwatch(ctx, r.Pane.ID, watchID)
+	if o.mode == OutputJSON {
+		return o.write(renderSendJSON(r.Pane, len(r.Events)))
+	}
+	return ExitOK
+}
+
+func readOptionalPaste(events []SendEvent, stdin io.Reader) ([]byte, diagnostic) {
+	needsPaste := false
+	for _, ev := range events {
+		if _, ok := ev.(PasteEvent); ok {
+			needsPaste = true
+			break
+		}
+	}
+	if !needsPaste {
+		return nil, diagnostic{}
+	}
+	if stdin == nil {
+		return nil, diagnostic{ExitFailed, "Failed", "cannot read paste input"}
+	}
+	maxBytes := int64(wire.MaxLimits.Input)
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxBytes+1))
+	if err != nil {
+		return nil, diagnostic{ExitFailed, "Failed", "cannot read paste input"}
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, diagnostic{ExitNotReady, "NotReady", wire.Limit.Message()}
+	}
+	if !utf8.Valid(raw) {
+		return nil, diagnostic{ExitFailed, "Failed", "paste input is not valid UTF-8"}
+	}
+	return raw, diagnostic{}
+}
+
+func dispatchSendEvents(ctx context.Context, peer *client.Peer, paneID, watchID uint64, events []SendEvent, pasteData []byte) error {
+	lim := int(peer.Selected().Limits.Input)
+	for _, ev := range events {
+		switch e := ev.(type) {
+		case TextEvent:
+			if err := sendChunkedBytes(ctx, peer, paneID, watchID, 3, []byte(e.Text), lim); err != nil {
+				return err
+			}
+		case PasteEvent:
+			if len(pasteData) == 0 {
+				continue
+			}
+			if err := sendChunkedBytes(ctx, peer, paneID, watchID, 2, pasteData, lim); err != nil {
+				return err
+			}
+		case KeyEvent:
+			wEv := buildWireKeyEvent(e.Press)
+			if err := peer.SendInput(ctx, wire.Input{Pane: paneID, Watch: watchID, Event: wEv}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func sendChunkedBytes(ctx context.Context, peer *client.Peer, paneID, watchID uint64, tag uint8, data []byte, lim int) error {
+	for len(data) > 0 {
+		n := min(len(data), lim)
+		for n > 0 && n < len(data) && !utf8.RuneStart(data[n]) {
+			n--
+		}
+		if n == 0 {
+			n = min(len(data), lim)
+		}
+		chunk := data[:n]
+		data = data[n:]
+		var ev wire.Event
+		if tag == 2 {
+			ev = wire.Event{Tag: 2, Paste: const []byte(chunk)}
+		} else {
+			ev = wire.Event{Tag: 3, Commit: const []byte(chunk)}
+		}
+		if err := peer.SendInput(ctx, wire.Input{Pane: paneID, Watch: watchID, Event: ev}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildWireKeyEvent(kp KeyPress) wire.Event {
+	w3c := "Unidentified"
+	if kp.Key != vt.KeyUnidentified && int(kp.Key) <= len(keyNames) {
+		w3c = keyNames[int(kp.Key)-1].w3c
+	}
+	var mods vt.Mods
+	if kp.Mods&KeyModShift != 0 {
+		mods |= vt.Shift
+	}
+	if kp.Mods&KeyModCtrl != 0 {
+		mods |= vt.Ctrl
+	}
+	if kp.Mods&KeyModAlt != 0 {
+		mods |= vt.Alt
+	}
+	if kp.Mods&KeyModSuper != 0 {
+		mods |= vt.Super
+	}
+	var unshifted uint32
+	if kp.Text != "" {
+		r, _ := decodeRune(asciiLower(kp.Text))
+		if r > 0 {
+			unshifted = uint32(r)
+		}
+	}
+	return wire.Event{
+		Tag: 0,
+		Key: wire.Key{
+			Action:    uint8(vt.Press),
+			Key:       const []byte(w3c),
+			Mods:      uint16(mods),
+			Text:      const []byte(kp.Text),
+			Unshifted: unshifted,
+		},
+	}
+}
+
+func execStop(r ReqStop, o output) ExitCode {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	if r.Target.Present() {
+		if err := runRemoteStop(ctx, r.Target); err != nil {
+			return o.fail(diagnostic{ExitUnreached, "Unreached", "cannot reach machine target"})
+		}
+		return ExitOK
+	}
+	dir, err := runtime.DefaultRuntimeDir()
+	if err != nil {
+		return o.fail(diagnostic{ExitUnreached, "Unreached", "daemon is not running"})
+	}
+	if err := runtime.RequestStop(ctx, dir); err != nil {
+		return o.fail(diagnostic{ExitUnreached, "Unreached", "daemon is not running"})
+	}
+	return ExitOK
+}
+
+func execMachines(o output) ExitCode {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	st, err := readTailnet(ctx)
+	if err != nil {
+		return o.fail(mapTailnetError(err))
+	}
+	if o.mode == OutputJSON {
+		return o.write(renderMachinesJSON(st))
+	}
+	return o.write(renderMachinesPlain(st))
+}
+
+func execServe(o output) ExitCode {
+	host, err := runtime.NewHost(runtime.Config{})
+	if err != nil {
+		return o.fail(mapWireError(err, "cannot initialize daemon"))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := host.Serve(ctx); err != nil {
+		return o.fail(mapWireError(err, "daemon failed"))
+	}
+	return ExitOK
+}
+
+func execConnect(stdin io.Reader, o output) ExitCode {
+	dir, err := runtime.DefaultRuntimeDir()
+	if err != nil {
+		return o.fail(diagnostic{ExitUnreached, "Unreached", "daemon is not running"})
+	}
+	var d net.Dialer
+	conn, err := d.Dial("unix", runtime.SocketPath(dir))
+	if err != nil {
+		return o.fail(diagnostic{ExitUnreached, "Unreached", "daemon is not running"})
+	}
+	defer conn.Close()
+	uconn, _ := conn.(*net.UnixConn)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if stdin != nil {
+			_, _ = io.Copy(conn, stdin)
+		}
+		if uconn != nil {
+			_ = uconn.CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(o.stdout, conn)
+	wg.Wait()
+	return ExitOK
 }

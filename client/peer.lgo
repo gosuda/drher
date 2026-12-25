@@ -248,8 +248,7 @@ func (p *Peer) Lease(paneID uint64) (LeaseState, bool) {
 	return ls, ok
 }
 
-// WaitTree blocks until at least one coherent Tree has arrived (or a Tree
-// newer than afterSeq when afterSeq > 0).
+// WaitTree blocks until at least one coherent Tree has arrived.
 func (p *Peer) WaitTree(ctx context.Context) (TreeState, error) {
 	return p.WaitTreeAfter(ctx, 0)
 }
@@ -286,7 +285,7 @@ func (p *Peer) WaitTreeAfter(ctx context.Context, afterSeq uint64) (TreeState, e
 	}
 }
 
-// WaitPicture blocks until paneID has received and applied its first Picture.
+// WaitPicture blocks until paneID has received, applied, and Acked its Picture.
 func (p *Peer) WaitPicture(ctx context.Context, paneID uint64) (WatchedPane, error) {
 	for {
 		p.mu.Lock()
@@ -422,15 +421,9 @@ func (p *Peer) handlePicture(frame const []byte) error {
 		p.mu.Unlock()
 		return nil
 	}
-	if head.Base > 0 {
-		wantFrom := wire.SourceSize{
-			Columns: uint16(wp.Screen.Size().Columns),
-			Rows:    uint16(wp.Screen.Size().Rows),
-		}
-		if !wp.Ready || wp.Revision != head.Base || head.From != wantFrom {
-			p.mu.Unlock()
-			return p.sendCreditFrame(false, head.Pane, head.Watch, head.Base, head.Target)
-		}
+	if head.Base > 0 && !pictureBaseMatches(wp, head) {
+		p.mu.Unlock()
+		return p.sendCreditFrame(false, head.Pane, head.Watch, head.Base, head.Target)
 	}
 	var prev *screen.State
 	if head.Base > 0 {
@@ -444,15 +437,27 @@ func (p *Peer) handlePicture(frame const []byte) error {
 	}
 	wp.Screen = nextScreen
 	wp.Revision = head.Target
-	wp.Ready = true
-	p.signalUpdateLocked()
 	p.mu.Unlock()
 
 	if err := p.sendCreditFrame(true, head.Pane, head.Watch, head.Base, head.Target); err != nil {
 		return err
 	}
+	p.mu.Lock()
+	if cur, still := p.watches[head.Pane]; still && cur == wp {
+		wp.Ready = true
+		p.signalUpdateLocked()
+	}
+	p.mu.Unlock()
 	p.fireUpdate()
 	return nil
+}
+
+func pictureBaseMatches(wp *WatchedPane, head wire.PictureHead) bool {
+	wantFrom := wire.SourceSize{
+		Columns: uint16(wp.Screen.Size().Columns),
+		Rows:    uint16(wp.Screen.Size().Rows),
+	}
+	return wp.Ready && wp.Revision == head.Base && head.From == wantFrom
 }
 
 func (p *Peer) sendCreditFrame(ack bool, pane, watch, base, target uint64) error {
@@ -509,7 +514,6 @@ func (p *Peer) handleResult(h wire.Header, frame const []byte) error {
 	p.applySuccessSideEffectsLocked(h.Request, call, out)
 	p.mu.Unlock()
 
-	// Release the client's 64-slot window entry ONLY after complete validation.
 	<-p.slots
 	call.done <- out
 	return nil
@@ -530,32 +534,9 @@ func (p *Peer) decodeResultForCall(h wire.Header, frame const []byte, call *pend
 		}
 		return callOutcome{id: id}, nil
 	case 33:
-		res, req, err := wire.DecodeHistoryBounds(frame, p.selected)
-		if err != nil || req != h.Request {
-			return callOutcome{}, wire.Invalid
-		}
-		if err := wire.ValidateHistoryBounds(call.pane, res); err != nil {
-			return callOutcome{}, err
-		}
-		return callOutcome{bounds: res}, nil
+		return p.decodeBoundsResult(frame, h.Request, call.pane)
 	case 34:
-		head, req, err := wire.DecodeLines(frame, p.selected)
-		if err != nil || req != h.Request {
-			return callOutcome{}, wire.Invalid
-		}
-		var scratch wire.HistoryCache
-		if err := scratch.ApplyLines(call.rangeReq, head); err != nil {
-			return callOutcome{}, err
-		}
-		lines := make([]wire.CachedLine, 0, head.Count)
-		for i := range uint64(head.Count) {
-			ln, ok := scratch.Line(head.First + i)
-			if !ok {
-				return callOutcome{}, wire.Invalid
-			}
-			lines = append(lines, ln)
-		}
-		return callOutcome{lines: lines}, nil
+		return p.decodeLinesResult(frame, h.Request, call.rangeReq)
 	case 35:
 		grant, req, err := wire.DecodeLease(frame, p.selected)
 		if err != nil || req != h.Request || grant.Pane != call.pane {
@@ -565,6 +546,37 @@ func (p *Peer) decodeResultForCall(h wire.Header, frame const []byte, call *pend
 	default:
 		return callOutcome{}, wire.Invalid
 	}
+}
+
+func (p *Peer) decodeBoundsResult(frame const []byte, wantReq, pane uint64) (callOutcome, error) {
+	res, req, err := wire.DecodeHistoryBounds(frame, p.selected)
+	if err != nil || req != wantReq {
+		return callOutcome{}, wire.Invalid
+	}
+	if err := wire.ValidateHistoryBounds(pane, res); err != nil {
+		return callOutcome{}, err
+	}
+	return callOutcome{bounds: res}, nil
+}
+
+func (p *Peer) decodeLinesResult(frame const []byte, wantReq uint64, rReq wire.RangeReq) (callOutcome, error) {
+	head, req, err := wire.DecodeLines(frame, p.selected)
+	if err != nil || req != wantReq {
+		return callOutcome{}, wire.Invalid
+	}
+	var scratch wire.HistoryCache
+	if err := scratch.ApplyLines(rReq, head); err != nil {
+		return callOutcome{}, err
+	}
+	lines := make([]wire.CachedLine, 0, head.Count)
+	for i := range uint64(head.Count) {
+		ln, ok := scratch.Line(head.First + i)
+		if !ok {
+			return callOutcome{}, wire.Invalid
+		}
+		lines = append(lines, ln)
+	}
+	return callOutcome{lines: lines}, nil
 }
 
 func (p *Peer) applySuccessSideEffectsLocked(req uint64, call *pendingCall, out callOutcome) {
@@ -580,36 +592,10 @@ func (p *Peer) applySuccessSideEffectsLocked(req uint64, call *pendingCall, out 
 	case 21:
 		delete(p.watches, call.pane)
 	case 23:
-		hc := p.histories[call.pane]
-		if hc == nil {
-			hc = &wire.HistoryCache{}
-			p.histories[call.pane] = hc
-		}
+		hc := p.ensureHistoryLocked(call.pane)
 		_ = hc.ApplyBounds(call.pane, out.bounds)
 	case 24:
-		hc := p.histories[call.pane]
-		if hc == nil {
-			hc = &wire.HistoryCache{}
-			p.histories[call.pane] = hc
-		}
-		if !hc.Valid || hc.Pane != call.pane || hc.Generation != call.rangeReq.Generation {
-			_ = hc.ApplyBounds(call.pane, wire.HistoryBoundsRes{
-				Pane:       call.pane,
-				Generation: call.rangeReq.Generation,
-				First:      call.rangeReq.First,
-				End:        call.rangeReq.First + uint64(len(out.lines)),
-			})
-		}
-		for i, ln := range out.lines {
-			idx := call.rangeReq.First + uint64(i)
-			if idx < hc.First {
-				hc.First = idx
-			}
-			if idx+1 > hc.End {
-				hc.End = idx + 1
-			}
-			_ = ln
-		}
+		p.recordRangeBoundsLocked(call, len(out.lines))
 	case 25:
 		p.leases[call.pane] = LeaseState{
 			Pane:      call.pane,
@@ -619,6 +605,34 @@ func (p *Peer) applySuccessSideEffectsLocked(req uint64, call *pendingCall, out 
 		}
 	case 27:
 		delete(p.leases, call.pane)
+	}
+}
+
+func (p *Peer) ensureHistoryLocked(pane uint64) *wire.HistoryCache {
+	hc := p.histories[pane]
+	if hc == nil {
+		hc = &wire.HistoryCache{}
+		p.histories[pane] = hc
+	}
+	return hc
+}
+
+func (p *Peer) recordRangeBoundsLocked(call *pendingCall, lineCount int) {
+	hc := p.ensureHistoryLocked(call.pane)
+	if !hc.Valid || hc.Pane != call.pane || hc.Generation != call.rangeReq.Generation {
+		_ = hc.ApplyBounds(call.pane, wire.HistoryBoundsRes{
+			Pane:       call.pane,
+			Generation: call.rangeReq.Generation,
+			First:      call.rangeReq.First,
+			End:        call.rangeReq.First + uint64(lineCount),
+		})
+	}
+	end := call.rangeReq.First + uint64(lineCount)
+	if call.rangeReq.First < hc.First {
+		hc.First = call.rangeReq.First
+	}
+	if end > hc.End {
+		hc.End = end
 	}
 }
 
@@ -638,9 +652,8 @@ func (p *Peer) doCommand(
 		return callOutcome{}, ctx.Err()
 	}
 
-	req, call, err := p.sendCommandFrame(op, wantReply, pane, rangeReq, encode)
+	_, call, err := p.sendCommandFrame(op, wantReply, pane, rangeReq, encode)
 	if err != nil {
-		_ = req
 		return callOutcome{}, err
 	}
 

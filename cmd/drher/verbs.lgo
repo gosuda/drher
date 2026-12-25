@@ -131,7 +131,6 @@ func (v verbSpec) synopsis() string {
 }
 
 const globalUsage = "usage: drher [-m T] [PATH | -- FOLDER]"
-const devBuildLine = "note: this development build parses commands but does not execute them.\n"
 
 func usageFor(verb string) string {
 	if spec, ok := lookupVerb(verb); ok {
@@ -190,12 +189,11 @@ func HelpText(topic string) string {
 		if spec.note != "" {
 			b.WriteString(spec.note + "\n")
 		}
-		b.WriteString(devBuildLine)
 		writeFlags(&b, spec)
 		return b.String()
 	}
 	b.WriteString("drher - terminal multiplexer client\n" + globalUsage + "\n")
-	b.WriteString("   or: drher <verb> (see drher help VERB for argument order)\n" + devBuildLine + "verbs:\n")
+	b.WriteString("   or: drher <verb> (see drher help VERB for argument order)\nverbs:\n")
 	for _, spec := range verbTable {
 		if spec.hidden {
 			continue

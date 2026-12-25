@@ -2,15 +2,51 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 )
 
+func withOfflineTargets(fn func()) {
+	origDial := dialRemoteBridge
+	origStop := runRemoteStop
+	origRuntime, hadRuntime := os.LookupEnv("DRHER_RUNTIME_DIR")
+	origTailnet, hadTailnet := os.LookupEnv("DRHER_TAILNET_SOCKET")
+
+	dialRemoteBridge = func(_ context.Context, _ Destination) (io.ReadWriteCloser, error) {
+		return nil, errors.New("unreachable in unit test")
+	}
+	runRemoteStop = func(_ context.Context, _ Destination) error {
+		return errors.New("unreachable in unit test")
+	}
+	_ = os.Setenv("DRHER_RUNTIME_DIR", "/nonexistent/drher-offline-unit")
+	_ = os.Setenv("DRHER_TAILNET_SOCKET", "/nonexistent/tailscaled-offline-unit.sock")
+	defer func() {
+		dialRemoteBridge = origDial
+		runRemoteStop = origStop
+		if hadRuntime {
+			_ = os.Setenv("DRHER_RUNTIME_DIR", origRuntime)
+		} else {
+			_ = os.Unsetenv("DRHER_RUNTIME_DIR")
+		}
+		if hadTailnet {
+			_ = os.Setenv("DRHER_TAILNET_SOCKET", origTailnet)
+		} else {
+			_ = os.Unsetenv("DRHER_TAILNET_SOCKET")
+		}
+	}()
+	fn()
+}
+
 func runCase(argv []string) (code int, stdout, stderr string) {
 	var out, errOut bytes.Buffer
-	code = run(argv, &out, &errOut)
+	withOfflineTargets(func() {
+		code = run(argv, &out, &errOut)
+	})
 	return code, out.String(), errOut.String()
 }
 
@@ -119,10 +155,12 @@ func TestRunUsageJSONShape(t *testing.T) {
 }
 
 const (
-	localUnavailable       = "drher: not available in this build\n"
-	machineUnavailable     = "drher: machine targets are not available in this build\n"
-	localUnavailableJSON   = `{"error":{"code":5,"name":"Unreached","message":"not available in this build"}}` + "\n"
-	machineUnavailableJSON = `{"error":{"code":5,"name":"Unreached","message":"machine targets are not available in this build"}}` + "\n"
+	localUnavailable       = "drher: daemon is not running\n"
+	tailnetUnavailable     = "drher: tailnet daemon is not running\n"
+	machineUnavailable     = "drher: cannot reach machine target\n"
+	localUnavailableJSON   = `{"error":{"code":5,"name":"Unreached","message":"daemon is not running"}}` + "\n"
+	tailnetUnavailableJSON = `{"error":{"code":5,"name":"Unreached","message":"tailnet daemon is not running"}}` + "\n"
+	machineUnavailableJSON = `{"error":{"code":5,"name":"Unreached","message":"cannot reach machine target"}}` + "\n"
 )
 
 func TestRunMachineFlagUnreachable(t *testing.T) {
@@ -158,12 +196,11 @@ func TestRunDefaultsUnreached(t *testing.T) {
 		{[]string{"close", testPane1}, 5, "", localUnavailable},
 		{[]string{"restore", testPark}, 5, "", localUnavailable},
 		{[]string{"stop"}, 5, "", localUnavailable},
-		{[]string{"machines"}, 5, "", localUnavailable},
-		{[]string{"serve"}, 5, "", localUnavailable},
+		{[]string{"machines"}, 5, "", tailnetUnavailable},
 		{[]string{"connect"}, 5, "", localUnavailable},
 		{[]string{"list", "--json"}, 5, "", localUnavailableJSON},
 		{[]string{"send", testPane1, "hi", "--json"}, 5, "", localUnavailableJSON},
-		{[]string{"machines", "--json"}, 5, "", localUnavailableJSON},
+		{[]string{"machines", "--json"}, 5, "", tailnetUnavailableJSON},
 	})
 }
 
@@ -204,9 +241,6 @@ func checkSendBadTextMode(t *testing.T, tc sendBadTextCase, jsonMode bool) {
 	}
 }
 
-// TestRunSendBadTextNoDisclosure pins High 3: rejected send TEXT is
-// never echoed in plain or JSON diagnostics; only the event number and
-// failed constraint appear.
 func TestRunSendBadTextNoDisclosure(t *testing.T) {
 	cases := []sendBadTextCase{
 		{
@@ -271,8 +305,6 @@ func TestRunHostileFlagDiagnosticEscaped(t *testing.T) {
 	}
 }
 
-// partialWriter takes the first n bytes and then fails, as a pipe whose
-// reader closes after it reads n bytes.
 type partialWriter struct{ n int }
 
 func (w *partialWriter) Write(p []byte) (int, error) {
@@ -285,26 +317,25 @@ func (w *partialWriter) Write(p []byte) (int, error) {
 	return n, errors.New("closed")
 }
 
-// TestRunKeepsOutcomeOnClosedStreams pins C1-I3 with the exit table of
-// the design (help 0, usage 2, unavailable 5): a write that fails at
-// once or after part of the text does not change the exit code.
 func TestRunKeepsOutcomeOnClosedStreams(t *testing.T) {
-	for _, n := range []int{0, 1, 16} {
-		for _, tc := range []struct {
-			argv []string
-			want int
-		}{
-			{[]string{"view"}, 2},
-			{[]string{"list", "--bogus", "--json"}, 2},
-			{[]string{"--help"}, 0},
-			{[]string{"list", "-m", "h.example"}, 5},
-		} {
-			w := &partialWriter{n}
-			if code := run(tc.argv, w, w); code != tc.want {
-				t.Errorf("%q after %d bytes: code %d, want %d", tc.argv, n, code, tc.want)
+	withOfflineTargets(func() {
+		for _, n := range []int{0, 1, 16} {
+			for _, tc := range []struct {
+				argv []string
+				want int
+			}{
+				{[]string{"view"}, 2},
+				{[]string{"list", "--bogus", "--json"}, 2},
+				{[]string{"--help"}, 0},
+				{[]string{"list", "-m", "h.example"}, 5},
+			} {
+				w := &partialWriter{n}
+				if code := run(tc.argv, w, w); code != tc.want {
+					t.Errorf("%q after %d bytes: code %d, want %d", tc.argv, n, code, tc.want)
+				}
 			}
 		}
-	}
+	})
 }
 
 type cliRow struct {
@@ -326,18 +357,13 @@ func checkCLILiteral(t *testing.T, rows []cliRow) {
 	}
 }
 
-// TestCLILiteral pins the exit code and the exact stdout and stderr bytes
-// of the command-line surface. Every row was written from the contract
-// before the repair, not copied from program output.
 func TestCLILiteral(t *testing.T) {
 	const inst = testInst1
 	rows := []cliRow{
-		{[]string{"machines", "--json"}, 5, "",
-			"{\"error\":{\"code\":5,\"name\":\"Unreached\",\"message\":\"not available in this build\"}}\n"},
-		{[]string{"machines"}, 5, "", "drher: not available in this build\n"},
-		{[]string{"list"}, 5, "", "drher: not available in this build\n"},
-		{[]string{"list", "--json"}, 5, "",
-			"{\"error\":{\"code\":5,\"name\":\"Unreached\",\"message\":\"not available in this build\"}}\n"},
+		{[]string{"machines", "--json"}, 5, "", tailnetUnavailableJSON},
+		{[]string{"machines"}, 5, "", tailnetUnavailable},
+		{[]string{"list"}, 5, "", localUnavailable},
+		{[]string{"list", "--json"}, 5, "", localUnavailableJSON},
 		{[]string{"list", "-m", "alice@host:65536", "--json"}, 2, "",
 			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"list: bad machine target \\\"alice@host:65536\\\"; usage: drher list [-m T] [--json]\"}}\n"},
 		{[]string{"list", "--json", "-m", "alice@host:65536"}, 2, "",
@@ -356,16 +382,13 @@ func TestCLILiteral(t *testing.T) {
 			"drher: open: --program needs a value; a name that starts with - needs --program=NAME\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
 		{[]string{"open", "--program", "--program", "shell"}, 2, "",
 			"drher: open: --program needs a value; a name that starts with - needs --program=NAME\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
-		{[]string{"open", "--program=-shell", "./w"}, 5, "",
-			"drher: not available in this build\n"},
+		{[]string{"open", "--program=-shell", "./w"}, 5, "", localUnavailable},
 		{[]string{"open", "--program=a", "--program", "b"}, 2, "",
 			"drher: open: flag --program given twice\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
 		{[]string{"close", "pane-288230376151711744." + inst}, 2, "",
 			"drher: close: bad handle \"pane-288230376151711744." + inst + "\": zero serial\nusage: drher close [-m T] HANDLE\n"},
-		{[]string{"close", "pane-288230376151711745." + inst}, 5, "",
-			"drher: not available in this build\n"},
-		{[]string{"-m", "alice@host:22", "--", "work"}, 5, "",
-			"drher: machine targets are not available in this build\n"},
+		{[]string{"close", "pane-288230376151711745." + inst}, 5, "", localUnavailable},
+		{[]string{"-m", "alice@host:22", "--", "work"}, 5, "", machineUnavailable},
 		{[]string{"-m", "alice@host:22", "work"}, 2, "",
 			"drher: unknown verb \"work\"\nusage: drher [-m T] [PATH | -- FOLDER]\n"},
 		{[]string{"help", "bogus", "--json"}, 2, "",
@@ -376,9 +399,6 @@ func TestCLILiteral(t *testing.T) {
 	checkCLILiteral(t, rows)
 }
 
-// TestCLIOperandAndEmptyLiteral pins every operand-rule case of review
-// 3b's H2 plus explicit empty-folder rejections with exact exit code,
-// stdout, and stderr bytes.
 func TestCLIOperandAndEmptyLiteral(t *testing.T) {
 	const inst = testInst1
 	rows := []cliRow{
@@ -398,8 +418,7 @@ func TestCLIOperandAndEmptyLiteral(t *testing.T) {
 			"{\"error\":{\"code\":2,\"name\":\"Usage\",\"message\":\"list: flag --json takes no value; usage: drher list [-m T] [--json]\"}}\n"},
 		{[]string{"list", "--", "--json"}, 2, "",
 			"drher: list: too many arguments: \"--json\"\nusage: drher list [-m T] [--json]\n"},
-		{[]string{"send", "pane-7." + inst, "--", "--json"}, 5, "",
-			"drher: not available in this build\n"},
+		{[]string{"send", "pane-7." + inst, "--", "--json"}, 5, "", localUnavailable},
 		{[]string{"open", ""}, 2, "",
 			"drher: open: bad folder \"\"\nusage: drher open [-m T] [FOLDER] [--program P]\n"},
 		{[]string{"attach", ""}, 2, "",
@@ -414,8 +433,6 @@ func TestCLIOperandAndEmptyLiteral(t *testing.T) {
 	checkCLILiteral(t, rows)
 }
 
-// TestRunEmptyFolderUsage pins that an explicitly empty folder operand
-// is a usage error, never silently equivalent to omission.
 func TestRunEmptyFolderUsage(t *testing.T) {
 	for _, argv := range [][]string{
 		{"open", ""},

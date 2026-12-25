@@ -1,0 +1,46 @@
+package main
+
+import (
+	"context"
+	"io"
+
+	"github.com/gosuda/drher/client"
+)
+
+var attachRunner = defaultAttachRunner
+
+func execAttach(r ReqAttach, stdin io.Reader, o output) ExitCode {
+	folder, ok := resolveOpenFolder(r.Folder, r.Target.Present())
+	if !ok {
+		return o.fail(diagnostic{ExitFailed, "Failed", "cannot resolve folder"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	peer, diag := dialTargetPeer(ctx, r.Target, client.ModePersistent, nil)
+	cancel()
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	if d := attachRunner(peer, folder, r.Target, stdin, o); d.name != "" {
+		return o.fail(d)
+	}
+	return ExitOK
+}
+
+func defaultAttachRunner(peer *client.Peer, folder string, dest Destination, stdin io.Reader, o output) diagnostic {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	defer cancel()
+	ts, err := peer.WaitTree(ctx)
+	if err != nil {
+		return mapWireError(err, fallbackUnreached(dest))
+	}
+	if folder != "" {
+		if _, err := peer.Open(ctx, ts.ScopeLayout(0), folder, "", defaultPaneSize()); err != nil {
+			return mapWireError(err, fallbackUnreached(dest))
+		}
+	}
+	_ = stdin
+	_ = o
+	_ = peer.Detach(ctx)
+	return diagnostic{}
+}
