@@ -14,6 +14,7 @@ import (
 
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/tui"
 	"github.com/gosuda/drher/vt"
 	"github.com/gosuda/drher/wire"
 )
@@ -42,8 +43,20 @@ func execAttach(r ReqAttach, stdin io.Reader, o output) ExitCode {
 func defaultAttachRunner(peer *client.Peer, folder string, dest Destination, stdin io.Reader, o output) diagnostic {
 	inFile, isInTTY := asTerminalFile(stdin)
 	outFile, isOutTTY := asTerminalFile(o.stdout)
-	sz := attachTermSize(outFile, isOutTTY)
+	if isInTTY && isOutTTY && inFile != nil && outFile != nil && tui.IsTerminal(inFile) && tui.IsTerminal(outFile) {
+		err := tui.Run(context.Background(), peer, tui.Options{
+			TargetLabel:   dest.String(),
+			InitialFolder: folder,
+			Stdin:         inFile,
+			Stdout:        outFile,
+		})
+		if err != nil {
+			return mapWireError(err, fallbackUnreached(dest))
+		}
+		return diagnostic{}
+	}
 
+	sz := attachTermSize(outFile, isOutTTY)
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), cliCommandTimeout)
 	paneID, watchID, err := bootstrapAttachPane(bootCtx, peer, folder, dest.Present(), sz)
 	bootCancel()

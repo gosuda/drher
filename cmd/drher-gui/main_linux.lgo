@@ -8,6 +8,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"os/signal"
@@ -71,6 +72,15 @@ func runGUI(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func guiAffinityPrefix(rawTarget string) string {
+	if rawTarget == "" {
+		return "gui-local"
+	}
+	h := fnv.New32a()
+	_, _ = io.WriteString(h, rawTarget)
+	return fmt.Sprintf("gui-m%08x", h.Sum32())
+}
+
 func connectGUIPeer(ctx context.Context, rawTarget string) (*client.Peer, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -78,11 +88,16 @@ func connectGUIPeer(ctx context.Context, rawTarget string) (*client.Peer, error)
 	if err != nil {
 		return nil, err
 	}
-	tok, err := runtime.LoadOrCreateToken(runtime.TokenFilePath(dir))
+	lease, err := runtime.AcquireClientToken(dir, guiAffinityPrefix(rawTarget))
 	if err != nil {
 		return nil, err
 	}
-	cfg := client.Config{Mode: client.ModePersistent, Token: tok, Limits: wire.MaxLimits}
+	cfg := client.Config{
+		Mode:    client.ModePersistent,
+		Token:   lease.Token(),
+		Limits:  wire.MaxLimits,
+		OnClose: lease.Release,
+	}
 	if rawTarget != "" {
 		trustPath := filepath.Join(dir, "known_hosts")
 		if ucfg, uerr := os.UserConfigDir(); uerr == nil && ucfg != "" {
@@ -90,16 +105,23 @@ func connectGUIPeer(ctx context.Context, rawTarget string) (*client.Peer, error)
 		}
 		stream, err := machine.ConnectBridge(dialCtx, rawTarget, trustPath, os.Getenv("SSH_AUTH_SOCK"), "drher connect")
 		if err != nil {
+			lease.Release()
 			return nil, err
 		}
 		peer, err := client.Dial(dialCtx, stream, cfg)
 		if err != nil {
 			_ = stream.Close()
+			lease.Release()
 			return nil, err
 		}
 		return peer, nil
 	}
-	return client.DialUnix(dialCtx, runtime.SocketPath(dir), cfg)
+	peer, err := client.DialUnix(dialCtx, runtime.SocketPath(dir), cfg)
+	if err != nil {
+		lease.Release()
+		return nil, err
+	}
+	return peer, nil
 }
 
 func main() {

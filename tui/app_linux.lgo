@@ -17,6 +17,7 @@ import (
 
 	"github.com/gosuda/drher/agent"
 	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
 	"github.com/gosuda/drher/session"
 	"github.com/gosuda/drher/wire"
 )
