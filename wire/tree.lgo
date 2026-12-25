@@ -41,10 +41,10 @@ type ViewEnc struct {
 }
 
 type ProjectEnc struct {
-	ID     uint64
-	Name   const []byte
-	Views  []ViewEnc
-	Panes  []PaneEnc
+	ID    uint64
+	Name  const []byte
+	Views []ViewEnc
+	Panes []PaneEnc
 }
 
 type ParkEnc struct {
@@ -78,12 +78,12 @@ type ScopeView struct {
 }
 
 type ProjectView struct {
-	ID         uint64
-	Name       const []byte
-	ViewCount  uint16
-	PaneCount  uint16
-	viewsRaw   const []byte
-	panesRaw   const []byte
+	ID        uint64
+	Name      const []byte
+	ViewCount uint16
+	PaneCount uint16
+	viewsRaw  const []byte
+	panesRaw  const []byte
 }
 
 type ViewView struct {
@@ -163,6 +163,9 @@ func checkAgentRun(a AgentEnc) error {
 			return Invalid
 		}
 		return nil
+	}
+	if a.Label == 2 && a.Completion == 0 {
+		return Invalid
 	}
 	if a.Completion != 0 && a.Label != 2 && a.Label != 3 {
 		return Invalid

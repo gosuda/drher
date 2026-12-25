@@ -124,33 +124,60 @@ type LinesReq struct {
 	Lines      []LineEnc
 }
 
-func checkLinesEnc(s Selected, r LinesReq) error {
+func checkLinesEnc(s Selected, req uint64, r LinesReq) (int, error) {
 	if !validPlain(r.Pane) || !validPlain(r.Generation) {
-		return Invalid
+		return 0, Invalid
+	}
+	if err := checkSessionOut(s, 34, req); err != nil {
+		return 0, err
+	}
+	for _, ln := range r.Lines {
+		for _, c := range ln.Cells {
+			if err := checkCellBasic(c, MaxLimits.Cluster); err != nil {
+				return 0, err
+			}
+		}
+		if err := checkCellsAdj(ln.Cells, adjPolicy{}); err != nil {
+			return 0, err
+		}
 	}
 	if len(r.Lines) > int(s.Limits.Lines) {
-		return Limit
+		return 0, Limit
+	}
+	total := uint64(HeaderSize + 8 + 8 + 8 + 2)
+	frameMax := uint64(s.frameLimit())
+	if total > frameMax {
+		return 0, Limit
 	}
 	for _, ln := range r.Lines {
 		if len(ln.Cells) > int(s.Limits.Columns) {
-			return Limit
+			return 0, Limit
 		}
+		total += 3
 		for _, c := range ln.Cells {
-			checkCellBasic(c, s.Limits.Cluster)?
+			if len(c.Cluster) > int(s.Limits.Cluster) {
+				return 0, Limit
+			}
+			total += 17 + uint64(len(c.Cluster))
 		}
-		checkCellsAdj(ln.Cells, adjPolicy{})?
+		if total > frameMax {
+			return 0, Limit
+		}
 	}
-	return nil
+	return int(total), nil
 }
 
 func AppendLines(dst []byte, s Selected, req uint64, r LinesReq) ([]byte, error) {
-	if err := checkLinesEnc(s, r); err != nil {
-		return dst, err
-	}
-	if err := checkSessionOut(s, 34, req); err != nil {
+	total, err := checkLinesEnc(s, req, r)
+	if err != nil {
 		return dst, err
 	}
 	keep := len(dst)
+	if cap(dst)-keep < total {
+		grown := make([]byte, keep, keep+total)
+		copy(grown, dst)
+		dst = grown
+	}
 	dst, n := reserveHeader(dst)
 	dst = plainID.appendID(dst, r.Pane)?
 	dst = appendFixed[uint64](dst, r.Generation)

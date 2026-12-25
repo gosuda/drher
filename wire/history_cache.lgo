@@ -1,0 +1,129 @@
+package wire
+
+import "math"
+
+type CachedLine struct {
+	Wrapped bool
+	Cells   []CellEnc
+}
+
+type HistoryCache struct {
+	Pane       uint64
+	Generation uint64
+	First      uint64
+	End        uint64
+	Valid      bool
+	lines      map[uint64]CachedLine
+}
+
+func ValidateHistoryBounds(expectedPane uint64, res HistoryBoundsRes) error {
+	if expectedPane == 0 || res.Pane != expectedPane || res.Generation == 0 {
+		return Invalid
+	}
+	if res.First > res.End {
+		return Invalid
+	}
+	return nil
+}
+
+func ValidateLinesResult(req RangeReq, head LinesHead) error {
+	if req.Pane == 0 || req.Generation == 0 || req.Count == 0 {
+		return Invalid
+	}
+	if req.First > math.MaxUint64-uint64(req.Count) {
+		return Invalid
+	}
+	if head.Pane != req.Pane || head.Generation != req.Generation || head.First != req.First {
+		return Invalid
+	}
+	if head.Count > req.Count {
+		return Invalid
+	}
+	return nil
+}
+
+func (c *HistoryCache) ApplyBounds(expectedPane uint64, res HistoryBoundsRes) error {
+	ValidateHistoryBounds(expectedPane, res)?
+	if !c.Valid || c.Pane != res.Pane || c.Generation != res.Generation {
+		c.lines = make(map[uint64]CachedLine)
+	} else {
+		for idx := range c.lines {
+			if idx < res.First || idx >= res.End {
+				delete(c.lines, idx)
+			}
+		}
+	}
+	c.Pane = res.Pane
+	c.Generation = res.Generation
+	c.First = res.First
+	c.End = res.End
+	c.Valid = true
+	return nil
+}
+
+func (c *HistoryCache) ApplyLines(req RangeReq, head LinesHead) error {
+	ValidateLinesResult(req, head)?
+	end := head.First + uint64(head.Count)
+	if c.Valid {
+		if c.Pane != head.Pane || c.Generation != head.Generation {
+			return Invalid
+		}
+		if head.First < c.First || end > c.End {
+			return Invalid
+		}
+	}
+	decoded := make([]CachedLine, 0, head.Count)
+	for lv := range head.AllLines() {
+		decoded = append(decoded, cloneCachedLine(lv))
+	}
+	if len(decoded) != int(head.Count) {
+		return Invalid
+	}
+	if c.lines == nil {
+		c.lines = make(map[uint64]CachedLine, len(decoded))
+	}
+	if !c.Valid {
+		c.Pane = head.Pane
+		c.Generation = head.Generation
+		c.First = head.First
+		c.End = end
+		c.Valid = true
+	}
+	for i, ln := range decoded {
+		c.lines[head.First+uint64(i)] = ln
+	}
+	return nil
+}
+
+func (c *HistoryCache) Line(index uint64) (CachedLine, bool) {
+	if !c.Valid || c.lines == nil || index < c.First || index >= c.End {
+		return CachedLine{}, false
+	}
+	ln, ok := c.lines[index]
+	return ln, ok
+}
+
+func cloneCachedLine(lv LineView) CachedLine {
+	cells := make([]CellEnc, 0, lv.Count)
+	totalBytes := 0
+	for cell := range lv.AllCells() {
+		totalBytes += len(cell.Cluster)
+		cells = append(cells, cell)
+	}
+	var slab []byte
+	if totalBytes > 0 {
+		slab = make([]byte, totalBytes)
+	}
+	off := 0
+	for i := range cells {
+		n := len(cells[i].Cluster)
+		if n == 0 {
+			cells[i].Cluster = nil
+			continue
+		}
+		copy(slab[off:off+n], cells[i].Cluster)
+		cells[i].Cluster = slab[off : off+n : off+n]
+		off += n
+	}
+	return CachedLine{Wrapped: lv.Wrapped, Cells: cells}
+}

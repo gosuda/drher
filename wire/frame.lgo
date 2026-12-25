@@ -3,20 +3,24 @@ package wire
 import (
 	"errors"
 	"io"
+	"time"
 )
 
 const (
-	HeaderSize       = 24
-	HelloPrefixSize  = 44
-	HelloFixedSize   = 70
-	WelcomeFixedSize = 84
-	NegotiationLimit = 8192
+	HeaderSize        = 24
+	HelloPrefixSize   = 44
+	HelloFixedSize    = 70
+	WelcomeFixedSize  = 84
+	NegotiationLimit  = 8192
+	ReadAheadOverhead = 65536
+	FrameTimeout      = 5000 * time.Millisecond
 )
 
 var (
-	ErrLength      = errors.New("wire: invalid frame length")
-	ErrEpoch       = errors.New("wire: frame belongs to another epoch")
-	ErrPeerFailure = errors.New("wire: peer sent a terminal failure")
+	ErrLength       = errors.New("wire: invalid frame length")
+	ErrEpoch        = errors.New("wire: frame belongs to another epoch")
+	ErrPeerFailure  = errors.New("wire: peer sent a terminal failure")
+	ErrFrameTimeout = errors.New("wire: frame exceeded receive deadline")
 )
 
 type Op uint16
@@ -37,51 +41,237 @@ const (
 )
 
 type Reader struct {
-	input io.Reader
-	head  [HelloFixedSize]byte
-	skip  [1024]byte
-	buf   []byte
-	last  Header
-	err   error
+	input         io.Reader
+	clock         func() time.Time
+	head          [HelloFixedSize]byte
+	skip          [1024]byte
+	buf           []byte
+	ahead         []byte
+	aheadPos      int
+	aheadEnd      int
+	inProgress    int
+	frameStart    time.Time
+	aheadAt       time.Time
+	hasFrameStart bool
+	readAhead     bool
+	last          Header
+	pendingErr    error
+	err           error
 }
 
 func NewReader(input io.Reader) *Reader {
 	return &Reader{input: input}
 }
 
+func NewTimedReader(input io.Reader, clock func() time.Time) *Reader {
+	return &Reader{input: input, clock: clock, readAhead: true}
+}
+
+func (r *Reader) SetClock(clock func() time.Time) {
+	r.clock = clock
+}
+
+func (r *Reader) EnableReadAhead() {
+	r.readAhead = true
+}
+
+func (r *Reader) SetWelcomeStart(at time.Time) {
+	if r.Buffered() > 0 {
+		r.frameStart = at
+		r.aheadAt = at
+		r.hasFrameStart = true
+	}
+}
+
+func (r *Reader) FrameStart() (time.Time, bool) {
+	return r.frameStart, r.hasFrameStart
+}
+
+func (r *Reader) Buffered() int {
+	return r.inProgress + (r.aheadEnd - r.aheadPos)
+}
+
+func (r *Reader) PendingErr() error {
+	return r.pendingErr
+}
+
 func (r *Reader) Header() Header {
 	return r.last
 }
 
-func readExact(input io.Reader, p []byte) error {
-	_, err := io.ReadFull(input, p)
-	if err == io.EOF {
-		return io.ErrUnexpectedEOF
+func (r *Reader) checkDeadline(now time.Time) error {
+	if r.clock != nil && r.hasFrameStart && now.Sub(r.frameStart) >= FrameTimeout {
+		return ErrFrameTimeout
 	}
-	return err
+	return nil
 }
 
-func (r *Reader) discard(n uint32) error {
+func (r *Reader) Fill(limit uint32) (int, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	maxBuf := int(limit) + ReadAheadOverhead
+	space := maxBuf - r.Buffered()
+	if space <= 0 || r.pendingErr != nil {
+		return 0, nil
+	}
+	unread := r.aheadEnd - r.aheadPos
+	if r.aheadPos > 0 {
+		copy(r.ahead[:unread], r.ahead[r.aheadPos:r.aheadEnd])
+		r.aheadPos = 0
+		r.aheadEnd = unread
+	}
+	need := unread + space
+	if cap(r.ahead) < need {
+		grown := make([]byte, need)
+		copy(grown, r.ahead[:unread])
+		r.ahead = grown
+	} else {
+		r.ahead = r.ahead[:need]
+	}
+	n, err := r.input.Read(r.ahead[unread:need])
+	if n > 0 {
+		r.aheadEnd = unread + n
+		if r.clock != nil {
+			now := r.clock()
+			r.aheadAt = now
+			if !r.hasFrameStart {
+				r.frameStart = now
+				r.hasFrameStart = true
+			}
+		}
+	}
+	if err != nil {
+		r.pendingErr = err
+	}
+	return n, nil
+}
+
+func (r *Reader) drainAhead(dst []byte) (int, error) {
+	if r.aheadPos >= r.aheadEnd {
+		return 0, nil
+	}
+	if r.clock != nil && !r.hasFrameStart {
+		r.frameStart = r.aheadAt
+		r.hasFrameStart = true
+	}
+	n := copy(dst, r.ahead[r.aheadPos:r.aheadEnd])
+	r.aheadPos += n
+	r.inProgress += n
+	if r.aheadPos == r.aheadEnd {
+		r.aheadPos = 0
+		r.aheadEnd = 0
+	}
+	if r.clock != nil {
+		if err := r.checkDeadline(r.clock()); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+func (r *Reader) readChunk(dst []byte, atBoundary bool, limit uint32) error {
+	filled := 0
+	for filled < len(dst) {
+		if r.aheadPos < r.aheadEnd {
+			n, derr := r.drainAhead(dst[filled:])
+			filled += n
+			if derr != nil {
+				return derr
+			}
+			continue
+		}
+		if r.pendingErr != nil {
+			err := r.pendingErr
+			if err == io.EOF && (!atBoundary || filled > 0) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		if r.readAhead {
+			n, _ := r.Fill(limit)
+			if n == 0 && r.pendingErr != nil {
+				err := r.pendingErr
+				if err == io.EOF && (!atBoundary || filled > 0) {
+					return io.ErrUnexpectedEOF
+				}
+				return err
+			}
+			continue
+		}
+		n, err := r.input.Read(dst[filled:])
+		if n > 0 {
+			r.inProgress += n
+			filled += n
+			if r.clock != nil {
+				now := r.clock()
+				if !r.hasFrameStart {
+					r.frameStart = now
+					r.hasFrameStart = true
+				}
+				if derr := r.checkDeadline(now); derr != nil {
+					if err != nil {
+						r.pendingErr = err
+					}
+					return derr
+				}
+			}
+		}
+		if err != nil {
+			r.pendingErr = err
+			if filled == len(dst) {
+				return nil
+			}
+			if err == io.EOF && (!atBoundary || filled > 0) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Reader) completeFrame() error {
+	if r.clock != nil {
+		if err := r.checkDeadline(r.clock()); err != nil {
+			return err
+		}
+	}
+	r.inProgress = 0
+	if r.aheadPos < r.aheadEnd {
+		r.frameStart = r.aheadAt
+		r.hasFrameStart = r.clock != nil
+	} else {
+		r.hasFrameStart = false
+	}
+	return nil
+}
+
+func (r *Reader) discard(n uint32, limit uint32) error {
 	rem := n
 	for rem != 0 {
 		chunk := min(rem, uint32(len(r.skip)))
-		readExact(r.input, r.skip[:chunk])?
+		r.readChunk(r.skip[:chunk], false, limit)?
 		rem -= chunk
 	}
 	return nil
 }
 
-func (r *Reader) readBody(prefixLen int, total uint32) (const []byte, error) {
+func (r *Reader) readBody(prefixLen int, total uint32, limit uint32) (const []byte, error) {
 	if int(total) > cap(r.buf) {
 		r.buf = make([]byte, total)
 	}
 	r.buf = r.buf[:total]
 	copy(r.buf[:prefixLen], r.head[:prefixLen])
 	if int(total) > prefixLen {
-		if err := readExact(r.input, r.buf[prefixLen:total]); err != nil {
+		if err := r.readChunk(r.buf[prefixLen:total], false, limit); err != nil {
 			r.err = err
 			return nil, err
 		}
+	}
+	if err := r.completeFrame(); err != nil {
+		r.err = err
+		return nil, err
 	}
 	return r.buf[:total:total], nil
 }
@@ -90,8 +280,7 @@ func (r *Reader) readHeader(limit uint32) (Header, error) {
 	if r.err != nil {
 		return Header{}, r.err
 	}
-	_, err := io.ReadFull(r.input, r.head[:4])
-	if err != nil {
+	if err := r.readChunk(r.head[:4], true, limit); err != nil {
 		r.err = err
 		return Header{}, err
 	}
@@ -100,7 +289,7 @@ func (r *Reader) readHeader(limit uint32) (Header, error) {
 		r.err = ErrLength
 		return Header{}, ErrLength
 	}
-	if err := readExact(r.input, r.head[4:HeaderSize]); err != nil {
+	if err := r.readChunk(r.head[4:HeaderSize], false, limit); err != nil {
 		r.err = err
 		return Header{}, err
 	}
@@ -115,15 +304,21 @@ func (r *Reader) readHeader(limit uint32) (Header, error) {
 }
 
 func (r *Reader) Next(s Selected, from Sender) (Header, const []byte, error) {
-	h, err := r.readHeader(s.frameLimit())
+	return r.NextChecked(s, from, nil)
+}
+
+func (r *Reader) NextChecked(s Selected, from Sender, checkHeader func(Header) error) (Header, const []byte, error) {
+	limit := s.frameLimit()
+	h, err := r.readHeader(limit)
 	if err != nil {
 		return Header{}, nil, err
 	}
 	if s.Epoch != 0 && h.Epoch != s.Epoch {
-		if err := r.discard(h.Length - HeaderSize); err != nil {
+		if err := r.discard(h.Length-HeaderSize, limit); err != nil {
 			r.err = err
 			return Header{}, nil, err
 		}
+		r.inProgress = 0
 		return Header{}, nil, ErrEpoch
 	}
 	if s.Epoch != 0 && h.Op == 3 && (from == Client || from == Host && h.Request == 0) {
@@ -134,11 +329,32 @@ func (r *Reader) Next(s Selected, from Sender) (Header, const []byte, error) {
 		r.err = err
 		return Header{}, nil, err
 	}
-	frame, err := r.readBody(HeaderSize, h.Length)
+	if checkHeader != nil {
+		if err := checkHeader(h); err != nil {
+			r.err = err
+			return Header{}, nil, err
+		}
+	}
+	frame, err := r.readBody(HeaderSize, h.Length, limit)
 	if err != nil {
 		return Header{}, nil, err
 	}
 	return h, frame, nil
+}
+
+func AppendFatalReply(dst []byte, s Selected, receiver Sender, err error) ([]byte, bool) {
+	if receiver == Client || err == nil || errors.Is(err, ErrPeerFailure) {
+		return dst, false
+	}
+	if code, ok := errors.AsType[Code](err); ok && code != 0 {
+		out, encErr := AppendFailure(dst, s, 0, code)
+		return out, encErr == nil
+	}
+	if errors.Is(err, ErrLength) {
+		out, encErr := AppendFailure(dst, s, 0, Limit)
+		return out, encErr == nil
+	}
+	return dst, false
 }
 
 func (r *Reader) NextHello(host Offer) (const []byte, error) {
@@ -157,7 +373,7 @@ func (r *Reader) NextHello(host Offer) (const []byte, error) {
 		r.err = Invalid
 		return nil, Invalid
 	}
-	if err := readExact(r.input, r.head[HeaderSize:HelloPrefixSize]); err != nil {
+	if err := r.readChunk(r.head[HeaderSize:HelloPrefixSize], false, NegotiationLimit); err != nil {
 		r.err = err
 		return nil, err
 	}
@@ -169,7 +385,7 @@ func (r *Reader) NextHello(host Offer) (const []byte, error) {
 		r.err = Invalid
 		return nil, Invalid
 	}
-	if err := readExact(r.input, r.head[HelloPrefixSize:HelloFixedSize]); err != nil {
+	if err := r.readChunk(r.head[HelloPrefixSize:HelloFixedSize], false, NegotiationLimit); err != nil {
 		r.err = err
 		return nil, err
 	}
@@ -177,6 +393,10 @@ func (r *Reader) NextHello(host Offer) (const []byte, error) {
 	high := little16(r.head[42:44])
 	frame := r.helloStorage(h.Length)
 	if err := r.readHelloSections(frame, h.Length, low, high); err != nil {
+		r.err = err
+		return nil, err
+	}
+	if err := r.completeFrame(); err != nil {
 		r.err = err
 		return nil, err
 	}
@@ -219,7 +439,7 @@ func (r *Reader) readHelloSections(frame []byte, total uint32, low, high uint16)
 	var last uint16
 	for off < total {
 		var hdr [6]byte
-		if err := readExact(r.input, hdr[:]); err != nil {
+		if err := r.readChunk(hdr[:], false, NegotiationLimit); err != nil {
 			return err
 		}
 		sec := optionalHeader{tag: little16(hdr[0:2]), length: little32(hdr[2:6])}
@@ -229,7 +449,7 @@ func (r *Reader) readHelloSections(frame []byte, total uint32, low, high uint16)
 		copy(frame[off:off+6], hdr[:])
 		next := off + 6 + sec.length
 		if sec.length != 0 {
-			if err := readExact(r.input, frame[off+6:next]); err != nil {
+			if err := r.readChunk(frame[off+6:next], false, NegotiationLimit); err != nil {
 				return err
 			}
 		}

@@ -1,0 +1,227 @@
+package session_test
+
+import (
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+)
+
+func sameExpiry(a, b time.Duration?) bool {
+	if a == nil {
+		return b == nil
+	}
+	if b == nil {
+		return false
+	}
+	return a == b
+}
+
+func newStabilizeHost(t *testing.T) (session.Instance, session.Epoch) {
+	t.Helper()
+	var shares [session.Scopes]session.Counts
+	shares[0] = session.Counts{Projects: 8, Views: 16, Panes: 32, Parks: 32}
+	shares[1] = session.Counts{Projects: 8, Views: 16, Panes: 32, Parks: 32}
+	part := func(folder string) (int, bool) {
+		if strings.HasPrefix(folder, "/s0/") {
+			return 0, true
+		}
+		if strings.HasPrefix(folder, "/s1/") {
+			return 1, true
+		}
+		return 0, false
+	}
+	inst, err := session.New(shares, part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := inst.Epoch(session.Size{Columns: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inst, ep
+}
+
+func mustCommit(t *testing.T, inst session.Instance, ep session.Epoch, cmd session.Command, now time.Duration) (session.Step, []session.Launch) {
+	t.Helper()
+	prep, plan := ep.Prepare(cmd, now)
+	if prep.Refusal != 0 {
+		t.Fatalf("Prepare(%T) refused with %v", cmd, prep.Refusal)
+	}
+	step := inst.Commit(plan, now)
+	if step.Refusal != 0 {
+		t.Fatalf("Commit(%T) refused with %v", cmd, step.Refusal)
+	}
+	return step, plan.Launches
+}
+
+func TestProgramTextPolicyAndRefusalPrecedence(t *testing.T) {
+	inst, ep := newStabilizeHost(t)
+	sz := session.Size{Columns: 80, Rows: 24}
+	over := session.Size{Columns: 81, Rows: 24}
+	badPrograms := []string{"sh\t-l", "sh\x7f", "sh\u0080", "sh\u009f"}
+
+	for _, bad := range badPrograms {
+		step, plan := ep.Prepare(session.Open{
+			Folder:   "/s0/work",
+			Resolved: "/s0/work",
+			Start:    session.Start{Program: bad, Size: sz},
+		}, 0)
+		if step.Refusal != session.Invalid || len(plan.Launches) != 0 {
+			t.Fatalf("Open(%q): refusal=%v launches=%d, want Invalid and 0", bad, step.Refusal, len(plan.Launches))
+		}
+	}
+
+	if step, _ := ep.Prepare(session.Open{
+		Layout:   99,
+		Folder:   "/s0/work",
+		Resolved: "/s0/work",
+		Start:    session.Start{Program: "sh\t-l", Size: over},
+	}, 0); step.Refusal != session.Conflict {
+		t.Fatalf("stale+over+control Open refusal = %v, want Conflict", step.Refusal)
+	}
+	if step, _ := ep.Prepare(session.Open{
+		Folder:   "/s0/work",
+		Resolved: "/s0/work",
+		Start:    session.Start{Program: "sh\t-l", Size: over},
+	}, 0); step.Refusal != session.Limit {
+		t.Fatalf("over+control Open refusal = %v, want Limit", step.Refusal)
+	}
+
+	openStep, launches := mustCommit(t, inst, ep, session.Open{
+		Folder:   "/s0/work",
+		Resolved: "/s0/work",
+		Start:    session.Start{Program: "", Size: sz},
+	}, 0)
+	proj := openStep.Result
+	pane1 := launches[0].Pane
+	if uint64(proj) != 1 || uint64(pane1) != 3 {
+		t.Fatalf("first Open IDs = (%d, %d), want (1, 3) proving failed prepares consumed no IDs", proj, pane1)
+	}
+
+	for _, bad := range badPrograms {
+		if step, _ := ep.Prepare(session.Open{
+			Folder:   "/s0/work",
+			Resolved: "/s0/work",
+			Start:    session.Start{Program: bad, Size: sz},
+		}, 0); step.Refusal != session.Invalid {
+			t.Fatalf("existing-folder Open(%q) refusal = %v, want Invalid", bad, step.Refusal)
+		}
+		if step, _ := ep.Prepare(session.NewView{
+			Layout:  inst.Tree().Serial(0),
+			Project: proj,
+			Start:   session.Start{Program: bad, Size: sz},
+		}, 0); step.Refusal != session.Invalid {
+			t.Fatalf("NewView(%q) refusal = %v, want Invalid", bad, step.Refusal)
+		}
+		if step, _ := ep.Prepare(session.Divide{
+			Layout: inst.Tree().Serial(0),
+			Pane:   pane1,
+			Axis:   session.LeftRight,
+			Start:  session.Start{Program: bad, Size: sz},
+		}, 0); step.Refusal != session.Invalid {
+			t.Fatalf("Divide(%q) refusal = %v, want Invalid", bad, step.Refusal)
+		}
+	}
+
+	if step, _ := ep.Prepare(session.Divide{
+		Layout: inst.Tree().Serial(0),
+		Pane:   pane1,
+		Axis:   session.LeftRight,
+		Start:  session.Start{Program: "sh\t-l", Size: over},
+	}, 0); step.Refusal != session.Limit {
+		t.Fatalf("over+control Divide refusal = %v, want Limit", step.Refusal)
+	}
+
+	_, divLaunches := mustCommit(t, inst, ep, session.Divide{
+		Layout: inst.Tree().Serial(0),
+		Pane:   pane1,
+		Axis:   session.LeftRight,
+		Start:  session.Start{Program: "π-agent", Size: sz},
+	}, 0)
+	if uint64(divLaunches[0].Pane) != 4 {
+		t.Fatalf("Divide pane ID = %d, want 4", divLaunches[0].Pane)
+	}
+}
+
+func TestNextExpiryTracksTiesRestoreRefusalExpiryAndMaxInt64(t *testing.T) {
+	var zero session.Instance
+	if zero.NextExpiry() != nil {
+		t.Fatalf("zero Instance NextExpiry = %v, want nil", zero.NextExpiry())
+	}
+
+	inst, ep := newStabilizeHost(t)
+	if inst.NextExpiry() != nil {
+		t.Fatalf("empty Instance NextExpiry = %v, want nil", inst.NextExpiry())
+	}
+	sz := session.Size{Columns: 80, Rows: 24}
+
+	_, l0 := mustCommit(t, inst, ep, session.Open{
+		Folder: "/s0/a", Resolved: "/s0/a", Start: session.Start{Size: sz},
+	}, 0)
+	pane0a := l0[0].Pane
+	_, d0 := mustCommit(t, inst, ep, session.Divide{
+		Layout: inst.Tree().Serial(0), Pane: pane0a, Axis: session.LeftRight, Start: session.Start{Size: sz},
+	}, 0)
+	pane0b := d0[0].Pane
+
+	_, l1 := mustCommit(t, inst, ep, session.Open{
+		Folder: "/s1/b", Resolved: "/s1/b", Start: session.Start{Size: sz},
+	}, 0)
+	pane1a := l1[0].Pane
+	_, d1 := mustCommit(t, inst, ep, session.Divide{
+		Layout: inst.Tree().Serial(1), Pane: pane1a, Axis: session.LeftRight, Start: session.Start{Size: sz},
+	}, 0)
+	pane1b := d1[0].Pane
+
+	c0, _ := mustCommit(t, inst, ep, session.Close{
+		Layout: inst.Tree().Serial(0), Kind: session.PaneKind, Target: pane0b,
+	}, 100*time.Millisecond)
+	c1, _ := mustCommit(t, inst, ep, session.Close{
+		Layout: inst.Tree().Serial(1), Kind: session.PaneKind, Target: pane1b,
+	}, 100*time.Millisecond)
+	cLater, _ := mustCommit(t, inst, ep, session.Close{
+		Layout: inst.Tree().Serial(1), Kind: session.PaneKind, Target: pane1a,
+	}, 500*time.Millisecond)
+	_ = cLater
+
+	wantTie := 8*time.Second + 100*time.Millisecond
+	if !sameExpiry(inst.NextExpiry(), wantTie) {
+		t.Fatalf("NextExpiry with cross-scope tie = %v, want %v", inst.NextExpiry(), wantTie)
+	}
+
+	mustCommit(t, inst, ep, session.Restore{
+		Layout: inst.Tree().Serial(0), Park: c0.Result,
+	}, 200*time.Millisecond)
+	if !sameExpiry(inst.NextExpiry(), wantTie) {
+		t.Fatalf("NextExpiry after restoring one tie member = %v, want %v", inst.NextExpiry(), wantTie)
+	}
+
+	mustCommit(t, inst, ep, session.Restore{
+		Layout: inst.Tree().Serial(1), Park: c1.Result,
+	}, 200*time.Millisecond)
+	wantLater := 8*time.Second + 500*time.Millisecond
+	if !sameExpiry(inst.NextExpiry(), wantLater) {
+		t.Fatalf("NextExpiry after restoring earliest group = %v, want %v", inst.NextExpiry(), wantLater)
+	}
+
+	refused, _ := ep.Prepare(session.Close{
+		Layout: 999999, Kind: session.PaneKind, Target: pane0a,
+	}, wantLater)
+	if refused.Refusal != session.Conflict || inst.NextExpiry() != nil {
+		t.Fatalf("after refused command at deadline: refusal=%v next=%v, want Conflict and nil", refused.Refusal, inst.NextExpiry())
+	}
+
+	maxDeadline := time.Duration(math.MaxInt64)
+	mustCommit(t, inst, ep, session.Close{
+		Layout: inst.Tree().Serial(0), Kind: session.PaneKind, Target: pane0a,
+	}, maxDeadline-8*time.Second)
+	if !sameExpiry(inst.NextExpiry(), maxDeadline) {
+		t.Fatalf("NextExpiry at MaxInt64 = %v, want %v", inst.NextExpiry(), maxDeadline)
+	}
+	if allocs := testing.AllocsPerRun(16, func() { _ = inst.NextExpiry() }); allocs != 0 {
+		t.Fatalf("NextExpiry allocated %g objects", allocs)
+	}
+}
