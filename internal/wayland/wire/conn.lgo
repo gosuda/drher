@@ -1,0 +1,322 @@
+package wire
+
+import "errors"
+
+// ConnStateError reports an operation on a retired or ended Wayland connection.
+type ConnStateError struct {
+	Op  string
+	Err error
+}
+
+func (e *ConnStateError) Error() string {
+	if e.Err != nil {
+		return $"wire connection {e.Op} after failure: {e.Err}"
+	}
+	return $"wire connection {e.Op} after close"
+}
+
+func (e *ConnStateError) Unwrap() error {
+	return e.Err
+}
+
+// ReceivedEvent describes one decoded compositor event delivered in wire order.
+type ReceivedEvent struct {
+	ID        uint32
+	Interface string
+	Version   uint32
+	Name      string
+	Opcode    uint16
+	Frame     []byte
+	Args      []Value
+}
+
+// EventHandler processes one delivered event. Returning an error retires the connection.
+type EventHandler func(ReceivedEvent) error
+
+// SendFunc writes a prefix of data and, when n > 0, transfers ownership of all
+// offered local descriptors to the sender. Returning retry == true with n == 0
+// and err == nil pauses flushing without retiring the connection.
+type SendFunc func(data []byte, fds []int) (n int, retry bool, err error)
+
+// Conn binds one ObjectMap, one InQueue and one OutQueue to a single Wayland
+// transport lifetime. Any permanent send or protocol failure retires the
+// connection and discards its ObjectMap so callers reconnect with fresh state.
+type Conn struct {
+	objects      *ObjectMap
+	in           *InQueue
+	out          *OutQueue
+	closer       FdCloser
+	pendingFrame []byte
+	pendingFds   int
+	scratch      []Value
+	ended        bool
+	retired      bool
+	retireErr    error
+}
+
+// NewConn allocates a connection with bounded queues and a fresh ObjectMap.
+func NewConn(maxInBytes, maxInFds, maxOutBytes, maxOutFds int, closer FdCloser) *Conn {
+	c := requireCloser(closer)
+	return &Conn{
+		objects: NewObjectMap(c),
+		in:      NewInQueue(maxInBytes, maxInFds, c),
+		out:     NewOutQueue(maxOutBytes, maxOutFds, c),
+		closer:  c,
+		scratch: make([]Value, 16),
+	}
+}
+
+func (c *Conn) Retired() bool {
+	return c.retired
+}
+
+func (c *Conn) OutEmpty() bool {
+	return c.retired || c.out.Empty()
+}
+
+func (c *Conn) PendingOutFds() int {
+	if c.retired {
+		return 0
+	}
+	return c.out.PendingFds()
+}
+
+func (c *Conn) PendingInBytes() int {
+	if c.retired {
+		return 0
+	}
+	return len(c.pendingFrame) + c.in.PendingBytes()
+}
+
+func (c *Conn) PendingInFds() int {
+	if c.retired {
+		return 0
+	}
+	return c.in.PendingFds()
+}
+
+func (c *Conn) Lookup(id uint32) (Object, bool) {
+	if c.retired || c.objects == nil {
+		return Object{}, false
+	}
+	return c.objects.Lookup(id)
+}
+
+func (c *Conn) Zombie(id uint32) bool {
+	if c.retired || c.objects == nil {
+		return false
+	}
+	return c.objects.Zombie(id)
+}
+
+func (c *Conn) NextClientID() (uint32, error) {
+	if c.retired || c.objects == nil {
+		return 0, c.stateErr("next_client_id")
+	}
+	return c.objects.NextClientID(), nil
+}
+
+func (c *Conn) Cancel(id uint32) error {
+	if c.retired || c.objects == nil {
+		return c.stateErr("cancel")
+	}
+	return c.objects.Cancel(id)
+}
+
+func (c *Conn) stateErr(op string) error {
+	if c.retireErr != nil {
+		return c.retireErr
+	}
+	return &ConnStateError{Op: op}
+}
+
+func (c *Conn) retire(err error) error {
+	cause := latchedOr(err)
+	if !c.retired {
+		c.retired = true
+		c.retireErr = cause
+		c.objects = nil
+		c.pendingFrame = nil
+		c.pendingFds = 0
+		_ = c.in.Fail(cause)
+		_ = c.out.Fail(cause)
+	}
+	return c.retireErr
+}
+
+// Fail permanently retires the connection and closes all queued descriptors.
+func (c *Conn) Fail(err error) error {
+	return c.retire(err)
+}
+
+// Request encodes a client request, updates object lifetimes, and queues the
+// resulting bytes and descriptors. Validation errors leave the connection open;
+// queue failures after ObjectMap mutation retire the connection permanently.
+func (c *Conn) Request(obj uint32, opcode uint16, args []Value) error {
+	if c.retired || c.objects == nil {
+		return c.stateErr("request")
+	}
+	frame, fds, err := c.objects.Request(obj, opcode, args)
+	if err != nil {
+		return err
+	}
+	if err := c.out.Push(frame, fds); err != nil {
+		return c.retire(err)
+	}
+	return nil
+}
+
+// Flush drains queued outbound requests through send until empty or retry.
+// Any permanent transport error retires the connection and discards ObjectMap.
+func (c *Conn) Flush(send SendFunc) error {
+	if c.retired || c.objects == nil {
+		return c.stateErr("flush")
+	}
+	for !c.out.Empty() {
+		data, fds := c.out.Offer()
+		n, retry, err := send(data, fds)
+		if err != nil {
+			return c.retire(err)
+		}
+		if retry && n == 0 {
+			if err := c.out.Sent(0); err != nil {
+				return c.retire(err)
+			}
+			return nil
+		}
+		if n <= 0 {
+			return c.retire(&SizeError{Size: n})
+		}
+		if err := c.out.Sent(n); err != nil {
+			return c.retire(err)
+		}
+	}
+	return nil
+}
+
+// PushIn appends received bytes and descriptors into the inbound queue.
+func (c *Conn) PushIn(data []byte, fds []int, truncated bool) error {
+	if c.retired {
+		fireClose(c.closer, fds)
+		return c.stateErr("push_in")
+	}
+	if c.ended {
+		fireClose(c.closer, fds)
+		return &QueueStateError{Op: "push", State: "ended"}
+	}
+	if err := c.in.Push(data, fds, truncated); err != nil {
+		return c.retire(err)
+	}
+	return nil
+}
+
+// Drain delivers every complete inbound event whose descriptors have arrived.
+// When a complete frame awaits descriptors, Drain retains that single pending
+// frame and stops so no later zero-descriptor event can overtake it.
+func (c *Conn) Drain(handler EventHandler) error {
+	if c.retired || c.objects == nil {
+		return c.stateErr("drain")
+	}
+	if c.ended {
+		return nil
+	}
+	for {
+		ready, err := c.stepPending(handler)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return nil
+		}
+	}
+}
+
+func (c *Conn) stepPending(handler EventHandler) (bool, error) {
+	if c.pendingFrame == nil {
+		frame, err := c.in.Next()
+		if err != nil {
+			if _, ok := errors.AsType[*NeedMoreError](err); ok {
+				return false, nil
+			}
+			return false, c.retire(err)
+		}
+		want, err := c.objects.EventFds(frame)
+		if err != nil {
+			return false, c.retire(err)
+		}
+		c.pendingFrame = frame
+		c.pendingFds = want
+	}
+	if c.in.PendingFds() < c.pendingFds {
+		return false, nil
+	}
+	return true, c.deliverPending(handler)
+}
+
+func (c *Conn) deliverPending(handler EventHandler) error {
+	frame := c.pendingFrame
+	want := c.pendingFds
+	c.pendingFrame = nil
+	c.pendingFds = 0
+	fds, err := c.in.TakeFds(want)
+	if err != nil {
+		return c.retire(err)
+	}
+	ev, err := c.objects.resolveEvent(frame)
+	if err != nil {
+		fireClose(c.closer, fds)
+		return c.retire(err)
+	}
+	argCount := len(ev.msg.Args)
+	if len(c.scratch) < argCount {
+		c.scratch = make([]Value, argCount)
+	}
+	out := c.scratch[:argCount]
+	dropped, err := c.objects.Received(frame, fds, out)
+	if err != nil {
+		return c.retire(err)
+	}
+	if dropped || handler == nil {
+		return nil
+	}
+	delivered := ReceivedEvent{
+		ID:        ev.id,
+		Interface: ev.sender.object.Interface,
+		Version:   ev.sender.object.Version,
+		Name:      ev.msg.Name,
+		Opcode:    ev.msg.Opcode,
+		Frame:     frame,
+		Args:      out,
+	}
+	if err := handler(delivered); err != nil {
+		return c.retire(err)
+	}
+	return nil
+}
+
+// Finish drains all deliverable events at peer EOF, then finalizes the inbound
+// queue. An unfulfilled pending frame waiting on descriptors fails with
+// TruncatedError counting both the pending frame and any remaining bytes.
+func (c *Conn) Finish(handler EventHandler) error {
+	if c.retired {
+		return c.stateErr("finish")
+	}
+	if c.ended {
+		return nil
+	}
+	if err := c.Drain(handler); err != nil {
+		return err
+	}
+	if c.pendingFrame != nil {
+		total := len(c.pendingFrame) + c.in.PendingBytes()
+		c.pendingFrame = nil
+		c.pendingFds = 0
+		_ = c.in.End()
+		return c.retire(&TruncatedError{Bytes: total})
+	}
+	if err := c.in.End(); err != nil {
+		return c.retire(err)
+	}
+	c.ended = true
+	return nil
+}

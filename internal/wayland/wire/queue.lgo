@@ -341,6 +341,10 @@ func (q *OutQueue) Push(frame []byte, fds []int) error {
 		fireClose(q.closer, fds)
 		return q.latched
 	}
+	if len(frame) == 0 && len(fds) > 0 {
+		fireClose(q.closer, fds)
+		return q.failWith(&SizeError{Size: 0})
+	}
 	bytes := len(q.buf) - q.off + len(frame)
 	fdCount := len(q.fds) + len(fds)
 	if bytes > q.maxBytes || fdCount > q.maxFds {
