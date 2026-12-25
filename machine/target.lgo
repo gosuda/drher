@@ -21,12 +21,12 @@ import (
 )
 
 type Target struct {
-	Name string
-	User string
-	Host string
-	Port uint16
+	Name          string
+	User          string
+	Host          string
+	Port          uint16
 	IdentityFiles []string
-	policy sshPolicy
+	policy        sshPolicy
 }
 
 func (t Target) Address() string {
@@ -35,14 +35,14 @@ func (t Target) Address() string {
 
 type TargetError struct {
 	Directive string
-	cause error
+	cause     error
 }
 
 func (e *TargetError) Error() string {
 	return "invalid or unsupported SSH " + e.Directive
 }
 
-func (e *TargetError) Unwrap() error { return e.cause }
+func (e *TargetError) Unwrap() error   { return e.cause }
 func (*TargetError) NeedsPerson() bool { return true }
 
 var invalidTarget = errors.New("invalid SSH destination")
@@ -74,7 +74,7 @@ func destination(s string) (Target, error) {
 		if !found || (!explicit && rest != "") || !ipv6(name) {
 			return t, &TargetError{"target", invalidTarget}
 		}
-	} else if !validName(name) {
+	} else if !validHost(name) {
 		return t, &TargetError{"target", invalidTarget}
 	}
 	if explicit {
@@ -88,6 +88,21 @@ func validName(s string) bool {
 	if len(s) == 0 || len(s) > 253 || s[0] == '-' {
 		return false
 	}
+	return validNameChars(s)
+}
+
+func validHost(s string) bool {
+	domain := strings.TrimSuffix(s, ".")
+	if len(domain) == 0 || len(domain) > 253 || s[0] == '-' {
+		return false
+	}
+	if len(s) > 253 && strings.HasSuffix(domain, ".") {
+		return false
+	}
+	return validNameChars(s)
+}
+
+func validNameChars(s string) bool {
 	for _, c := range s {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._-", c)) {
 			return false
@@ -105,7 +120,7 @@ func hostName(name string) (string, error) {
 	if addr, err := netip.ParseAddr(name); err == nil && addr.Zone() == "" {
 		return addr.String(), nil
 	}
-	if !validName(name) || legacyIPv4(name) {
+	if !validHost(name) || legacyIPv4(name) {
 		return "", &TargetError{"HostName", invalidTarget}
 	}
 	return strings.ToLower(name), nil
@@ -134,29 +149,29 @@ func parsePort(s string) (uint16, error) {
 }
 
 type Resolver struct {
-	Program string
+	Program    string
 	ConfigFile string
-	Env []string
+	Env        []string
 }
 
 type ResolutionFailure string
 
 const (
-	SSHAbsent ResolutionFailure = "SSH is unavailable; specify user@host:port without configuration"
-	SSHExited ResolutionFailure = "SSH configuration failed"
-	SSHDeadline ResolutionFailure = "SSH configuration timed out or was cancelled"
+	SSHAbsent      ResolutionFailure = "SSH is unavailable; specify user@host:port without configuration"
+	SSHExited      ResolutionFailure = "SSH configuration failed"
+	SSHDeadline    ResolutionFailure = "SSH configuration timed out or was cancelled"
 	SSHOutputLimit ResolutionFailure = "SSH configuration output is too large"
-	SSHCleanup ResolutionFailure = "SSH child cleanup failed"
-	SSHMalformed ResolutionFailure = "SSH configuration output is invalid"
-	SSHConfigFile ResolutionFailure = "SSH configuration file is not usable"
-	SSHAccount ResolutionFailure = "cannot determine the local SSH account"
-	SSHVersion ResolutionFailure = "SSH must be OpenSSH 8.9 or later"
+	SSHCleanup     ResolutionFailure = "SSH child cleanup failed"
+	SSHMalformed   ResolutionFailure = "SSH configuration output is invalid"
+	SSHConfigFile  ResolutionFailure = "SSH configuration file is not usable"
+	SSHAccount     ResolutionFailure = "cannot determine the local SSH account"
+	SSHVersion     ResolutionFailure = "SSH must be OpenSSH 8.9 or later"
 )
 
 type ResolutionError struct {
-	Kind ResolutionFailure
+	Kind   ResolutionFailure
 	Detail string
-	cause error
+	cause  error
 }
 
 func (e *ResolutionError) Error() string {
@@ -166,7 +181,7 @@ func (e *ResolutionError) Error() string {
 	return string(e.Kind) + ": " + e.Detail
 }
 
-func (e *ResolutionError) Unwrap() error { return e.cause }
+func (e *ResolutionError) Unwrap() error   { return e.cause }
 func (*ResolutionError) NeedsPerson() bool { return true }
 
 type KernelError struct {
@@ -183,11 +198,11 @@ func (e *KernelError) Unwrap() error { return e.cause }
 func (*KernelError) NeedsPerson() bool { return true }
 
 const (
-	configLimit = 1 << 20
-	outputLimit = 256 << 10
-	diagnosticLimit = 2048
+	configLimit       = 1 << 20
+	outputLimit       = 256 << 10
+	diagnosticLimit   = 2048
 	resolutionTimeout = 5 * time.Second
-	cleanupTimeout = 2 * time.Second
+	cleanupTimeout    = 2 * time.Second
 )
 
 func (r Resolver) Resolve(ctx context.Context, input, command string) (Target, error) {
@@ -309,9 +324,9 @@ func diagnosticEmpty(err error) bool {
 }
 
 type cappedOutput struct {
-	data bytes.Buffer
-	limit int
-	cancel context.CancelFunc
+	data     bytes.Buffer
+	limit    int
+	cancel   context.CancelFunc
 	overflow bool
 }
 
@@ -347,6 +362,8 @@ type linkPipes struct {
 }
 
 var startSupervisor = (*exec.Cmd).Start
+
+var waitSupervisor = (*exec.Cmd).Wait
 
 // shutdownLink ends the owner side of a link; tests replace it to inject a result.
 var shutdownLink = unix.Shutdown
@@ -449,8 +466,11 @@ func awaitSupervisor(ctx context.Context, cmd *exec.Cmd, shutdownWait func()) aw
 	var waitErr error
 	pid := cmd.Process.Pid
 	time.AfterFunc(0, func() {
-		waitErr = cmd.Wait()
+		waitErr = waitSupervisor(cmd)
 		reaped := cmd.ProcessState != nil
+		if !reaped {
+			waitErr = errors.Join(waitErr, cmd.Process.Release())
+		}
 		close(done)
 		if !reaped {
 			reapSupervisor(pid)

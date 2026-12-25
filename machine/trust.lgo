@@ -21,11 +21,17 @@ import (
 
 const maxKnownHosts = 8 << 20
 
+var (
+	lookupTimeout = resolutionTimeout
+	runHostLookup = lookupHostKeys
+	syncTrustDir  = unix.Fsync
+)
+
 type Trust struct {
-	own  string
-	user []string
+	own    string
+	user   []string
 	keygen string
-	id   string
+	id     string
 }
 
 type UnknownHost struct {
@@ -36,7 +42,7 @@ type UnknownHost struct {
 	wireKey     string
 }
 
-func (*UnknownHost) Error() string { return "SSH host needs an identity decision" }
+func (*UnknownHost) Error() string   { return "SSH host needs an identity decision" }
 func (*UnknownHost) NeedsPerson() bool { return true }
 
 type HostKeyChanged struct {
@@ -45,7 +51,7 @@ type HostKeyChanged struct {
 	Offered string
 }
 
-func (*HostKeyChanged) Error() string { return "SSH host key changed" }
+func (*HostKeyChanged) Error() string   { return "SSH host key changed" }
 func (*HostKeyChanged) NeedsPerson() bool { return true }
 
 type TrustError struct {
@@ -53,13 +59,25 @@ type TrustError struct {
 }
 
 type TrustFileError struct {
-	Path string
+	Path  string
 	cause error
 }
 
-func (e *TrustFileError) Error() string { return "SSH known-hosts file refused: " + strconv.Quote(e.Path) }
-func (e *TrustFileError) Unwrap() error { return e.cause }
+func (e *TrustFileError) Error() string   { return "SSH known-hosts file refused: " + strconv.Quote(e.Path) }
+func (e *TrustFileError) Unwrap() error   { return e.cause }
 func (*TrustFileError) NeedsPerson() bool { return true }
+
+type TrustSyncError struct {
+	Path  string
+	cause error
+}
+
+func (e *TrustSyncError) Error() string {
+	return "SSH known-hosts directory sync failed after publish: " + strconv.Quote(e.Path)
+}
+
+func (e *TrustSyncError) Unwrap() error   { return e.cause }
+func (*TrustSyncError) NeedsPerson() bool { return true }
 
 func (e *TrustError) Error() string {
 	switch e.cause {
@@ -69,17 +87,18 @@ func (e *TrustError) Error() string {
 		return "SSH host identity policy refused"
 	}
 }
+
 func (*TrustError) NeedsPerson() bool { return true }
-func (e *TrustError) Unwrap() error { return e.cause }
+func (e *TrustError) Unwrap() error   { return e.cause }
 
 var (
-	errTrustFile = errors.New("invalid known_hosts file")
-	errTrustAlias = errors.New("drher's trust file is also a user trust file")
-	errHostCertificate = errors.New("SSH host certificates are not supported")
-	errHostRevoked = errors.New("SSH host key is revoked")
-	errHostAlgorithms = errors.New("no supported SSH host-key algorithm for pinned keys")
+	errTrustFile          = errors.New("invalid known_hosts file")
+	errTrustAlias         = errors.New("drher's trust file is also a user trust file")
+	errHostCertificate    = errors.New("SSH host certificates are not supported")
+	errHostRevoked        = errors.New("SSH host key is revoked")
+	errHostAlgorithms     = errors.New("no supported SSH host-key algorithm for pinned keys")
 	errHostUnsupportedKey = errors.New("SSH known-hosts entry uses an unsupported host key")
-	errTrustOffer = errors.New("approval does not match the offered host key")
+	errTrustOffer         = errors.New("approval does not match the offered host key")
 )
 
 func OpenTrust(own string, user string?, more ...string) (*Trust, error) {
@@ -124,15 +143,19 @@ func (t *Trust) HostKeys(target Target) (ssh.HostKeyCallback, []string, error) {
 		return nil, nil, &TrustError{errTrustFile}
 	}
 	address := target.Address()
-	keys := t.hostRecords(address)?
+	setupCtx, cancelSetup := context.WithTimeout(context.Background(), lookupTimeout)
+	defer cancelSetup()
+	keys := t.hostRecords(setupCtx, address)?
 	algorithms := keys.algorithms(target.policy)?
 	verify := func(offeredAddress string, _ net.Addr, key ssh.PublicKey) error {
 		if offeredAddress != address || key == nil {
 			return &TrustError{errTrustOffer}
 		}
-		fresh := t.hostRecords(address)?
+		ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+		defer cancel()
+		fresh := t.hostRecords(ctx, address)?
 		if target.Port != 22 && fresh.unrecorded(key) {
-			bare := t.bareNameRecords(target.Host)?
+			bare := t.bareNameRecords(ctx, target.Host)?
 			if err := bare.verify(t, target, key); err == nil || errors.Is(err, errHostRevoked) {
 				return err
 			}
@@ -157,58 +180,77 @@ func (t *Trust) Accept(offer const *UnknownHost) error {
 	dir := t.trustDirectory()?
 	defer unix.Close(dir)?
 	t.checkStoreAlias(dir)?
-	lock := openTrustFile(dir, filepath.Base(t.own)+".lock", unix.O_CREAT | unix.O_RDWR)?
+	lock := openTrustFile(dir, filepath.Base(t.own)+".lock", unix.O_CREAT|unix.O_RDWR)?
 	defer lock.Close()?
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX | unix.LOCK_NB); err != nil {
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return &TrustError{err}
 	}
 	return t.acceptUnderLock(dir, target, key)
 }
 
 func (t *Trust) acceptUnderLock(dir int, target Target, key ssh.PublicKey) error {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+	defer cancel()
 	address := target.Address()
 	prior, ownStat := t.readOwn(dir)?
-	records := t.readRecords(address, prior, ownStat)?
+	records := t.readRecords(ctx, address, prior, ownStat)?
 	if err := records.verify(t, target, key); err != nil {
 		if _, unknown := errors.AsType[*UnknownHost](err); !unknown {
 			return err
 		}
-		return replaceTrustFile(dir, filepath.Base(t.own), prior, knownhosts.Line([]string{strings.ToLower(address)}, key))
+		return replaceTrustFile(dir, t.own, prior, knownhosts.Line([]string{strings.ToLower(address)}, key))
+	}
+	if err := syncTrustDir(dir); err != nil {
+		return &TrustSyncError{Path: t.own, cause: &TrustError{err}}
 	}
 	return nil
 }
 
-func replaceTrustFile(dir int, name string, prior []byte, line string) error {
-	if len(prior)+len(line)+2 > maxKnownHosts {
+func trustSeparator(prior []byte) string {
+	if len(prior) > 0 && prior[len(prior)-1] != '\n' {
+		return "\n"
+	}
+	return ""
+}
+
+func replaceTrustFile(dir int, fullPath string, prior []byte, line string) error {
+	sep := trustSeparator(prior)
+	if len(prior)+len(sep)+len(line)+1 > maxKnownHosts {
 		return &TrustError{errTrustFile}
 	}
 	temp := ".known_hosts-" + rand.Text()
-	file := openTrustFile(dir, temp, unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY)?
-	errdefer unix.Unlinkat(dir, temp, 0)?
-	writeErr := writeTrustFile(file, prior, line)
+	file := openTrustFile(dir, temp, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY)?
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = unix.Unlinkat(dir, temp, 0)
+		}
+	}()
+	writeErr := writeTrustFile(file, prior, sep, line)
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return &TrustError{err}
 	}
-	if err := unix.Renameat(dir, temp, dir, name); err != nil {
+	if err := unix.Renameat(dir, temp, dir, filepath.Base(fullPath)); err != nil {
 		return &TrustError{err}
 	}
-	if err := unix.Fsync(dir); err != nil {
-		return &TrustError{err}
+	renamed = true
+	if err := syncTrustDir(dir); err != nil {
+		return &TrustSyncError{Path: fullPath, cause: &TrustError{err}}
 	}
 	return nil
 }
 
-func writeTrustFile(file *os.File, prior []byte, line string) error {
+func writeTrustFile(file *os.File, prior []byte, sep, line string) error {
 	_ = file.Write(prior)?
-	if len(prior) > 0 && prior[len(prior)-1] != '\n' {
-		_ = file.WriteString("\n")?
+	if sep != "" {
+		_ = file.WriteString(sep)?
 	}
 	_ = file.WriteString(line + "\n")?
 	return file.Sync()
 }
 
 func (t *Trust) trustDirectory() (int, error) {
-	fd, err := unix.Open(filepath.Dir(t.own), unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(filepath.Dir(t.own), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, &TrustError{err}
 	}
@@ -217,7 +259,7 @@ func (t *Trust) trustDirectory() (int, error) {
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return -1, &TrustError{err}
 	}
-	if int(stat.Uid) != os.Geteuid() || stat.Mode != unix.S_IFDIR | 0o700 {
+	if int(stat.Uid) != os.Geteuid() || stat.Mode != unix.S_IFDIR|0o700 {
 		return -1, &TrustError{os.ErrPermission}
 	}
 	return fd, nil
@@ -229,7 +271,7 @@ func openTrustFile(dir int, name string, access int) (*os.File, error) {
 }
 
 func trustFileDescriptor(dir int, name string, access int) (int, error) {
-	fd, err := unix.Openat(dir, name, access | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK, 0o600)
+	fd, err := unix.Openat(dir, name, access|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
 	if err != nil {
 		return -1, &TrustError{err}
 	}
@@ -238,13 +280,13 @@ func trustFileDescriptor(dir int, name string, access int) (int, error) {
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return -1, &TrustError{err}
 	}
-	if int(stat.Uid) != os.Geteuid() || stat.Mode != unix.S_IFREG | 0o600 || stat.Nlink != 1 {
+	if int(stat.Uid) != os.Geteuid() || stat.Mode != unix.S_IFREG|0o600 || stat.Nlink != 1 {
 		return -1, &TrustError{os.ErrPermission}
 	}
 	return fd, nil
 }
 
-func readOnlyPath(path string) (string,error) {
+func readOnlyPath(path string) (string, error) {
 	var entry unix.Stat_t
 	err := unix.Lstat(path, &entry)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -298,41 +340,39 @@ func (t *Trust) readOwn(dir int) ([]byte, os.FileInfo, error) {
 	return readKnownHosts(file)
 }
 
-func (t *Trust) hostRecords(address string) (hostRecords, error) {
+func (t *Trust) hostRecords(ctx context.Context, address string) (hostRecords, error) {
 	dir, err := t.trustDirectory()
 	if errors.Is(err, os.ErrNotExist) {
-		return t.readRecords(address, nil, nil)
+		return t.readRecords(ctx, address, nil, nil)
 	}
 	if err != nil {
 		return hostRecords{}, err
 	}
 	defer unix.Close(dir)?
 	prior, stat := t.readOwn(dir)?
-	return t.readRecords(address, prior, stat)
+	return t.readRecords(ctx, address, prior, stat)
 }
 
-func (t *Trust) readRecords(address string, own []byte, ownStat os.FileInfo) (hostRecords, error) {
+func (t *Trust) readRecords(ctx context.Context, address string, own []byte, ownStat os.FileInfo) (hostRecords, error) {
 	name := strings.ToLower(knownhosts.Normalize(address))
 	var records hostRecords
 	records.addOwn(name, own)?
-	if err := t.addExternal(&records, name, ownStat); err != nil {
+	if err := t.addExternal(ctx, &records, name, ownStat); err != nil {
 		return records, err
 	}
 	return records, nil
 }
 
-func (t *Trust) bareNameRecords(host string) (hostRecords, error) {
+func (t *Trust) bareNameRecords(ctx context.Context, host string) (hostRecords, error) {
 	var records hostRecords
 	name := strings.ToLower(knownhosts.Normalize(host))
-	if err := t.addExternal(&records, name, nil); err != nil {
+	if err := t.addExternal(ctx, &records, name, nil); err != nil {
 		return records, err
 	}
 	return records, nil
 }
 
-func (t *Trust) addExternal(records *hostRecords, name string, ownStat os.FileInfo) error {
-	ctx, cancel := context.WithTimeout(context.Background(), resolutionTimeout)
-	defer cancel()
+func (t *Trust) addExternal(ctx context.Context, records *hostRecords, name string, ownStat os.FileInfo) error {
 	for _, path := range t.user {
 		data, stat := readUserHosts(path)?
 		if ownStat != nil && stat != nil && os.SameFile(ownStat, stat) {
@@ -341,7 +381,7 @@ func (t *Trust) addExternal(records *hostRecords, name string, ownStat os.FileIn
 		if stat == nil {
 			continue
 		}
-		output, err := lookupHostKeys(ctx, t.keygen, name, data)
+		output, err := runHostLookup(ctx, t.keygen, name, data)
 		if err != nil {
 			return &TrustFileError{path, err}
 		}
@@ -351,7 +391,7 @@ func (t *Trust) addExternal(records *hostRecords, name string, ownStat os.FileIn
 }
 
 func readUserHosts(path string) ([]byte, os.FileInfo, error) {
-	file, err := os.OpenFile(path, unix.O_RDONLY | unix.O_NONBLOCK, 0)
+	file, err := os.OpenFile(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil
 	}
@@ -414,7 +454,7 @@ func (r *hostRecords) addOwn(name string, data []byte) error {
 }
 
 type revokedKey struct {
-	key ssh.PublicKey
+	key    ssh.PublicKey
 	source hostSource
 }
 
@@ -424,12 +464,12 @@ type hostSource struct {
 }
 
 func (s hostSource) failure(cause error) error {
-	return &TrustEntryError{Path:s.path,Line:s.line,cause:&TrustError{cause}}
+	return &TrustEntryError{Path: s.path, Line: s.line, cause: &TrustError{cause}}
 }
 
 type TrustEntryError struct {
-	Path string
-	Line int
+	Path  string
+	Line  int
 	cause error
 }
 
@@ -437,7 +477,7 @@ func (e *TrustEntryError) Error() string {
 	return e.cause.Error() + ": " + strconv.Quote(e.Path) + ":" + strconv.Itoa(e.Line)
 }
 
-func (e *TrustEntryError) Unwrap() error { return e.cause }
+func (e *TrustEntryError) Unwrap() error   { return e.cause }
 func (*TrustEntryError) NeedsPerson() bool { return true }
 
 func (r *hostRecords) addMatches(name, path, output string) error {
@@ -471,7 +511,7 @@ func (r *hostRecords) addMatch(source hostSource, row string) error {
 		return nil
 	}
 	if marker == "revoked" {
-		r.revoked = append(r.revoked, revokedKey{key,source})
+		r.revoked = append(r.revoked, revokedKey{key, source})
 		return nil
 	}
 	if _, certificate := key.(*ssh.Certificate); certificate || marker == "cert-authority" {
@@ -508,7 +548,7 @@ func wellFormedUnsupportedKey(row string) bool {
 	}
 	var wire struct {
 		Algorithm string
-		Data []byte `ssh:"rest"`
+		Data      []byte `ssh:"rest"`
 	}
 	if ssh.Unmarshal(blob, &wire) != nil || wire.Algorithm != keytype || len(wire.Data) == 0 {
 		return false
