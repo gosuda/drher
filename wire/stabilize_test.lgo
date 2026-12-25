@@ -134,6 +134,11 @@ func TestNextCheckedStopsAtByte24AndDistinguishesFatalReplies(t *testing.T) {
 		t.Fatalf("S5 host fatal reply: err=%v sent=%v bytes=%d", s5Err, hostSent, len(hostOut))
 	}
 
+	lenOut, lenSent := AppendFatalReply(nil, sel, Host, ErrLength)
+	if lenSent || len(lenOut) != 0 {
+		t.Fatalf("ErrLength must close silently without reply: sent=%v bytes=%d", lenSent, len(lenOut))
+	}
+
 	p1Bad := slices.Clone(vecs["P1"].raw)
 	enc1, err := AppendPicture(nil, sel, PictureEnc{
 		Head: PictureHead{
@@ -358,6 +363,9 @@ func TestHistoryCacheValidatesIntervalsAndGenerations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := ValidateLinesResult(RangeReq{Pane: 3, Generation: 2, First: 10, Count: 2}, head); !errors.Is(err, Invalid) {
+		t.Fatalf("truncated Lines count = %v, want Invalid", err)
+	}
 	if err := cache.ApplyLines(RangeReq{Pane: 3, Generation: 2, First: 10, Count: 1}, head); err != nil {
 		t.Fatal(err)
 	}
@@ -418,6 +426,31 @@ func TestTimedReaderFirstByteDeadlineAndCap(t *testing.T) {
 	frame2, err := AppendDetach(nil, sel, 2)
 	if err != nil {
 		t.Fatal(err)
+	}
+	otherSel := sel
+	otherSel.Epoch = 99
+	staleFrame, err := AppendDetach(nil, otherSel, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowStale := time.Unix(100, 0)
+	staleFeed := &timedFeedReader{
+		now: &nowStale,
+		steps: []struct {
+			at   time.Duration
+			data []byte
+		}{
+			{0, staleFrame},
+			{8000 * time.Millisecond, frame1},
+		},
+	}
+	rdStale := NewTimedReader(staleFeed, func() time.Time { return nowStale })
+	if _, _, err := rdStale.Next(sel, Client); !errors.Is(err, ErrEpoch) {
+		t.Fatalf("stale epoch frame: %v, want ErrEpoch", err)
+	}
+	if _, _, err := rdStale.Next(sel, Client); err != nil {
+		t.Fatalf("valid frame 8s after stale frame failed: %v", err)
 	}
 
 	for _, tc := range []struct {

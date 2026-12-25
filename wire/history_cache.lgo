@@ -36,7 +36,7 @@ func ValidateLinesResult(req RangeReq, head LinesHead) error {
 	if head.Pane != req.Pane || head.Generation != req.Generation || head.First != req.First {
 		return Invalid
 	}
-	if head.Count > req.Count {
+	if head.Count != req.Count {
 		return Invalid
 	}
 	return nil
