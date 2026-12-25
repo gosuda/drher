@@ -1,0 +1,230 @@
+//go:build linux
+
+package runtime_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/runtime"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+func startTestHost(t *testing.T) *runtime.Host {
+	t.Helper()
+	// Use a short /tmp path so Unix domain socket sun_path stays well under 108 bytes.
+	dir, err := os.MkdirTemp("", "drh-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+	})
+	host, err := runtime.NewHost(runtime.Config{
+		RuntimeDir:   dir,
+		DefaultShell: "/bin/sh",
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := host.Start(t.Context()); err != nil {
+		t.Fatalf("host.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		host.Stop()
+		<-host.Done()
+	})
+	return host
+}
+
+func screenContainsText(wp client.WatchedPane, sub string) bool {
+	if !wp.Ready {
+		return false
+	}
+	sz := wp.Screen.Size()
+	for r := range sz.Rows {
+		var line strings.Builder
+		for _, c := range wp.Screen.Row(r) {
+			if c.Cluster == "" {
+				line.WriteByte(' ')
+			} else {
+				line.WriteString(c.Cluster)
+			}
+		}
+		if strings.Contains(line.String(), sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
+	host := startTestHost(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tok, err := runtime.LoadOrCreateToken(runtime.TokenFilePath(host.RuntimeDir()))
+	if err != nil {
+		t.Fatalf("LoadOrCreateToken: %v", err)
+	}
+	peer, err := client.DialUnix(ctx, host.Socket(), client.Config{
+		Mode:  client.ModePersistent,
+		Token: tok,
+	})
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer peer.Close()
+
+	ts, err := peer.WaitTree(ctx)
+	if err != nil {
+		t.Fatalf("initial WaitTree: %v", err)
+	}
+	workDir := filepath.Join(t.TempDir(), "alpha")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	projID, err := peer.Open(ctx, ts.ScopeLayout(0), workDir, "", wire.Size{Columns: 80, Rows: 24})
+	if err != nil || projID == 0 {
+		t.Fatalf("Open(%q) = (%d, %v)", workDir, projID, err)
+	}
+
+	// Wait until Tree includes the newly opened project and pane.
+	var paneID uint64
+	for paneID == 0 {
+		seq := peer.TreeSeq()
+		ts, _ = peer.Tree()
+		if pr, _, ok := ts.FindProject(projID); ok && len(pr.Panes) > 0 {
+			paneID = pr.Panes[0].ID
+			break
+		}
+		ts, err = peer.WaitTreeAfter(ctx, seq)
+		if err != nil {
+			t.Fatalf("WaitTreeAfter(Open): %v", err)
+		}
+	}
+
+	watchID, err := peer.Watch(ctx, paneID)
+	if err != nil || watchID == 0 {
+		t.Fatalf("Watch(%d) = (%d, %v)", paneID, watchID, err)
+	}
+	wp, err := peer.WaitPicture(ctx, paneID)
+	if err != nil || !wp.Ready {
+		t.Fatalf("initial WaitPicture: (%+v, %v)", wp, err)
+	}
+
+	// Send shell command producing scrollback and a distinctive marker.
+	cmdText := "i=1; while [ $i -le 30 ]; do printf 'LINE-%02d\\n' $i; i=$((i+1)); done; printf 'DRHER-READY\\n'\n"
+	err = peer.SendInput(ctx, wire.Input{
+		Pane:  paneID,
+		Watch: watchID,
+		Event: wire.Event{Tag: 2, Paste: const []byte(cmdText)},
+	})
+	if err != nil {
+		t.Fatalf("SendInput(paste): %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		cur, ok := peer.Screen(paneID)
+		if ok && screenContainsText(cur, "DRHER-READY") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for DRHER-READY on watched picture")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify scrollback Bounds + Range.
+	bounds, err := peer.Bounds(ctx, paneID)
+	if err != nil || bounds.End <= bounds.First {
+		t.Fatalf("Bounds = (%+v, %v), want non-empty scrollback", bounds, err)
+	}
+	count := uint16(min(bounds.End-bounds.First, 8))
+	lines, err := peer.Range(ctx, wire.RangeReq{
+		Pane:       paneID,
+		Generation: bounds.Generation,
+		First:      bounds.First,
+		Count:      count,
+	})
+	if err != nil || len(lines) != int(count) {
+		t.Fatalf("Range = (%d lines, %v), want %d", len(lines), err, count)
+	}
+
+	// Verify Acquire -> Resize -> Release size lease cycle.
+	grant, err := peer.Acquire(ctx, paneID)
+	if err != nil || grant.Lease == 0 {
+		t.Fatalf("Acquire = (%+v, %v)", grant, err)
+	}
+	if err := peer.Resize(ctx, paneID, grant.Lease, wire.Size{Columns: 100, Rows: 30}); err != nil {
+		t.Fatalf("Resize: %v", err)
+	}
+	if err := peer.Release(ctx, paneID, grant.Lease); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	// Verify Divide + Close (park) + Restore cycle.
+	ts, _ = peer.Tree()
+	pane2, err := peer.Divide(ctx, ts.ScopeLayout(0), paneID, session.LeftRight, "", wire.Size{Columns: 50, Rows: 30})
+	if err != nil || pane2 == 0 {
+		t.Fatalf("Divide = (%d, %v)", pane2, err)
+	}
+	seq := peer.TreeSeq()
+	ts, err = peer.WaitTreeAfter(ctx, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parkID, err := peer.CloseTarget(ctx, ts.ScopeLayout(0), session.PaneKind, pane2)
+	if err != nil || parkID == 0 {
+		t.Fatalf("CloseTarget = (%d, %v)", parkID, err)
+	}
+	seq = peer.TreeSeq()
+	ts, err = peer.WaitTreeAfter(ctx, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredID, err := peer.Restore(ctx, ts.ScopeLayout(0), parkID)
+	if err != nil || restoredID != pane2 {
+		t.Fatalf("Restore = (%d, %v), want %d", restoredID, err, pane2)
+	}
+
+	// Persistent reconnect with same token must retire old epoch and bump Epoch to 2.
+	peer2, err := client.DialUnix(ctx, host.Socket(), client.Config{
+		Mode:  client.ModePersistent,
+		Token: tok,
+	})
+	if err != nil {
+		t.Fatalf("reconnect DialUnix: %v", err)
+	}
+	defer peer2.Close()
+	if peer2.Welcome().Peer != peer.Welcome().Peer || peer2.Welcome().Epoch != 2 {
+		t.Fatalf("resumed Welcome = %+v, want Peer=%d Epoch=2", peer2.Welcome(), peer.Welcome().Peer)
+	}
+	select {
+	case <-peer.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("retired epoch connection was not closed on resume")
+	}
+
+	// Control socket RequestStop shuts down daemon cleanly.
+	if err := runtime.RequestStop(ctx, host.RuntimeDir()); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("RequestStop: %v", err)
+	}
+	select {
+	case <-host.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("Host did not finish after RequestStop")
+	}
+}
