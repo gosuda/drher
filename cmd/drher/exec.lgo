@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"unicode/utf8"
 
@@ -379,7 +378,7 @@ func buildWireKeyEvent(kp KeyPress) wire.Event {
 	return wire.Event{
 		Tag: 0,
 		Key: wire.Key{
-			Action:    uint8(vt.Press),
+			Action:    uint8(vt.KeyPress),
 			Key:       const []byte(w3c),
 			Mods:      uint16(mods),
 			Text:      const []byte(kp.Text),
@@ -444,19 +443,22 @@ func execConnect(stdin io.Reader, o output) ExitCode {
 		return o.fail(diagnostic{ExitUnreached, "Unreached", "daemon is not running"})
 	}
 	defer conn.Close()
-	uconn, _ := conn.(*net.UnixConn)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if stdin != nil {
-			_, _ = io.Copy(conn, stdin)
-		}
-		if uconn != nil {
-			_ = uconn.CloseWrite()
-		}
-	}()
-	_, _ = io.Copy(o.stdout, conn)
-	wg.Wait()
+	_ = bridgeConnect(conn, stdin, o.stdout)
 	return ExitOK
+}
+
+func bridgeConnect(conn net.Conn, stdin io.Reader, stdout io.Writer) error {
+	uconn, _ := conn.(*net.UnixConn)
+	go group (context.Background()) {
+		go {
+			if stdin != nil {
+				_, _ = io.Copy(conn, stdin)
+			}
+			if uconn != nil {
+				_ = uconn.CloseWrite()
+			}
+		}
+		_, _ = io.Copy(stdout, conn)
+	}
+	return nil
 }

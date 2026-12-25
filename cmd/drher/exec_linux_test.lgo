@@ -12,12 +12,30 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/runtime"
 )
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
 
 func startCLITestDaemon(t *testing.T) *runtime.Host {
 	t.Helper()
@@ -82,6 +100,7 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 			Panes  []struct {
 				Handle string `json:"handle"`
 				Status string `json:"status"`
+				Agent  string `json:"agent"`
 			} `json:"panes"`
 		} `json:"projects"`
 	}
@@ -90,6 +109,9 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 	}
 	if len(listed.Projects) != 1 || len(listed.Projects[0].Panes) != 1 {
 		t.Fatalf("unexpected listed projects: %+v", listed)
+	}
+	if listed.Projects[0].Panes[0].Agent != "unknown" {
+		t.Fatalf("initial pane agent = %q, want unknown", listed.Projects[0].Panes[0].Agent)
 	}
 	pane1 := listed.Projects[0].Panes[0].Handle
 
@@ -103,8 +125,13 @@ func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
 	}
 	pane2 := strings.TrimSpace(out)
 
+	verifySendParkRestoreAndBridge(t, host, workDir, pane1, pane2)
+}
+
+func verifySendParkRestoreAndBridge(t *testing.T, host *runtime.Host, workDir, pane1, pane2 string) {
+	t.Helper()
 	markerFile := filepath.Join(workDir, "cli-marker.txt")
-	code, out, errOut = runLiveCLI(t, "PASTE-OK",
+	code, out, errOut := runLiveCLI(t, "PASTE-OK",
 		"send", pane1, "--json",
 		"printf '%s' ", "--paste", " > "+markerFile, "--key", "Enter",
 	)
@@ -157,12 +184,16 @@ func testRemoteBridgeViaConnect(t *testing.T, _ *runtime.Host) {
 	origDial := dialRemoteBridge
 	defer func() { dialRemoteBridge = origDial }()
 
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
 	dialRemoteBridge = func(_ context.Context, _ Destination) (io.ReadWriteCloser, error) {
 		clientEnd, bridgeEnd := net.Pipe()
-		go func() {
+		wg.Add(1)
+		time.AfterFunc(0, func() {
+			defer wg.Done()
 			defer bridgeEnd.Close()
 			_ = runWithStdin([]string{"connect"}, bridgeEnd, bridgeEnd, io.Discard)
-		}()
+		})
 		return clientEnd, nil
 	}
 
@@ -171,6 +202,42 @@ func testRemoteBridgeViaConnect(t *testing.T, _ *runtime.Host) {
 		t.Fatalf("remote list via connect bridge: code=%d out=%q err=%q", code, out, errOut)
 	}
 	_ = client.ModeCommand
+}
+
+func TestCLIAttachStreamsScreenAndForwardsInputUntilDetach(t *testing.T) {
+	_ = startCLITestDaemon(t)
+	workDir := filepath.Join(t.TempDir(), "attach-proj")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	var out, errOut safeBuffer
+	done := make(chan int, 1)
+	time.AfterFunc(0, func() {
+		done <- runWithStdin([]string{"attach", workDir}, pr, &out, &errOut)
+	})
+
+	_, _ = io.WriteString(pw, "printf 'ATTACH-STREAM-OK\\n'\r")
+	deadline := time.Now().Add(4 * time.Second)
+	for !strings.Contains(out.String(), "ATTACH-STREAM-OK") {
+		if time.Now().After(deadline) {
+			_ = pw.Close()
+			t.Fatalf("attach did not stream live pane output: out=%q err=%q", out.String(), errOut.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_, _ = pw.Write([]byte{0x1d})
+	select {
+	case code := <-done:
+		if code != 0 || errOut.String() != "" {
+			t.Fatalf("attach exit code=%d err=%q", code, errOut.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("attach did not exit after Ctrl+] detach")
+	}
 }
 
 func TestCLIMachinesEscapesDisplayTextInPlainAndJSON(t *testing.T) {
@@ -190,7 +257,11 @@ func TestCLIMachinesEscapesDisplayTextInPlainAndJSON(t *testing.T) {
 	body := `{"BackendState":"Running","Self":{"HostName":"dev\u001bbox","DNSName":"dev.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.1"],"Online":true,"InNetworkMap":true},"Peer":{"nodekey:1":{"HostName":"peer-1","DNSName":"peer1.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.2"],"Online":true}}}`
 	resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
 		strconv.Itoa(len(body)) + "\r\n\r\n" + body
-	go func() {
+
+	var srvWg sync.WaitGroup
+	srvWg.Add(1)
+	time.AfterFunc(0, func() {
+		defer srvWg.Done()
 		for range 2 {
 			conn, aerr := ln.AcceptUnix()
 			if aerr != nil {
@@ -201,7 +272,11 @@ func TestCLIMachinesEscapesDisplayTextInPlainAndJSON(t *testing.T) {
 			_, _ = io.WriteString(conn, resp)
 			_ = conn.Close()
 		}
-	}()
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		srvWg.Wait()
+	})
 
 	code, plainOut, errOut := runLiveCLI(t, "", "machines")
 	if code != 0 || errOut != "" {

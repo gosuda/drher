@@ -88,17 +88,18 @@ func (c *connEpoch) dispatchClientFrame(h wire.Header, frame const []byte) error
 
 func (h *Host) applyEffectsLocked(fx session.Effects, now time.Duration) {
 	for _, parkedID := range fx.Parked {
-		if lp := h.panes[parkedID]; lp != nil {
+		if lp, ok := h.panes[parkedID]; ok {
 			lp.cancelAllWatchesLocked()
 			lp.cancelAllLeasesLocked(wire.Denied)
 		}
 	}
 	for _, dispID := range fx.Disposed {
-		if lp := h.panes[dispID]; lp != nil {
+		if lp, ok := h.panes[dispID]; ok {
 			lp.cancelAllWatchesLocked()
 			lp.cancelAllLeasesLocked(wire.Denied)
 			delete(h.panes, dispID)
-			go lp.closePTY()
+			pane := lp
+			h.spawnBg(pane.closePTY)
 		}
 	}
 	_ = now
@@ -125,7 +126,7 @@ func (c *connEpoch) executeSessionCommand(req uint64, cmd session.Command) {
 	spawned, launchCode := c.launchPlannedPanesLocked(plan)
 	if launchCode != 0 || c.closed || h.stopping {
 		_ = h.inst.Abandon(plan)
-		closeSpawnedAsync(spawned)
+		h.closeSpawnedAsync(spawned)
 		if !c.closed && launchCode != 0 {
 			c.sendFailureLocked(req, launchCode)
 		}
@@ -136,7 +137,7 @@ func (c *connEpoch) executeSessionCommand(req uint64, cmd session.Command) {
 	step := h.inst.Commit(plan, now)
 	h.applyEffectsLocked(step.Effects, now)
 	if step.Refusal != 0 {
-		closeSpawnedAsync(spawned)
+		h.closeSpawnedAsync(spawned)
 		c.sendFailureLocked(req, mapRefusal(step.Refusal))
 		h.mu.Unlock()
 		return
@@ -168,9 +169,10 @@ func (c *connEpoch) launchPlannedPanesLocked(plan session.Plan) ([]*livePane, wi
 	return spawned, 0
 }
 
-func closeSpawnedAsync(spawned []*livePane) {
+func (h *Host) closeSpawnedAsync(spawned []*livePane) {
 	for _, lp := range spawned {
-		go lp.closePTY()
+		pane := lp
+		h.spawnBg(pane.closePTY)
 	}
 }
 
@@ -322,7 +324,7 @@ func (c *connEpoch) handleDetach(frame const []byte) error {
 	return nil
 }
 
-func (c *connEpoch) readableUnparkedPaneLocked(paneID uint64) (*livePane, bool) {
+func (c *connEpoch) readableUnparkedPaneLocked(paneID uint64) (*livePane?, bool) {
 	id := session.ID(paneID)
 	pn := c.host.inst.Tree().Pane(id)
 	if pn == nil {
@@ -331,8 +333,11 @@ func (c *connEpoch) readableUnparkedPaneLocked(paneID uint64) (*livePane, bool) 
 	if pn.Park != 0 {
 		return nil, false
 	}
-	lp := c.host.panes[id]
-	return lp, lp != nil
+	lp, ok := c.host.panes[id]
+	if !ok {
+		return nil, false
+	}
+	return lp, true
 }
 
 func (c *connEpoch) handleWatch(frame const []byte) error {
@@ -345,7 +350,7 @@ func (c *connEpoch) handleWatch(frame const []byte) error {
 	defer h.mu.Unlock()
 	now := h.nowDur()
 	lp, ok := c.readableUnparkedPaneLocked(paneID)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -378,17 +383,18 @@ func (c *connEpoch) handleUnwatch(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(paneID)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
 	sub, exists := lp.watches[c]
-	if !exists || sub == nil || sub.watchID != watchID {
+	if !exists || sub.watchID != watchID {
 		c.sendFailureLocked(req, wire.NotReady)
 		return nil
 	}
 	delete(lp.watches, c)
 	lp.adapter.EndWatch(c.peerID)
+	lp.failQueuedInputsForConnWatchLocked(c, watchID, wire.NotReady)
 	if slot := c.persistent; slot != nil {
 		delete(slot.watches, lp.id)
 	}
@@ -443,7 +449,7 @@ func (c *connEpoch) handleInput(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(in.Pane)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -452,7 +458,7 @@ func (c *connEpoch) handleInput(frame const []byte) error {
 		return nil
 	}
 	sub, hasWatch := lp.watches[c]
-	if !hasWatch || sub == nil || sub.watchID != in.Watch || !sub.hasAck {
+	if !hasWatch || sub.watchID != in.Watch || !sub.hasAck {
 		c.sendFailureLocked(req, wire.NotReady)
 		return nil
 	}
@@ -466,38 +472,39 @@ func (c *connEpoch) handleInput(frame const []byte) error {
 		c.sendFailureLocked(req, code)
 		return nil
 	}
-	if !c.commitPaneInputLocked(lp, vtEv, req) {
-		return nil
-	}
-	c.sendOKLocked(req, 0)
+	c.commitOrQueuePaneInputLocked(lp, in.Watch, vtEv, req)
 	return nil
 }
 
-func (c *connEpoch) commitPaneInputLocked(lp *livePane, vtEv vt.InputEvent, req uint64) bool {
-	committed, ierr := lp.adapter.TryInput(c.peerID, vtEv, lp.pty.WriteOnce)
-	if ierr != nil {
-		c.sendFailureLocked(req, wire.Failed)
-		return false
-	}
-	if !committed {
-		modes := lp.adapter.Terminal().InputModes()
-		modes.HeldButtons = lp.adapter.UnionHeldButtons()
-		enc, _, encErr := vt.Encode(nil, modes, lp.adapter.PointerState(), vtEv)
-		if encErr != nil {
-			c.sendFailureLocked(req, wire.Invalid)
-			return false
+func (c *connEpoch) commitOrQueuePaneInputLocked(lp *livePane, watchID uint64, vtEv vt.InputEvent, req uint64) {
+	if len(lp.inputQ) == 0 {
+		committed, ierr := lp.adapter.TryInput(c.peerID, vtEv, lp.pty.WriteOnce)
+		if ierr != nil {
+			c.sendFailureLocked(req, codeOrDefault(ierr, wire.Failed))
+			return
 		}
-		if len(enc) > 0 {
-			if _, werr := lp.pty.Write(enc); werr != nil {
-				c.sendFailureLocked(req, wire.Failed)
-				return false
+		if committed {
+			if lp.adapter.HasPendingWrites() {
+				lp.wakeFlush()
 			}
+			c.sendOKLocked(req, 0)
+			return
 		}
 	}
-	if lp.adapter.HasPendingWrites() {
-		lp.wakeFlush()
+	modes := lp.adapter.Terminal().InputModes()
+	modes.HeldButtons = lp.adapter.UnionHeldButtons()
+	if _, _, encErr := vt.Encode(nil, modes, lp.adapter.PointerState(), vtEv); encErr != nil {
+		c.sendFailureLocked(req, wire.Invalid)
+		return
 	}
-	return true
+	lp.inputQ = append(lp.inputQ, pendingInput{
+		conn:    c,
+		peerID:  c.peerID,
+		watchID: watchID,
+		req:     req,
+		ev:      vtEv,
+	})
+	lp.wakeFlush()
 }
 
 func (c *connEpoch) handleBounds(frame const []byte) error {
@@ -509,7 +516,7 @@ func (c *connEpoch) handleBounds(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(paneID)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -528,7 +535,7 @@ func (c *connEpoch) handleBounds(frame const []byte) error {
 	return nil
 }
 
-func encodeHistoryLines(rows []screen.Row) []wire.LineEnc {
+func encodeHistoryLines(rows []vt.HistoryLine) []wire.LineEnc {
 	out := make([]wire.LineEnc, len(rows))
 	for i, row := range rows {
 		cells := make([]wire.CellEnc, len(row.Cells))
@@ -581,7 +588,7 @@ func (c *connEpoch) handleRange(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(r.Pane)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -589,8 +596,8 @@ func (c *connEpoch) handleRange(frame const []byte) error {
 		c.sendFailureLocked(req, codeOrDefault(aerr, wire.Invalid))
 		return nil
 	}
-	rows, ok := lp.adapter.Terminal().HistoryRange(r.Generation, r.First, int(r.Count))
-	if !ok {
+	rows, hasRows := lp.adapter.Terminal().HistoryRange(r.Generation, r.First, r.Count)
+	if !hasRows {
 		c.sendFailureLocked(req, wire.StaleRange)
 		return nil
 	}
@@ -617,7 +624,7 @@ func (c *connEpoch) handleAcquire(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(paneID)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -625,7 +632,7 @@ func (c *connEpoch) handleAcquire(frame const []byte) error {
 		c.sendFailureLocked(req, wire.Exited)
 		return nil
 	}
-	if c.leaseBusy[lp.id] {
+	if busy, exists := c.leaseBusy[lp.id]; exists && busy {
 		c.sendFailureLocked(req, wire.Busy)
 		return nil
 	}
@@ -649,7 +656,7 @@ func (c *connEpoch) handleResize(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(v.Pane)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -704,7 +711,7 @@ func (c *connEpoch) handleRelease(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(v.Pane)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -735,7 +742,7 @@ func (c *connEpoch) handleReply(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(r.Pane)
-	if !ok {
+	if !ok || lp == nil {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -744,7 +751,7 @@ func (c *connEpoch) handleReply(frame const []byte) error {
 		return nil
 	}
 	sub, hasWatch := lp.watches[c]
-	if !hasWatch || sub == nil || sub.watchID != r.Watch || !sub.hasAck {
+	if !hasWatch || sub.watchID != r.Watch || !sub.hasAck {
 		c.sendFailureLocked(req, wire.NotReady)
 		return nil
 	}
@@ -783,8 +790,8 @@ func (c *connEpoch) handleSeen(frame const []byte) error {
 	defer h.mu.Unlock()
 	id := session.ID(v.Pane)
 	pn := h.inst.Tree().Pane(id)
-	lp := h.panes[id]
-	if pn == nil || lp == nil {
+	lp, hasLP := h.panes[id]
+	if pn == nil || !hasLP {
 		c.sendFailureLocked(req, wire.Denied)
 		return nil
 	}
@@ -805,11 +812,11 @@ func (c *connEpoch) handleAck(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(paneID)
-	if !ok {
+	if !ok || lp == nil {
 		return nil
 	}
 	sub, exists := lp.watches[c]
-	if !exists || sub == nil || sub.watchID != watchID || !sub.inFlight {
+	if !exists || sub.watchID != watchID || !sub.inFlight {
 		return nil
 	}
 	if sub.flightBase != base || sub.flightTarget != target {
@@ -823,6 +830,7 @@ func (c *connEpoch) handleAck(frame const []byte) error {
 		if !lp.sendNextPictureLocked(c, sub) {
 			delete(lp.watches, c)
 			lp.adapter.EndWatch(c.peerID)
+			lp.failQueuedInputsForConnWatchLocked(c, watchID, wire.NotReady)
 			h.broadcastTreeLocked(h.nowDur())
 		}
 	}
@@ -838,11 +846,11 @@ func (c *connEpoch) handleReject(frame const []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lp, ok := c.readableUnparkedPaneLocked(paneID)
-	if !ok {
+	if !ok || lp == nil {
 		return nil
 	}
 	sub, exists := lp.watches[c]
-	if !exists || sub == nil || sub.watchID != watchID || !sub.inFlight {
+	if !exists || sub.watchID != watchID || !sub.inFlight {
 		return nil
 	}
 	if sub.flightBase != base || sub.flightTarget != target {
@@ -856,6 +864,7 @@ func (c *connEpoch) handleReject(frame const []byte) error {
 	if !lp.sendNextPictureLocked(c, sub) {
 		delete(lp.watches, c)
 		lp.adapter.EndWatch(c.peerID)
+		lp.failQueuedInputsForConnWatchLocked(c, watchID, wire.NotReady)
 		h.broadcastTreeLocked(h.nowDur())
 	}
 	return nil

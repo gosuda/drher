@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gosuda/drher/session"
@@ -50,6 +51,7 @@ type Host struct {
 	baseEnv      []string
 	startMono    time.Time
 
+	lockFile    *os.File?
 	listener    *net.UnixListener?
 	ctlListener *net.UnixListener?
 
@@ -62,6 +64,8 @@ type Host struct {
 	activeCmdCnt int
 	stopping     bool
 
+	connWg   sync.WaitGroup
+	bgWg     sync.WaitGroup
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	doneCh   chan struct{}
@@ -150,8 +154,44 @@ func (h *Host) nowDur() time.Duration {
 	return time.Since(h.startMono)
 }
 
-// Start binds the Unix peer and control sockets and starts background loops.
+func (h *Host) spawnBg(fn func()) {
+	h.bgWg.Add(1)
+	time.AfterFunc(0, func() {
+		defer h.bgWg.Done()
+		fn()
+	})
+}
+
+func (h *Host) spawnConn(fn func()) {
+	h.connWg.Add(1)
+	time.AfterFunc(0, func() {
+		defer h.connWg.Done()
+		fn()
+	})
+}
+
+func acquireRuntimeLock(dir string) (*os.File, error) {
+	lf, err := os.OpenFile(LockFilePath(dir), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, ErrAlreadyRunning
+		}
+		return nil, err
+	}
+	return lf, nil
+}
+
+// Start acquires the single-instance lock, binds the Unix peer and control
+// sockets, and starts background supervision loops.
 func (h *Host) Start(ctx context.Context) error {
+	lf, err := acquireRuntimeLock(h.dir)
+	if err != nil {
+		return err
+	}
 	sockPath := h.Socket()
 	ctlPath := h.ControlSocket()
 	_ = os.Remove(sockPath)
@@ -159,6 +199,8 @@ func (h *Host) Start(ctx context.Context) error {
 
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: sockPath})
 	if err != nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
 		return err
 	}
 	_ = os.Chmod(sockPath, 0o600)
@@ -166,16 +208,21 @@ func (h *Host) Start(ctx context.Context) error {
 	if err != nil {
 		_ = ln.Close()
 		_ = os.Remove(sockPath)
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
 		return err
 	}
 	_ = os.Chmod(ctlPath, 0o600)
 
 	h.mu.Lock()
+	h.lockFile = lf
 	h.listener = ln
 	h.ctlListener = ctlLn
 	h.mu.Unlock()
 
-	go h.runLifecycle(ctx, ln, ctlLn)
+	time.AfterFunc(0, func() {
+		_ = h.runLifecycle(ctx, ln, ctlLn, lf)
+	})
 	return nil
 }
 
@@ -188,34 +235,36 @@ func (h *Host) Serve(ctx context.Context) error {
 	return nil
 }
 
-func (h *Host) runLifecycle(ctx context.Context, ln, ctlLn *net.UnixListener) {
+func (h *Host) runLifecycle(ctx context.Context, ln, ctlLn *net.UnixListener, lf *os.File) error {
 	defer close(h.doneCh)
 	stopCtx := context.AfterFunc(ctx, func() {
 		h.Stop()
 	})
 	defer stopCtx()
 
-	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		h.acceptPeers(ln)
-	}()
-	go func() {
-		defer wg.Done()
-		h.acceptControl(ctlLn)
-	}()
-	go func() {
-		defer wg.Done()
-		h.runTimers()
-	}()
-	<-h.stopCh
-	_ = ln.Close()
-	_ = ctlLn.Close()
-	h.shutdownAll()
-	wg.Wait()
+	go group (context.Background()) {
+		go {
+			h.acceptPeers(ln)
+		}
+		go {
+			h.acceptControl(ctlLn)
+		}
+		go {
+			h.runTimers()
+		}
+		<-h.stopCh
+		_ = ln.Close()
+		_ = ctlLn.Close()
+		h.shutdownAll()
+	}
+
+	h.connWg.Wait()
+	h.bgWg.Wait()
 	_ = os.Remove(h.Socket())
 	_ = os.Remove(h.ControlSocket())
+	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	_ = lf.Close()
+	return nil
 }
 
 // Stop initiates graceful Host shutdown and closes all connections and PTYs.
@@ -270,7 +319,10 @@ func (h *Host) acceptPeers(ln *net.UnixListener) {
 			_ = uconn.Close()
 			continue
 		}
-		go h.serveConn(uconn)
+		conn := uconn
+		h.spawnConn(func() {
+			h.serveConn(conn)
+		})
 	}
 }
 
@@ -287,7 +339,10 @@ func (h *Host) acceptControl(ctlLn *net.UnixListener) {
 			_ = uconn.Close()
 			continue
 		}
-		go h.handleControlConn(uconn)
+		conn := uconn
+		h.spawnConn(func() {
+			h.handleControlConn(conn)
+		})
 	}
 }
 

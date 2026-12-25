@@ -122,11 +122,11 @@ func (g *graph) check(roots []string) error {
 
 var layers = map[string][]string{
 	"machine": nil, "pty": nil, "screen": nil, "session": nil, "tailnet": nil,
-	"vt":      {"screen", "session"},
-	"wire":    {"screen", "session"},
-	"agent":   {"screen", "session"},
-	"runtime": {"pty", "vt", "screen", "session", "wire", "agent"},
-	"client":  {"screen", "session", "wire"},
+	"vt":                     {"screen", "session"},
+	"wire":                   {"screen", "session"},
+	"agent":                  {"screen", "session"},
+	"runtime":                {"pty", "vt", "screen", "session", "wire", "agent"},
+	"client":                 {"screen", "session", "wire"},
 	"internal/wayland/proto": nil,
 	"internal/wayland/wire":  {"internal/wayland/proto"},
 	"tools/wlgen":            nil,
@@ -140,7 +140,8 @@ const (
 
 var grants = map[string][3][]string{
 	"golang.org/x/sys": {
-		ordinary: {"pty", "internal/sigexec"}, internalTest: {"pty", "internal/sigexec"},
+		ordinary:     {"pty", "internal/sigexec", "cmd/drher"},
+		internalTest: {"pty", "internal/sigexec", "cmd/drher"},
 	},
 	"syscall": {
 		ordinary:     {"machine", "pty", "runtime", "tailnet", "cmd/drher"},
