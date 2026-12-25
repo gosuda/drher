@@ -1,0 +1,546 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseVectorsDataRejectsMalformedFixtures(t *testing.T) {
+	rawDoc, err := os.ReadFile("../docs/protocol/vectors.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := parseVectorsData(rawDoc)
+	if err != nil || len(live) < 66 {
+		t.Fatalf("live vectors parse: len=%d err=%v", len(live), err)
+	}
+
+	dupDoc := string(rawDoc) + "\n- O1: duplicate label with distinct valid body\n```text\n18 00 00 00 01 00 13 00 01 00 00 00 00 00 00 00 09 00 00 00 00 00 00 00\n```\n"
+	if _, err := parseVectorsData([]byte(dupDoc)); err == nil || !strings.Contains(err.Error(), "O1") {
+		t.Fatalf("duplicate O1 error = %v, want error naming O1", err)
+	}
+
+	cases := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{"empty_block", "- A1: empty\n```text\n```\n", "A1"},
+		{"missing_before_next", "- A1: first\n- A2: second\n```text\n00\n```\n", "A1"},
+		{"missing_eof", "- A1: trailing\n", "A1"},
+		{"unterminated_eof", "- A1: open\n```text\n00\n", "A1"},
+		{"extra_block", "```text\n00\n```\n", "extra block"},
+		{"extra_close", "```\n", "extra closing fence"},
+	}
+	for _, tc := range cases {
+		if _, err := parseVectorsData([]byte(tc.doc)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: got %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestSplitVectorLabelRoutesHistoryFamilies(t *testing.T) {
+	vecs := loadVectors(t)
+	for _, label := range []string{"HC1", "HC2", "HR1", "HR2", "HR3"} {
+		vec, ok := vecs[label]
+		if !ok {
+			t.Fatalf("missing %s", label)
+		}
+		fam, _, valid := splitVectorLabel(label)
+		if !valid || fam == "H" || !slices.Contains(groups, fam) {
+			t.Fatalf("%s classified into family %q (valid=%v)", label, fam, valid)
+		}
+		checkRecordVector(t, label, vec.raw, outcomes[label] ?? verdict{})
+	}
+	fam, _, ok := splitVectorLabel("HX1")
+	if !ok || fam != "HX" || slices.Contains(groups, fam) {
+		t.Fatalf("HX1 unexpectedly classified in known record groups: fam=%q", fam)
+	}
+}
+
+type countedSliceReader struct {
+	data  []byte
+	readN int
+}
+
+func (r *countedSliceReader) Read(p []byte) (int, error) {
+	if r.readN >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.readN:])
+	r.readN += n
+	return n, nil
+}
+
+func TestNextCheckedStopsAtByte24AndDistinguishesFatalReplies(t *testing.T) {
+	vecs := loadVectors(t)
+	sel := sessionSel()
+
+	c2 := vecs["C2"].raw
+	if len(c2) != 32 {
+		t.Fatalf("C2 len = %d, want 32", len(c2))
+	}
+	srReject := &countedSliceReader{data: c2}
+	_, _, err := NewReader(srReject).NextChecked(sel, Client, func(h Header) error {
+		return CheckRequestOrder(0, h.Request)
+	})
+	if !errors.Is(err, Invalid) || srReject.readN != HeaderSize {
+		t.Fatalf("C2 without request 1: err=%v read=%d, want Invalid at 24", err, srReject.readN)
+	}
+
+	srAccept := &countedSliceReader{data: c2}
+	_, frame, err := NewReader(srAccept).NextChecked(sel, Client, func(h Header) error {
+		return CheckRequestOrder(1, h.Request)
+	})
+	if err != nil || len(frame) != 32 || srAccept.readN != 32 {
+		t.Fatalf("C2 with request 1: err=%v len=%d read=%d", err, len(frame), srAccept.readN)
+	}
+
+	f3 := vecs["F3"].raw
+	srF3Reject := &countedSliceReader{data: f3}
+	_, _, err = NewReader(srF3Reject).NextChecked(sel, Host, func(h Header) error {
+		if h.Request != 5 {
+			return nil
+		}
+		return Invalid
+	})
+	if !errors.Is(err, Invalid) || srF3Reject.readN != HeaderSize {
+		t.Fatalf("F3 without outstanding req 5: err=%v read=%d, want Invalid at 24", err, srF3Reject.readN)
+	}
+
+	srF3Accept := &countedSliceReader{data: f3}
+	_, frame, err = NewReader(srF3Accept).NextChecked(sel, Host, func(h Header) error {
+		if h.Request == 5 {
+			return nil
+		}
+		return Invalid
+	})
+	if err != nil || len(frame) != len(f3) || srF3Accept.readN != len(f3) {
+		t.Fatalf("F3 with outstanding req 5: err=%v len=%d read=%d", err, len(frame), srF3Accept.readN)
+	}
+
+	s5 := vecs["S5"].raw
+	_, _, s5Err := NewReader(bytes.NewReader(s5)).NextChecked(sel, Client, nil)
+	hostOut, hostSent := AppendFatalReply(nil, sel, Host, s5Err)
+	if !errors.Is(s5Err, Invalid) || !hostSent || len(hostOut) == 0 {
+		t.Fatalf("S5 host fatal reply: err=%v sent=%v bytes=%d", s5Err, hostSent, len(hostOut))
+	}
+
+	p1Bad := slices.Clone(vecs["P1"].raw)
+	enc1, err := AppendPicture(nil, sel, PictureEnc{
+		Head: PictureHead{
+			Pane: 1, Watch: 1, Target: 1, To: Size{Columns: 1, Rows: 1},
+			Cursor: Cursor{Visible: true},
+			Modes:  Modes{Encoding: 3},
+		},
+		Spans: []SpanEnc{{Row: 0, Cells: []CellEnc{{}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p1Bad
+	offModes := HeaderSize + 8 + 8 + 8 + 8 + 4 + 4 + 6
+	enc1[offModes+2] = 4
+	_, pErr := DecodePicture(enc1, sel)
+	clientOut, clientSent := AppendFatalReply(nil, sel, Client, pErr)
+	if !errors.Is(pErr, Invalid) || clientSent || len(clientOut) != 0 {
+		t.Fatalf("P1 encoding 4 client close: err=%v sent=%v bytes=%d", pErr, clientSent, len(clientOut))
+	}
+}
+
+type scriptedChunkReader struct {
+	chunks [][]byte
+	errAt  int
+	shot   error
+	calls  int
+}
+
+func (r *scriptedChunkReader) Read(p []byte) (int, error) {
+	r.calls++
+	idx := r.calls - 1
+	if idx >= len(r.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.chunks[idx])
+	if idx == r.errAt {
+		return n, r.shot
+	}
+	return n, nil
+}
+
+func TestReaderPreservesTransportErrorDeliveredWithBytes(t *testing.T) {
+	sel := sessionSel()
+	watchFrame, err := AppendWatch(nil, sel, 2, 1)
+	if err != nil || len(watchFrame) != 32 {
+		t.Fatalf("AppendWatch: len=%d err=%v", len(watchFrame), err)
+	}
+	boom := errors.New("transport reset")
+	chunks := [][]byte{watchFrame[:4], watchFrame[4:24], watchFrame[24:32]}
+
+	srcLast := &scriptedChunkReader{chunks: chunks, errAt: 2, shot: boom}
+	rdLast := NewReader(srcLast)
+	h, got, err := rdLast.NextChecked(sel, Client, func(hdr Header) error {
+		return CheckRequestOrder(1, hdr.Request)
+	})
+	if err != nil || h.Request != 2 || !bytes.Equal(got, watchFrame) {
+		t.Fatalf("errAt=2 first frame: h=%+v err=%v", h, err)
+	}
+	if !errors.Is(rdLast.PendingErr(), boom) {
+		t.Fatalf("PendingErr() = %v, want boom", rdLast.PendingErr())
+	}
+	_, _, nextErr := rdLast.NextChecked(sel, Client, nil)
+	if !errors.Is(nextErr, boom) || srcLast.calls != 3 {
+		t.Fatalf("after pendingErr: err=%v calls=%d, want boom and 3 reads", nextErr, srcLast.calls)
+	}
+
+	for _, early := range []int{0, 1} {
+		src := &scriptedChunkReader{chunks: chunks, errAt: early, shot: boom}
+		rd := NewReader(src)
+		_, _, e := rd.NextChecked(sel, Client, func(hdr Header) error {
+			return CheckRequestOrder(1, hdr.Request)
+		})
+		if !errors.Is(e, boom) || src.calls != early+1 {
+			t.Fatalf("errAt=%d: err=%v calls=%d, want boom and %d", early, e, src.calls, early+1)
+		}
+	}
+}
+
+func TestAppendLinesReturnsLimitForNegotiatedClusterAndOversizeFrameWithoutAlloc(t *testing.T) {
+	sel2 := sessionSel()
+	sel2.Limits.Cluster = 2
+	sel1 := sel2
+	sel1.Limits.Cluster = 1
+
+	validAccent := LinesReq{
+		Pane: 1, Generation: 1, First: 0,
+		Lines: []LineEnc{{Cells: []CellEnc{{Cluster: []byte("é")}}}},
+	}
+	if _, err := AppendLines(nil, sel2, 1, validAccent); err != nil {
+		t.Fatalf("2-byte cluster under Cluster=2: %v", err)
+	}
+	if _, err := AppendLines(nil, sel1, 1, validAccent); !errors.Is(err, Limit) {
+		t.Fatalf("2-byte valid cluster under Cluster=1: %v, want Limit", err)
+	}
+	malformed := LinesReq{
+		Pane: 1, Generation: 1, First: 0,
+		Lines: []LineEnc{{Cells: []CellEnc{{Cluster: []byte{0xff, 0xff}}}}},
+	}
+	if _, err := AppendLines(nil, sel1, 1, malformed); !errors.Is(err, Invalid) {
+		t.Fatalf("malformed 2-byte cluster under Cluster=1: %v, want Invalid", err)
+	}
+
+	tight := Selected{
+		Version: 1,
+		Epoch:   1,
+		Limits: Limits{
+			Frame:   2_097_152,
+			Columns: 1024,
+			Rows:    1,
+			Cluster: 64,
+			Title:   4096,
+			Input:   1048576,
+			Lines:   256,
+		},
+	}
+	cluster64 := bytes.Repeat([]byte("a"), 64)
+	row1024 := make([]CellEnc, 1024)
+	for i := range row1024 {
+		row1024[i] = CellEnc{Cluster: cluster64}
+	}
+	lines26 := make([]LineEnc, 26)
+	for i := range lines26 {
+		lines26[i] = LineEnc{Cells: row1024}
+	}
+
+	out25, err := AppendLines(nil, tight, 1, LinesReq{Pane: 1, Generation: 1, First: 0, Lines: lines26[:25]})
+	if err != nil || len(out25) != 2_073_725 {
+		t.Fatalf("25-line Lines: len=%d err=%v, want 2073725 and nil", len(out25), err)
+	}
+
+	prefix := []byte("keep")
+	req26 := LinesReq{Pane: 1, Generation: 1, First: 0, Lines: lines26}
+	allocs := testing.AllocsPerRun(8, func() {
+		got, lerr := AppendLines(prefix, tight, 1, req26)
+		if !errors.Is(lerr, Limit) || !bytes.Equal(got, prefix) {
+			t.Fatalf("26-line Lines: len=%d err=%v", len(got), lerr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("oversize AppendLines allocated %g objects before returning Limit", allocs)
+	}
+}
+
+func TestAuthenticatedDoneRequiresPositiveCompletion(t *testing.T) {
+	sel := sessionSel()
+	makeTree := func(ag AgentEnc) []ScopeEnc {
+		return []ScopeEnc{{
+			Layout: 1,
+			Limits: Counts{Projects: 1, Views: 1, Panes: 1},
+			Projects: []ProjectEnc{{
+				ID:    1,
+				Name:  []byte("p"),
+				Views: []ViewEnc{{ID: 2, Name: []byte("v"), Root: NodeEnc{Pane: 3}}},
+				Panes: []PaneEnc{{ID: 3, Agent: ag}},
+			}},
+		}}
+	}
+
+	if _, err := AppendTree(nil, sel, makeTree(AgentEnc{
+		Run: 1, Name: []byte("omp"), Label: 2, Completion: 0, Authenticated: true,
+	})); !errors.Is(err, Invalid) {
+		t.Fatalf("AppendTree(auth Done, completion 0) = %v, want Invalid", err)
+	}
+
+	goodAuthDone, err := AppendTree(nil, sel, makeTree(AgentEnc{
+		Run: 1, Name: []byte("omp"), Label: 2, Completion: 0x1122334455667788, Authenticated: true,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pat [8]byte
+	binary.LittleEndian.PutUint64(pat[:], 0x1122334455667788)
+	off := bytes.Index(goodAuthDone, pat[:])
+	if off < 0 {
+		t.Fatal("completion serial not found in encoded Tree")
+	}
+	zeroed := slices.Clone(goodAuthDone)
+	binary.LittleEndian.PutUint64(zeroed[off:off+8], 0)
+	if _, err := DecodeTree(zeroed, sel); !errors.Is(err, Invalid) {
+		t.Fatalf("DecodeTree(auth Done, completion 0) = %v, want Invalid", err)
+	}
+
+	for _, okAgent := range []AgentEnc{
+		{Run: 1, Name: []byte("omp"), Label: 2, Completion: 0, Authenticated: false},
+		{Run: 1, Name: []byte("omp"), Label: 3, Completion: 0, Authenticated: true},
+		{Run: 1, Name: []byte("omp"), Label: 3, Completion: 7, Authenticated: true},
+		{Run: 1, Name: []byte("omp"), Label: 0, Completion: 0, Authenticated: true},
+	} {
+		frame, err := AppendTree(nil, sel, makeTree(okAgent))
+		if err != nil {
+			t.Fatalf("AppendTree(%+v): %v", okAgent, err)
+		}
+		if _, err := DecodeTree(frame, sel); err != nil {
+			t.Fatalf("DecodeTree(%+v): %v", okAgent, err)
+		}
+	}
+}
+
+func TestHistoryCacheValidatesIntervalsAndGenerations(t *testing.T) {
+	sel := sessionSel()
+	var cache HistoryCache
+	if err := cache.ApplyBounds(3, HistoryBoundsRes{
+		Pane: 3, Generation: 1, First: math.MaxUint64, End: math.MaxUint64,
+	}); err != nil {
+		t.Fatalf("empty interval at MaxUint64 rejected: %v", err)
+	}
+
+	if err := cache.ApplyBounds(3, HistoryBoundsRes{
+		Pane: 3, Generation: 2, First: 10, End: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	linesFrame, err := AppendLines(nil, sel, 1, LinesReq{
+		Pane: 3, Generation: 2, First: 10,
+		Lines: []LineEnc{{Cells: []CellEnc{{Cluster: []byte("a")}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _, err := DecodeLines(linesFrame, sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplyLines(RangeReq{Pane: 3, Generation: 2, First: 10, Count: 1}, head); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cache.ApplyBounds(3, HistoryBoundsRes{Pane: 3, Generation: 2, First: 11, End: 10}); !errors.Is(err, Invalid) {
+		t.Fatalf("inverted bounds = %v, want Invalid", err)
+	}
+	otherGenFrame, err := AppendLines(nil, sel, 2, LinesReq{
+		Pane: 3, Generation: 9, First: 10,
+		Lines: []LineEnc{{Cells: []CellEnc{{Cluster: []byte("z")}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHead, _, err := DecodeLines(otherGenFrame, sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplyLines(RangeReq{Pane: 3, Generation: 9, First: 10, Count: 1}, otherHead); !errors.Is(err, Invalid) {
+		t.Fatalf("mismatched generation Lines = %v, want Invalid", err)
+	}
+	if err := ValidateLinesResult(RangeReq{Pane: 3, Generation: 2, First: math.MaxUint64, Count: 2}, head); !errors.Is(err, Invalid) {
+		t.Fatalf("wrapping First+Count = %v, want Invalid", err)
+	}
+	ln, ok := cache.Line(10)
+	if !ok || string(ln.Cells[0].Cluster) != "a" || cache.Generation != 2 {
+		t.Fatalf("coherent cache corrupted: gen=%d ok=%v", cache.Generation, ok)
+	}
+}
+
+type timedFeedReader struct {
+	now   *time.Time
+	steps []struct {
+		at   time.Duration
+		data []byte
+	}
+	idx int
+}
+
+func (r *timedFeedReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.steps) {
+		return 0, io.EOF
+	}
+	step := r.steps[r.idx]
+	r.idx++
+	*r.now = time.Unix(100, 0).Add(step.at)
+	n := copy(p, step.data)
+	return n, nil
+}
+
+func TestTimedReaderFirstByteDeadlineAndCap(t *testing.T) {
+	sel := sessionSel()
+	sel.Limits.Frame = 8192
+	frame1, err := AppendDetach(nil, sel, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame2, err := AppendDetach(nil, sel, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		endMs  time.Duration
+		wantOK bool
+	}{
+		{4999 * time.Millisecond, true},
+		{5000 * time.Millisecond, false},
+		{5001 * time.Millisecond, false},
+	} {
+		now := time.Unix(100, 0)
+		feed := &timedFeedReader{
+			now: &now,
+			steps: []struct {
+				at   time.Duration
+				data []byte
+			}{
+				{0, frame1[:1]},
+				{tc.endMs, frame1[1:]},
+			},
+		}
+		rd := NewTimedReader(feed, func() time.Time { return now })
+		_, _, rerr := rd.Next(sel, Client)
+		if tc.wantOK && rerr != nil {
+			t.Fatalf("4999ms failed: %v", rerr)
+		}
+		if !tc.wantOK && !errors.Is(rerr, ErrFrameTimeout) {
+			t.Fatalf("%v got %v, want ErrFrameTimeout", tc.endMs, rerr)
+		}
+	}
+
+	for _, tc := range []struct {
+		endMs  time.Duration
+		wantOK bool
+	}{
+		{4999 * time.Millisecond, true},
+		{5000 * time.Millisecond, false},
+	} {
+		now := time.Unix(100, 0)
+		combined := append(slices.Clone(frame1), frame2[0])
+		feed := &timedFeedReader{
+			now: &now,
+			steps: []struct {
+				at   time.Duration
+				data []byte
+			}{
+				{0, combined},
+				{tc.endMs, frame2[1:]},
+			},
+		}
+		rd := NewTimedReader(feed, func() time.Time { return now })
+		if _, _, err := rd.Next(sel, Client); err != nil {
+			t.Fatalf("first frame in combined read: %v", err)
+		}
+		_, _, rerr := rd.Next(sel, Client)
+		if tc.wantOK && rerr != nil {
+			t.Fatalf("read-ahead second frame at 4999ms failed: %v", rerr)
+		}
+		if !tc.wantOK && !errors.Is(rerr, ErrFrameTimeout) {
+			t.Fatalf("read-ahead second frame at 5000ms = %v, want ErrFrameTimeout", rerr)
+		}
+	}
+
+	capSize := int(sel.frameLimit()) + ReadAheadOverhead
+	repeated := bytes.Repeat(frame1, capSize/len(frame1)+4)
+	counted := &countedSliceReader{data: repeated}
+	now := time.Unix(100, 0)
+	rdCap := NewTimedReader(counted, func() time.Time { return now })
+	n1, err := rdCap.Fill(sel.frameLimit())
+	if err != nil || n1 != capSize || counted.readN != capSize {
+		t.Fatalf("initial Fill = (%d, %v), readN=%d, want %d", n1, err, counted.readN, capSize)
+	}
+	n2, err := rdCap.Fill(sel.frameLimit())
+	if err != nil || n2 != 0 || counted.readN != capSize {
+		t.Fatalf("Fill at cap = (%d, %v), readN=%d, want 0 new bytes", n2, err, counted.readN)
+	}
+	if _, _, err := rdCap.Next(sel, Client); err != nil {
+		t.Fatal(err)
+	}
+	n3, err := rdCap.Fill(sel.frameLimit())
+	if err != nil || n3 != len(frame1) {
+		t.Fatalf("Fill after freeing 1 frame = (%d, %v), want %d", n3, err, len(frame1))
+	}
+}
+
+func TestCloneInputTransfersOwnershipAcrossReaderReuse(t *testing.T) {
+	sel := sessionSel()
+	f1, err := AppendInput(nil, sel, 1, Input{
+		Pane: 3, Watch: 1, Event: Event{Tag: 2, Paste: []byte("alpha-payload")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := AppendInput(nil, sel, 2, Input{
+		Pane: 3, Watch: 1, Event: Event{Tag: 2, Paste: []byte("omega-payload")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rd := NewReader(bytes.NewReader(append(slices.Clone(f1), f2...)))
+	_, raw1, err := rd.Next(sel, Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in1, _, err := DecodeInput(raw1, sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned1 := CloneInput(in1)
+
+	_, raw2, err := rd.Next(sel, Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in2, _, err := DecodeInput(raw2, sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(in1.Event.Paste) != "omega-payload" {
+		t.Fatalf("expected borrowed Reader buffer reuse, got %q", string(in1.Event.Paste))
+	}
+	if string(owned1.Event.Paste) != "alpha-payload" || string(in2.Event.Paste) != "omega-payload" {
+		t.Fatalf("CloneInput aliased Reader buffer: owned1=%q in2=%q", string(owned1.Event.Paste), string(in2.Event.Paste))
+	}
+}
