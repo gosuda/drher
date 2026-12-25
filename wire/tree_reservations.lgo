@@ -1,0 +1,282 @@
+package wire
+
+import "github.com/gosuda/drher/session"
+
+type resProj struct {
+	id        uint64
+	viewStart uint16
+	viewCount uint16
+	paneStart uint16
+	paneCount uint16
+	reserved  bool
+}
+
+type resView struct {
+	id        uint64
+	projIdx   uint8
+	paneStart uint16
+	paneCount uint16
+	paneMask  [8]uint64
+	reserved  bool
+}
+
+type resPane struct {
+	id       uint64
+	projIdx  uint8
+	viewIdx  uint8
+	watch    uint64
+	reserved bool
+}
+
+type resScopeScratch struct {
+	nProj uint16
+	nView uint16
+	nPane uint16
+	projs [64]resProj
+	views [128]resView
+	panes [512]resPane
+}
+
+func (sc *resScopeScratch) reset() {
+	for i := range sc.nProj {
+		sc.projs[i] = resProj{}
+	}
+	for i := range sc.nView {
+		sc.views[i] = resView{}
+	}
+	for i := range sc.nPane {
+		sc.panes[i] = resPane{}
+	}
+	sc.nProj, sc.nView, sc.nPane = 0, 0, 0
+}
+
+func (sc *resScopeScratch) findProject(id uint64) (uint8, bool) {
+	for i := range sc.nProj {
+		if sc.projs[i].id == id {
+			return uint8(i), true
+		}
+	}
+	return 0, false
+}
+
+func (sc *resScopeScratch) findPaneInProject(projIdx uint8, paneID uint64) (uint16, bool) {
+	pr := &sc.projs[projIdx]
+	for i := range pr.paneCount {
+		idx := pr.paneStart + i
+		if sc.panes[idx].id == paneID {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
+func (sc *resScopeScratch) findViewInProject(projIdx uint8, viewID uint64) (uint8, bool) {
+	pr := &sc.projs[projIdx]
+	for i := range pr.viewCount {
+		idx := pr.viewStart + i
+		if sc.views[idx].id == viewID {
+			return uint8(idx), true
+		}
+	}
+	return 0, false
+}
+
+func (sc *resScopeScratch) collectNodeLeaves(nv NodeView, projIdx, viewIdx uint8, depth int) error {
+	if depth > 32 {
+		return Invalid
+	}
+	if nv.Tag == 0 {
+		pIdx, ok := sc.findPaneInProject(projIdx, nv.Pane)
+		if !ok || sc.panes[pIdx].viewIdx != 0xff {
+			return Invalid
+		}
+		sc.panes[pIdx].viewIdx = viewIdx
+		vw := &sc.views[viewIdx]
+		local := pIdx - vw.paneStart
+		vw.paneMask[local/64] |= uint64(1) << (local % 64)
+		vw.paneCount++
+		return nil
+	}
+	first, second, err := nv.Children()
+	if err != nil {
+		return err
+	}
+	sc.collectNodeLeaves(first, projIdx, viewIdx, depth+1)?
+	return sc.collectNodeLeaves(second, projIdx, viewIdx, depth+1)
+}
+
+func (sc *resScopeScratch) indexScope(sv ScopeView) error {
+	sc.reset()
+	for pv := range sv.AllProjects() {
+		if sc.nProj >= 64 {
+			return Invalid
+		}
+		pIdx := uint8(sc.nProj)
+		pr := &sc.projs[pIdx]
+		pr.id = pv.ID
+		pr.viewStart = sc.nView
+		pr.paneStart = sc.nPane
+		for pn := range pv.AllPanes() {
+			if sc.nPane >= 512 {
+				return Invalid
+			}
+			sc.panes[sc.nPane] = resPane{
+				id:      pn.ID,
+				projIdx: pIdx,
+				viewIdx: 0xff,
+				watch:   pn.Watch,
+			}
+			sc.nPane++
+			pr.paneCount++
+		}
+		for vv := range pv.AllViews() {
+			if sc.nView >= 128 {
+				return Invalid
+			}
+			vIdx := uint8(sc.nView)
+			sc.views[vIdx] = resView{
+				id:        vv.ID,
+				projIdx:   pIdx,
+				paneStart: pr.paneStart,
+			}
+			sc.nView++
+			pr.viewCount++
+			sc.collectNodeLeaves(vv.Root, pIdx, vIdx, 0)?
+		}
+		for i := range pr.paneCount {
+			if sc.panes[pr.paneStart+i].viewIdx == 0xff {
+				return Invalid
+			}
+		}
+		sc.nProj++
+	}
+	return nil
+}
+
+func (sc *resScopeScratch) reservePane(pIdx uint16) error {
+	pn := &sc.panes[pIdx]
+	if pn.reserved || pn.watch != 0 {
+		return Invalid
+	}
+	pn.reserved = true
+	return nil
+}
+
+func (sc *resScopeScratch) checkPanePark(projIdx uint8, pk ParkEnc) error {
+	pIdx, ok := sc.findPaneInProject(projIdx, pk.Target)
+	if !ok {
+		return Invalid
+	}
+	vIdx := sc.panes[pIdx].viewIdx
+	if sc.views[vIdx].reserved {
+		return Invalid
+	}
+	sc.views[vIdx].reserved = true
+	sc.reservePane(pIdx)?
+	if pk.Charge != (Counts{Projects: 0, Views: 0, Panes: 1, Parks: 1}) {
+		return Invalid
+	}
+	return nil
+}
+
+func (sc *resScopeScratch) checkViewPark(projIdx uint8, pk ParkEnc) error {
+	vIdx, ok := sc.findViewInProject(projIdx, pk.Target)
+	if !ok {
+		return Invalid
+	}
+	vw := &sc.views[vIdx]
+	if vw.reserved {
+		return Invalid
+	}
+	vw.reserved = true
+	pr := &sc.projs[projIdx]
+	for i := range pr.paneCount {
+		if vw.paneMask[i/64]&(uint64(1)<<(i%64)) != 0 {
+			sc.reservePane(pr.paneStart + i)?
+		}
+	}
+	if pk.Charge != (Counts{Projects: 0, Views: 1, Panes: vw.paneCount, Parks: 1}) {
+		return Invalid
+	}
+	return nil
+}
+
+func (sc *resScopeScratch) checkProjectPark(projIdx uint8, pk ParkEnc) error {
+	pr := &sc.projs[projIdx]
+	if pk.Target != pr.id || pr.reserved {
+		return Invalid
+	}
+	pr.reserved = true
+	for i := range pr.viewCount {
+		vw := &sc.views[pr.viewStart+i]
+		if vw.reserved {
+			return Invalid
+		}
+		vw.reserved = true
+	}
+	for i := range pr.paneCount {
+		sc.reservePane(pr.paneStart + i)?
+	}
+	if pk.Charge != (Counts{Projects: 1, Views: pr.viewCount, Panes: pr.paneCount, Parks: 1}) {
+		return Invalid
+	}
+	return nil
+}
+
+// ValidateTreeReservations checks whole-tree reservation semantics across every
+// scope of tv using fixed-bound scratch arrays: target resolution by kind within
+// the owning project, exact subtree charges without double-charging, at most
+// one reservation per affected view, and zero active watches on reserved panes.
+func ValidateTreeReservations(tv TreeView) error {
+	var scratch resScopeScratch
+	for sv := range tv.AllScopes() {
+		scratch.indexScope(sv)?
+		for pk := range sv.AllParks() {
+			projIdx, ok := scratch.findProject(pk.Project)
+			if !ok {
+				return Invalid
+			}
+			switch session.Kind(pk.Kind) {
+			case session.PaneKind:
+				scratch.checkPanePark(projIdx, pk)?
+			case session.ViewKind:
+				scratch.checkViewPark(projIdx, pk)?
+			case session.ProjectKind:
+				scratch.checkProjectPark(projIdx, pk)?
+			default:
+				return Invalid
+			}
+		}
+	}
+	return nil
+}
+
+// TreeSnapshot retains the last coherent Tree accepted at the client boundary.
+// Apply validates both structural framing and whole-tree reservation semantics
+// before replacing the stored snapshot.
+type TreeSnapshot struct {
+	count uint16
+	raw   []byte
+	valid bool
+}
+
+func (ts *TreeSnapshot) Apply(frame const []byte, s Selected) error {
+	tv, err := DecodeTree(frame, s)
+	if err != nil {
+		return err
+	}
+	if err := ValidateTreeReservations(tv); err != nil {
+		return err
+	}
+	ts.raw = append(ts.raw[:0], tv.Raw...)
+	ts.count = tv.Count
+	ts.valid = true
+	return nil
+}
+
+func (ts *TreeSnapshot) View() (TreeView, bool) {
+	if !ts.valid {
+		return TreeView{}, false
+	}
+	return TreeView{Count: ts.count, Raw: ts.raw}, true
+}

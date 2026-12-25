@@ -15,7 +15,7 @@ import (
 type Terminal struct {
 	parser Tokenizer
 	term   emulator
-	limit historyLimit
+	limit  historyLimit
 }
 
 // MaxReplyBytes bounds the replies one Feed returns.
@@ -38,16 +38,16 @@ type KittyStack struct {
 }
 
 type link struct {
-	uri, id string
+	uri, id  string
 	implicit uint64
 }
 
 type glyph struct {
-	scalar    rune
-	width     screen.Width
-	extended  bool
-	stamp     cellStamp
-	spacer    bool
+	scalar   rune
+	width    screen.Width
+	extended bool
+	stamp    cellStamp
+	spacer   bool
 }
 
 type cellStamp byte
@@ -90,9 +90,9 @@ func (p paint) erased() bool {
 
 type extension struct {
 	clusterState
-	suffix [screen.MaxClusterBytes-1]byte
+	suffix         [screen.MaxClusterBytes - 1]byte
 	length, points byte
-	slot uint32
+	slot           uint32
 }
 
 type line struct {
@@ -133,7 +133,7 @@ type page struct {
 	cursorState
 	saved       cursorState
 	savedOrigin bool
-	hasSaved bool
+	hasSaved    bool
 	shape       screen.CursorShape
 	input       PromptInput
 	click       PromptClick
@@ -143,7 +143,7 @@ type page struct {
 	backing     backing
 	held        cursorRefs
 	host        *emulator?
-	history      scrollback
+	history     scrollback
 	rows        []line
 	head        int
 	picture     screen.State
@@ -170,62 +170,95 @@ func (p *page) linearize() {
 
 type emulator struct {
 	page
-	other        page
-	alternate    bool
-	batch        bool // inside an action that captures several rows
-	bufferMode   int
-	styledCursor bool
-	redraw       promptRedraw
-	cols, height int
-	top, bottom  int
-	left, right  int
-	tabs         [screen.MaxColumns]bool
-	ansi         [21]bool
-	dec          [9002]bool
-	savedModes   [9002]bool
-	mouse        screen.MouseReporting
-	encoding     screen.MouseEncoding
-	modifyKeys   byte
-	last         rune
-	palette      [259]screen.Color
-	title        string
-	directory    string
-	statusLine   bool
-	mouseShape   string
-	shiftCapture byte
-	dcs          dcsRequest
-	graphicsInput imageInput
-	limit        historyLimit
-	reportBuf    [32]byte
-	replyBuf     [replyStageBytes]byte
-	replyLen     int
-	replySink    io.Writer
-	reply        func([]byte)
-	replies      []byte
-	replyErr     error
+	other            page
+	alternate        bool
+	batch            bool // inside an action that captures several rows
+	bufferMode       int
+	styledCursor     bool
+	redraw           promptRedraw
+	cols, height     int
+	top, bottom      int
+	left, right      int
+	tabs             [screen.MaxColumns]bool
+	ansi             [21]bool
+	dec              [9002]bool
+	savedModes       [9002]bool
+	mouse            screen.MouseReporting
+	encoding         screen.MouseEncoding
+	modifyKeys       byte
+	last             rune
+	palette          [259]screen.Color
+	title            string
+	directory        string
+	statusLine       bool
+	mouseShape       string
+	shiftCapture     byte
+	dcs              dcsRequest
+	graphicsInput    imageInput
+	limit            historyLimit
+	osc7501          func([]byte)
+	ignorePixelMouse bool
+	reportBuf        [32]byte
+	replyBuf         [replyStageBytes]byte
+	replyLen         int
+	replySink        io.Writer
+	reply            func([]byte)
+	replies          []byte
+	replyErr         error
+	feedOverflow     error
+}
+
+func (e *emulator) primaryPage() *page {
+	if e.alternate {
+		return &e.other
+	}
+	return &e.page
+}
+
+type terminalConfig struct {
+	historyLimit
+	osc7501          func([]byte)
+	ignorePixelMouse bool
 }
 
 // Option configures a Terminal.
-type Option func(*historyLimit)
+type Option func(*terminalConfig)
 
 // WithHistory caps the scrollback at rows physical rows and cells cells: the
 // byte budget can reduce the retained suffix further.
 func WithHistory(rows, cells int) Option {
-	return func(l *historyLimit) { l.rows, l.cells = rows, cells }
+	return func(c *terminalConfig) { c.rows, c.cells = rows, cells }
 }
 
 // WithHistoryBytes additionally bounds the sum of encoded protocol Line sizes.
 func WithHistoryBytes(n int) Option {
-	return func(l *historyLimit) { l.bytes = max(0, n) }
+	return func(c *terminalConfig) { c.bytes = max(0, n) }
+}
+
+// WithOSC7501 registers a synchronous callback invoked in stream order for
+// every complete OSC 7501;<payload> control string before short-OSC filtering.
+func WithOSC7501(fn func([]byte)) Option {
+	return func(c *terminalConfig) { c.osc7501 = fn }
+}
+
+// WithIgnorePixelMouse ignores DEC private mode 1016 from creation and reports
+// it as unrecognized (0) on DECRQM, matching protocol version 1.
+func WithIgnorePixelMouse() Option {
+	return func(c *terminalConfig) { c.ignorePixelMouse = true }
 }
 
 func NewTerminal(size screen.Size, options ...Option) (*Terminal, error) {
 	base := screen.New(size)?
-	t := &Terminal{limit: historyLimit{rows: MaxHistoryRows, cells: MaxHistoryCells, bytes: math.MaxInt}}
-	t.parser.requireAPCST = true
-	for _, option := range options {
-		option(&t.limit)
+	cfg := terminalConfig{
+		historyLimit: historyLimit{rows: MaxHistoryRows, cells: MaxHistoryCells, bytes: math.MaxInt},
 	}
+	for _, option := range options {
+		option(&cfg)
+	}
+	t := &Terminal{limit: cfg.historyLimit}
+	t.parser.requireAPCST = true
+	t.term.osc7501 = cfg.osc7501
+	t.term.ignorePixelMouse = cfg.ignorePixelMouse
 	t.term.reset(base, t.limit)
 	return t, nil
 }
@@ -262,6 +295,7 @@ func (t *Terminal) FeedTo(input []byte, sink io.Writer) error {
 // A reply past the limit stops the replies; Overflow reports it.
 func (t *Terminal) Feed(input []byte) []byte {
 	e := &t.term
+	e.feedOverflow = nil
 	e.replies = []byte{}
 	t.runFeed(input, nil)
 	replies := e.replies
@@ -274,7 +308,9 @@ func (t *Terminal) Feed(input []byte) []byte {
 
 // Overflow reports why the last Feed stopped returning replies, once.
 func (t *Terminal) Overflow() error {
-	return t.takeReplyErr()
+	err := t.term.feedOverflow
+	t.term.feedOverflow = nil
+	return err
 }
 
 func (t *Terminal) takeReplyErr() error {
@@ -289,6 +325,43 @@ func (t *Terminal) Finish() {
 	t.term.graphicsInput = imageInput{}
 }
 
+// HistoryLine holds one immutable scrollback row materialized for a range read.
+type HistoryLine struct {
+	Wrapped bool
+	Cells   []screen.Cell
+}
+
+// HistoryBounds reports the primary scrollback generation and [first, end)
+// line-number interval in O(1) time.
+func (t *Terminal) HistoryBounds() (generation, first, end uint64) {
+	h := &t.term.primaryPage().history
+	return h.generation(), h.evicted, h.evicted + uint64(h.count)
+}
+
+// HistoryRange copies only the requested [first, first+count) rows when
+// generation matches the current primary scrollback generation and the entire
+// span lies inside the retained interval.
+func (t *Terminal) HistoryRange(generation, first uint64, count uint16) ([]HistoryLine, bool) {
+	if count == 0 {
+		return nil, false
+	}
+	h := &t.term.primaryPage().history
+	if generation != h.generation() || first < h.evicted {
+		return nil, false
+	}
+	offset := first - h.evicted
+	if offset > uint64(h.count) || uint64(count) > uint64(h.count)-offset {
+		return nil, false
+	}
+	out := make([]HistoryLine, int(count))
+	base := int(offset)
+	for i := range int(count) {
+		r := h.row(base + i)
+		out[i] = HistoryLine{Wrapped: r.wrapped, Cells: r.freeze()}
+	}
+	return out, true
+}
+
 func newLines(size screen.Size) []line {
 	lines := make([]line, size.Rows)
 	for y := range lines {
@@ -300,6 +373,7 @@ func newLines(size screen.Size) []line {
 func newPage(base screen.State) page {
 	size := base.Size()
 	p := page{rows: newLines(size), picture: base, cursorState: cursorState{gr: 2}, backing: newBacking(size.Columns, size.Rows)}
+	p.history.gen = 1
 	p.place()
 	return p
 }
@@ -321,10 +395,18 @@ func (p *page) place() {
 func (e *emulator) reset(base screen.State, limit historyLimit) {
 	size := base.Size()
 	e.flushReplies()
-	sink, replyErr := e.replySink, e.replyErr
+	sink, replyErr, feedOverflow := e.replySink, e.replyErr, e.feedOverflow
+	osc7501, ignorePixel := e.osc7501, e.ignorePixelMouse
+	nextGen := uint64(1)
+	if e.cols != 0 {
+		nextGen = max(e.page.history.generation(), e.other.history.generation()) + 1
+	}
+	primary := newPage(base)
+	primary.history.gen = nextGen
 	*e = emulator{
-		page: newPage(base), other: page{picture: base}, limit: limit,
-		reply: e.reply, replies: e.replies, replySink: sink, replyErr: replyErr,
+		page: primary, other: page{picture: base}, limit: limit,
+		reply: e.reply, replies: e.replies, replySink: sink, replyErr: replyErr, feedOverflow: feedOverflow,
+		osc7501: osc7501, ignorePixelMouse: ignorePixel,
 		cols: size.Columns, height: size.Rows, right: size.Columns - 1, bottom: size.Rows - 1,
 		ansi: [21]bool{12: true}, dec: defaultDEC, savedModes: defaultDEC, modifyKeys: 1, bufferMode: 47, mouseShape: "text",
 	}

@@ -19,16 +19,34 @@ type historyLimit struct {
 	rows, cells, bytes int
 }
 
-func (l historyLimit) capRows(cols int) int {
-	return max(0, min(l.rows, l.cells/cols))
+func minEncodedLineBytes(cols int) int {
+	return 3 + 17*cols
 }
 
-// scrollback is a ring of the newest history rows. Eviction drops whole rows and records nothing about them.
+func (l historyLimit) capRows(cols int) int {
+	capSlots := min(l.rows, l.cells/cols)
+	if l.bytes != math.MaxInt {
+		capSlots = min(capSlots, l.bytes/minEncodedLineBytes(cols))
+	}
+	return max(0, capSlots)
+}
+
+// scrollback is a ring of the newest history rows, tracking monotonic
+// generation and evicted prefix line count for stable line numbering.
 type scrollback struct {
-	lines []line
-	start int
-	count int
-	bytes int
+	lines   []line
+	start   int
+	count   int
+	bytes   int
+	gen     uint64
+	evicted uint64
+}
+
+func (h *scrollback) generation() uint64 {
+	if h.gen == 0 {
+		return 1
+	}
+	return h.gen
 }
 
 func (r *line) encodedSize() int {
@@ -44,10 +62,16 @@ func (r *line) encodedSize() int {
 // capture returns the rows the history dropped, the captured row included
 // when it does not fit at all.
 func (h *scrollback) capture(r *line, limit historyLimit) int {
+	if h.gen == 0 {
+		h.gen = 1
+	}
 	if h.lines == nil {
-		h.lines = make([]line, limit.capRows(len(r.cells)))
+		if slots := limit.capRows(len(r.cells)); slots > 0 {
+			h.lines = make([]line, slots)
+		}
 	}
 	if len(h.lines) == 0 {
+		h.evicted++
 		return 1
 	}
 	if limit.bytes != math.MaxInt {
@@ -65,6 +89,7 @@ func (h *scrollback) capture(r *line, limit historyLimit) int {
 		dropped++
 	}
 	if r.encodedBytes > limit.bytes {
+		h.evicted += uint64(dropped + 1)
 		return dropped + 1
 	}
 	if reuse.cells == nil {
@@ -73,6 +98,7 @@ func (h *scrollback) capture(r *line, limit historyLimit) int {
 	*h.row(h.count) = *r
 	h.bytes += r.encodedBytes
 	h.count++
+	h.evicted += uint64(dropped)
 	*r = reuse
 	return dropped
 }
@@ -214,7 +240,7 @@ func (e *emulator) scrollRows(top, delta int, kind scrollKind) {
 		return
 	}
 	e.linearize()
-	rows := e.rows[top:e.bottom+1]
+	rows := e.rows[top : e.bottom+1]
 	delta = min(len(rows), max(-len(rows), delta))
 	if e.left != 0 || e.right != e.cols-1 {
 		e.scrollRectangle(rows, delta)
@@ -222,11 +248,11 @@ func (e *emulator) scrollRows(top, delta int, kind scrollKind) {
 	}
 	if kind == shiftLines {
 		e.cutWrap(top)
-		e.cutWrap(e.bottom+1)
+		e.cutWrap(e.bottom + 1)
 		if delta < 0 {
-			e.cutWrap(e.bottom+1+delta)
+			e.cutWrap(e.bottom + 1 + delta)
 		} else {
-			e.cutWrap(top+delta)
+			e.cutWrap(top + delta)
 		}
 	}
 	e.rotate(rows, top, delta, kind)
@@ -255,7 +281,7 @@ func (e *emulator) scrollRectangle(rows []line, delta int) {
 	blank := e.blank()
 	for i := range rows {
 		rows[i].detach(e.left)
-		rows[i].detach(e.right+1)
+		rows[i].detach(e.right + 1)
 		if e.left < 2 || e.right == e.cols-1 {
 			rows[i].cells[e.cols-1].spacer = false
 		}
@@ -338,7 +364,7 @@ func (e *emulator) shiftChars(delta int) {
 	}
 	r.split(e.x, blank)
 	r.split(e.right+1, blank)
-	width := e.right+1-e.x
+	width := e.right + 1 - e.x
 	if delta > 0 {
 		n := min(delta, width)
 		r.split(e.right+1-n, blank)
@@ -395,8 +421,8 @@ func (e *emulator) cutWrap(row int) {
 		e.row(row).continuation = false
 	}
 	if row > 0 {
-		if e.row(row-1).wrapped {
-			e.unWrap(row-1)
+		if e.row(row - 1).wrapped {
+			e.unWrap(row - 1)
 		}
 		return
 	}
@@ -412,7 +438,7 @@ func (e *emulator) cutWrap(row int) {
 func (e *emulator) unWrap(y int) {
 	r := e.row(y)
 	if r.wrapped && y+1 < e.height {
-		e.row(y+1).continuation = false
+		e.row(y + 1).continuation = false
 	}
 	r.cells[e.cols-1].spacer = false
 	r.wrapped = false
@@ -424,12 +450,11 @@ func (e *emulator) resetWrap(y int) {
 		return
 	}
 	if y+1 < e.height {
-		e.row(y+1).continuation = false
+		e.row(y + 1).continuation = false
 	}
 	e.eraseEndSpacer(r)
 	r.wrapped = false
 }
-
 
 func (e *emulator) clearWrapSpacer(r *line) {
 	if e.x > 1 || !r.continuation || r.cells[0].width != screen.WideHead {
@@ -505,9 +530,10 @@ func (e *emulator) eraseDisplay(s BorrowedSequence) {
 		}
 		e.pending = false
 	case 3:
+		nextGen := e.history.generation() + 1
 		e.page.settle()
 		partial := e.backing.drop(e.history.count)
-		e.history = scrollback{}
+		e.history = scrollback{gen: nextGen}
 		if partial {
 			e.page.recount(e.backing.spans[0])
 		}

@@ -72,8 +72,7 @@ func TestTerminalIgnoresMode2004Behind24SeparatorsAndKeepsPlainPaste(t *testing.
 	if modes.Modes.BracketedPaste {
 		t.Fatal("mode 2004 after 24 separators unexpectedly enabled bracketed paste")
 	}
-	var last vt.PointerCell
-	encoded, err := vt.Encode(nil, vt.InputEvent{Kind: vt.PasteInput, Paste: "hi"}, modes, 0, &last)
+	encoded, _, err := vt.Encode(nil, modes, vt.PointerState{}, vt.Paste("hi"))
 	if err != nil {
 		t.Fatal(err)
 	}

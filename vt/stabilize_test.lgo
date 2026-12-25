@@ -1,0 +1,402 @@
+package vt_test
+
+import (
+	"bytes"
+	"errors"
+	"math"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write(p []byte) (int, error) {
+	return 0, w.err
+}
+
+func TestFeedOverflowSurvivesInterveningFeedToAndFeedReplies(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 10, Rows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each "\x1b[5n" emits 4 bytes ("\x1b[0n"). 2,097,153 queries produce 8 MiB + 4 bytes.
+	chunk := bytes.Repeat([]byte("\x1b[5n"), 4096)
+	var buf []byte
+	for range 512 {
+		buf = append(buf, chunk...)
+	}
+	buf = append(buf, "\x1b[5n"...)
+	_ = term.Feed(buf)
+
+	// Intervening empty FeedTo, failing FeedTo, and FeedReplies must NOT clear Overflow.
+	if err := term.FeedTo(nil, &bytes.Buffer{}); err != nil {
+		t.Fatalf("empty FeedTo: %v", err)
+	}
+	sinkBoom := errors.New("sink failed")
+	if err := term.FeedTo([]byte("\x1b[5n"), failingWriter{err: sinkBoom}); !errors.Is(err, sinkBoom) {
+		t.Fatalf("failing FeedTo = %v, want %v", err, sinkBoom)
+	}
+	var streamed int
+	term.FeedReplies([]byte("\x1b[5n"), func(b []byte) {
+		streamed += len(b)
+	})
+	if streamed != 4 {
+		t.Fatalf("FeedReplies streamed %d bytes, want 4", streamed)
+	}
+	if err := term.Overflow(); !errors.Is(err, vt.ErrReplyLimit) {
+		t.Fatalf("first Overflow() = %v, want ErrReplyLimit", err)
+	}
+	if err := term.Overflow(); err != nil {
+		t.Fatalf("second Overflow() = %v, want nil", err)
+	}
+}
+
+func TestHistorySlotAllocationCappedByByteBudget(t *testing.T) {
+	measureScrollAlloc := func(opts ...vt.Option) uint64 {
+		term, err := vt.NewTerminal(screen.Size{Columns: 80, Rows: 2}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m1, m2 runtime.MemStats
+		runtime.ReadMemStats(&m1)
+		term.Feed([]byte("\r\n\r\n\r\n"))
+		runtime.ReadMemStats(&m2)
+		runtime.KeepAlive(term)
+		return m2.TotalAlloc - m1.TotalAlloc
+	}
+	disabled := measureScrollAlloc(vt.WithHistory(0, 0))
+	budget0 := measureScrollAlloc(vt.WithHistoryBytes(0))
+	budget1362 := measureScrollAlloc(vt.WithHistoryBytes(1362))
+	// A 10,000-slot []line slice exceeds 500 KiB; capped 0-slot scroll must stay tiny.
+	if budget0 > disabled+8192 || budget1362 > disabled+8192 {
+		t.Fatalf("zero/sub-line byte budget allocated too much: disabled=%d b0=%d b1362=%d", disabled, budget0, budget1362)
+	}
+
+	// At 80 cols, an empty row costs 3 + 17*80 = 1,363 bytes; 1 ASCII char costs 1,364 bytes.
+	t1363, err := vt.NewTerminal(screen.Size{Columns: 80, Rows: 1}, vt.WithHistoryBytes(1363))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1363.Feed([]byte("\r\n"))
+	if _, first, end := t1363.HistoryBounds(); end-first != 1 {
+		t.Fatalf("budget 1363 empty row retained %d rows, want 1", end-first)
+	}
+	t1363.Feed([]byte("x\r\n"))
+	if _, first, end := t1363.HistoryBounds(); end-first != 0 {
+		t.Fatalf("budget 1363 1-char row retained %d rows, want 0", end-first)
+	}
+
+	t1364, err := vt.NewTerminal(screen.Size{Columns: 80, Rows: 1}, vt.WithHistoryBytes(1364))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1364.Feed([]byte("x\r\n"))
+	if gen, first, end := t1364.HistoryBounds(); end-first != 1 {
+		t.Fatalf("budget 1364 1-char row retained %d rows, want 1", end-first)
+	} else if rows, ok := t1364.HistoryRange(gen, first, 1); !ok || rows[0].Cells[0].Cluster != "x" {
+		t.Fatalf("HistoryRange on budget 1364 = (%+v, %t)", rows, ok)
+	}
+}
+
+func TestHistoryIdentityAcrossEvictionClearAndResize(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 4, Rows: 1}, vt.WithHistory(2, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("x\r\nx\r\n"))
+	gen1, first, end := term.HistoryBounds()
+	if gen1 != 1 || first != 0 || end != 2 {
+		t.Fatalf("after 2 scrolls: bounds = (%d, [%d,%d)), want (1, [0,2))", gen1, first, end)
+	}
+	term.Feed([]byte("x\r\n"))
+	genAfterEvict, first, end := term.HistoryBounds()
+	if genAfterEvict != 1 || first != 1 || end != 3 {
+		t.Fatalf("after 3rd scroll: bounds = (%d, [%d,%d)), want (1, [1,3))", genAfterEvict, first, end)
+	}
+	if _, ok := term.HistoryRange(1, 0, 2); ok {
+		t.Fatal("evicted line 0 was still served")
+	}
+	if rows, ok := term.HistoryRange(1, 1, 2); !ok || len(rows) != 2 || rows[0].Cells[0].Cluster != "x" {
+		t.Fatalf("HistoryRange(1, 1, 2) = (%d rows, %t)", len(rows), ok)
+	}
+
+	// ED 3 clears scrollback and advances generation even when refilled with identical text.
+	term.Feed([]byte("\x1b[3Jx\r\nx\r\n"))
+	gen2, first2, end2 := term.HistoryBounds()
+	if gen2 <= gen1 || first2 != 0 || end2 != 2 {
+		t.Fatalf("after ED 3 + refill: bounds = (%d, [%d,%d)), want (>1, [0,2))", gen2, first2, end2)
+	}
+	if _, ok := term.HistoryRange(gen1, 0, 2); ok {
+		t.Fatal("stale generation before ED 3 was accepted")
+	}
+
+	// Resize replaces history under a new generation.
+	if err := term.Resize(screen.Size{Columns: 2, Rows: 1}); err != nil {
+		t.Fatal(err)
+	}
+	gen3, _, _ := term.HistoryBounds()
+	if gen3 <= gen2 {
+		t.Fatalf("Resize did not advance history generation: before=%d after=%d", gen2, gen3)
+	}
+	if _, ok := term.HistoryRange(gen2, 0, 1); ok {
+		t.Fatal("stale generation before Resize was accepted")
+	}
+}
+
+func TestWithOSC7501ReceivesLongPayloadsInOrderAndIgnoresByDefault(t *testing.T) {
+	// 2,757-byte UTF-8 payload exceeds the 2,053-byte generic short-OSC cutoff.
+	longPayload := `{"v":1,"k":"prompt","q":"` + strings.Repeat("가", 910) + `"}`
+	if len(longPayload) <= vt.MaxOSCBytes+5 {
+		t.Fatalf("test payload len %d does not exceed short OSC cutoff", len(longPayload))
+	}
+	var events []string
+	term, err := vt.NewTerminal(screen.Size{Columns: 20, Rows: 2}, vt.WithOSC7501(func(p []byte) {
+		events = append(events, string(p))
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := "\x1b]7501;first\ahello\x1b]7501;" + longPayload + "\x1b\\world"
+	for i := range len(stream) {
+		term.Feed([]byte{stream[i]})
+	}
+	if len(events) != 2 || events[0] != "first" || events[1] != longPayload {
+		t.Fatalf("OSC 7501 events = %d (%q), want 2 with long payload intact", len(events), events)
+	}
+	st, err := term.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Row(0)[0].Cluster != "h" {
+		t.Fatalf("surrounding text corrupted: first cell = %q", st.Row(0)[0].Cluster)
+	}
+
+	// Standalone default ignores OSC 7501 without panic or reply.
+	plain, err := vt.NewTerminal(screen.Size{Columns: 20, Rows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply := plain.Feed([]byte(stream)); len(reply) != 0 {
+		t.Fatalf("default terminal emitted reply %q on OSC 7501", reply)
+	}
+}
+
+func TestPaneAdapterEnforcesV1HistoryBudgetsAndPixelMouseSuppression(t *testing.T) {
+	// T3: 200x1 pane, 10,000 lines of "x\r\n" (3,404 bytes each) -> retains [5072, 10000) (4,928 lines = 16,774,912 bytes).
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 200, Rows: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte("x\r\n"), 250)
+	for range 40 {
+		pane.FeedOutput(chunk)
+	}
+	_, first, end := pane.Terminal().HistoryBounds()
+	if first != 5072 || end != 10000 {
+		t.Fatalf("200-col 16 MiB pane history = [%d, %d), want [5072, 10000)", first, end)
+	}
+
+	// S7: Ignore mode 1016 across set, reset, save, restore and report 0 on DECRQM.
+	var replies []byte
+	pane.FeedOutput([]byte("\x1b[?1003;1006;1016;2004h\x1b[?1016s\x1b[?1016r\x1b[?1016$p"))
+	err = pane.FlushWrites(func(b []byte) (int, bool, error) {
+		replies = append(replies, b...)
+		return len(b), false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(replies) != "\x1b[?1016;0$y" {
+		t.Fatalf("DECRQM 1016 reply = %q, want %q", replies, "\x1b[?1016;0$y")
+	}
+	st, err := pane.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := st.Metadata().Modes
+	if m.MouseReporting != screen.MouseAnyMotion || m.MouseEncoding != screen.EncodingSGR || !m.BracketedPaste {
+		t.Fatalf("modes after 1003;1006;1016;2004h = %+v, want AnyMotion+SGR+BracketedPaste", m)
+	}
+}
+
+func TestPaneAdapterPointerCommitmentFocusAndW3CKeyLookup(t *testing.T) {
+	// T5: All 176 W3C key names resolve distinctly, while CLI aliases fail.
+	seen := make(map[vt.Key]bool)
+	for k := vt.KeyUnidentified; k <= vt.KeyPaste; k++ {
+		name := k.W3C()
+		if name == "" {
+			t.Fatalf("empty W3C name for key %d", k)
+		}
+		got, ok := vt.LookupW3CKey(name)
+		if !ok || got != k {
+			t.Fatalf("LookupW3CKey(%q) = (%d, %t), want (%d, true)", name, got, ok, k)
+		}
+		seen[got] = true
+	}
+	if len(seen) != 176 {
+		t.Fatalf("unique W3C keys = %d, want 176", len(seen))
+	}
+	for _, alias := range []string{"arrow_up", "esc", "return", "up", "KeyAA", ""} {
+		if _, ok := vt.LookupW3CKey(alias); ok {
+			t.Fatalf("CLI alias or invalid key %q unexpectedly accepted", alias)
+		}
+	}
+
+	// T4 & T6: Two-peer pointer hold/last-cell commitment, blocked retry resampling, and local-only focus.
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 80, Rows: 24}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane.FeedOutput([]byte("\x1b[?1003;1006;1004h"))
+	st, err := pane.Snapshot()
+	if err != nil || !st.Metadata().Modes.FocusReporting {
+		t.Fatalf("mode 1004 bit not reflected in picture: err=%v modes=%+v", err, st.Metadata().Modes)
+	}
+
+	var childBytes []byte
+	acceptAll := func(b []byte) (int, bool, error) {
+		childBytes = append(childBytes, b...)
+		return len(b), false, nil
+	}
+	// Focus events are rejected by v1 PaneAdapter and emit zero child bytes.
+	if ok, err := pane.TryInput(1, vt.Focus(true), acceptAll); ok || err == nil || len(childBytes) != 0 {
+		t.Fatalf("Focus input = (%t, %v), bytes=%q; want rejected with 0 bytes", ok, err, childBytes)
+	}
+
+	// Peer A (1) presses wire button 1 (ButtonUnknown) at (5,5) -> accepted empty encoding!
+	ok, err := pane.TryInput(1, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonUnknown, X: 5, Y: 5}, acceptAll)
+	if err != nil || !ok || len(childBytes) != 0 {
+		t.Fatalf("Peer A button 1 press = (ok=%t, err=%v, bytes=%q), want (true, nil, empty)", ok, err, childBytes)
+	}
+	if pane.HeldButtons(1) == 0 {
+		t.Fatal("Peer A held button not committed on empty encoding")
+	}
+
+	// Peer B (2) moves without button in the same cell (5,5) -> silent because (5,5) was committed!
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 5, Y: 5}, acceptAll)
+	if err != nil || !ok || len(childBytes) != 0 {
+		t.Fatalf("Peer B same-cell motion = (ok=%t, err=%v, bytes=%q), want silent", ok, err, childBytes)
+	}
+
+	// Blocked attempt to (90,5): must NOT mutate pointer state or held buttons!
+	blockedOnce := func(b []byte) (int, bool, error) { return 0, true, nil }
+	prevPtr := pane.PointerState()
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 5}, blockedOnce)
+	if err != nil || ok {
+		t.Fatalf("blocked motion = (ok=%t, err=%v), want (false, nil)", ok, err)
+	}
+	if pane.PointerState() != prevPtr {
+		t.Fatal("blocked TryInput prematurely mutated last-cell PointerState")
+	}
+
+	// Now succeed while Peer A still holds button 1 -> must produce "\x1b[<35;80;6M"!
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 5}, acceptAll)
+	if err != nil || !ok || string(childBytes) != "\x1b[<35;80;6M" {
+		t.Fatalf("Peer B outside motion with Peer A hold = (ok=%t, err=%v, bytes=%q), want \\x1b[<35;80;6M", ok, err, childBytes)
+	}
+	childBytes = nil
+
+	// End Peer A's watch -> clears Peer A hold without synthetic release; outside motion on row 6 is silent.
+	pane.EndWatch(1)
+	if len(childBytes) != 0 || pane.UnionHeldButtons() != 0 {
+		t.Fatalf("EndWatch left bytes=%q or held=%v", childBytes, pane.UnionHeldButtons())
+	}
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 6}, acceptAll)
+	if err != nil || !ok || len(childBytes) != 0 {
+		t.Fatalf("outside motion after EndWatch = (ok=%t, err=%v, bytes=%q), want silent", ok, err, childBytes)
+	}
+}
+
+func TestPaneAdapterReplyBudgetOrderingShortWriteAndSaturation(t *testing.T) {
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 20, Rows: 4}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fill 65,533 pending reply bytes:
+	// - 16,381 * "\x1b[5n" -> 16,381 * 4 = 65,524 bytes ("\x1b[0n")
+	// - 1 * "\x1b[?62n"    -> 5 bytes ("\x1b[0*{")  => 65,529 bytes
+	// - 1 * "\x1b[5n"      -> 4 bytes ("\x1b[0n")   => 65,533 bytes!
+	seed := append(bytes.Repeat([]byte("\x1b[5n"), 16381), "\x1b[?62n\x1b[5n"...)
+	pane.FeedOutput(seed)
+	if pane.PendingReplyBytes() != 65533 || pane.DroppedReplies() != 0 {
+		t.Fatalf("seeded pending = %d dropped = %d, want 65533 and 0", pane.PendingReplyBytes(), pane.DroppedReplies())
+	}
+
+	// Enable Kitty flags 1 -> "\x1b[?u" replies "\x1b[?1u" (5 bytes? No: \x1b [ ? 1 u = 5 bytes;
+	// wait: without Kitty flags, "\x1b[?u" replies "\x1b[?0u" = 5 bytes, whereas "\x1b[5n" replies "\x1b[0n" = 4 bytes!
+	// And how do we get a 3-byte reply? Let's check: with 65,532 pending + write 1 byte = 65,531 pending -> 5-byte "\x1b[?0u" fits, 6-byte "\x1b[1;1R" overflows!
+	// Wait: can we get 65,533 pending after a short write of 3 bytes from 65,536?! YES!!
+	// 16,384 * "\x1b[5n" = 65,536 bytes! Write 3 bytes -> 65,533 bytes pending!
+	// Then offer 5-byte "\x1b[?0u" (overflows 3 remaining -> dropped!) followed by... wait: 16,384*4 = 65,536, write 4 bytes -> 65,532 pending!
+	// Even better: write 1 byte from 65,533 -> 65,532 pending! Offer 5-byte "\x1b[?0u" (overflows 4 remaining -> dropped, counter=1) AND 4-byte "\x1b[0n" (exact fit -> 65,536 pending)!
+	var sink []byte
+	writeN := func(limit int) vt.PaneWriteFunc {
+		left := limit
+		return func(b []byte) (int, bool, error) {
+			if left == 0 {
+				return 0, true, nil
+			}
+			n := min(left, len(b))
+			sink = append(sink, b[:n]...)
+			left -= n
+			return n, left == 0, nil
+		}
+	}
+	if err := pane.FlushWrites(writeN(1)); err != nil {
+		t.Fatal(err)
+	}
+	if pane.PendingReplyBytes() != 65532 {
+		t.Fatalf("after 1-byte short write: pending = %d, want 65532", pane.PendingReplyBytes())
+	}
+	// Offer 5-byte "\x1b[?0u" (dropped!) then 4-byte "\x1b[0n" (admitted to exact 65,536!).
+	pane.FeedOutput([]byte("\x1b[?u\x1b[5n"))
+	if pane.DroppedReplies() != 1 || pane.PendingReplyBytes() != 65536 {
+		t.Fatalf("after 5-then-4 offer: dropped=%d pending=%d, want 1 and 65536", pane.DroppedReplies(), pane.PendingReplyBytes())
+	}
+
+	// Drain all 65,536 bytes, verify short-write committed input suffix ordering before next reply.
+	if err := pane.FlushWrites(writeN(1 << 20)); err != nil {
+		t.Fatal(err)
+	}
+	sink = nil
+	// Commit a 5-byte paste where only 2 bytes write initially, then feed a 4-byte reply "\x1b[0n".
+	ok, err := pane.TryInput(1, vt.Paste("ABCDE"), writeN(2))
+	if err != nil || !ok {
+		t.Fatalf("short-write TryInput = (%t, %v), want (true, nil)", ok, err)
+	}
+	pane.FeedOutput([]byte("\x1b[5n"))
+	if err := pane.FlushWrites(writeN(1 << 20)); err != nil {
+		t.Fatal(err)
+	}
+	if string(sink) != "ABCDE\x1b[0n" {
+		t.Fatalf("ordered writer output = %q, want %q", sink, "ABCDE\x1b[0n")
+	}
+
+	// Saturation at math.MaxUint64 and unchanged counter on permanent writer failure + final screen update.
+	pane.SetDroppedRepliesForTest(math.MaxUint64)
+	pane.FeedOutput(bytes.Repeat([]byte("\x1b[5n"), 16385))
+	if pane.DroppedReplies() != math.MaxUint64 {
+		t.Fatalf("counter wrapped: got %d", pane.DroppedReplies())
+	}
+	beforeClose := uint64(42)
+	pane.SetDroppedRepliesForTest(beforeClose)
+	werr := errors.New("epipe")
+	_ = pane.FlushWrites(func([]byte) (int, bool, error) { return 0, false, werr })
+	if pane.DroppedReplies() != beforeClose {
+		t.Fatalf("writer failure changed DroppedReplies from %d to %d", beforeClose, pane.DroppedReplies())
+	}
+	pane.FeedOutput([]byte("FINAL\x1b[5n"))
+	if pane.DroppedReplies() != beforeClose {
+		t.Fatalf("post-close output changed DroppedReplies to %d", pane.DroppedReplies())
+	}
+	st, err := pane.Snapshot()
+	if err != nil || st.Row(0)[0].Cluster != "F" {
+		t.Fatalf("final screen update after writer failure missing: err=%v cell=%q", err, st.Row(0)[0].Cluster)
+	}
+}

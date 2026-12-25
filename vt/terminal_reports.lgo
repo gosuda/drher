@@ -6,11 +6,11 @@ import (
 )
 
 func (e *emulator) collectReply(answer const []byte) {
-	if e.replyErr != nil {
+	if e.feedOverflow != nil {
 		return
 	}
 	if len(answer) > MaxReplyBytes-len(e.replies) {
-		e.replyErr = ErrReplyLimit
+		e.feedOverflow = ErrReplyLimit
 		return
 	}
 	e.replies = append(e.replies, answer...)
@@ -211,7 +211,7 @@ func (e *emulator) decStatus(n int) byte {
 	if n == 117 {
 		return '4'
 	}
-	if n == 5522 || n >= len(knownDEC) || knownDEC[n] == false {
+	if n == 5522 || (n == 1016 && e.ignorePixelMouse) || n >= len(knownDEC) || knownDEC[n] == false {
 		return '0'
 	}
 	if e.dec[n] {
