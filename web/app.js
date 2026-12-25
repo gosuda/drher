@@ -8,6 +8,7 @@
     10: "Open",
     11: "NewView",
     12: "Divide",
+    15: "Proportion",
     17: "Close (Park)",
     18: "Restore",
     19: "Detach",
@@ -91,6 +92,18 @@
               "size lease held by persistent peer #1 (29.4s remaining)",
             ],
           },
+          {
+            id: 5,
+            view: "bench",
+            agentName: "bench-runner",
+            authenticated: true,
+            agentLabel: "done",
+            prompt: "",
+            lines: [
+              "$ logos test -bench=. ./screen/... ./vt/...",
+              "BenchmarkScreenDiff512Rows-8   41200   28410 ns/op   0 allocs/op",
+            ],
+          },
         ],
       },
       {
@@ -138,6 +151,19 @@
     );
   }
 
+  function panesInActiveView(proj) {
+    if (!proj) return [];
+    const fallbackView = proj.views[0] || "main";
+    return proj.panes.filter((p) => (p.view || fallbackView) === state.activeView);
+  }
+
+  function ensureFocusInActiveView(proj) {
+    const visible = panesInActiveView(proj);
+    if (visible.length > 0 && !visible.some((p) => p.id === state.focusedPane)) {
+      state.focusedPane = visible[0].id;
+    }
+  }
+
   function setLayout(mode) {
     state.layout = mode;
     const root = document.getElementById("workspaceRoot");
@@ -164,10 +190,10 @@
       view: state.activeView,
       agentName: "shell",
       authenticated: false,
-      agentLabel: "idle",
+      agentLabel: "quiet",
       prompt: "",
       lines: [
-        `$ # new ${axisLabel} split pane-${id} in ${proj.name}`,
+        `$ # new ${axisLabel} split pane-${id} in ${proj.name} (${state.activeView})`,
         "$ drher list",
       ],
     });
@@ -190,9 +216,7 @@
       pane: removed,
       expiresAt: Date.now() + 8000,
     });
-    if (state.focusedPane === paneID) {
-      state.focusedPane = proj.panes[0].id;
-    }
+    ensureFocusInActiveView(proj);
     logWire("C→H", 17, 41, `Close pane-${paneID} -> park-${parkID} (8s)`);
     render();
   }
@@ -204,6 +228,8 @@
     const proj = state.projects.find((p) => p.id === pk.projectID);
     if (proj) {
       proj.panes.push(pk.pane);
+      state.activeProject = proj.id;
+      state.activeView = pk.pane.view || proj.views[0] || "main";
       state.focusedPane = pk.pane.id;
     }
     logWire("C→H", 18, 40, `Restore park-${parkID} -> pane-${pk.pane.id}`);
@@ -214,7 +240,7 @@
     for (const proj of state.projects) {
       const pn = proj.panes.find((p) => p.id === paneID);
       if (pn && pn.agentLabel === "needs_you") {
-        pn.agentLabel = approved ? "working" : "idle";
+        pn.agentLabel = approved ? "working" : "quiet";
         pn.lines.push(
           approved
             ? "[Reply Action=0] Approved — continuing agent run..."
@@ -230,13 +256,14 @@
 
   function simulatePrompt() {
     const proj = currentProject();
+    const visible = panesInActiveView(proj);
     const pn =
-      proj.panes.find((p) => p.id === state.focusedPane) || proj.panes[0];
+      visible.find((p) => p.id === state.focusedPane) || visible[0] || proj.panes[0];
     if (!pn) return;
     pn.authenticated = true;
     pn.agentName = pn.agentName === "shell" ? "traycer-agent" : pn.agentName;
     pn.agentLabel = "needs_you";
-    pn.prompt = "Run `just gate` across linux/{amd64,arm64} matrix?";
+    pn.prompt = "Run `just check` across linux/{amd64,arm64} matrix?";
     pn.lines.push("[OSC 7501] Prompt serial=9 awaiting authenticated Reply");
     logWire("H→C", 5, 328, `Tree pane-${pn.id} label=NeedsYou`);
     render();
@@ -308,6 +335,50 @@
     document.getElementById("themeExportCode").textContent = lines.join("\n");
   }
 
+  function renderParkList() {
+    const pl = document.getElementById("parkList");
+    pl.innerHTML = "";
+    if (state.parks.length === 0) {
+      pl.innerHTML =
+        '<div style="font-size:12px;color:var(--muted)">No active close reservations.</div>';
+      return;
+    }
+    const now = Date.now();
+    for (const pk of state.parks) {
+      const rem = Math.max(0, (pk.expiresAt - now) / 1000).toFixed(1);
+      const div = document.createElement("div");
+      div.className = "park-toast";
+      div.dataset.parkId = String(pk.parkID);
+      const span = document.createElement("span");
+      span.innerHTML = `⟲ park-${pk.parkID} (pane-${pk.pane.id}) · <strong class="park-countdown">${rem}s</strong>`;
+      const btn = document.createElement("button");
+      btn.textContent = "Restore";
+      btn.onclick = () => restorePark(pk.parkID);
+      div.append(span, btn);
+      pl.appendChild(div);
+    }
+  }
+
+  function updateParkCountdownsInPlace() {
+    if (state.parks.length === 0) return;
+    const now = Date.now();
+    const prevLen = state.parks.length;
+    state.parks = state.parks.filter((pk) => pk.expiresAt > now);
+    if (state.parks.length !== prevLen) {
+      renderParkList();
+      return;
+    }
+    for (const pk of state.parks) {
+      const rem = Math.max(0, (pk.expiresAt - now) / 1000).toFixed(1);
+      const el = document.querySelector(
+        `#parkList .park-toast[data-park-id="${pk.parkID}"] .park-countdown`
+      );
+      if (el) {
+        el.textContent = `${rem}s`;
+      }
+    }
+  }
+
   function render() {
     const mp = document.getElementById("machinePills");
     mp.innerHTML = "";
@@ -322,7 +393,7 @@
         if (first) {
           state.activeProject = first.id;
           state.activeView = first.views[0];
-          if (first.panes[0]) state.focusedPane = first.panes[0].id;
+          ensureFocusInActiveView(first);
         }
         render();
       };
@@ -330,6 +401,8 @@
     }
 
     const proj = currentProject();
+    ensureFocusInActiveView(proj);
+
     const vt = document.getElementById("viewTabs");
     vt.innerHTML = "";
     if (proj) {
@@ -339,6 +412,7 @@
         b.textContent = v;
         b.onclick = () => {
           state.activeView = v;
+          ensureFocusInActiveView(proj);
           render();
         };
         vt.appendChild(b);
@@ -373,7 +447,7 @@
         state.activeProject = p.id;
         state.activeMachine = p.machine;
         state.activeView = p.views[0];
-        if (p.panes[0]) state.focusedPane = p.panes[0].id;
+        ensureFocusInActiveView(p);
         render();
       };
       card.appendChild(title);
@@ -381,10 +455,12 @@
         const row = document.createElement("div");
         row.className =
           "pane-row" + (pn.id === state.focusedPane ? " focused" : "");
-        row.innerHTML = `<span>● pane-${pn.id} · ${pn.agentName}</span><span>${pn.agentLabel}</span>`;
+        row.innerHTML = `<span>● pane-${pn.id} · ${pn.agentName} <small style="color:var(--muted)">[${pn.view || "main"}]</small></span><span>${pn.agentLabel}</span>`;
         row.onclick = (e) => {
           e.stopPropagation();
           state.activeProject = p.id;
+          state.activeMachine = p.machine;
+          state.activeView = pn.view || p.views[0] || "main";
           state.focusedPane = pn.id;
           render();
         };
@@ -393,24 +469,7 @@
       pt.appendChild(card);
     }
 
-    const pl = document.getElementById("parkList");
-    pl.innerHTML = "";
-    if (state.parks.length === 0) {
-      pl.innerHTML =
-        '<div style="font-size:12px;color:var(--muted)">No active close reservations.</div>';
-    } else {
-      for (const pk of state.parks) {
-        const rem = Math.max(0, (pk.expiresAt - Date.now()) / 1000).toFixed(1);
-        const div = document.createElement("div");
-        div.className = "park-toast";
-        div.innerHTML = `<span>⟲ park-${pk.parkID} (pane-${pk.pane.id}) · <strong>${rem}s</strong></span>`;
-        const btn = document.createElement("button");
-        btn.textContent = "Restore";
-        btn.onclick = () => restorePark(pk.parkID);
-        div.appendChild(btn);
-        pl.appendChild(div);
-      }
-    }
+    renderParkList();
 
     document.getElementById("activeCrumb").textContent = proj
       ? `${proj.name} · view:${state.activeView} · layout:${state.layout}`
@@ -419,10 +478,10 @@
     const grid = document.getElementById("paneGrid");
     grid.innerHTML = "";
     if (proj) {
-      let panes = proj.panes;
+      let panes = panesInActiveView(proj);
       if (state.layout === "focus") {
-        panes = proj.panes.filter((p) => p.id === state.focusedPane);
-        if (panes.length === 0) panes = proj.panes.slice(0, 1);
+        const focused = panes.filter((p) => p.id === state.focusedPane);
+        panes = focused.length > 0 ? focused : panes.slice(0, 1);
       }
       for (const pn of panes) {
         const card = document.createElement("div");
@@ -430,9 +489,12 @@
           "pane-card" +
           (pn.id === state.focusedPane ? " focused" : "") +
           (pn.agentLabel === "needs_you" ? " needs-you" : "");
-        card.onclick = () => {
-          state.focusedPane = pn.id;
-          render();
+        card.onclick = (e) => {
+          if (e.target && e.target.tagName === "INPUT") return;
+          if (state.focusedPane !== pn.id) {
+            state.focusedPane = pn.id;
+            render();
+          }
         };
 
         const head = document.createElement("div");
@@ -490,6 +552,7 @@
         inputRow.className = "term-input-row";
         const inp = document.createElement("input");
         inp.placeholder = `Send input to pane-${pn.id} (Enter)...`;
+        inp.onclick = (e) => e.stopPropagation();
         inp.onkeydown = (e) => {
           if (e.key === "Enter" && inp.value.trim() !== "") {
             pn.lines.push("$ " + inp.value);
@@ -584,13 +647,14 @@
           view: "main",
           agentName: "shell",
           authenticated: false,
-          agentLabel: "idle",
+          agentLabel: "quiet",
           prompt: "",
           lines: [`$ cd /workspace/worktree-${id}`],
         },
       ],
     });
     state.activeProject = id;
+    state.activeView = "main";
     state.focusedPane = paneID;
     logWire("C→H", 10, 58, `Open /workspace/worktree-${id}`);
     render();
@@ -626,12 +690,7 @@
     }
   });
 
-  setInterval(() => {
-    if (state.parks.length === 0) return;
-    const now = Date.now();
-    state.parks = state.parks.filter((pk) => pk.expiresAt > now);
-    render();
-  }, 150);
+  setInterval(updateParkCountdownsInPlace, 150);
 
   document.getElementById("hexInput").value = SAMPLE_FRAMES.hello;
   setLayout("studio");

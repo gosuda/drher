@@ -4,10 +4,34 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/gosuda/drher/agent"
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/screen"
 )
+
+// ParkReceipt records when a ParkState snapshot arrived so local countdowns tick smoothly.
+type ParkReceipt struct {
+	InitialMs  uint16
+	ReceivedAt time.Time
+}
+
+// ParkRemainingMs computes the remaining reservation milliseconds locally from receipt time.
+func ParkRemainingMs(pk client.ParkState, receipts map[uint64]ParkReceipt, now time.Time) int {
+	if receipts == nil || now.IsZero() {
+		return int(pk.RemainingMs)
+	}
+	rec, ok := receipts[pk.ID]
+	if !ok || rec.ReceivedAt.IsZero() {
+		return int(pk.RemainingMs)
+	}
+	elapsed := now.Sub(rec.ReceivedAt).Milliseconds()
+	if elapsed <= 0 {
+		return int(rec.InitialMs)
+	}
+	return int(max(int64(rec.InitialMs)-elapsed, 0))
+}
 
 // ViewModel captures the immutable state needed to compose one TUI frame.
 type ViewModel struct {
@@ -27,6 +51,10 @@ type ViewModel struct {
 	ScrollMode    bool
 	ScrollLines   []string
 	StatusToast   string
+	Now           time.Time
+	ParkReceipts  map[uint64]ParkReceipt
+	DragOverrides map[[2]uint64]uint16
+	ActiveDrag    [2]uint64
 }
 
 type PaletteItem struct {
@@ -53,7 +81,7 @@ var PaletteCatalog = [...]PaletteItem{
 func RenderFrame(vm ViewModel) []byte {
 	th := Themes[vm.ThemeIndex%len(Themes)]
 	pr, vw, hasView := activeProjectAndView(vm.Tree, vm.ActiveProject, vm.ActiveView)
-	ly := ComputeLayout(vm.Cols, vm.Rows, vm.LayoutMode, vw, hasView, vm.FocusedPane)
+	ly := ComputeLayoutWithOverrides(vm.Cols, vm.Rows, vm.LayoutMode, vw, hasView, vm.FocusedPane, vm.DragOverrides)
 
 	buf := make([]byte, 0, vm.Cols*vm.Rows*12)
 	buf = append(buf, "\x1b[?2026h\x1b[?25l"...)
@@ -137,7 +165,7 @@ func countAttention(ts client.TreeState) (needsYou int, parks int) {
 		parks += len(sc.Parks)
 		for _, pr := range sc.Projects {
 			for _, pn := range pr.Panes {
-				if pn.Agent.Label == 2 {
+				if agent.Label(pn.Agent.Label) == agent.NeedsYou && pn.Agent.Run != 0 {
 					needsYou++
 				}
 			}
@@ -209,7 +237,8 @@ func buildRailLines(vm ViewModel, width int) []railLine {
 			out = append(out, railLine{text: "", role: 0})
 			out = append(out, railLine{text: " PARKED (8s UNDO)", role: 4})
 			for _, pk := range sc.Parks {
-				secs := strconv.Itoa(int(pk.RemainingMs)/1000) + "." + strconv.Itoa((int(pk.RemainingMs)%1000)/100) + "s"
+				remMs := ParkRemainingMs(pk, vm.ParkReceipts, vm.Now)
+				secs := strconv.Itoa(remMs/1000) + "." + strconv.Itoa((remMs%1000)/100) + "s"
 				line := "   ⟲ park-" + strconv.FormatUint(pk.ID&((1<<20)-1), 10) + " (" + secs + ")"
 				out = append(out, railLine{text: truncateRunes(line, width), role: 4})
 			}
@@ -226,7 +255,7 @@ func formatRailPaneLine(pn client.PaneState, focused uint64, width int) railLine
 		role = 2
 	}
 	badge := agentShortBadge(pn.Agent)
-	if pn.Agent.Label == 2 {
+	if agent.Label(pn.Agent.Label) == agent.NeedsYou && pn.Agent.Run != 0 {
 		role = 3
 	}
 	label := mark + "pane-" + strconv.FormatUint(pn.ID&((1<<20)-1), 10)
@@ -258,13 +287,56 @@ func renderCanvas(dst []byte, vm ViewModel, th Theme, ly WorkspaceLayout, pr cli
 		pState, _ := paneMap[pb.Pane]
 		dst = renderPaneBox(dst, vm, th, pb, pState)
 	}
+	return renderSplitDividers(dst, vm, th, ly.Dividers)
+}
+
+func renderSplitDividers(dst []byte, vm ViewModel, th Theme, divs []SplitDivider) []byte {
+	for _, div := range divs {
+		active := vm.ActiveDrag == [2]uint64{div.FirstPane, div.SecondPane}
+		col := th.Muted
+		if active {
+			col = th.Focus
+		}
+		if div.Axis == 0 {
+			midY := div.Hit.Y + div.Hit.H/2
+			if active {
+				for y := div.Hit.Y; y < div.Hit.Y+div.Hit.H; y++ {
+					dst = appendCup(dst, y+1, div.Hit.X+1)
+					dst = appendBG(dst, th.Ground)
+					dst = appendFG(dst, col)
+					dst = append(dst, "┃"...)
+				}
+			} else if div.Hit.H >= 3 {
+				dst = appendCup(dst, midY+1, div.Hit.X+1)
+				dst = appendBG(dst, th.Ground)
+				dst = appendFG(dst, col)
+				dst = append(dst, "║"...)
+			}
+		} else {
+			midX := div.Hit.X + div.Hit.W/2
+			if active {
+				dst = appendCup(dst, div.Hit.Y+1, div.Hit.X+1)
+				dst = appendBG(dst, th.Ground)
+				dst = appendFG(dst, col)
+				for range div.Hit.W {
+					dst = append(dst, "━"...)
+				}
+			} else if div.Hit.W >= 6 {
+				dst = appendCup(dst, div.Hit.Y+1, midX)
+				dst = appendBG(dst, th.Ground)
+				dst = appendFG(dst, col)
+				dst = append(dst, "═══"...)
+			}
+		}
+	}
 	return dst
 }
 
 func renderPaneBox(dst []byte, vm ViewModel, th Theme, pb PaneBox, ps client.PaneState) []byte {
 	focused := pb.Pane == vm.FocusedPane
+	needsYou := agent.Label(ps.Agent.Label) == agent.NeedsYou && ps.Agent.Run != 0
 	borderColor := th.Border
-	if ps.Agent.Label == 2 {
+	if needsYou {
 		borderColor = th.NeedsYou
 	} else if focused {
 		borderColor = th.Focus
@@ -278,7 +350,7 @@ func renderPaneBox(dst []byte, vm ViewModel, th Theme, pb PaneBox, ps client.Pan
 	}
 	wp, ok := vm.Screens[pb.Pane]
 	promptRows := 0
-	if ps.Agent.Label == 2 && ps.Agent.Prompt.Serial != 0 && pb.Inner.H >= 3 {
+	if needsYou && ps.Agent.Prompt.Serial != 0 && pb.Inner.H >= 3 {
 		promptRows = 1
 	}
 	termRect := Rect{X: pb.Inner.X, Y: pb.Inner.Y, W: pb.Inner.W, H: pb.Inner.H - promptRows}
@@ -361,18 +433,33 @@ func renderScreenCells(dst []byte, rect Rect, th Theme, st screen.State) []byte 
 				continue
 			}
 			cell := rowCells[col]
-			if cell.Width == 0 {
+			if cell.Width == screen.WideTail {
+				dst = appendCellSGR(dst, cell.Style, th)
+				dst = append(dst, ' ')
 				col++
 				continue
 			}
 			dst = appendCellSGR(dst, cell.Style, th)
+			if cell.Width == screen.WideHead {
+				if col+1 >= rect.W {
+					dst = append(dst, ' ')
+					col++
+					continue
+				}
+				if cell.Cluster == "" {
+					dst = append(dst, "  "...)
+				} else {
+					dst = append(dst, sanitizeCluster(cell.Cluster)...)
+				}
+				col += 2
+				continue
+			}
 			if cell.Cluster == "" {
 				dst = append(dst, ' ')
 			} else {
 				dst = append(dst, sanitizeCluster(cell.Cluster)...)
 			}
-			step := max(int(cell.Width), 1)
-			col += step
+			col++
 		}
 	}
 	return dst
@@ -380,19 +467,19 @@ func renderScreenCells(dst []byte, rect Rect, th Theme, st screen.State) []byte 
 
 func appendCellSGR(dst []byte, st screen.Style, th Theme) []byte {
 	dst = append(dst, "\x1b[0m"...)
-	if st.Attributes&screen.AttrBold != 0 {
+	if st.Attributes&screen.Bold != 0 {
 		dst = append(dst, "\x1b[1m"...)
 	}
-	if st.Attributes&screen.AttrFaint != 0 {
+	if st.Attributes&screen.Faint != 0 {
 		dst = append(dst, "\x1b[2m"...)
 	}
-	if st.Attributes&screen.AttrItalic != 0 {
+	if st.Attributes&screen.Italic != 0 {
 		dst = append(dst, "\x1b[3m"...)
 	}
-	if st.Underline != screen.UnderlineNone {
+	if st.Underline != screen.NoUnderline {
 		dst = append(dst, "\x1b[4m"...)
 	}
-	if st.Attributes&screen.AttrInverse != 0 {
+	if st.Attributes&screen.Inverse != 0 {
 		dst = append(dst, "\x1b[7m"...)
 	}
 	dst = appendScreenColor(dst, st.Foreground, true, th.Ink)
@@ -401,7 +488,7 @@ func appendCellSGR(dst []byte, st screen.Style, th Theme) []byte {
 
 func appendScreenColor(dst []byte, c screen.Color, fg bool, fallback RGB) []byte {
 	switch c.Kind {
-	case screen.ColorIndexed:
+	case screen.Palette:
 		if fg {
 			dst = append(dst, "\x1b[38;5;"...)
 		} else {
@@ -409,7 +496,7 @@ func appendScreenColor(dst []byte, c screen.Color, fg bool, fallback RGB) []byte
 		}
 		dst = strconv.AppendUint(dst, uint64(c.RedOrIndex), 10)
 		return append(dst, 'm')
-	case screen.ColorRGB:
+	case screen.RGB:
 		rgb := RGB{c.RedOrIndex, c.Green, c.Blue}
 		if fg {
 			return appendFG(dst, rgb)
@@ -435,7 +522,7 @@ func renderInlinePromptBanner(dst []byte, x, y, w int, th Theme, ag client.Agent
 	if q == "" {
 		q = "Agent awaits confirmation"
 	}
-	text := " ▲ " + auth + q + "  │ [Ctrl+B y] Approve  [Ctrl+B n] Reject "
+	text := " ▲ " + auth + q + "  │ [Ctrl+B y] Approve  [Ctrl+B N] Reject "
 	return appendFixedCells(dst, text, w)
 }
 
@@ -471,7 +558,7 @@ func renderBlankTerminal(dst []byte, rect Rect, th Theme, msg string) []byte {
 func renderBottomBar(dst []byte, vm ViewModel, th Theme, bar Rect, _ client.ProjectState) []byte {
 	dst = appendCup(dst, bar.Y+1, bar.X+1)
 	dst = appendBG(dst, th.Elevated)
-	left := " ^B p Palette │ ^B %/\" Split │ ^B x Park │ ^B l Layout │ ^B t Theme │ ^B d Detach"
+	left := " ^B p Palette │ ^B %/\" Split │ Drag Borders Resize │ ^B x Park │ ^B l Layout │ ^B d Detach"
 	if vm.PrefixArmed {
 		left = " [PREFIX ^B]  p:Palette  %:Right  \":Down  c:View  x:Park  u:Undo  y:Approve  [:History  d:Detach"
 	} else if vm.ScrollMode {
@@ -479,15 +566,16 @@ func renderBottomBar(dst []byte, vm ViewModel, th Theme, bar Rect, _ client.Proj
 	} else if vm.StatusToast != "" {
 		left = " ◆ " + sanitizeChrome(vm.StatusToast)
 	}
-	right := latestParkSummary(vm.Tree)
+	right := latestParkSummary(vm)
 	return appendPaddedBar(dst, left, right, bar.W, th.Muted, th.ParkAccent, th.Elevated)
 }
 
-func latestParkSummary(ts client.TreeState) string {
-	for _, sc := range ts.Scopes {
+func latestParkSummary(vm ViewModel) string {
+	for _, sc := range vm.Tree.Scopes {
 		if len(sc.Parks) > 0 {
 			pk := sc.Parks[len(sc.Parks)-1]
-			secs := strconv.Itoa(int(pk.RemainingMs)/1000) + "." + strconv.Itoa((int(pk.RemainingMs)%1000)/100) + "s"
+			remMs := ParkRemainingMs(pk, vm.ParkReceipts, vm.Now)
+			secs := strconv.Itoa(remMs/1000) + "." + strconv.Itoa((remMs%1000)/100) + "s"
 			return " ⟲ Parked (" + secs + " left) — ^B u Restore "
 		}
 	}
@@ -555,7 +643,7 @@ func appendCursorOverlay(dst []byte, vm ViewModel, ly WorkspaceLayout) []byte {
 		if !ok || !wp.Ready {
 			return dst
 		}
-		cur := wp.Screen.Cursor()
+		cur := wp.Screen.Metadata().Cursor
 		if !cur.Visible || cur.Column >= pb.Inner.W || cur.Row >= pb.Inner.H {
 			return dst
 		}
@@ -566,15 +654,23 @@ func appendCursorOverlay(dst []byte, vm ViewModel, ly WorkspaceLayout) []byte {
 }
 
 func agentShortBadge(ag client.AgentState) string {
-	switch ag.Label {
-	case 1:
-		return "◆work"
-	case 2:
+	switch agent.Label(ag.Label) {
+	case agent.NeedsYou:
+		if ag.Run == 0 {
+			return ""
+		}
 		return "▲WAIT"
-	case 3:
+	case agent.Working:
+		return "◆work"
+	case agent.Done:
 		return "✓done"
-	case 4:
-		return "✕err"
+	case agent.Quiet:
+		if ag.Run == 0 {
+			return ""
+		}
+		return "·quiet"
+	case agent.Exited:
+		return "✕exit"
 	default:
 		return ""
 	}
@@ -589,19 +685,24 @@ func agentHeaderPill(ag client.AgentState) string {
 	if ag.Authenticated {
 		auth = "✓"
 	}
-	switch ag.Label {
-	case 1:
-		return name + auth + ":WORKING"
-	case 2:
-		return name + auth + ":NEEDS-YOU"
-	case 3:
-		return name + auth + ":DONE"
-	case 4:
-		return name + auth + ":ERROR"
-	default:
-		if ag.Run != 0 {
-			return name + auth + ":IDLE"
+	switch agent.Label(ag.Label) {
+	case agent.NeedsYou:
+		if ag.Run == 0 {
+			return ""
 		}
+		return name + auth + ":NEEDS-YOU"
+	case agent.Working:
+		return name + auth + ":WORKING"
+	case agent.Done:
+		return name + auth + ":DONE"
+	case agent.Quiet:
+		if ag.Run == 0 {
+			return ""
+		}
+		return name + auth + ":QUIET"
+	case agent.Exited:
+		return name + auth + ":EXITED"
+	default:
 		return ""
 	}
 }

@@ -3,13 +3,15 @@ package tui
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gosuda/drher/agent"
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/screen"
 	"github.com/gosuda/drher/wire"
 )
 
-func TestComputeLayoutSplitsAndFocusModes(t *testing.T) {
+func TestComputeLayoutSplitsDividersAndDragProportionOverrides(t *testing.T) {
 	leafA := client.NodeState{Pane: 3}
 	leafB := client.NodeState{Pane: 4}
 	view := client.ViewState{
@@ -25,11 +27,33 @@ func TestComputeLayoutSplitsAndFocusModes(t *testing.T) {
 	}
 
 	lyRail := ComputeLayout(120, 32, LayoutRail, view, true, 3)
-	if lyRail.Rail.W <= 0 || len(lyRail.Panes) != 2 {
-		t.Fatalf("LayoutRail expected rail + 2 split panes, got rail=%+v panes=%d", lyRail.Rail, len(lyRail.Panes))
+	if lyRail.Rail.W <= 0 || len(lyRail.Panes) != 2 || len(lyRail.Dividers) != 1 {
+		t.Fatalf("LayoutRail expected rail + 2 panes + 1 divider, got rail=%+v panes=%d divs=%d",
+			lyRail.Rail, len(lyRail.Panes), len(lyRail.Dividers))
 	}
 	if lyRail.Panes[0].Outer.W+lyRail.Panes[1].Outer.W != lyRail.Canvas.W {
 		t.Fatalf("split widths %d + %d != canvas %d", lyRail.Panes[0].Outer.W, lyRail.Panes[1].Outer.W, lyRail.Canvas.W)
+	}
+
+	div := lyRail.Dividers[0]
+	if div.FirstPane != 3 || div.SecondPane != 4 {
+		t.Fatalf("divider panes = (%d, %d), want (3, 4)", div.FirstPane, div.SecondPane)
+	}
+	if _, hit := HitTestDivider(lyRail.Dividers, div.Hit.X, div.Hit.Y+2); !hit {
+		t.Fatalf("expected HitTestDivider at (%d, %d) inside %+v", div.Hit.X, div.Hit.Y+2, div.Hit)
+	}
+
+	dragX := div.SpanStart + (div.SpanSize*70)/100
+	newRatio := RatioForCoordinate(div, dragX, div.Hit.Y+2)
+	if newRatio < 6800 || newRatio > 7200 {
+		t.Fatalf("RatioForCoordinate(70%%) = %d, want ~7000", newRatio)
+	}
+	lyDragged := ComputeLayoutWithOverrides(120, 32, LayoutRail, view, true, 3, map[[2]uint64]uint16{
+		{3, 4}: newRatio,
+	})
+	if lyDragged.Panes[0].Outer.W <= lyRail.Panes[0].Outer.W {
+		t.Fatalf("drag override did not widen first pane: before=%d after=%d",
+			lyRail.Panes[0].Outer.W, lyDragged.Panes[0].Outer.W)
 	}
 
 	lyFocus := ComputeLayout(120, 32, LayoutFocus, view, true, 4)
@@ -38,18 +62,28 @@ func TestComputeLayoutSplitsAndFocusModes(t *testing.T) {
 	}
 }
 
-func TestRenderFrameIncludesAgentPromptParkToastAndPalette(t *testing.T) {
+func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAndPalette(t *testing.T) {
 	st, err := screen.New(screen.Size{Columns: 40, Rows: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	patch := st.Edit()
-	patch.Spans = []screen.Span{{Row: 0, Column: 0, Cells: []screen.Cell{{Cluster: "H"}, {Cluster: "I"}}}}
+	patch.Spans = []screen.Span{{
+		Row:    0,
+		Column: 0,
+		Cells: []screen.Cell{
+			{Cluster: "H", Width: screen.Narrow},
+			{Cluster: "I", Width: screen.Narrow},
+			{Cluster: "한", Width: screen.WideHead},
+			{Cluster: "", Width: screen.WideTail},
+		},
+	}}
 	st, err = screen.Apply(st, patch)
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	baseTime := time.Now()
 	ts := client.TreeState{
 		Scopes: []client.ScopeState{{
 			Layout: 1,
@@ -66,7 +100,7 @@ func TestRenderFrameIncludesAgentPromptParkToastAndPalette(t *testing.T) {
 					Agent: client.AgentState{
 						Run:           11,
 						Name:          "claude",
-						Label:         2,
+						Label:         uint8(agent.NeedsYou),
 						Authenticated: true,
 						Prompt: client.PromptState{
 							Serial:   5,
@@ -101,16 +135,19 @@ func TestRenderFrameIncludesAgentPromptParkToastAndPalette(t *testing.T) {
 		ActiveProject: 1,
 		ActiveView:    2,
 		FocusedPane:   3,
-		PaletteOpen:   true,
-		PaletteQuery:  "park",
+		PaletteOpen:   false,
+		Now:           baseTime.Add(2200 * time.Millisecond),
+		ParkReceipts: map[uint64]ParkReceipt{
+			9: {InitialMs: 7400, ReceivedAt: baseTime},
+		},
 	}))
 
 	for _, want := range []string{
 		"drher @prod-box",
 		"1 NeedsYou",
+		"HI한",
 		"[AUTH] Apply migration?",
-		"7.4s",
-		"Command Palette",
+		"5.2s",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("rendered TUI frame missing %q", want)
@@ -118,17 +155,63 @@ func TestRenderFrameIncludesAgentPromptParkToastAndPalette(t *testing.T) {
 	}
 }
 
-func TestDecodeRawInputPrefixAndPalette(t *testing.T) {
-	acts, armed := DecodeRawInput([]byte{0x02}, false, false, false)
-	if !armed || len(acts) != 1 || acts[0].Kind != ActionPrefixArm {
-		t.Fatalf("Ctrl+B did not arm prefix: acts=%+v armed=%v", acts, armed)
+func TestStatefulInputDecoderHandlesSplitReadsPaletteModeAndSGRMouse(t *testing.T) {
+	var dec InputDecoder
+
+	// 1. Split 3-byte UTF-8 rune ("한" = E D 95 9C -> 0xed 0x95 | 0x9c) across two reads.
+	utf8Bytes := []byte("한")
+	dec.Feed(utf8Bytes[:2])
+	if act, ok := dec.Next(); ok {
+		t.Fatalf("expected incomplete UTF-8 to wait for final byte, got %+v", act)
 	}
-	acts, armed = DecodeRawInput([]byte{'u'}, armed, false, false)
-	if armed || len(acts) != 1 || acts[0].Kind != ActionRestorePark {
-		t.Fatalf("^B u expected ActionRestorePark, got acts=%+v armed=%v", acts, armed)
+	dec.Feed(utf8Bytes[2:])
+	act, ok := dec.Next()
+	if !ok || act.Kind != ActionForwardKey || string(act.Event.Commit) != "한" {
+		t.Fatalf("reassembled UTF-8 expected Commit '한', got (%+v, %v)", act, ok)
 	}
-	acts, _ = DecodeRawInput([]byte("\x1b[A"), false, false, false)
-	if len(acts) != 1 || acts[0].Kind != ActionForwardKey || string(acts[0].Event.Key.Key) != "ArrowUp" {
-		t.Fatalf("CSI A expected ArrowUp forward key, got %+v", acts)
+
+	// 2. Split CSI ArrowUp ("\x1b[" then "A") across two reads.
+	dec.Feed([]byte("\x1b["))
+	if early, hasEarly := dec.Next(); hasEarly {
+		t.Fatalf("expected split CSI to wait, got %+v", early)
+	}
+	dec.Feed([]byte("A"))
+	act, ok = dec.Next()
+	if !ok || act.Kind != ActionForwardKey || string(act.Event.Key.Key) != "ArrowUp" {
+		t.Fatalf("reassembled CSI A expected ArrowUp, got (%+v, %v)", act, ok)
+	}
+
+	// 3. Ctrl+P followed immediately by "park" in the SAME read must route "park" into palette!
+	dec.Feed([]byte("\x10park"))
+	toggle, ok := dec.Next()
+	if !ok || toggle.Kind != ActionPaletteToggle || !dec.PaletteOpen {
+		t.Fatalf("Ctrl+P expected ActionPaletteToggle with PaletteOpen=true, got (%+v, %v)", toggle, ok)
+	}
+	var typed strings.Builder
+	for range 4 {
+		chAct, hasCh := dec.Next()
+		if !hasCh || chAct.Kind != ActionPaletteType {
+			t.Fatalf("expected ActionPaletteType after Ctrl+P in same chunk, got (%+v, %v)", chAct, hasCh)
+		}
+		typed.WriteString(chAct.Text)
+	}
+	if typed.String() != "park" {
+		t.Fatalf("palette typed = %q, want %q", typed.String(), "park")
+	}
+	dec.Feed([]byte("\x1b"))
+	cancelAct, ok := dec.FlushNext()
+	if !ok || cancelAct.Kind != ActionPaletteCancel || dec.PaletteOpen {
+		t.Fatalf("Esc in palette expected ActionPaletteCancel, got (%+v, %v)", cancelAct, ok)
+	}
+
+	// 4. Split SGR mouse drag sequence "\x1b[<32;45;10M" across reads.
+	dec.Feed([]byte("\x1b[<32;45;"))
+	if early, hasEarly := dec.Next(); hasEarly {
+		t.Fatalf("incomplete SGR mouse should buffer, got %+v", early)
+	}
+	dec.Feed([]byte("10M"))
+	mAct, ok := dec.Next()
+	if !ok || mAct.Kind != ActionMouse || mAct.Mouse.Kind != MouseDrag || mAct.Mouse.X != 44 || mAct.Mouse.Y != 9 {
+		t.Fatalf("SGR mouse drag = (%+v, %v), want MouseDrag at (44, 9)", mAct, ok)
 	}
 }

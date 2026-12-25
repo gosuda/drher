@@ -7,7 +7,7 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
-// ActionKind identifies a workspace-level TUI command triggered by prefix or palette.
+// ActionKind identifies a workspace-level TUI command triggered by prefix, palette, or mouse.
 type ActionKind uint8
 
 const (
@@ -34,173 +34,462 @@ const (
 	ActionCycleLayout
 	ActionCycleTheme
 	ActionDetach
+	ActionMouse
 )
 
-// DecodedAction represents one parsed keyboard action from raw terminal stdin.
+// MouseActionKind classifies a decoded SGR mouse event.
+type MouseActionKind uint8
+
+const (
+	MouseNone MouseActionKind = iota
+	MousePress
+	MouseDrag
+	MouseRelease
+	MouseWheelUp
+	MouseWheelDown
+)
+
+// MouseEvent describes one 0-indexed terminal mouse interaction.
+type MouseEvent struct {
+	Kind   MouseActionKind
+	Button uint8
+	X      int
+	Y      int
+}
+
+// DecodedAction represents one parsed keyboard or mouse action from raw terminal stdin.
 type DecodedAction struct {
 	Kind  ActionKind
 	Event wire.Event
 	Text  string
+	Mouse MouseEvent
 }
 
-// DecodeRawInput parses a raw terminal read chunk into TUI or forwarded pane events.
-func DecodeRawInput(data []byte, prefixArmed, paletteOpen, scrollMode bool) ([]DecodedAction, bool) {
-	var out []DecodedAction
-	armed := prefixArmed
-	i := 0
-	for i < len(data) {
-		if paletteOpen {
-			act, step := decodePaletteByte(data[i:])
-			out = append(out, act)
-			i += step
-			continue
-		}
-		if scrollMode {
-			if data[i] == 0x1b || data[i] == 'q' || data[i] == 'Q' {
-				out = append(out, DecodedAction{Kind: ActionToggleScrollback})
-			}
-			i++
-			continue
-		}
-		if armed {
-			act, step := decodePrefixCommand(data[i:])
-			armed = false
-			if act.Kind != ActionNone {
-				out = append(out, act)
-			}
-			i += step
-			continue
-		}
-		if data[i] == 0x02 { // Ctrl+B prefix
-			armed = true
-			out = append(out, DecodedAction{Kind: ActionPrefixArm})
-			i++
-			continue
-		}
-		if data[i] == 0x10 { // Direct Ctrl+P command palette shortcut
-			out = append(out, DecodedAction{Kind: ActionPaletteToggle})
-			i++
-			continue
-		}
-		ev, step := decodeTerminalEvent(data[i:])
-		out = append(out, DecodedAction{Kind: ActionForwardKey, Event: ev})
-		i += step
+// InputDecoder retains incomplete UTF-8 runes and escape sequences across reads
+// and applies modal transitions (prefix, palette, scrollback) incrementally per event.
+type InputDecoder struct {
+	buf         []byte
+	PrefixArmed bool
+	PaletteOpen bool
+	ScrollMode  bool
+}
+
+// Feed appends raw stdin bytes into the decoder buffer.
+func (d *InputDecoder) Feed(chunk []byte) {
+	if len(chunk) > 0 {
+		d.buf = append(d.buf, chunk...)
 	}
-	return out, armed
 }
 
-func decodePaletteByte(data []byte) (DecodedAction, int) {
+// Next consumes and returns one complete DecodedAction when enough bytes are buffered.
+func (d *InputDecoder) Next() (DecodedAction, bool) {
+	return d.next(false)
+}
+
+// FlushNext consumes remaining buffered bytes at EOF or idle flush boundaries.
+func (d *InputDecoder) FlushNext() (DecodedAction, bool) {
+	return d.next(true)
+}
+
+func (d *InputDecoder) consume(n int) {
+	if n >= len(d.buf) {
+		d.buf = d.buf[:0]
+		return
+	}
+	copy(d.buf, d.buf[n:])
+	d.buf = d.buf[:len(d.buf)-n]
+}
+
+func (d *InputDecoder) next(flush bool) (DecodedAction, bool) {
+	for len(d.buf) > 0 {
+		if d.buf[0] == 0x1b {
+			if mouseAct, step, isMouse, needMore := tryDecodeSGRMouse(d.buf, flush); isMouse || needMore {
+				if needMore {
+					return DecodedAction{}, false
+				}
+				d.consume(step)
+				return mouseAct, true
+			}
+		}
+		if d.PaletteOpen {
+			act, step, needMore := decodePaletteStep(d.buf, flush)
+			if needMore {
+				return DecodedAction{}, false
+			}
+			d.consume(step)
+			switch act.Kind {
+			case ActionPaletteCancel, ActionPaletteRun:
+				d.PaletteOpen = false
+			}
+			if act.Kind == ActionNone {
+				continue
+			}
+			return act, true
+		}
+		if d.ScrollMode {
+			act, step, needMore := decodeScrollStep(d.buf, flush)
+			if needMore {
+				return DecodedAction{}, false
+			}
+			d.consume(step)
+			if act.Kind == ActionToggleScrollback {
+				d.ScrollMode = false
+				return act, true
+			}
+			continue
+		}
+		if d.PrefixArmed {
+			act := decodePrefixCommand(d.buf[0])
+			d.consume(1)
+			d.PrefixArmed = false
+			if act.Kind == ActionPaletteToggle {
+				d.PaletteOpen = !d.PaletteOpen
+			}
+			if act.Kind == ActionNone {
+				continue
+			}
+			return act, true
+		}
+		if d.buf[0] == 0x02 {
+			d.consume(1)
+			d.PrefixArmed = true
+			return DecodedAction{Kind: ActionPrefixArm}, true
+		}
+		if d.buf[0] == 0x10 {
+			d.consume(1)
+			d.PaletteOpen = true
+			return DecodedAction{Kind: ActionPaletteToggle}, true
+		}
+		ev, step, needMore := decodeTerminalEvent(d.buf, flush)
+		if needMore {
+			return DecodedAction{}, false
+		}
+		d.consume(step)
+		return DecodedAction{Kind: ActionForwardKey, Event: ev}, true
+	}
+	return DecodedAction{}, false
+}
+
+// DecodeRawInput parses a complete input slice in one call (flushing trailing Escape).
+func DecodeRawInput(data []byte, prefixArmed, paletteOpen, scrollMode bool) ([]DecodedAction, bool) {
+	dec := InputDecoder{
+		PrefixArmed: prefixArmed,
+		PaletteOpen: paletteOpen,
+		ScrollMode:  scrollMode,
+	}
+	dec.Feed(data)
+	var out []DecodedAction
+	for {
+		act, ok := dec.FlushNext()
+		if !ok {
+			break
+		}
+		out = append(out, act)
+	}
+	return out, dec.PrefixArmed
+}
+
+func decodePaletteStep(data []byte, flush bool) (DecodedAction, int, bool) {
 	b := data[0]
 	switch {
 	case b == 0x1b:
-		return DecodedAction{Kind: ActionPaletteCancel}, len(data)
+		_, step, needMore := skipEscapeSequence(data, flush)
+		if needMore {
+			return DecodedAction{}, 0, true
+		}
+		return DecodedAction{Kind: ActionPaletteCancel}, step, false
 	case b == '\r' || b == '\n':
-		return DecodedAction{Kind: ActionPaletteRun}, 1
+		return DecodedAction{Kind: ActionPaletteRun}, 1, false
 	case b == 0x7f || b == 0x08:
-		return DecodedAction{Kind: ActionPaletteBackspace}, 1
+		return DecodedAction{Kind: ActionPaletteBackspace}, 1, false
 	case b >= 0x20 && b < 0x7f:
-		return DecodedAction{Kind: ActionPaletteType, Text: string(b)}, 1
+		return DecodedAction{Kind: ActionPaletteType, Text: string(b)}, 1, false
 	default:
+		if !utf8.FullRune(data) && !flush {
+			return DecodedAction{}, 0, true
+		}
 		r, n := utf8.DecodeRune(data)
 		if r != utf8.RuneError && r >= 0x20 {
-			return DecodedAction{Kind: ActionPaletteType, Text: string(r)}, n
+			return DecodedAction{Kind: ActionPaletteType, Text: string(r)}, n, false
 		}
-		return DecodedAction{Kind: ActionNone}, 1
+		return DecodedAction{Kind: ActionNone}, 1, false
 	}
 }
 
-func decodePrefixCommand(data []byte) (DecodedAction, int) {
-	switch data[0] {
+func decodeScrollStep(data []byte, flush bool) (DecodedAction, int, bool) {
+	b := data[0]
+	if b == 0x1b {
+		if len(data) == 1 {
+			if !flush {
+				return DecodedAction{}, 0, true
+			}
+			return DecodedAction{Kind: ActionToggleScrollback}, 1, false
+		}
+		_, step, needMore := skipEscapeSequence(data, flush)
+		if needMore {
+			return DecodedAction{}, 0, true
+		}
+		if step == 1 {
+			return DecodedAction{Kind: ActionToggleScrollback}, 1, false
+		}
+		return DecodedAction{Kind: ActionNone}, step, false
+	}
+	if b == 'q' || b == 'Q' {
+		return DecodedAction{Kind: ActionToggleScrollback}, 1, false
+	}
+	return DecodedAction{Kind: ActionNone}, 1, false
+}
+
+func skipEscapeSequence(data []byte, flush bool) (byte, int, bool) {
+	if len(data) == 1 {
+		if !flush {
+			return 0, 0, true
+		}
+		return 0, 1, false
+	}
+	if data[1] == '[' {
+		if len(data) < 3 {
+			if !flush {
+				return 0, 0, true
+			}
+			return 0, 2, false
+		}
+		for i := 2; i < len(data); i++ {
+			if data[i] >= 0x40 && data[i] <= 0x7e {
+				return data[i], i + 1, false
+			}
+			if i > 32 {
+				return 0, i + 1, false
+			}
+		}
+		if !flush {
+			return 0, 0, true
+		}
+		return 0, len(data), false
+	}
+	if data[1] == 'O' {
+		if len(data) < 3 {
+			if !flush {
+				return 0, 0, true
+			}
+			return 0, 2, false
+		}
+		return data[2], 3, false
+	}
+	return 0, 1, false
+}
+
+func tryDecodeSGRMouse(data []byte, flush bool) (DecodedAction, int, bool, bool) {
+	if len(data) < 2 || data[0] != 0x1b {
+		return DecodedAction{}, 0, false, false
+	}
+	if data[1] != '[' {
+		return DecodedAction{}, 0, false, false
+	}
+	if len(data) == 2 {
+		if !flush {
+			return DecodedAction{}, 0, false, true
+		}
+		return DecodedAction{}, 0, false, false
+	}
+	if data[2] != '<' {
+		return DecodedAction{}, 0, false, false
+	}
+	finalIdx := -1
+	for i := 3; i < len(data); i++ {
+		c := data[i]
+		if c == 'M' || c == 'm' {
+			finalIdx = i
+			break
+		}
+		if (c < '0' || c > '9') && c != ';' {
+			return DecodedAction{}, 0, false, false
+		}
+		if i > 32 {
+			return DecodedAction{}, 0, false, false
+		}
+	}
+	if finalIdx < 0 {
+		if !flush {
+			return DecodedAction{}, 0, false, true
+		}
+		return DecodedAction{}, 0, false, false
+	}
+	cb, cx, cy, ok := parseThreeUintSemicolon(data[3:finalIdx])
+	if !ok {
+		return DecodedAction{}, 0, false, false
+	}
+	released := data[finalIdx] == 'm'
+	ev := classifySGRMouse(cb, cx, cy, released)
+	return DecodedAction{Kind: ActionMouse, Mouse: ev}, finalIdx + 1, true, false
+}
+
+func parseThreeUintSemicolon(body []byte) (int, int, int, bool) {
+	vals := [3]int{}
+	hasDigit := [3]bool{}
+	part := 0
+	for _, b := range body {
+		if b == ';' {
+			part++
+			if part > 2 {
+				return 0, 0, 0, false
+			}
+			continue
+		}
+		if b < '0' || b > '9' {
+			return 0, 0, 0, false
+		}
+		hasDigit[part] = true
+		vals[part] = min(vals[part]*10+int(b-'0'), 65535)
+	}
+	if part != 2 || !hasDigit[0] || !hasDigit[1] || !hasDigit[2] {
+		return 0, 0, 0, false
+	}
+	return vals[0], vals[1], vals[2], true
+}
+
+func classifySGRMouse(cb, cx, cy int, released bool) MouseEvent {
+	x := max(cx-1, 0)
+	y := max(cy-1, 0)
+	if cb&64 != 0 {
+		kind := MouseWheelUp
+		if cb&1 != 0 {
+			kind = MouseWheelDown
+		}
+		return MouseEvent{Kind: kind, X: x, Y: y}
+	}
+	btn := uint8(cb & 3)
+	if released || btn == 3 {
+		return MouseEvent{Kind: MouseRelease, Button: btn, X: x, Y: y}
+	}
+	if cb&32 != 0 {
+		return MouseEvent{Kind: MouseDrag, Button: btn, X: x, Y: y}
+	}
+	return MouseEvent{Kind: MousePress, Button: btn, X: x, Y: y}
+}
+
+func decodePrefixCommand(b byte) DecodedAction {
+	switch b {
 	case 0x02:
-		return DecodedAction{Kind: ActionForwardKey, Event: ctrlKeyEvent('b', "KeyB")}, 1
+		return DecodedAction{Kind: ActionForwardKey, Event: ctrlKeyEvent('b', "KeyB")}
 	case 'p', 'P', ':':
-		return DecodedAction{Kind: ActionPaletteToggle}, 1
+		return DecodedAction{Kind: ActionPaletteToggle}
 	case 'o', '\t':
-		return DecodedAction{Kind: ActionFocusNext}, 1
+		return DecodedAction{Kind: ActionFocusNext}
 	case 'j':
-		return DecodedAction{Kind: ActionNextProject}, 1
+		return DecodedAction{Kind: ActionNextProject}
 	case 'n':
-		return DecodedAction{Kind: ActionNextView}, 1
+		return DecodedAction{Kind: ActionNextView}
 	case '%', 'v':
-		return DecodedAction{Kind: ActionSplitRight}, 1
+		return DecodedAction{Kind: ActionSplitRight}
 	case '"', 's':
-		return DecodedAction{Kind: ActionSplitDown}, 1
+		return DecodedAction{Kind: ActionSplitDown}
 	case 'c':
-		return DecodedAction{Kind: ActionNewView}, 1
+		return DecodedAction{Kind: ActionNewView}
 	case 'x':
-		return DecodedAction{Kind: ActionParkPane}, 1
+		return DecodedAction{Kind: ActionParkPane}
 	case 'u':
-		return DecodedAction{Kind: ActionRestorePark}, 1
+		return DecodedAction{Kind: ActionRestorePark}
 	case 'y':
-		return DecodedAction{Kind: ActionApprovePrompt}, 1
+		return DecodedAction{Kind: ActionApprovePrompt}
 	case 'N':
-		return DecodedAction{Kind: ActionRejectPrompt}, 1
+		return DecodedAction{Kind: ActionRejectPrompt}
 	case 'm':
-		return DecodedAction{Kind: ActionMarkSeen}, 1
+		return DecodedAction{Kind: ActionMarkSeen}
 	case '[':
-		return DecodedAction{Kind: ActionToggleScrollback}, 1
+		return DecodedAction{Kind: ActionToggleScrollback}
 	case 'l':
-		return DecodedAction{Kind: ActionCycleLayout}, 1
+		return DecodedAction{Kind: ActionCycleLayout}
 	case 't':
-		return DecodedAction{Kind: ActionCycleTheme}, 1
+		return DecodedAction{Kind: ActionCycleTheme}
 	case 'd', 'q':
-		return DecodedAction{Kind: ActionDetach}, 1
+		return DecodedAction{Kind: ActionDetach}
 	default:
-		return DecodedAction{Kind: ActionNone}, 1
+		return DecodedAction{Kind: ActionNone}
 	}
 }
 
-func decodeTerminalEvent(data []byte) (wire.Event, int) {
+func decodeTerminalEvent(data []byte, flush bool) (wire.Event, int, bool) {
 	b := data[0]
 	switch {
 	case b == '\r' || b == '\n':
-		return namedKeyEvent("Enter", 0), 1
+		return namedKeyEvent("Enter", 0), 1, false
 	case b == '\t':
-		return namedKeyEvent("Tab", 0), 1
+		return namedKeyEvent("Tab", 0), 1, false
 	case b == 0x7f || b == 0x08:
-		return namedKeyEvent("Backspace", 0), 1
+		return namedKeyEvent("Backspace", 0), 1, false
 	case b == 0x1b:
-		return decodeEscapeSeq(data)
+		return decodeEscapeSeq(data, flush)
 	case b >= 1 && b <= 26:
 		letter := 'a' + rune(b-1)
 		w3c := "Key" + string('A'+byte(b-1))
-		return ctrlKeyEvent(letter, w3c), 1
+		return ctrlKeyEvent(letter, w3c), 1, false
 	default:
+		if !utf8.FullRune(data) && !flush {
+			return wire.Event{}, 0, true
+		}
 		r, n := utf8.DecodeRune(data)
 		if r == utf8.RuneError || r < 0x20 {
-			return namedKeyEvent("Unidentified", 0), 1
+			return namedKeyEvent("Unidentified", 0), 1, false
 		}
-		return wire.Event{Tag: 3, Commit: const []byte(string(r))}, n
+		return wire.Event{Tag: 3, Commit: const []byte(string(r))}, n, false
 	}
 }
 
-func decodeEscapeSeq(data []byte) (wire.Event, int) {
-	if len(data) >= 3 && data[1] == '[' {
-		switch data[2] {
+func decodeEscapeSeq(data []byte, flush bool) (wire.Event, int, bool) {
+	final, step, needMore := skipEscapeSequence(data, flush)
+	if needMore {
+		return wire.Event{}, 0, true
+	}
+	if step >= 3 && data[1] == '[' {
+		switch final {
 		case 'A':
-			return namedKeyEvent("ArrowUp", 0), 3
+			return namedKeyEvent("ArrowUp", 0), step, false
 		case 'B':
-			return namedKeyEvent("ArrowDown", 0), 3
+			return namedKeyEvent("ArrowDown", 0), step, false
 		case 'C':
-			return namedKeyEvent("ArrowRight", 0), 3
+			return namedKeyEvent("ArrowRight", 0), step, false
 		case 'D':
-			return namedKeyEvent("ArrowLeft", 0), 3
+			return namedKeyEvent("ArrowLeft", 0), step, false
 		case 'H':
-			return namedKeyEvent("Home", 0), 3
+			return namedKeyEvent("Home", 0), step, false
 		case 'F':
-			return namedKeyEvent("End", 0), 3
+			return namedKeyEvent("End", 0), step, false
 		case 'Z':
-			return namedKeyEvent("Tab", uint16(vt.Shift)), 3
+			return namedKeyEvent("Tab", uint16(vt.Shift)), step, false
+		case '~':
+			if step == 4 {
+				switch data[2] {
+				case '3':
+					return namedKeyEvent("Delete", 0), step, false
+				case '5':
+					return namedKeyEvent("PageUp", 0), step, false
+				case '6':
+					return namedKeyEvent("PageDown", 0), step, false
+				}
+			}
 		}
 	}
-	return namedKeyEvent("Escape", 0), 1
+	if step == 3 && data[1] == 'O' {
+		switch final {
+		case 'P':
+			return namedKeyEvent("F1", 0), 3, false
+		case 'Q':
+			return namedKeyEvent("F2", 0), 3, false
+		case 'R':
+			return namedKeyEvent("F3", 0), 3, false
+		case 'S':
+			return namedKeyEvent("F4", 0), 3, false
+		}
+	}
+	return namedKeyEvent("Escape", 0), 1, false
 }
 
 func namedKeyEvent(w3c string, mods uint16) wire.Event {
 	return wire.Event{
 		Tag: 0,
 		Key: wire.Key{
-			Action: uint8(vt.Press),
+			Action: uint8(vt.KeyPress),
 			Key:    const []byte(w3c),
 			Mods:   mods,
 		},
@@ -212,7 +501,7 @@ func ctrlKeyEvent(ch rune, w3c string) wire.Event {
 	return wire.Event{
 		Tag: 0,
 		Key: wire.Key{
-			Action:    uint8(vt.Press),
+			Action:    uint8(vt.KeyPress),
 			Key:       const []byte(w3c),
 			Mods:      uint16(vt.Ctrl),
 			Text:      const []byte(s),
