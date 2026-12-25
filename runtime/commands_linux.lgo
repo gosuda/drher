@@ -1,0 +1,881 @@
+//go:build linux
+
+package runtime
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+func mapRefusal(r session.Refusal) wire.Code {
+	switch r {
+	case session.Invalid:
+		return wire.Invalid
+	case session.Limit:
+		return wire.Limit
+	case session.Denied:
+		return wire.Denied
+	case session.Conflict:
+		return wire.Conflict
+	default:
+		return wire.Failed
+	}
+}
+
+func codeOrDefault(err error, fallback wire.Code) wire.Code {
+	if code, ok := errors.AsType[wire.Code](err); ok && code != 0 {
+		return code
+	}
+	return fallback
+}
+
+func (c *connEpoch) dispatchClientFrame(h wire.Header, frame const []byte) error {
+	switch h.Op {
+	case 10:
+		return c.handleOpen(frame)
+	case 11:
+		return c.handleNewView(frame)
+	case 12:
+		return c.handleDivide(frame)
+	case 13:
+		return c.handleMove(frame)
+	case 14:
+		return c.handleSwap(frame)
+	case 15:
+		return c.handleProportion(frame)
+	case 17:
+		return c.handleClose(frame)
+	case 18:
+		return c.handleRestore(frame)
+	case 19:
+		return c.handleDetach(frame)
+	case 20:
+		return c.handleWatch(frame)
+	case 21:
+		return c.handleUnwatch(frame)
+	case 22:
+		return c.handleInput(frame)
+	case 23:
+		return c.handleBounds(frame)
+	case 24:
+		return c.handleRange(frame)
+	case 25:
+		return c.handleAcquire(frame)
+	case 26:
+		return c.handleResize(frame)
+	case 27:
+		return c.handleRelease(frame)
+	case 28:
+		return c.handleReply(frame)
+	case 29:
+		return c.handleSeen(frame)
+	case 31:
+		return c.handleAck(frame)
+	case 32:
+		return c.handleReject(frame)
+	default:
+		return wire.Unsupported
+	}
+}
+
+func (h *Host) applyEffectsLocked(fx session.Effects, now time.Duration) {
+	for _, parkedID := range fx.Parked {
+		if lp, ok := h.panes[parkedID]; ok {
+			lp.cancelAllWatchesLocked()
+			lp.cancelAllLeasesLocked(wire.Denied)
+		}
+	}
+	for _, dispID := range fx.Disposed {
+		if lp, ok := h.panes[dispID]; ok {
+			lp.cancelAllWatchesLocked()
+			lp.cancelAllLeasesLocked(wire.Denied)
+			delete(h.panes, dispID)
+			pane := lp
+			h.spawnBg(pane.closePTY)
+		}
+	}
+	_ = now
+}
+
+func (c *connEpoch) executeSessionCommand(req uint64, cmd session.Command) {
+	h := c.host
+	h.mu.Lock()
+	if c.closed || h.stopping {
+		h.mu.Unlock()
+		return
+	}
+	now := h.nowDur()
+	prep, plan := c.sessEpoch.Prepare(cmd, now)
+	h.applyEffectsLocked(prep.Effects, now)
+	prepChanged := len(prep.Effects.Disposed) > 0 || len(prep.Effects.Parked) > 0
+	if prep.Refusal != 0 {
+		c.sendFailureLocked(req, mapRefusal(prep.Refusal))
+		if prepChanged {
+			h.broadcastTreeLocked(now)
+		}
+		h.mu.Unlock()
+		return
+	}
+	spawned, launchCode := c.launchPlannedPanesLocked(plan)
+	if launchCode != 0 || c.closed || h.stopping {
+		_ = h.inst.Abandon(plan)
+		h.closeSpawnedAsync(spawned)
+		if !c.closed && launchCode != 0 {
+			c.sendFailureLocked(req, launchCode)
+		}
+		if prepChanged {
+			h.broadcastTreeLocked(h.nowDur())
+		}
+		h.mu.Unlock()
+		return
+	}
+	now = h.nowDur()
+	step := h.inst.Commit(plan, now)
+	h.applyEffectsLocked(step.Effects, now)
+	if step.Refusal != 0 {
+		h.closeSpawnedAsync(spawned)
+		c.sendFailureLocked(req, mapRefusal(step.Refusal))
+		if prepChanged || len(step.Effects.Disposed) > 0 || len(step.Effects.Parked) > 0 {
+			h.broadcastTreeLocked(now)
+		}
+		h.mu.Unlock()
+		return
+	}
+	for _, lp := range spawned {
+		h.panes[lp.id] = lp
+		lp.startLoops()
+	}
+	c.sendOKLocked(req, uint64(step.Result))
+	h.broadcastTreeLocked(now)
+	h.mu.Unlock()
+}
+
+func (c *connEpoch) launchPlannedPanesLocked(plan session.Plan) ([]*livePane, wire.Code) {
+	if len(plan.Launches) == 0 {
+		return nil, 0
+	}
+	h := c.host
+	h.mu.Unlock()
+	defer h.mu.Lock()
+	var spawned []*livePane
+	for _, ln := range plan.Launches {
+		lp, lerr := h.spawnLivePane(ln)
+		if lerr != nil {
+			return spawned, codeOrDefault(lerr, wire.Failed)
+		}
+		spawned = append(spawned, lp)
+	}
+	return spawned, 0
+}
+
+func (h *Host) closeSpawnedAsync(spawned []*livePane) {
+	for _, lp := range spawned {
+		pane := lp
+		h.spawnBg(pane.closePTY)
+	}
+}
+
+func resolveExistingFolder(raw string) string {
+	if raw == "" || raw[0] != '/' {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return ""
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return resolved
+}
+
+func (c *connEpoch) handleOpen(frame const []byte) error {
+	o, req, err := wire.DecodeOpen(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	folder := string(o.Folder)
+	resolved := resolveExistingFolder(folder)
+	c.executeSessionCommand(req, session.Open{
+		Layout:   o.Layout,
+		Folder:   folder,
+		Resolved: resolved,
+		Start: session.Start{
+			Program: string(o.Program),
+			Size:    session.Size{Columns: int(o.Size.Columns), Rows: int(o.Size.Rows)},
+		},
+	})
+	return nil
+}
+
+func (c *connEpoch) handleNewView(frame const []byte) error {
+	v, req, err := wire.DecodeNewView(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	c.executeSessionCommand(req, session.NewView{
+		Layout:  v.Layout,
+		Project: session.ID(v.Project),
+		Start: session.Start{
+			Program: string(v.Program),
+			Size:    session.Size{Columns: int(v.Size.Columns), Rows: int(v.Size.Rows)},
+		},
+	})
+	return nil
+}
+
+func (c *connEpoch) handleDivide(frame const []byte) error {
+	d, req, err := wire.DecodeDivide(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	c.executeSessionCommand(req, session.Divide{
+		Layout: d.Layout,
+		Pane:   session.ID(d.Pane),
+		Axis:   session.Axis(d.Axis),
+		Start: session.Start{
+			Program: string(d.Program),
+			Size:    session.Size{Columns: int(d.Size.Columns), Rows: int(d.Size.Rows)},
+		},
+	})
+	return nil
+}
+
+func (c *connEpoch) handleMove(frame const []byte) error {
+	m, req, err := wire.DecodeMove(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	c.executeSessionCommand(req, session.Move{
+		Layout: m.Layout,
+		Pane:   session.ID(m.Pane),
+		Beside: session.ID(m.Beside),
+		Edge:   session.Edge(m.Edge),
+	})
+	return nil
+}
+
+func (c *connEpoch) handleSwap(frame const []byte) error {
+	v, req, err := wire.DecodeSwap(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	c.executeSessionCommand(req, session.Swap{
+		Layout: v.Layout,
+		Pane:   session.ID(v.Pane),
+		Other:  session.ID(v.Other),
+	})
+	return nil
+}
+
+func (c *connEpoch) handleProportion(frame const []byte) error {
+	v, req, err := wire.DecodeProportion(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	c.executeSessionCommand(req, session.Proportion{
+		Layout: v.Layout,
+		First:  session.ID(v.First),
+		Second: session.ID(v.Second),
+		Ratio:  v.Ratio,
+	})
+	return nil
+}
+
+func (c *connEpoch) handleClose(frame const []byte) error {
+	v, req, err := wire.DecodeClose(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	c.executeSessionCommand(req, session.Close{
+		Layout: v.Layout,
+		Kind:   session.Kind(v.Kind),
+		Target: session.ID(v.Target),
+	})
+	return nil
+}
+
+func (c *connEpoch) handleRestore(frame const []byte) error {
+	v, req, err := wire.DecodeRestore(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	c.executeSessionCommand(req, session.Restore{
+		Layout: v.Layout,
+		Park:   session.ID(v.Park),
+	})
+	return nil
+}
+
+func (c *connEpoch) handleDetach(frame const []byte) error {
+	req, err := wire.DecodeDetach(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	okFrame, err := wire.AppendOK(nil, c.selected, req, 0)
+	if err != nil {
+		return err
+	}
+	c.enqueueFrame(okFrame, func() {
+		c.releaseCommandSlot()
+	}, true)
+	return nil
+}
+
+func (c *connEpoch) readableUnparkedPaneLocked(paneID uint64) (*livePane?, bool) {
+	id := session.ID(paneID)
+	pn := c.host.inst.Tree().Pane(id)
+	if pn == nil {
+		return nil, false
+	}
+	if pn.Park != 0 {
+		return nil, false
+	}
+	lp, ok := c.host.panes[id]
+	if !ok {
+		return nil, false
+	}
+	return lp, true
+}
+
+func (c *connEpoch) handleWatch(frame const []byte) error {
+	paneID, req, err := wire.DecodeWatch(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.nowDur()
+	lp, ok := c.readableUnparkedPaneLocked(paneID)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	if _, exists := lp.watches[c]; exists {
+		c.sendFailureLocked(req, wire.Busy)
+		return nil
+	}
+	if !lp.fullFits(c.selected) {
+		c.sendFailureLocked(req, wire.Limit)
+		h.queueTreeForConnLocked(c, now)
+		return nil
+	}
+	sub := &watchSub{conn: c, watchID: req, forceFull: true}
+	lp.watches[c] = sub
+	if slot := c.persistent; slot != nil {
+		slot.watches[lp.id] = true
+	}
+	c.sendOKLocked(req, 0)
+	if !lp.sendNextPictureLocked(c, sub) {
+		delete(lp.watches, c)
+		lp.adapter.EndWatch(c.peerID)
+	}
+	h.broadcastTreeLocked(now)
+	return nil
+}
+
+func (c *connEpoch) handleUnwatch(frame const []byte) error {
+	paneID, watchID, req, err := wire.DecodeUnwatch(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(paneID)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	sub, exists := lp.watches[c]
+	if !exists || sub.watchID != watchID {
+		c.sendFailureLocked(req, wire.NotReady)
+		return nil
+	}
+	delete(lp.watches, c)
+	lp.adapter.EndWatch(c.peerID)
+	lp.failQueuedInputsForConnWatchLocked(c, watchID, wire.NotReady)
+	if slot := c.persistent; slot != nil {
+		delete(slot.watches, lp.id)
+	}
+	c.sendOKLocked(req, 0)
+	h.broadcastTreeLocked(h.nowDur())
+	return nil
+}
+
+func convertWireInputEvent(ev wire.Event, lim uint32) (vt.InputEvent, wire.Code) {
+	if err := wire.CheckEventArgs(ev, lim); err != nil {
+		return nil, codeOrDefault(err, wire.Invalid)
+	}
+	switch ev.Tag {
+	case 0:
+		vtKey, ok := vt.LookupW3CKey(string(ev.Key.Key))
+		if !ok {
+			return nil, wire.Invalid
+		}
+		return vt.KeyEvent{
+			Action:    vt.KeyAction(ev.Key.Action),
+			Key:       vtKey,
+			Mods:      vt.Mods(ev.Key.Mods),
+			Consumed:  vt.Mods(ev.Key.Consumed),
+			Composing: ev.Key.Composing,
+			Text:      string(ev.Key.Text),
+			Unshifted: rune(ev.Key.Unshifted),
+		}, 0
+	case 1:
+		return vt.Pointer{
+			Action:    vt.PointerAction(ev.Pointer.Action),
+			Button:    vt.MouseButton(ev.Pointer.Button),
+			Modifiers: vt.Mods(ev.Pointer.Mods),
+			X:         ev.Pointer.X,
+			Y:         ev.Pointer.Y,
+		}, 0
+	case 2:
+		return vt.Paste(string(ev.Paste)), 0
+	case 3:
+		return vt.Commit(string(ev.Commit)), 0
+	default:
+		return nil, wire.Invalid
+	}
+}
+
+func (c *connEpoch) handleInput(frame const []byte) error {
+	rawIn, req, err := wire.DecodeInput(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	in := wire.CloneInput(rawIn)
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(in.Pane)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	if lp.exited {
+		c.sendFailureLocked(req, wire.Exited)
+		return nil
+	}
+	sub, hasWatch := lp.watches[c]
+	if !hasWatch || sub.watchID != in.Watch || !sub.hasAck {
+		c.sendFailureLocked(req, wire.NotReady)
+		return nil
+	}
+	av := lp.tracker.View(0)
+	if av.Authenticated && av.Prompt.Serial != 0 && av.Label == agent.NeedsYou {
+		c.sendFailureLocked(req, wire.StaleReply)
+		return nil
+	}
+	vtEv, code := convertWireInputEvent(in.Event, c.selected.Limits.Input)
+	if code != 0 {
+		c.sendFailureLocked(req, code)
+		return nil
+	}
+	c.commitOrQueuePaneInputLocked(lp, in.Watch, vtEv, req)
+	return nil
+}
+
+func (c *connEpoch) commitOrQueuePaneInputLocked(lp *livePane, watchID uint64, vtEv vt.InputEvent, req uint64) {
+	if len(lp.inputQ) == 0 {
+		committed, ierr := lp.adapter.TryInput(c.peerID, vtEv, lp.pty.WriteOnce)
+		if ierr != nil {
+			c.sendFailureLocked(req, codeOrDefault(ierr, wire.Failed))
+			return
+		}
+		if committed {
+			if lp.adapter.HasPendingWrites() {
+				lp.wakeFlush()
+			}
+			c.sendOKLocked(req, 0)
+			return
+		}
+	}
+	modes := lp.adapter.Terminal().InputModes()
+	modes.HeldButtons = lp.adapter.UnionHeldButtons()
+	if _, _, encErr := vt.Encode(nil, modes, lp.adapter.PointerState(), vtEv); encErr != nil {
+		c.sendFailureLocked(req, wire.Invalid)
+		return
+	}
+	lp.inputQ = append(lp.inputQ, pendingInput{
+		conn:    c,
+		peerID:  c.peerID,
+		watchID: watchID,
+		req:     req,
+		ev:      vtEv,
+	})
+	lp.wakeFlush()
+}
+
+func (c *connEpoch) handleBounds(frame const []byte) error {
+	paneID, req, err := wire.DecodeBounds(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(paneID)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	gen, first, end := lp.adapter.Terminal().HistoryBounds()
+	resFrame, err := wire.AppendHistoryBounds(nil, c.selected, req, wire.HistoryBoundsRes{
+		Pane:       paneID,
+		Generation: gen,
+		First:      first,
+		End:        end,
+	})
+	if err != nil {
+		c.sendFailureLocked(req, wire.Failed)
+		return nil
+	}
+	c.enqueueResultLocked(resFrame, nil)
+	return nil
+}
+
+func encodeHistoryLines(rows []vt.HistoryLine) []wire.LineEnc {
+	out := make([]wire.LineEnc, len(rows))
+	for i, row := range rows {
+		cells := make([]wire.CellEnc, len(row.Cells))
+		for j, cell := range row.Cells {
+			cells[j] = encodeHistoryCell(cell)
+		}
+		out[i] = wire.LineEnc{Wrapped: row.Wrapped, Cells: cells}
+	}
+	return out
+}
+
+func encodeHistoryCell(cell screen.Cell) wire.CellEnc {
+	var cluster []byte
+	if len(cell.Cluster) > 0 {
+		cluster = []byte(cell.Cluster)
+	}
+	return wire.CellEnc{
+		Width: uint8(cell.Width),
+		Link:  cell.Hyperlink,
+		Foreground: wire.Color{
+			Kind:       uint8(cell.Style.Foreground.Kind),
+			RedOrIndex: cell.Style.Foreground.RedOrIndex,
+			Green:      cell.Style.Foreground.Green,
+			Blue:       cell.Style.Foreground.Blue,
+		},
+		Background: wire.Color{
+			Kind:       uint8(cell.Style.Background.Kind),
+			RedOrIndex: cell.Style.Background.RedOrIndex,
+			Green:      cell.Style.Background.Green,
+			Blue:       cell.Style.Background.Blue,
+		},
+		LineColor: wire.Color{
+			Kind:       uint8(cell.Style.UnderlineColor.Kind),
+			RedOrIndex: cell.Style.UnderlineColor.RedOrIndex,
+			Green:      cell.Style.UnderlineColor.Green,
+			Blue:       cell.Style.UnderlineColor.Blue,
+		},
+		Attributes: uint8(cell.Style.Attributes),
+		Underline:  uint8(cell.Style.Underline),
+		Cluster:    cluster,
+	}
+}
+
+func (c *connEpoch) handleRange(frame const []byte) error {
+	r, req, err := wire.DecodeRange(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(r.Pane)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	if aerr := wire.CheckRangeArgs(r, c.selected.Limits.Lines); aerr != nil {
+		c.sendFailureLocked(req, codeOrDefault(aerr, wire.Invalid))
+		return nil
+	}
+	rows, hasRows := lp.adapter.Terminal().HistoryRange(r.Generation, r.First, r.Count)
+	if !hasRows {
+		c.sendFailureLocked(req, wire.StaleRange)
+		return nil
+	}
+	linesFrame, lerr := wire.AppendLines(nil, c.selected, req, wire.LinesReq{
+		Pane:       r.Pane,
+		Generation: r.Generation,
+		First:      r.First,
+		Lines:      encodeHistoryLines(rows),
+	})
+	if lerr != nil {
+		c.sendFailureLocked(req, codeOrDefault(lerr, wire.Failed))
+		return nil
+	}
+	c.enqueueResultLocked(linesFrame, nil)
+	return nil
+}
+
+func (c *connEpoch) handleAcquire(frame const []byte) error {
+	paneID, req, err := wire.DecodeAcquire(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(paneID)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	if lp.exited {
+		c.sendFailureLocked(req, wire.Exited)
+		return nil
+	}
+	if busy, exists := c.leaseBusy[lp.id]; exists && busy {
+		c.sendFailureLocked(req, wire.Busy)
+		return nil
+	}
+	now := h.nowDur()
+	_ = lp.expireLeaseLocked(now)
+	c.leaseBusy[lp.id] = true
+	if lp.lease == nil {
+		lp.grantLeaseToLocked(c, req, now)
+		return nil
+	}
+	lp.waiters = append(lp.waiters, &leaseWaiter{conn: c, reqID: req})
+	return nil
+}
+
+func (c *connEpoch) handleResize(frame const []byte) error {
+	v, req, err := wire.DecodeResize(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(v.Pane)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	if lp.exited {
+		c.sendFailureLocked(req, wire.Exited)
+		return nil
+	}
+	now := h.nowDur()
+	_ = lp.expireLeaseLocked(now)
+	cur := lp.lease
+	if cur == nil || cur.conn != c || cur.leaseID != v.Lease || !cur.started {
+		c.sendFailureLocked(req, wire.NoLease)
+		return nil
+	}
+	if aerr := wire.CheckResizeArgs(v, c.selected.Limits); aerr != nil {
+		c.sendFailureLocked(req, codeOrDefault(aerr, wire.Invalid))
+		return nil
+	}
+	c.applyPaneResizeLocked(lp, v.Size, req, now)
+	return nil
+}
+
+func (c *connEpoch) applyPaneResizeLocked(lp *livePane, sz wire.Size, req uint64, now time.Duration) {
+	newSize := screen.Size{Columns: int(sz.Columns), Rows: int(sz.Rows)}
+	if lp.screen.Size() == newSize {
+		c.sendOKLocked(req, 0)
+		return
+	}
+	if rerr := lp.pty.Resize(sz.Columns, sz.Rows); rerr != nil {
+		c.sendFailureLocked(req, wire.Failed)
+		return
+	}
+	if terr := lp.adapter.Terminal().Resize(newSize); terr != nil {
+		c.sendFailureLocked(req, wire.Failed)
+		return
+	}
+	if snap, serr := lp.adapter.Snapshot(); serr == nil {
+		lp.screen = snap
+		lp.revision++
+	}
+	c.sendOKLocked(req, 0)
+	lp.pushPicturesLocked()
+	c.host.broadcastTreeLocked(now)
+}
+
+func (c *connEpoch) handleRelease(frame const []byte) error {
+	v, req, err := wire.DecodeRelease(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(v.Pane)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	if lp.exited {
+		c.sendFailureLocked(req, wire.Exited)
+		return nil
+	}
+	now := h.nowDur()
+	_ = lp.expireLeaseLocked(now)
+	cur := lp.lease
+	if cur == nil || cur.conn != c || cur.leaseID != v.Lease || !cur.started {
+		c.sendFailureLocked(req, wire.NoLease)
+		return nil
+	}
+	lp.lease = nil
+	c.sendOKLocked(req, 0)
+	lp.endActiveLeaseLocked(cur, wire.Denied)
+	lp.grantNextWaiterLocked(now)
+	return nil
+}
+
+func (c *connEpoch) handleReply(frame const []byte) error {
+	r, req, err := wire.DecodeReply(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(r.Pane)
+	if !ok || lp == nil {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	if lp.exited {
+		c.sendFailureLocked(req, wire.Exited)
+		return nil
+	}
+	sub, hasWatch := lp.watches[c]
+	if !hasWatch || sub.watchID != r.Watch || !sub.hasAck {
+		c.sendFailureLocked(req, wire.NotReady)
+		return nil
+	}
+	if r.Kind == 2 && len(r.Text) != 0 {
+		c.sendFailureLocked(req, wire.Invalid)
+		return nil
+	}
+	av := lp.tracker.View(0)
+	if !av.Authenticated || av.Run != r.Run || av.Prompt.Serial == 0 || av.Prompt.Serial != r.Prompt {
+		c.sendFailureLocked(req, wire.StaleReply)
+		return nil
+	}
+	if aerr := wire.CheckReplyArgs(r); aerr != nil {
+		c.sendFailureLocked(req, wire.Invalid)
+		return nil
+	}
+	allowedMask := uint8(1) << r.Action
+	if lp.promptActions&allowedMask == 0 || r.Kind != lp.promptKind {
+		c.sendFailureLocked(req, wire.Invalid)
+		return nil
+	}
+	now := h.nowDur()
+	_, _ = lp.tracker.ChannelUpdate(agent.ChannelReport{Run: r.Run, Label: agent.Working}, now)
+	c.sendOKLocked(req, 0)
+	h.broadcastTreeLocked(now)
+	return nil
+}
+
+func (c *connEpoch) handleSeen(frame const []byte) error {
+	v, req, err := wire.DecodeSeen(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	id := session.ID(v.Pane)
+	pn := h.inst.Tree().Pane(id)
+	lp, hasLP := h.panes[id]
+	if pn == nil || !hasLP {
+		c.sendFailureLocked(req, wire.Denied)
+		return nil
+	}
+	changed := lp.tracker.Seen(0, v.Run, v.Completion)
+	c.sendOKLocked(req, 0)
+	if changed {
+		h.broadcastTreeLocked(h.nowDur())
+	}
+	return nil
+}
+
+func (c *connEpoch) handleAck(frame const []byte) error {
+	paneID, watchID, base, target, err := wire.DecodeAck(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(paneID)
+	if !ok || lp == nil {
+		return nil
+	}
+	sub, exists := lp.watches[c]
+	if !exists || sub.watchID != watchID || !sub.inFlight {
+		return nil
+	}
+	if sub.flightBase != base || sub.flightTarget != target {
+		return nil
+	}
+	sub.inFlight = false
+	sub.hasAck = true
+	sub.ackedRev = sub.flightTarget
+	sub.ackedState = sub.flightState
+	if lp.revision > sub.ackedRev {
+		if !lp.sendNextPictureLocked(c, sub) {
+			delete(lp.watches, c)
+			lp.adapter.EndWatch(c.peerID)
+			lp.failQueuedInputsForConnWatchLocked(c, watchID, wire.NotReady)
+			h.broadcastTreeLocked(h.nowDur())
+		}
+	}
+	return nil
+}
+
+func (c *connEpoch) handleReject(frame const []byte) error {
+	paneID, watchID, base, target, err := wire.DecodeReject(frame, c.selected)
+	if err != nil {
+		return err
+	}
+	h := c.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lp, ok := c.readableUnparkedPaneLocked(paneID)
+	if !ok || lp == nil {
+		return nil
+	}
+	sub, exists := lp.watches[c]
+	if !exists || sub.watchID != watchID || !sub.inFlight {
+		return nil
+	}
+	if sub.flightBase != base || sub.flightTarget != target {
+		return nil
+	}
+	if base == 0 {
+		return wire.Invalid
+	}
+	sub.inFlight = false
+	sub.forceFull = true
+	if !lp.sendNextPictureLocked(c, sub) {
+		delete(lp.watches, c)
+		lp.adapter.EndWatch(c.peerID)
+		lp.failQueuedInputsForConnWatchLocked(c, watchID, wire.NotReady)
+		h.broadcastTreeLocked(h.nowDur())
+	}
+	return nil
+}

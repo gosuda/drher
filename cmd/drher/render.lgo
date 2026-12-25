@@ -1,0 +1,188 @@
+package main
+
+import (
+	"encoding/hex"
+	"strconv"
+	"strings"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/tailnet"
+	"github.com/gosuda/drher/wire"
+)
+
+func escapeField(s string) string {
+	return string(EscapeInto(nil, s))
+}
+
+func paneStatusLabel(status uint8) string {
+	if status == 1 {
+		return "exited"
+	}
+	return "running"
+}
+
+func agentLabelName(label uint8) string {
+	switch agent.Label(label) {
+	case agent.NeedsYou:
+		return "needs_you"
+	case agent.Working:
+		return "working"
+	case agent.Done:
+		return "done"
+	case agent.Quiet:
+		return "quiet"
+	case agent.Exited:
+		return "exited"
+	default:
+		return "unknown"
+	}
+}
+
+func renderListPlain(ts client.TreeState, inst wire.Token, dest Destination) string {
+	var b strings.Builder
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			pHandle := FormatHandle(makeHandle(KindProject, pr.ID, inst, dest))
+			for _, pn := range pr.Panes {
+				h := FormatHandle(makeHandle(KindPane, pn.ID, inst, dest))
+				b.WriteString(h + "\t" + pHandle + "\t" + paneStatusLabel(pn.Status) + "\t" +
+					agentLabelName(pn.Agent.Label) + "\t" + escapeField(pr.Name) + "\n")
+			}
+		}
+		for _, pk := range sc.Parks {
+			h := FormatHandle(makeHandle(KindPark, pk.ID, inst, dest))
+			b.WriteString(h + "\tparked\t" + strconv.Itoa(int(pk.RemainingMs)) + "ms\n")
+		}
+	}
+	return b.String()
+}
+
+func renderListJSON(ts client.TreeState, inst wire.Token, dest Destination) string {
+	var b strings.Builder
+	b.WriteString(`{"instance":` + jsonQuote(hex.EncodeToString(inst[:])) + `,"projects":[`)
+	firstProj := true
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			if !firstProj {
+				b.WriteByte(',')
+			}
+			firstProj = false
+			appendProjectJSON(&b, pr, inst, dest)
+		}
+	}
+	b.WriteString(`],"parks":[`)
+	firstPark := true
+	for _, sc := range ts.Scopes {
+		for _, pk := range sc.Parks {
+			if !firstPark {
+				b.WriteByte(',')
+			}
+			firstPark = false
+			appendParkJSON(&b, pk, inst, dest)
+		}
+	}
+	b.WriteString("]}\n")
+	return b.String()
+}
+
+func appendProjectJSON(b *strings.Builder, pr client.ProjectState, inst wire.Token, dest Destination) {
+	pHandle := FormatHandle(makeHandle(KindProject, pr.ID, inst, dest))
+	b.WriteString(`{"handle":` + jsonQuote(pHandle) + `,"name":` + jsonQuote(pr.Name) + `,"views":[`)
+	for i, vw := range pr.Views {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		vHandle := FormatHandle(makeHandle(KindView, vw.ID, inst, dest))
+		b.WriteString(`{"handle":` + jsonQuote(vHandle) + `,"name":` + jsonQuote(vw.Name) + `}`)
+	}
+	b.WriteString(`],"panes":[`)
+	for i, pn := range pr.Panes {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		h := FormatHandle(makeHandle(KindPane, pn.ID, inst, dest))
+		b.WriteString(`{"handle":` + jsonQuote(h) +
+			`,"status":` + jsonQuote(paneStatusLabel(pn.Status)) +
+			`,"agent":` + jsonQuote(agentLabelName(pn.Agent.Label)) +
+			`,"agent_name":` + jsonQuote(pn.Agent.Name) + `}`)
+	}
+	b.WriteString(`]}`)
+}
+
+func appendParkJSON(b *strings.Builder, pk client.ParkState, inst wire.Token, dest Destination) {
+	pHandle := FormatHandle(makeHandle(KindPark, pk.ID, inst, dest))
+	tKind := sessionKindToHandle(pk.Kind)
+	tHandle := FormatHandle(makeHandle(tKind, pk.Target, inst, dest))
+	b.WriteString(`{"handle":` + jsonQuote(pHandle) +
+		`,"kind":` + jsonQuote(tKind.String()) +
+		`,"target":` + jsonQuote(tHandle) +
+		`,"remaining_ms":` + strconv.Itoa(int(pk.RemainingMs)) + `}`)
+}
+
+func renderSendJSON(pane Handle, count int) string {
+	return `{"pane":` + jsonQuote(FormatHandle(pane)) + `,"events":` + strconv.Itoa(count) + "}\n"
+}
+
+func renderMachinesPlain(st tailnet.Status) string {
+	var b strings.Builder
+	appendMachinePlain(&b, "self", st.Self())
+	for m := range st.Peers() {
+		appendMachinePlain(&b, "peer", m)
+	}
+	return b.String()
+}
+
+func appendMachinePlain(b *strings.Builder, role string, m tailnet.Machine) {
+	state := "offline"
+	if m.Online() {
+		state = "online"
+	}
+	if m.Expired() {
+		state += ",expired"
+	}
+	addr := m.DNSName()
+	if addr == "" {
+		for a := range m.Addresses() {
+			addr = a.String()
+			break
+		}
+	}
+	b.WriteString(role + "\t" + escapeField(m.Name().Raw()) + "\t" + escapeField(addr) + "\t" +
+		escapeField(m.OS().Raw()) + "\t" + state + "\n")
+}
+
+func renderMachinesJSON(st tailnet.Status) string {
+	var b strings.Builder
+	b.WriteString(`{"self":`)
+	appendMachineJSON(&b, st.Self())
+	b.WriteString(`,"peers":[`)
+	first := true
+	for m := range st.Peers() {
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
+		appendMachineJSON(&b, m)
+	}
+	b.WriteString("]}\n")
+	return b.String()
+}
+
+func appendMachineJSON(b *strings.Builder, m tailnet.Machine) {
+	b.WriteString(`{"name":` + jsonQuote(m.Name().Raw()) +
+		`,"dns_name":` + jsonQuote(m.DNSName()) +
+		`,"os":` + jsonQuote(m.OS().Raw()) +
+		`,"online":` + strconv.FormatBool(m.Online()) +
+		`,"expired":` + strconv.FormatBool(m.Expired()) +
+		`,"addresses":[`)
+	first := true
+	for a := range m.Addresses() {
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
+		b.WriteString(jsonQuote(a.String()))
+	}
+	b.WriteString(`]}`)
+}

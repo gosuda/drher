@@ -1,0 +1,9 @@
+// Package runtime implements the Linux version-1 drher Host daemon.
+//
+// A Host owns one session.Instance, supervises child PTY processes wrapped in
+// vt.PaneAdapter and agent.Tracker, authenticates local Unix-socket peers via
+// SO_PEERCRED, enforces the 64-slot host command window and monotonic epoch
+// fencing, streams screen Pictures under single-flight Ack/Reject credit,
+// manages 30-second size leases, serves retained scrollback history ranges,
+// and coordinates graceful daemon shutdown.
+package runtime

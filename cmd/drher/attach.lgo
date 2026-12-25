@@ -1,0 +1,480 @@
+package main
+
+import (
+	"context"
+	"io"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+var attachRunner = defaultAttachRunner
+
+func execAttach(r ReqAttach, stdin io.Reader, o output) ExitCode {
+	folder, ok := resolveOpenFolder(r.Folder, r.Target.Present())
+	if !ok {
+		return o.fail(diagnostic{ExitFailed, "Failed", "cannot resolve folder"})
+	}
+	affinity := persistentAffinityPrefix(r.Target, stdin, o.stdout)
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	peer, diag := dialTargetPeerWithAffinity(ctx, r.Target, client.ModePersistent, affinity, nil)
+	cancel()
+	if diag.name != "" {
+		return o.fail(diag)
+	}
+	defer peer.Close()
+	if d := attachRunner(peer, folder, r.Target, stdin, o); d.name != "" {
+		return o.fail(d)
+	}
+	return ExitOK
+}
+
+func defaultAttachRunner(peer *client.Peer, folder string, dest Destination, stdin io.Reader, o output) diagnostic {
+	inFile, isInTTY := asTerminalFile(stdin)
+	outFile, isOutTTY := asTerminalFile(o.stdout)
+	sz := attachTermSize(outFile, isOutTTY)
+
+	bootCtx, bootCancel := context.WithTimeout(context.Background(), cliCommandTimeout)
+	paneID, watchID, err := bootstrapAttachPane(bootCtx, peer, folder, dest.Present(), sz)
+	bootCancel()
+	if err != nil {
+		return mapWireError(err, fallbackUnreached(dest))
+	}
+
+	if isInTTY && inFile != nil {
+		inFD := int(inFile.Fd())
+		orig, rerr := enterAttachRaw(inFD)
+		if rerr != nil {
+			return diagnostic{ExitFailed, "Failed", "cannot configure terminal"}
+		}
+		defer restoreAttachRaw(inFD, orig)
+	}
+	if isOutTTY {
+		_, _ = io.WriteString(o.stdout, "\x1b[?1049h\x1b[?25l\x1b[2J")
+		defer func() {
+			_, _ = io.WriteString(o.stdout, "\x1b[0m\x1b[?25h\x1b[?1049l")
+		}()
+	}
+
+	time.AfterFunc(0, func() {
+		resizeAttachPane(peer, paneID, sz)
+	})
+	_ = runAttachedSession(peer, paneID, watchID, stdin, inFile, isInTTY, outFile, isOutTTY, o.stdout)
+	detachCtx, detachCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = peer.Detach(detachCtx)
+	detachCancel()
+	return diagnostic{}
+}
+
+func asTerminalFile(rw any) (*os.File?, bool) {
+	if rw == nil {
+		return nil, false
+	}
+	f, ok := rw.(*os.File)
+	if !ok {
+		return nil, false
+	}
+	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+	return f, err == nil
+}
+
+func attachTermSize(outFile *os.File?, isTTY bool) wire.Size {
+	if !isTTY || outFile == nil {
+		return defaultPaneSize()
+	}
+	ws, err := unix.IoctlGetWinsize(int(outFile.Fd()), unix.TIOCGWINSZ)
+	if err != nil || ws.Col == 0 || ws.Row == 0 {
+		return defaultPaneSize()
+	}
+	return wire.Size{Columns: ws.Col, Rows: ws.Row}
+}
+
+func enterAttachRaw(fd int) (*unix.Termios, error) {
+	orig, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
+		return nil, err
+	}
+	raw := *orig
+	raw.Iflag &^= unix.BRKINT | unix.ICRNL | unix.INPCK | unix.ISTRIP | unix.IXON
+	raw.Oflag &^= unix.OPOST
+	raw.Cflag |= unix.CS8
+	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.IEXTEN | unix.ISIG
+	raw.Cc[unix.VMIN] = 1
+	raw.Cc[unix.VTIME] = 0
+	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
+		return nil, err
+	}
+	return orig, nil
+}
+
+func restoreAttachRaw(fd int, orig *unix.Termios?) {
+	if orig != nil {
+		_ = unix.IoctlSetTermios(fd, unix.TCSETS, orig)
+	}
+}
+
+func bootstrapAttachPane(ctx context.Context, peer *client.Peer, folder string, remote bool, sz wire.Size) (uint64, uint64, error) {
+	ts, err := peer.WaitTree(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	var targetProj uint64
+	if folder != "" {
+		projID, oerr := peer.Open(ctx, ts.ScopeLayout(0), folder, "", sz)
+		if oerr != nil {
+			return 0, 0, oerr
+		}
+		targetProj = projID
+	} else if firstExistingPane(ts, 0) == 0 {
+		defFolder, ok := resolveOpenFolder("", remote)
+		if !ok {
+			defFolder = "/"
+		}
+		projID, oerr := peer.Open(ctx, ts.ScopeLayout(0), defFolder, "", sz)
+		if oerr != nil {
+			return 0, 0, oerr
+		}
+		targetProj = projID
+	}
+	paneID, err := waitAttachPaneInTree(ctx, peer, targetProj)
+	if err != nil {
+		return 0, 0, err
+	}
+	watchID, err := peer.Watch(ctx, paneID)
+	if err != nil {
+		return 0, 0, err
+	}
+	if _, err := peer.WaitPicture(ctx, paneID); err != nil {
+		return 0, 0, err
+	}
+	return paneID, watchID, nil
+}
+
+func waitAttachPaneInTree(ctx context.Context, peer *client.Peer, projID uint64) (uint64, error) {
+	for {
+		seq := peer.TreeSeq()
+		if ts, ok := peer.Tree(); ok {
+			if pid := firstExistingPane(ts, projID); pid != 0 {
+				return pid, nil
+			}
+		}
+		if _, err := peer.WaitTreeAfter(ctx, seq); err != nil {
+			return 0, err
+		}
+	}
+}
+
+func firstExistingPane(ts client.TreeState, projID uint64) uint64 {
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			if projID != 0 && pr.ID != projID {
+				continue
+			}
+			for _, pn := range pr.Panes {
+				if pn.Status == 0 {
+					return pn.ID
+				}
+			}
+			if len(pr.Panes) > 0 {
+				return pr.Panes[0].ID
+			}
+		}
+	}
+	return 0
+}
+
+func resizeAttachPane(peer *client.Peer, paneID uint64, sz wire.Size) {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	grant, err := peer.Acquire(ctx, paneID)
+	if err != nil {
+		return
+	}
+	_ = peer.Resize(ctx, paneID, grant.Lease, sz)
+	_ = peer.Release(ctx, paneID, grant.Lease)
+}
+
+func runAttachedSession(
+	peer *client.Peer,
+	paneID, watchID uint64,
+	stdin io.Reader,
+	inFile *os.File?,
+	isInTTY bool,
+	outFile *os.File?,
+	isOutTTY bool,
+	stdout io.Writer,
+) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	inCh := make(chan []byte, 16)
+	go group (ctx) {
+		go {
+			pumpAttachInput(ctx, stdin, inFile, isInTTY, inCh)
+		}
+		driveAttachedLoop(ctx, cancel, peer, paneID, watchID, inCh, outFile, isOutTTY, stdout)
+	}
+	return nil
+}
+
+func pumpAttachInput(ctx context.Context, stdin io.Reader, inFile *os.File?, isInTTY bool, out chan<- []byte) {
+	defer close(out)
+	if stdin == nil {
+		return
+	}
+	var buf [256]byte
+	if isInTTY && inFile != nil {
+		fd := int(inFile.Fd())
+		for ctx.Err() == nil {
+			pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			n, err := unix.Poll(pfd, 50)
+			if err != nil {
+				if err == syscall.EINTR {
+					continue
+				}
+				return
+			}
+			if n == 0 || pfd[0].Revents&unix.POLLIN == 0 {
+				continue
+			}
+			nr, rerr := unix.Read(fd, buf[:])
+			if nr > 0 {
+				cp := make([]byte, nr)
+				copy(cp, buf[:nr])
+				out <- cp
+			}
+			if rerr != nil {
+				return
+			}
+		}
+		return
+	}
+	for ctx.Err() == nil {
+		nr, rerr := stdin.Read(buf[:])
+		if nr > 0 {
+			cp := make([]byte, nr)
+			copy(cp, buf[:nr])
+			out <- cp
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+func driveAttachedLoop(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	peer *client.Peer,
+	paneID, watchID uint64,
+	inCh <-chan []byte,
+	outFile *os.File?,
+	isOutTTY bool,
+	stdout io.Writer,
+) {
+	winch := make(chan os.Signal, 1)
+	if isOutTTY {
+		signal.Notify(winch, syscall.SIGWINCH)
+		defer signal.Stop(winch)
+	}
+
+	var lastRev uint64
+	paintIfNewer := func() {
+		wp, ok := peer.Screen(paneID)
+		if !ok || !wp.Ready || wp.Revision == lastRev {
+			return
+		}
+		lastRev = wp.Revision
+		_, _ = stdout.Write(renderAttachedScreen(wp.Screen))
+	}
+	paintIfNewer()
+
+	var pending []byte
+	for {
+		updates := peer.Updates()
+		select {
+		case <-ctx.Done():
+			return
+		case <-peer.Done():
+			cancel()
+			return
+		case <-winch:
+			sz := attachTermSize(outFile, isOutTTY)
+			time.AfterFunc(0, func() {
+				resizeAttachPane(peer, paneID, sz)
+			})
+		case <-updates:
+			paintIfNewer()
+			if ts, ok := peer.Tree(); ok {
+				if pn, _, _, found := ts.FindPane(paneID); !found || pn.Status == 1 {
+					cancel()
+					return
+				}
+			}
+		case chunk, ok := <-inCh:
+			if !ok {
+				if len(pending) > 0 {
+					_ = flushAttachedInput(ctx, peer, paneID, watchID, pending, true)
+				}
+				cancel()
+				return
+			}
+			pending = append(pending, chunk...)
+			rem, detach := dispatchAttachedBytes(ctx, peer, paneID, watchID, pending, false)
+			pending = rem
+			if detach {
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+func flushAttachedInput(ctx context.Context, peer *client.Peer, paneID, watchID uint64, buf []byte, eof bool) bool {
+	_, detach := dispatchAttachedBytes(ctx, peer, paneID, watchID, buf, eof)
+	return detach
+}
+
+func dispatchAttachedBytes(ctx context.Context, peer *client.Peer, paneID, watchID uint64, data []byte, eof bool) ([]byte, bool) {
+	i := 0
+	for i < len(data) {
+		if data[i] == 0x1d {
+			return nil, true
+		}
+		ev, step, needMore := decodeOneAttachEvent(data[i:], eof)
+		if needMore {
+			rem := make([]byte, len(data)-i)
+			copy(rem, data[i:])
+			return rem, false
+		}
+		sendCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = peer.SendInput(sendCtx, wire.Input{Pane: paneID, Watch: watchID, Event: ev})
+		cancel()
+		i += step
+	}
+	return nil, false
+}
+
+func decodeOneAttachEvent(data []byte, eof bool) (wire.Event, int, bool) {
+	b := data[0]
+	switch {
+	case b == '\r' || b == '\n':
+		return attachNamedKey("Enter", 0), 1, false
+	case b == '\t':
+		return attachNamedKey("Tab", 0), 1, false
+	case b == 0x7f || b == 0x08:
+		return attachNamedKey("Backspace", 0), 1, false
+	case b == 0x1b:
+		return decodeAttachEscape(data, eof)
+	case b >= 1 && b <= 26:
+		ch := 'a' + rune(b-1)
+		w3c := "Key" + string('A'+byte(b-1))
+		return wire.Event{
+			Tag: 0,
+			Key: wire.Key{
+				Action:    uint8(vt.KeyPress),
+				Key:       const []byte(w3c),
+				Mods:      uint16(vt.Ctrl),
+				Text:      const []byte(string(ch)),
+				Unshifted: uint32(ch),
+			},
+		}, 1, false
+	default:
+		if !utf8.FullRune(data) && !eof {
+			return wire.Event{}, 0, true
+		}
+		r, n := utf8.DecodeRune(data)
+		if r == utf8.RuneError || r < 0x20 {
+			return attachNamedKey("Unidentified", 0), 1, false
+		}
+		return wire.Event{Tag: 3, Commit: const []byte(string(r))}, n, false
+	}
+}
+
+func decodeAttachEscape(data []byte, eof bool) (wire.Event, int, bool) {
+	if len(data) == 1 {
+		if !eof {
+			return wire.Event{}, 0, true
+		}
+		return attachNamedKey("Escape", 0), 1, false
+	}
+	if data[1] == '[' {
+		if len(data) < 3 {
+			if !eof {
+				return wire.Event{}, 0, true
+			}
+			return attachNamedKey("Escape", 0), 1, false
+		}
+		switch data[2] {
+		case 'A':
+			return attachNamedKey("ArrowUp", 0), 3, false
+		case 'B':
+			return attachNamedKey("ArrowDown", 0), 3, false
+		case 'C':
+			return attachNamedKey("ArrowRight", 0), 3, false
+		case 'D':
+			return attachNamedKey("ArrowLeft", 0), 3, false
+		case 'H':
+			return attachNamedKey("Home", 0), 3, false
+		case 'F':
+			return attachNamedKey("End", 0), 3, false
+		case 'Z':
+			return attachNamedKey("Tab", uint16(vt.Shift)), 3, false
+		}
+	}
+	return attachNamedKey("Escape", 0), 1, false
+}
+
+func attachNamedKey(w3c string, mods uint16) wire.Event {
+	return wire.Event{
+		Tag: 0,
+		Key: wire.Key{
+			Action: uint8(vt.KeyPress),
+			Key:    const []byte(w3c),
+			Mods:   mods,
+		},
+	}
+}
+
+func renderAttachedScreen(st screen.State) []byte {
+	sz := st.Size()
+	out := make([]byte, 0, sz.Columns*sz.Rows*2+64)
+	out = append(out, "\x1b[?25l\x1b[H"...)
+	for r := range sz.Rows {
+		if r > 0 {
+			out = append(out, "\r\n"...)
+		}
+		row := st.Row(r)
+		for c := 0; c < len(row); c++ {
+			cell := row[c]
+			if cell.Width == screen.WideTail {
+				continue
+			}
+			if cell.Cluster == "" {
+				out = append(out, ' ')
+			} else {
+				out = append(out, cell.Cluster...)
+			}
+		}
+		out = append(out, "\x1b[K"...)
+	}
+	cur := st.Metadata().Cursor
+	if cur.Visible {
+		out = append(out, "\x1b["...)
+		out = strconv.AppendInt(out, int64(cur.Row+1), 10)
+		out = append(out, ';')
+		out = strconv.AppendInt(out, int64(cur.Column+1), 10)
+		out = append(out, "H\x1b[?25h"...)
+	}
+	return out
+}

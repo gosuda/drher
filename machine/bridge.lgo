@@ -1,0 +1,203 @@
+package machine
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os/exec"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+const bridgeDialTimeout = 10 * time.Second
+
+type sshBridgeStream struct {
+	stdin     io.WriteCloser
+	stdout    io.Reader
+	sess      *ssh.Session
+	sshClient *ssh.Client
+	netConn   net.Conn
+	signers   *IdentitySet
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (b *sshBridgeStream) Read(p []byte) (int, error) {
+	return b.stdout.Read(p)
+}
+
+func (b *sshBridgeStream) Write(p []byte) (int, error) {
+	return b.stdin.Write(p)
+}
+
+func (b *sshBridgeStream) CloseWrite() error {
+	return b.stdin.Close()
+}
+
+func (b *sshBridgeStream) Close() error {
+	b.closeOnce.Do(func() {
+		e1 := b.stdin.Close()
+		e2 := b.sess.Close()
+		e3 := b.sshClient.Close()
+		e4 := b.netConn.Close()
+		e5 := b.signers.Close()
+		b.closeErr = errors.Join(e1, e2, e3, e4, e5)
+	})
+	return b.closeErr
+}
+
+// ResolveDestination resolves rawDest ("user@host:port" or an OpenSSH alias)
+// for remoteCmd without invoking external ssh when user and port are explicit
+// and OpenSSH is absent.
+func ResolveDestination(ctx context.Context, rawDest, remoteCmd string) (Target, error) {
+	sshPath, err := exec.LookPath("ssh")
+	if err == nil {
+		return Resolver{Program: sshPath}.Resolve(ctx, rawDest, remoteCmd)
+	}
+	return Parse(rawDest)
+}
+
+// ConnectBridge opens an authenticated SSH exec channel running remoteCmd on
+// rawDest and returns its bidirectional byte stream.
+func ConnectBridge(ctx context.Context, rawDest, ownTrustPath, agentSocket, remoteCmd string) (io.ReadWriteCloser, error) {
+	target, err := ResolveDestination(ctx, rawDest, remoteCmd)
+	if err != nil {
+		return nil, err
+	}
+	trust, err := target.OpenTrust(ownTrustPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := target.ClientConfig(trust)
+	if err != nil {
+		return nil, err
+	}
+	var sockOpt string?
+	if agentSocket != "" {
+		sockOpt = agentSocket
+	}
+	signers, err := target.Keys(sockOpt).Signers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfg.AuthCallback = signers.Next
+	cfg.Timeout = bridgeDialTimeout
+
+	dialer := net.Dialer{Timeout: bridgeDialTimeout}
+	netConn, err := dialer.DialContext(ctx, "tcp", target.Address())
+	if err != nil {
+		_ = signers.Close()
+		return nil, err
+	}
+	var cancelWG sync.WaitGroup
+	cancelWG.Add(1)
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer cancelWG.Done()
+		_ = netConn.Close()
+	})
+	stream, setupErr := setupSSHBridge(netConn, target.Address(), &cfg, signers, remoteCmd)
+	if !stopCancel() {
+		cancelWG.Wait()
+		if stream != nil {
+			_ = stream.Close()
+		}
+		_ = signers.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, net.ErrClosed
+	}
+	if setupErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, setupErr
+	}
+	return stream, nil
+}
+
+func setupSSHBridge(netConn net.Conn, addr string, cfg *ssh.ClientConfig, signers *IdentitySet, remoteCmd string) (io.ReadWriteCloser, error) {
+	cc, chans, reqs, err := ssh.NewClientConn(netConn, addr, cfg)
+	if err != nil {
+		_ = netConn.Close()
+		_ = signers.Close()
+		return nil, err
+	}
+	return startBridgeSession(ssh.NewClient(cc, chans, reqs), netConn, signers, remoteCmd)
+}
+
+func startBridgeSession(sshClient *ssh.Client, netConn net.Conn, signers *IdentitySet, remoteCmd string) (io.ReadWriteCloser, error) {
+	sess, err := sshClient.NewSession()
+	if err != nil {
+		_ = sshClient.Close()
+		_ = netConn.Close()
+		_ = signers.Close()
+		return nil, err
+	}
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		_ = sshClient.Close()
+		_ = netConn.Close()
+		_ = signers.Close()
+		return nil, err
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = sess.Close()
+		_ = sshClient.Close()
+		_ = netConn.Close()
+		_ = signers.Close()
+		return nil, err
+	}
+	if err := sess.Start(remoteCmd); err != nil {
+		_ = stdin.Close()
+		_ = sess.Close()
+		_ = sshClient.Close()
+		_ = netConn.Close()
+		_ = signers.Close()
+		return nil, err
+	}
+	return &sshBridgeStream{
+		stdin:     stdin,
+		stdout:    stdout,
+		sess:      sess,
+		sshClient: sshClient,
+		netConn:   netConn,
+		signers:   signers,
+	}, nil
+}
+
+// RunRemoteCommand executes remoteCmd on rawDest and waits for exit status 0
+// while honoring ctx cancellation throughout output drain and command exit.
+func RunRemoteCommand(ctx context.Context, rawDest, ownTrustPath, agentSocket, remoteCmd string) error {
+	stream, err := ConnectBridge(ctx, rawDest, ownTrustPath, agentSocket, remoteCmd)
+	if err != nil {
+		return err
+	}
+	bs, ok := stream.(*sshBridgeStream)
+	if !ok {
+		return stream.Close()
+	}
+	var cancelWG sync.WaitGroup
+	cancelWG.Add(1)
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer cancelWG.Done()
+		_ = bs.Close()
+	})
+	_ = bs.stdin.Close()
+	_, _ = io.Copy(io.Discard, bs.stdout)
+	waitErr := bs.sess.Wait()
+	_ = bs.Close()
+	if !stopCancel() {
+		cancelWG.Wait()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	return waitErr
+}

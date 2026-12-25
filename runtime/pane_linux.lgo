@@ -1,0 +1,599 @@
+//go:build linux
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/pty"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+type watchSub struct {
+	conn         *connEpoch
+	watchID      uint64
+	inFlight     bool
+	flightBase   uint64
+	flightTarget uint64
+	flightState  screen.State
+	hasAck       bool
+	ackedRev     uint64
+	ackedState   screen.State
+	forceFull    bool
+}
+
+type activeLease struct {
+	conn         *connEpoch
+	leaseID      uint64
+	started      bool
+	canceled     bool
+	canceledCode wire.Code
+	expiresAt    time.Duration
+}
+
+type leaseWaiter struct {
+	conn  *connEpoch
+	reqID uint64
+}
+
+type pendingInput struct {
+	conn    *connEpoch
+	peerID  uint64
+	watchID uint64
+	req     uint64
+	ev      vt.InputEvent
+}
+
+type livePane struct {
+	host    *Host
+	id      session.ID
+	folder  string
+	pty     *pty.Session
+	adapter *vt.PaneAdapter
+	tracker agent.Tracker
+
+	promptKind    uint8
+	promptActions uint8
+
+	screen   screen.State
+	revision uint64
+	exited   bool
+
+	watches  map[*connEpoch]*watchSub
+	peerFits map[*connEpoch]bool
+	inputQ   []pendingInput
+	lease    *activeLease?
+	waiters  []*leaseWaiter
+
+	paneCtx    context.Context
+	paneCancel context.CancelFunc
+	flushWake  chan struct{}
+	doneWg     sync.WaitGroup
+	closeOnce  sync.Once
+}
+
+func (h *Host) spawnLivePane(launch session.Launch) (*livePane, error) {
+	bin, ok := resolveProgramBinary(launch.Start.Program, h.defaultShell)
+	if !ok {
+		return nil, wire.Invalid
+	}
+	cols := uint16(launch.Start.Size.Columns)
+	rows := uint16(launch.Start.Size.Rows)
+	paneCtx, paneCancel := context.WithCancel(context.Background())
+	lp := &livePane{
+		host:          h,
+		id:            launch.Pane,
+		folder:        launch.Folder,
+		tracker:       agent.NewTracker(agent.LaunchApproved),
+		promptKind:    1,
+		promptActions: 0x01,
+		watches:       make(map[*connEpoch]*watchSub),
+		peerFits:      make(map[*connEpoch]bool),
+		paneCtx:       paneCtx,
+		paneCancel:    paneCancel,
+		flushWake:     make(chan struct{}, 1),
+	}
+	adapter, err := vt.NewPaneAdapter(
+		screen.Size{Columns: int(cols), Rows: int(rows)},
+		func(payload []byte) {
+			lp.onOSC7501(string(payload))
+		},
+	)
+	if err != nil {
+		paneCancel()
+		return nil, wire.Failed
+	}
+	initSnap, err := adapter.Snapshot()
+	if err != nil {
+		paneCancel()
+		return nil, wire.Failed
+	}
+	sess, err := pty.StartConfig(pty.Config{
+		Name: bin,
+		Dir:  launch.Folder,
+		Env:  h.baseEnv,
+		Cols: cols,
+		Rows: rows,
+	})
+	if err != nil {
+		paneCancel()
+		return nil, wire.Failed
+	}
+	lp.pty = sess
+	lp.adapter = adapter
+	lp.screen = initSnap
+	lp.revision = 1
+	return lp, nil
+}
+
+func (lp *livePane) startLoops() {
+	lp.doneWg.Add(3)
+	time.AfterFunc(0, func() {
+		defer lp.doneWg.Done()
+		lp.readPTYLoop()
+	})
+	time.AfterFunc(0, func() {
+		defer lp.doneWg.Done()
+		lp.flushPTYLoop()
+	})
+	time.AfterFunc(0, func() {
+		defer lp.doneWg.Done()
+		lp.waitExitLoop()
+	})
+}
+
+func (lp *livePane) closePTY() {
+	lp.closeOnce.Do(func() {
+		lp.paneCancel()
+		_ = lp.pty.Close()
+	})
+	lp.doneWg.Wait()
+}
+
+func (lp *livePane) wakeFlush() {
+	select {
+	case lp.flushWake <- struct{}{}:
+	default:
+	}
+}
+
+func (lp *livePane) onOSC7501(body string) {
+	rep, err := agent.ParseOSC7501(body)
+	if err != nil {
+		return
+	}
+	now := lp.host.nowDur()
+	switch rep.Kind {
+	case agent.KindPermission:
+		lp.promptKind = 2
+		lp.promptActions = 0x06
+	default:
+		lp.promptKind = 1
+		lp.promptActions = 0x01
+	}
+	lp.tracker.ObserveTerminal(rep, int32(lp.pty.Pid()), now)
+}
+
+func (lp *livePane) encodeAgentView(av agent.View) wire.AgentEnc {
+	if av.Run == 0 || av.Label >= agent.Unknown {
+		return wire.AgentEnc{Label: uint8(agent.Unknown)}
+	}
+	ag := wire.AgentEnc{
+		Run:           av.Run,
+		Name:          const []byte(av.Name),
+		Label:         uint8(av.Label),
+		Completion:    av.Completion,
+		Authenticated: av.Authenticated,
+	}
+	if av.Authenticated && av.Prompt.Serial != 0 && av.Label == agent.NeedsYou {
+		ag.Prompt = wire.PromptEnc{
+			Serial:   av.Prompt.Serial,
+			Kind:     lp.promptKind,
+			Actions:  lp.promptActions,
+			Question: const []byte(av.Prompt.Question),
+		}
+	}
+	return ag
+}
+
+func (lp *livePane) readPTYLoop() {
+	buf := make([]byte, 16384)
+	for {
+		n, err := lp.pty.Read(buf)
+		if n > 0 {
+			lp.ingestOutput(buf[:n])
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			return
+		}
+	}
+}
+
+func (lp *livePane) ingestOutput(chunk []byte) {
+	h := lp.host
+	h.mu.Lock()
+	prevDropped := lp.adapter.DroppedReplies()
+	prevView := lp.tracker.View(0)
+	lp.adapter.FeedOutput(chunk)
+	_ = lp.adapter.FlushWrites(lp.pty.WriteOnce)
+	if !lp.adapter.HasPendingWrites() && len(lp.inputQ) > 0 {
+		lp.drainQueuedInputsLocked()
+	}
+	if lp.adapter.HasPendingWrites() || len(lp.inputQ) > 0 {
+		lp.wakeFlush()
+	}
+	snap, err := lp.adapter.Snapshot()
+	screenChanged := err == nil && !screen.Equal(lp.screen, snap)
+	if screenChanged {
+		lp.screen = snap
+		lp.revision++
+		lp.pushPicturesLocked()
+	}
+	now := h.nowDur()
+	if lp.adapter.DroppedReplies() != prevDropped || lp.tracker.View(0) != prevView {
+		h.broadcastTreeLocked(now)
+	} else if screenChanged {
+		lp.notifyPeerFitsChangesLocked(now)
+	}
+	h.mu.Unlock()
+}
+
+func (lp *livePane) notifyPeerFitsChangesLocked(now time.Duration) {
+	h := lp.host
+	for c := range h.conns {
+		if !c.admitted {
+			continue
+		}
+		fits := lp.fullFits(c.selected)
+		prev, seen := lp.peerFits[c]
+		if !seen || prev != fits {
+			h.queueTreeForConnLocked(c, now)
+		}
+	}
+}
+
+func (lp *livePane) flushPTYLoop() {
+	for {
+		select {
+		case <-lp.host.stopCh:
+			return
+		case <-lp.paneCtx.Done():
+			return
+		case <-lp.flushWake:
+		}
+		waitCtx, cancel := context.WithTimeout(lp.paneCtx, 2*time.Second)
+		werr := lp.pty.WaitWritable(waitCtx)
+		cancel()
+		if werr != nil {
+			if lp.paneCtx.Err() != nil {
+				return
+			}
+			if errors.Is(werr, context.DeadlineExceeded) || errors.Is(werr, os.ErrDeadlineExceeded) {
+				lp.host.mu.Lock()
+				stillPending := !lp.exited && (lp.adapter.HasPendingWrites() || len(lp.inputQ) > 0)
+				lp.host.mu.Unlock()
+				if stillPending {
+					lp.wakeFlush()
+				}
+				continue
+			}
+			return
+		}
+		lp.host.mu.Lock()
+		_ = lp.adapter.FlushWrites(lp.pty.WriteOnce)
+		if !lp.adapter.HasPendingWrites() && len(lp.inputQ) > 0 {
+			lp.drainQueuedInputsLocked()
+		}
+		stillPending := !lp.exited && (lp.adapter.HasPendingWrites() || len(lp.inputQ) > 0)
+		lp.host.mu.Unlock()
+		if stillPending {
+			lp.wakeFlush()
+		}
+	}
+}
+
+func (lp *livePane) drainQueuedInputsLocked() {
+	for !lp.adapter.HasPendingWrites() && len(lp.inputQ) > 0 {
+		pi := lp.inputQ[0]
+		if pi.conn.closed {
+			lp.popFrontInputLocked()
+			continue
+		}
+		if lp.exited {
+			pi.conn.sendFailureLocked(pi.req, wire.Exited)
+			lp.popFrontInputLocked()
+			continue
+		}
+		sub, ok := lp.watches[pi.conn]
+		if !ok || sub.watchID != pi.watchID || !sub.hasAck {
+			pi.conn.sendFailureLocked(pi.req, wire.NotReady)
+			lp.popFrontInputLocked()
+			continue
+		}
+		committed, ierr := lp.adapter.TryInput(pi.peerID, pi.ev, lp.pty.WriteOnce)
+		if ierr != nil {
+			pi.conn.sendFailureLocked(pi.req, codeOrDefault(ierr, wire.Failed))
+			lp.popFrontInputLocked()
+			continue
+		}
+		if !committed {
+			return
+		}
+		pi.conn.sendOKLocked(pi.req, 0)
+		lp.popFrontInputLocked()
+	}
+}
+
+func (lp *livePane) popFrontInputLocked() {
+	lp.inputQ[0] = pendingInput{}
+	lp.inputQ = lp.inputQ[1:]
+	if len(lp.inputQ) == 0 {
+		lp.inputQ = nil
+	}
+}
+
+func (lp *livePane) failAllQueuedInputsLocked(code wire.Code) {
+	queued := lp.inputQ
+	lp.inputQ = nil
+	for _, pi := range queued {
+		if !pi.conn.closed {
+			pi.conn.sendFailureLocked(pi.req, code)
+		}
+	}
+}
+
+func (lp *livePane) failQueuedInputsForConnWatchLocked(c *connEpoch, watchID uint64, code wire.Code) {
+	if len(lp.inputQ) == 0 {
+		return
+	}
+	kept := lp.inputQ[:0]
+	for _, pi := range lp.inputQ {
+		if pi.conn == c && (watchID == 0 || pi.watchID == watchID) {
+			if !pi.conn.closed {
+				pi.conn.sendFailureLocked(pi.req, code)
+			}
+			continue
+		}
+		kept = append(kept, pi)
+	}
+	if len(kept) == 0 {
+		lp.inputQ = nil
+	} else {
+		lp.inputQ = kept
+	}
+}
+
+func (lp *livePane) dropQueuedInputsForConnLocked(c *connEpoch) {
+	if len(lp.inputQ) == 0 {
+		return
+	}
+	kept := lp.inputQ[:0]
+	for _, pi := range lp.inputQ {
+		if pi.conn != c {
+			kept = append(kept, pi)
+		}
+	}
+	if len(kept) == 0 {
+		lp.inputQ = nil
+	} else {
+		lp.inputQ = kept
+	}
+}
+
+func (lp *livePane) waitExitLoop() {
+	_, _ = lp.pty.Wait()
+	h := lp.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopping || lp.exited {
+		return
+	}
+	now := h.nowDur()
+	lp.exited = true
+	lp.adapter.CloseWriter()
+	lp.failAllQueuedInputsLocked(wire.Exited)
+	lp.tracker.Exit(now)
+	h.inst.Exit(lp.id)
+	lp.cancelAllLeasesLocked(wire.Exited)
+	lp.pushPicturesLocked()
+	h.broadcastTreeLocked(now)
+}
+
+func (lp *livePane) fullFits(sel wire.Selected) bool {
+	enc := wire.FullPicture(uint64(lp.id), 1, lp.revision, lp.screen, sel.Limits)
+	_, err := wire.AppendPicture(nil, sel, enc)
+	return err == nil
+}
+
+func (lp *livePane) pushPicturesLocked() {
+	var dropped bool
+	for conn, sub := range lp.watches {
+		if sub.inFlight {
+			continue
+		}
+		if !lp.sendNextPictureLocked(conn, sub) {
+			delete(lp.watches, conn)
+			lp.adapter.EndWatch(conn.peerID)
+			lp.failQueuedInputsForConnWatchLocked(conn, sub.watchID, wire.NotReady)
+			dropped = true
+		}
+	}
+	if dropped {
+		lp.host.broadcastTreeLocked(lp.host.nowDur())
+	}
+}
+
+func (lp *livePane) sendNextPictureLocked(conn *connEpoch, sub *watchSub) bool {
+	if sub.hasAck && sub.ackedRev == lp.revision && !sub.forceFull {
+		return true
+	}
+	sel := conn.selected
+	if sub.hasAck && !sub.forceFull && lp.screen.Size() == sub.ackedState.Size() && lp.revision > sub.ackedRev {
+		diff := wire.DiffPicture(uint64(lp.id), sub.watchID, sub.ackedRev, lp.revision, sub.ackedState, lp.screen, sel.Limits)
+		if frame, err := wire.AppendPicture(nil, sel, diff); err == nil {
+			sub.inFlight = true
+			sub.flightBase = sub.ackedRev
+			sub.flightTarget = lp.revision
+			sub.flightState = lp.screen
+			conn.enqueueFrame(frame, nil, false)
+			return true
+		}
+	}
+	enc := wire.FullPicture(uint64(lp.id), sub.watchID, lp.revision, lp.screen, sel.Limits)
+	frame, err := wire.AppendPicture(nil, sel, enc)
+	if err != nil {
+		return false
+	}
+	sub.inFlight = true
+	sub.flightBase = 0
+	sub.flightTarget = lp.revision
+	sub.flightState = lp.screen
+	sub.forceFull = false
+	conn.enqueueFrame(frame, nil, false)
+	return true
+}
+
+func (lp *livePane) cancelAllWatchesLocked() {
+	lp.failAllQueuedInputsLocked(wire.Denied)
+	for conn := range lp.watches {
+		lp.adapter.EndWatch(conn.peerID)
+	}
+	clear(lp.watches)
+}
+
+func (lp *livePane) cancelAllLeasesLocked(waiterCode wire.Code) {
+	if cur := lp.lease; cur != nil {
+		lp.lease = nil
+		lp.endActiveLeaseLocked(cur, waiterCode)
+	}
+	waiters := lp.waiters
+	lp.waiters = nil
+	for _, w := range waiters {
+		w.conn.unsetLeaseObligationLocked(lp.id)
+		w.conn.sendFailureLocked(w.reqID, waiterCode)
+	}
+}
+
+func (lp *livePane) endActiveLeaseLocked(cur *activeLease, beforeStartCode wire.Code) {
+	if cur.started {
+		frame, err := wire.AppendLeaseEnded(nil, cur.conn.selected, wire.LeaseEndedNt{
+			Pane:  uint64(lp.id),
+			Lease: cur.leaseID,
+		})
+		if err == nil {
+			cur.conn.enqueueFrame(frame, func() {
+				cur.conn.unsetLeaseObligationWithLock(lp.id)
+			}, false)
+			return
+		}
+		cur.conn.unsetLeaseObligationLocked(lp.id)
+		return
+	}
+	cur.canceled = true
+	if cur.canceledCode == 0 {
+		cur.canceledCode = beforeStartCode
+	}
+}
+
+func (lp *livePane) expireLeaseLocked(now time.Duration) bool {
+	cur := lp.lease
+	if cur == nil {
+		return false
+	}
+	if now < cur.expiresAt {
+		return false
+	}
+	lp.lease = nil
+	lp.endActiveLeaseLocked(cur, wire.Denied)
+	lp.grantNextWaiterLocked(now)
+	return true
+}
+
+func (lp *livePane) grantNextWaiterLocked(now time.Duration) {
+	if lp.lease != nil || lp.exited {
+		return
+	}
+	pn := lp.host.inst.Tree().Pane(lp.id)
+	if pn == nil {
+		return
+	}
+	if pn.Park != 0 || pn.Status == session.Exited {
+		return
+	}
+	for len(lp.waiters) > 0 {
+		w := lp.waiters[0]
+		lp.waiters = lp.waiters[1:]
+		if w.conn.closed {
+			continue
+		}
+		lp.grantLeaseToLocked(w.conn, w.reqID, now)
+		return
+	}
+}
+
+func (lp *livePane) grantLeaseToLocked(c *connEpoch, reqID uint64, now time.Duration) {
+	grant := &activeLease{
+		conn:      c,
+		leaseID:   reqID,
+		expiresAt: now + LeaseDuration,
+	}
+	lp.lease = grant
+	c.enqueueDynamicResultLocked(func() ([]byte, bool) {
+		return lp.materializeQueuedLease(c, reqID, grant)
+	})
+}
+
+func (lp *livePane) materializeQueuedLease(c *connEpoch, reqID uint64, grant *activeLease) ([]byte, bool) {
+	h := lp.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if grant.canceled {
+		c.unsetLeaseObligationLocked(lp.id)
+		code := grant.canceledCode
+		if code == 0 {
+			code = wire.Denied
+		}
+		frame, err := wire.AppendFailure(nil, c.selected, reqID, code)
+		return frame, err == nil
+	}
+	now := h.nowDur()
+	rem := grant.expiresAt - now
+	if lp.lease != grant || rem <= 0 {
+		if lp.lease == grant {
+			lp.lease = nil
+			lp.grantNextWaiterLocked(now)
+		}
+		c.unsetLeaseObligationLocked(lp.id)
+		frame, err := wire.AppendFailure(nil, c.selected, reqID, wire.Denied)
+		return frame, err == nil
+	}
+	grant.started = true
+	ms := int64((rem + time.Millisecond - 1) / time.Millisecond)
+	ms = min(max(ms, 1), int64(LeaseDuration/time.Millisecond))
+	frame, err := wire.AppendLease(nil, c.selected, reqID, wire.LeaseGrant{
+		Pane:     uint64(lp.id),
+		Lease:    reqID,
+		Duration: uint32(ms),
+	})
+	if err != nil {
+		lp.lease = nil
+		grant.started = false
+		c.unsetLeaseObligationLocked(lp.id)
+		lp.grantNextWaiterLocked(now)
+		failFrame, ferr := wire.AppendFailure(nil, c.selected, reqID, wire.Failed)
+		return failFrame, ferr == nil
+	}
+	return frame, true
+}
