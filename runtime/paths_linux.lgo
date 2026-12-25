@@ -11,12 +11,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/gosuda/drher/wire"
 )
 
-const invalidUID = ^uint32(0)
+const (
+	invalidUID      = ^uint32(0)
+	maxClientLeases = 64
+)
 
 var (
 	ErrSocketDenied   = errors.New("runtime: peer credentials rejected")
@@ -78,6 +82,93 @@ func LockFilePath(dir string) string {
 
 func TokenFilePath(dir string) string {
 	return filepath.Join(dir, "client.token")
+}
+
+// TokenLease holds an exclusive lock on a persistent client identity slot so
+// concurrent windows receive distinct tokens while reconnects reuse their slot.
+type TokenLease struct {
+	token wire.Token
+	file  *os.File?
+	once  sync.Once
+}
+
+func (l *TokenLease) Token() wire.Token {
+	return l.token
+}
+
+func (l *TokenLease) Release() {
+	l.once.Do(func() {
+		f := l.file
+		l.file = nil
+		if f != nil {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		}
+	})
+}
+
+// AcquireClientToken leases a distinct persistent token file under dir/tokens
+// keyed by prefix. Concurrent callers never collide on the same token, while a
+// client reconnecting after release re-acquires its persisted token.
+func AcquireClientToken(dir, prefix string) (*TokenLease, error) {
+	if err := EnsureRuntimeDir(dir); err != nil {
+		return nil, err
+	}
+	tokensDir := filepath.Join(dir, "tokens")
+	if err := os.MkdirAll(tokensDir, 0o700); err != nil {
+		return nil, err
+	}
+	safe := sanitizeTokenPrefix(prefix)
+	for slot := range maxClientLeases {
+		base := filepath.Join(tokensDir, fmt.Sprintf("%s-%02d", safe, slot))
+		lease, ok, err := tryLockTokenSlot(base)
+		if err != nil {
+			return nil, err
+		}
+		if ok && lease != nil {
+			return lease, nil
+		}
+	}
+	tok, err := RandomToken()
+	if err != nil {
+		return nil, err
+	}
+	return &TokenLease{token: tok}, nil
+}
+
+func tryLockTokenSlot(base string) (*TokenLease?, bool, error) {
+	lf, err := os.OpenFile(base+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	tok, err := LoadOrCreateToken(base + ".token")
+	if err != nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		return nil, false, err
+	}
+	return &TokenLease{token: tok, file: lf}, true, nil
+}
+
+func sanitizeTokenPrefix(prefix string) string {
+	var sb strings.Builder
+	for i := 0; i < len(prefix) && sb.Len() < 48; i++ {
+		ch := prefix[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			sb.WriteByte(ch)
+		}
+	}
+	if sb.Len() == 0 {
+		return "client"
+	}
+	return sb.String()
 }
 
 // LoadOrCreateToken reads or atomically creates a 16-byte non-zero persistent

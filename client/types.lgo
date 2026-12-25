@@ -16,20 +16,21 @@ const (
 )
 
 var (
-	ErrClosed      = errors.New("client: peer connection closed")
-	ErrExhausted   = errors.New("client: request counter exhausted")
-	ErrProtocol    = errors.New("client: protocol violation by host")
-	ErrNoTree      = errors.New("client: no session tree received yet")
-	ErrNoWatch     = errors.New("client: pane is not watched")
+	ErrClosed    = errors.New("client: peer connection closed")
+	ErrExhausted = errors.New("client: request counter exhausted")
+	ErrProtocol  = errors.New("client: protocol violation by host")
+	ErrNoTree    = errors.New("client: no session tree received yet")
+	ErrNoWatch   = errors.New("client: pane is not watched")
 )
 
-// Config configures a Peer handshake and update notifications.
+// Config configures a Peer handshake and lifecycle notifications.
 type Config struct {
 	Mode     uint8
 	Token    wire.Token
 	Limits   wire.Limits
 	Clock    func() time.Time
 	OnUpdate func()
+	OnClose  func()
 }
 
 // CommandError reports a numbered Failure returned by the Host for a command.

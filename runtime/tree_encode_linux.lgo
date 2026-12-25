@@ -11,20 +11,19 @@ import (
 )
 
 func (h *Host) broadcastTreeLocked(now time.Duration) {
+	_ = now
 	for c := range h.conns {
-		if c.admitted {
-			h.queueTreeForConnLocked(c, now)
+		if c.admitted && !c.closed {
+			c.markTreeDirty()
 		}
 	}
 }
 
 func (h *Host) queueTreeForConnLocked(c *connEpoch, now time.Duration) {
-	scopes := h.buildScopesForConnLocked(c, now)
-	frame, err := wire.AppendTree(nil, c.selected, scopes)
-	if err != nil {
-		return
+	_ = now
+	if !c.closed {
+		c.markTreeDirty()
 	}
-	c.enqueueFrame(frame, nil, false)
 }
 
 func (h *Host) buildScopesForConnLocked(c *connEpoch, now time.Duration) []wire.ScopeEnc {
