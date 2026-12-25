@@ -1,0 +1,10 @@
+// Package client implements the version-1 drher peer protocol client.
+//
+// A Peer negotiates Hello and Welcome over an ordered byte stream, enforces
+// the 64-slot client command window (releasing a slot only after a complete
+// matching numbered result passes validation), validates incoming session
+// headers at byte 24 before reading frame payloads, retains coherent session
+// trees validated for whole-tree reservation charges, synchronizes watched
+// screen pictures with Ack and Reject credit answers, and caches scrollback
+// history generations and size leases.
+package client

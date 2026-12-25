@@ -1,0 +1,162 @@
+package client
+
+import (
+	"errors"
+	"time"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/wire"
+)
+
+const (
+	MaxWindow = 64
+
+	ModePersistent uint8 = 0
+	ModeCommand    uint8 = 1
+)
+
+var (
+	ErrClosed      = errors.New("client: peer connection closed")
+	ErrExhausted   = errors.New("client: request counter exhausted")
+	ErrProtocol    = errors.New("client: protocol violation by host")
+	ErrNoTree      = errors.New("client: no session tree received yet")
+	ErrNoWatch     = errors.New("client: pane is not watched")
+)
+
+// Config configures a Peer handshake and update notifications.
+type Config struct {
+	Mode     uint8
+	Token    wire.Token
+	Limits   wire.Limits
+	Clock    func() time.Time
+	OnUpdate func()
+}
+
+// CommandError reports a numbered Failure returned by the Host for a command.
+type CommandError struct {
+	Op      wire.Op
+	Request uint64
+	Code    wire.Code
+}
+
+func (e *CommandError) Error() string {
+	msg := e.Code.Message()
+	if msg == "" {
+		return "drher: command failed"
+	}
+	return msg
+}
+
+func (e *CommandError) Unwrap() error {
+	return e.Code
+}
+
+// HandshakeError reports a fatal Failure returned during negotiation.
+type HandshakeError struct {
+	Code wire.Code
+}
+
+func (e *HandshakeError) Error() string {
+	msg := e.Code.Message()
+	if msg == "" {
+		return "drher: handshake refused"
+	}
+	return msg
+}
+
+func (e *HandshakeError) Unwrap() error {
+	return e.Code
+}
+
+// PromptState describes an active structured prompt on a Pane.
+type PromptState struct {
+	Serial   uint64
+	Kind     uint8
+	Actions  uint8
+	Question string
+}
+
+// AgentState describes the published agent status slot of a Pane.
+type AgentState struct {
+	Run           uint64
+	Name          string
+	Label         uint8
+	Completion    uint64
+	Prompt        PromptState
+	Authenticated bool
+}
+
+// PaneState describes one Pane in a Project.
+type PaneState struct {
+	ID      uint64
+	Status  uint8
+	Watch   uint64
+	Fits    bool
+	Dropped uint64
+	Agent   AgentState
+}
+
+// NodeState describes a split or leaf node in a View layout tree.
+type NodeState struct {
+	Split  bool
+	Pane   uint64
+	Axis   uint8
+	Ratio  uint16
+	First  *NodeState?
+	Second *NodeState?
+}
+
+// ViewState describes one shared layout View in a Project.
+type ViewState struct {
+	ID   uint64
+	Name string
+	Root NodeState
+}
+
+// ProjectState describes one Project in a Scope.
+type ProjectState struct {
+	ID    uint64
+	Name  string
+	Views []ViewState
+	Panes []PaneState
+}
+
+// ParkState describes one active close reservation in a Scope.
+type ParkState struct {
+	ID          uint64
+	Project     uint64
+	Kind        uint8
+	Target      uint64
+	RemainingMs uint16
+	Charge      wire.Counts
+}
+
+// ScopeState describes one authorized Scope in a session Tree.
+type ScopeState struct {
+	Layout   uint64
+	Limits   wire.Counts
+	Projects []ProjectState
+	Parks    []ParkState
+}
+
+// TreeState is an immutable decoded snapshot of the Host's authorized Tree.
+type TreeState struct {
+	Scopes []ScopeState
+}
+
+// WatchedPane holds the latest synchronized screen picture for a watched Pane.
+type WatchedPane struct {
+	Pane     uint64
+	Watch    uint64
+	Revision uint64
+	Screen   screen.State
+	Ready    bool
+}
+
+// LeaseState records an active size lease held by this Peer epoch.
+type LeaseState struct {
+	Pane      uint64
+	Lease     uint64
+	Duration  time.Duration
+	GrantedAt time.Time
+}
