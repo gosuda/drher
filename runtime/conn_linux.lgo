@@ -332,15 +332,28 @@ func (c *connEpoch) stopWriter(discard bool) {
 	c.outMu.Unlock()
 }
 
+// markTreeDirty coalesces pending Tree updates into a single marker placed at
+// the tail of outQ so command results (such as Watch OK) queued earlier are
+// never overtaken by a later watch cancellation folded into the snapshot.
 func (c *connEpoch) markTreeDirty() {
 	c.outMu.Lock()
 	if !c.outStop {
 		c.treeDirty = true
-		if !c.treeInQueue {
-			c.treeInQueue = true
-			c.outQ = append(c.outQ, outItem{isTree: true})
-			c.outCond.Signal()
+		if c.treeInQueue {
+			kept := c.outQ[:0]
+			for _, it := range c.outQ {
+				if !it.isTree {
+					kept = append(kept, it)
+				}
+			}
+			for i := len(kept); i < len(c.outQ); i++ {
+				c.outQ[i] = outItem{}
+			}
+			c.outQ = kept
 		}
+		c.treeInQueue = true
+		c.outQ = append(c.outQ, outItem{isTree: true})
+		c.outCond.Signal()
 	}
 	c.outMu.Unlock()
 }
