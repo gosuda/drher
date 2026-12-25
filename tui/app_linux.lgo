@@ -326,23 +326,27 @@ func (a *App) pollStdin(ctx context.Context, out chan<- []byte) {
 	var buf [256]byte
 	for ctx.Err() == nil {
 		pfd := []unix.PollFd{{Fd: int32(a.inFD), Events: unix.POLLIN}}
-		n, err := unix.Poll(pfd, 60)
+		n, err := unix.Poll(pfd, 40)
 		if err != nil {
-			if err == syscall.EINTR {
+			if errors.Is(err, syscall.EINTR) {
 				continue
 			}
 			return
 		}
-		if n == 0 || pfd[0].Revents&unix.POLLIN == 0 {
+		if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
 			continue
 		}
 		nr, rerr := unix.Read(a.inFD, buf[:])
 		if nr > 0 {
 			cp := make([]byte, nr)
 			copy(cp, buf[:nr])
-			out <- cp
+			select {
+			case out <- cp:
+			case <-ctx.Done():
+				return
+			}
 		}
-		if rerr != nil {
+		if rerr != nil || nr == 0 {
 			return
 		}
 	}
@@ -353,12 +357,13 @@ func (a *App) syncSelectionAndWatches(ctx context.Context) {
 	if !ok {
 		return
 	}
+	activeTS := ts.Active()
 	seq := a.peer.TreeSeq()
 	now := time.Now()
 
 	a.mu.Lock()
-	a.reconcileWatchesAndParksLocked(ts, seq, now)
-	pr, vw, hasView := activeProjectAndView(ts, a.activeProj, a.activeView)
+	a.reconcileWatchesAndParksLocked(activeTS, seq, now)
+	pr, vw, hasView := activeProjectAndView(activeTS, a.activeProj, a.activeView)
 	if pr.ID != 0 {
 		a.activeProj = pr.ID
 	}
@@ -627,12 +632,13 @@ func (a *App) handleMouseEvent(ctx context.Context, ev MouseEvent) {
 	if !ok {
 		return
 	}
+	activeTS := ts.Active()
 	a.mu.Lock()
 	if a.paletteOpen {
 		a.mu.Unlock()
 		return
 	}
-	_, vw, hasView := activeProjectAndView(ts, a.activeProj, a.activeView)
+	_, vw, hasView := activeProjectAndView(activeTS, a.activeProj, a.activeView)
 	ly := ComputeLayoutWithOverrides(a.cols, a.rows, a.layoutMode, vw, hasView, a.focusedPane, a.dragOverrides)
 
 	switch ev.Kind {
@@ -751,9 +757,10 @@ func (a *App) cycleNavigation(kind ActionKind) {
 	if !ok {
 		return
 	}
+	activeTS := ts.Active()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	pr, vw, hasView := activeProjectAndView(ts, a.activeProj, a.activeView)
+	pr, vw, hasView := activeProjectAndView(activeTS, a.activeProj, a.activeView)
 	switch kind {
 	case ActionFocusNext:
 		if hasView {
@@ -770,7 +777,7 @@ func (a *App) cycleNavigation(kind ActionKind) {
 		}
 	case ActionNextProject:
 		var ids []uint64
-		for _, sc := range ts.Scopes {
+		for _, sc := range activeTS.Scopes {
 			for _, p := range sc.Projects {
 				ids = append(ids, p.ID)
 			}
@@ -778,7 +785,7 @@ func (a *App) cycleNavigation(kind ActionKind) {
 		a.activeProj = nextInRing(ids, a.activeProj)
 		a.activeView = 0
 	}
-	_, nextVw, nextHasView := activeProjectAndView(ts, a.activeProj, a.activeView)
+	_, nextVw, nextHasView := activeProjectAndView(activeTS, a.activeProj, a.activeView)
 	if nextHasView {
 		panes := CollectViewPanes(nextVw.Root, nil)
 		if len(panes) > 0 && !containsU64(panes, a.focusedPane) {
@@ -840,6 +847,25 @@ func (a *App) runTreeMutation(ctx context.Context, kind ActionKind) {
 	}
 }
 
+func chooseTUIPromptAction(actions, kind uint8, reject bool) (uint8, bool) {
+	if reject {
+		if actions&0x04 != 0 {
+			return 2, true
+		}
+		if actions&0x02 != 0 && kind != 2 {
+			return 1, true
+		}
+		return 0, false
+	}
+	if kind == 2 || actions&0x02 != 0 {
+		return 1, true
+	}
+	if actions&0x01 != 0 {
+		return 0, true
+	}
+	return 0, false
+}
+
 func (a *App) runAgentInteraction(ctx context.Context, kind ActionKind) {
 	ts, ok := a.peer.Tree()
 	if !ok {
@@ -849,7 +875,7 @@ func (a *App) runAgentInteraction(ctx context.Context, kind ActionKind) {
 	paneID := a.focusedPane
 	watchID, _ := a.watches[paneID]
 	a.mu.Unlock()
-	pn, _, _, found := ts.FindPane(paneID)
+	pn, _, _, found := ts.Active().FindPane(paneID)
 	if !found {
 		return
 	}
@@ -865,9 +891,9 @@ func (a *App) runAgentInteraction(ctx context.Context, kind ActionKind) {
 	if agent.Label(pn.Agent.Label) != agent.NeedsYou || pn.Agent.Prompt.Serial == 0 || watchID == 0 {
 		return
 	}
-	action := uint8(0)
-	if kind == ActionRejectPrompt {
-		action = 1
+	action, okAct := chooseTUIPromptAction(pn.Agent.Prompt.Actions, pn.Agent.Prompt.Kind, kind == ActionRejectPrompt)
+	if !okAct {
+		return
 	}
 	_ = a.peer.Reply(rCtx, wire.ReplyReq{
 		Pane:   paneID,
@@ -913,14 +939,11 @@ func (a *App) toggleScrollback(ctx context.Context) {
 	for _, cl := range cached {
 		var sb strings.Builder
 		for _, c := range cl.Cells {
-			if screen.Width(c.Width) == screen.WideTail {
+			w := screen.Width(c.Width)
+			if w == screen.WideTail {
 				continue
 			}
-			if len(c.Cluster) == 0 {
-				sb.WriteByte(' ')
-			} else {
-				sb.Write(c.Cluster)
-			}
+			sb.WriteString(sanitizeCellCluster(string(c.Cluster), w == screen.WideHead))
 		}
 		lines = append(lines, sb.String())
 	}

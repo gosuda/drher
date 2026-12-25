@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gosuda/drher/agent"
 	"github.com/gosuda/drher/client"
@@ -70,6 +72,7 @@ var PaletteCatalog = [...]PaletteItem{
 	{"park-pane", "Park Active Pane (8s Undo)", "Ctrl+B x"},
 	{"restore-park", "Restore Latest Parked Subtree", "Ctrl+B u"},
 	{"approve-agent", "Approve / Reply to Agent Prompt", "Ctrl+B y"},
+	{"reject-agent", "Reject Agent Prompt", "Ctrl+B N"},
 	{"mark-seen", "Acknowledge Agent Completion", "Ctrl+B m"},
 	{"scrollback", "Inspect Scrollback History", "Ctrl+B ["},
 	{"cycle-layout", "Cycle Layout (Rail/Tiles/Studio/Focus)", "Ctrl+B l"},
@@ -79,12 +82,13 @@ var PaletteCatalog = [...]PaletteItem{
 
 // RenderFrame produces a flicker-free synchronized-output ANSI frame.
 func RenderFrame(vm ViewModel) []byte {
+	vm.Tree = vm.Tree.Active()
 	th := Themes[vm.ThemeIndex%len(Themes)]
 	pr, vw, hasView := activeProjectAndView(vm.Tree, vm.ActiveProject, vm.ActiveView)
 	ly := ComputeLayoutWithOverrides(vm.Cols, vm.Rows, vm.LayoutMode, vw, hasView, vm.FocusedPane, vm.DragOverrides)
 
 	buf := make([]byte, 0, vm.Cols*vm.Rows*12)
-	buf = append(buf, "\x1b[?2026h\x1b[?25l"...)
+	buf = append(buf, "\x1b[?2026h\x1b[?25l\x1b[0m"...)
 	buf = renderTopChrome(buf, vm, th, pr)
 	if ly.Rail.W > 0 {
 		buf = renderRail(buf, vm, th, ly.Rail)
@@ -128,10 +132,11 @@ func activeProjectAndView(ts client.TreeState, projID, viewID uint64) (client.Pr
 }
 
 func renderTopChrome(dst []byte, vm ViewModel, th Theme, activeProj client.ProjectState) []byte {
+	dst = append(dst, "\x1b[0m"...)
 	dst = appendCup(dst, 1, 1)
 	dst = appendBG(dst, th.Elevated)
 	dst = appendFG(dst, th.Focus)
-	hostTag := vm.TargetLabel
+	hostTag := sanitizeChrome(vm.TargetLabel)
 	if hostTag == "" {
 		hostTag = "local"
 	}
@@ -175,6 +180,7 @@ func countAttention(ts client.TreeState) (needsYou int, parks int) {
 }
 
 func renderRail(dst []byte, vm ViewModel, th Theme, box Rect) []byte {
+	dst = append(dst, "\x1b[0m"...)
 	lines := buildRailLines(vm, box.W-1)
 	for row := range box.H {
 		dst = appendCup(dst, box.Y+row+1, box.X+1)
@@ -267,6 +273,7 @@ func formatRailPaneLine(pn client.PaneState, focused uint64, width int) railLine
 
 func renderCanvas(dst []byte, vm ViewModel, th Theme, ly WorkspaceLayout, pr client.ProjectState, hasView bool) []byte {
 	if !hasView || len(ly.Panes) == 0 {
+		dst = append(dst, "\x1b[0m"...)
 		for row := range ly.Canvas.H {
 			dst = appendCup(dst, ly.Canvas.Y+row+1, ly.Canvas.X+1)
 			dst = appendBG(dst, th.Ground)
@@ -291,6 +298,7 @@ func renderCanvas(dst []byte, vm ViewModel, th Theme, ly WorkspaceLayout, pr cli
 }
 
 func renderSplitDividers(dst []byte, vm ViewModel, th Theme, divs []SplitDivider) []byte {
+	dst = append(dst, "\x1b[0m"...)
 	for _, div := range divs {
 		active := vm.ActiveDrag == [2]uint64{div.FirstPane, div.SecondPane}
 		col := th.Muted
@@ -369,6 +377,7 @@ func renderPaneFrame(dst []byte, box Rect, th Theme, border RGB, focused bool, p
 	if box.W < 2 || box.H < 2 {
 		return dst
 	}
+	dst = append(dst, "\x1b[0m"...)
 	tl, tr, bl, br, hz, vtBar := "╭", "╮", "╰", "╯", "─", "│"
 	if focused {
 		tl, tr, bl, br, hz, vtBar = "┏", "┓", "┗", "┛", "━", "┃"
@@ -384,11 +393,11 @@ func renderPaneFrame(dst []byte, box Rect, th Theme, border RGB, focused bool, p
 	dst = appendBG(dst, th.Ground)
 	dst = appendFG(dst, border)
 	dst = append(dst, tl...)
-	titleRunes := []rune(truncateRunes(title, max(box.W-2, 0)))
+	titleText, titleCols := clipToColumns(title, max(box.W-2, 0))
 	dst = appendFG(dst, th.Ink)
-	dst = append(dst, string(titleRunes)...)
+	dst = append(dst, titleText...)
 	dst = appendFG(dst, border)
-	for range max(box.W-2-len(titleRunes), 0) {
+	for range max(box.W-2-titleCols, 0) {
 		dst = append(dst, hz...)
 	}
 	dst = append(dst, tr...)
@@ -416,6 +425,7 @@ func renderScreenCells(dst []byte, rect Rect, th Theme, st screen.State) []byte 
 	for r := range rect.H {
 		dst = appendCup(dst, rect.Y+r+1, rect.X+1)
 		if r >= sz.Rows {
+			dst = append(dst, "\x1b[0m"...)
 			dst = appendBG(dst, th.Ground)
 			dst = appendFG(dst, th.Ink)
 			dst = appendFixedCells(dst, "", rect.W)
@@ -446,23 +456,15 @@ func renderScreenCells(dst []byte, rect Rect, th Theme, st screen.State) []byte 
 					col++
 					continue
 				}
-				if cell.Cluster == "" {
-					dst = append(dst, "  "...)
-				} else {
-					dst = append(dst, sanitizeCluster(cell.Cluster)...)
-				}
+				dst = append(dst, sanitizeCellCluster(cell.Cluster, true)...)
 				col += 2
 				continue
 			}
-			if cell.Cluster == "" {
-				dst = append(dst, ' ')
-			} else {
-				dst = append(dst, sanitizeCluster(cell.Cluster)...)
-			}
+			dst = append(dst, sanitizeCellCluster(cell.Cluster, false)...)
 			col++
 		}
 	}
-	return dst
+	return append(dst, "\x1b[0m"...)
 }
 
 func appendCellSGR(dst []byte, st screen.Style, th Theme) []byte {
@@ -511,6 +513,7 @@ func appendScreenColor(dst []byte, c screen.Color, fg bool, fallback RGB) []byte
 }
 
 func renderInlinePromptBanner(dst []byte, x, y, w int, th Theme, ag client.AgentState) []byte {
+	dst = append(dst, "\x1b[0m"...)
 	dst = appendCup(dst, y+1, x+1)
 	dst = appendBG(dst, th.NeedsYou)
 	dst = appendFG(dst, RGB{16, 18, 22})
@@ -527,6 +530,7 @@ func renderInlinePromptBanner(dst []byte, x, y, w int, th Theme, ag client.Agent
 }
 
 func renderScrollbackBody(dst []byte, rect Rect, th Theme, lines []string) []byte {
+	dst = append(dst, "\x1b[0m"...)
 	start := max(len(lines)-rect.H, 0)
 	for r := range rect.H {
 		dst = appendCup(dst, rect.Y+r+1, rect.X+1)
@@ -534,7 +538,7 @@ func renderScrollbackBody(dst []byte, rect Rect, th Theme, lines []string) []byt
 		dst = appendFG(dst, th.Ink)
 		line := ""
 		if start+r < len(lines) {
-			line = lines[start+r]
+			line = sanitizeChrome(lines[start+r])
 		}
 		dst = appendFixedCells(dst, line, rect.W)
 	}
@@ -542,6 +546,7 @@ func renderScrollbackBody(dst []byte, rect Rect, th Theme, lines []string) []byt
 }
 
 func renderBlankTerminal(dst []byte, rect Rect, th Theme, msg string) []byte {
+	dst = append(dst, "\x1b[0m"...)
 	for r := range rect.H {
 		dst = appendCup(dst, rect.Y+r+1, rect.X+1)
 		dst = appendBG(dst, th.Ground)
@@ -556,6 +561,7 @@ func renderBlankTerminal(dst []byte, rect Rect, th Theme, msg string) []byte {
 }
 
 func renderBottomBar(dst []byte, vm ViewModel, th Theme, bar Rect, _ client.ProjectState) []byte {
+	dst = append(dst, "\x1b[0m"...)
 	dst = appendCup(dst, bar.Y+1, bar.X+1)
 	dst = appendBG(dst, th.Elevated)
 	left := " ^B p Palette │ ^B %/\" Split │ Drag Borders Resize │ ^B x Park │ ^B l Layout │ ^B d Detach"
@@ -583,6 +589,7 @@ func latestParkSummary(vm ViewModel) string {
 }
 
 func renderPaletteModal(dst []byte, vm ViewModel, th Theme) []byte {
+	dst = append(dst, "\x1b[0m"...)
 	modalW := min(max(vm.Cols-8, 32), 68)
 	matches := filterPalette(vm.PaletteQuery)
 	modalH := min(len(matches)+4, max(vm.Rows-2, 5))
@@ -716,6 +723,9 @@ func viewDisplayName(vw client.ViewState) string {
 }
 
 func sanitizeChrome(s string) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
 	var b strings.Builder
 	for _, r := range s {
 		if r >= 0x20 && r != 0x7f && !(r >= 0x80 && r <= 0x9f) {
@@ -725,36 +735,114 @@ func sanitizeChrome(s string) string {
 	return b.String()
 }
 
-func sanitizeCluster(s string) string {
-	for i := range len(s) {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return " "
+func sanitizeCellCluster(s string, wide bool) string {
+	fallback := " "
+	if wide {
+		fallback = "  "
+	}
+	if s == "" || !utf8.ValidString(s) {
+		return fallback
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return fallback
 		}
 	}
 	return s
 }
 
-func truncateRunes(s string, maxCols int) string {
-	if maxCols <= 0 {
-		return ""
+func sanitizeCluster(s string) string {
+	return sanitizeCellCluster(s, false)
+}
+
+func isEastAsianWideRune(r rune) bool {
+	return (r >= 0x1100 && r <= 0x115f) ||
+		r == 0x2329 || r == 0x232a ||
+		(r >= 0x2e80 && r <= 0x303e) ||
+		(r >= 0x3040 && r <= 0x33bf) ||
+		(r >= 0x3400 && r <= 0x4dbf) ||
+		(r >= 0x4e00 && r <= 0xa4cf) ||
+		(r >= 0xa960 && r <= 0xa97c) ||
+		(r >= 0xac00 && r <= 0xd7a3) ||
+		(r >= 0xf900 && r <= 0xfaff) ||
+		(r >= 0xfe10 && r <= 0xfe19) ||
+		(r >= 0xfe30 && r <= 0xfe6f) ||
+		(r >= 0xff01 && r <= 0xff60) ||
+		(r >= 0xffe0 && r <= 0xffe6) ||
+		(r >= 0x1f300 && r <= 0x1f64f) ||
+		(r >= 0x1f680 && r <= 0x1f6ff) ||
+		(r >= 0x1f900 && r <= 0x1f9ff) ||
+		(r >= 0x1fa70 && r <= 0x1faff) ||
+		(r >= 0x20000 && r <= 0x3fffd)
+}
+
+func runeDisplayWidth(r rune) int {
+	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return 0
 	}
-	runes := []rune(s)
-	if len(runes) <= maxCols {
-		return s
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	if isEastAsianWideRune(r) {
+		return 2
+	}
+	return 1
+}
+
+func displayWidth(s string) int {
+	cols := 0
+	for _, r := range s {
+		cols += runeDisplayWidth(r)
+	}
+	return cols
+}
+
+func clipToColumns(s string, maxCols int) (string, int) {
+	if maxCols <= 0 {
+		return "", 0
+	}
+	total := displayWidth(s)
+	if total <= maxCols {
+		return s, total
 	}
 	if maxCols == 1 {
-		return "…"
+		return "…", 1
 	}
-	return string(runes[:maxCols-1]) + "…"
+	limit := maxCols - 1
+	var b strings.Builder
+	used := 0
+	hasBase := false
+	for _, r := range s {
+		rw := runeDisplayWidth(r)
+		if rw == 0 {
+			if hasBase {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		if used+rw > limit {
+			break
+		}
+		b.WriteRune(r)
+		used += rw
+		hasBase = true
+	}
+	b.WriteString("…")
+	return b.String(), used + 1
+}
+
+func truncateRunes(s string, maxCols int) string {
+	clipped, _ := clipToColumns(s, maxCols)
+	return clipped
 }
 
 func appendFixedCells(dst []byte, s string, width int) []byte {
 	if width <= 0 {
 		return dst
 	}
-	clipped := []rune(truncateRunes(s, width))
-	dst = append(dst, string(clipped)...)
-	for range max(width-len(clipped), 0) {
+	clipped, cols := clipToColumns(s, width)
+	dst = append(dst, clipped...)
+	for range max(width-cols, 0) {
 		dst = append(dst, ' ')
 	}
 	return dst
@@ -764,16 +852,16 @@ func appendPaddedBar(dst []byte, left, right string, width int, leftFG, rightFG,
 	if width <= 0 {
 		return dst
 	}
-	rRunes := []rune(right)
-	if len(rRunes) >= width {
+	rightCols := displayWidth(right)
+	if rightCols >= width {
 		dst = appendBG(dst, bg)
 		dst = appendFG(dst, rightFG)
 		return appendFixedCells(dst, right, width)
 	}
-	availLeft := width - len(rRunes)
+	availLeft := width - rightCols
 	dst = appendBG(dst, bg)
 	dst = appendFG(dst, leftFG)
 	dst = appendFixedCells(dst, left, availLeft)
 	dst = appendFG(dst, rightFG)
-	return append(dst, string(rRunes)...)
+	return append(dst, right...)
 }

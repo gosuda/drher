@@ -37,11 +37,11 @@
       "9f8e7d6c5b4a39281706f5e4d3c2b1a0 0100000000000000 0100000000000000 " +
       "0100 0000000000000000 00000003 0004 0002 40 0010 00001000 0001 00",
     open:
-      "35000000 0100 0a00 0100000000000000 0100000000000000 " +
+      "37000000 0100 0a00 0100000000000000 0100000000000000 " +
       "0100000000000000 0b000000 2f776f726b2f6472686572 00000000 5000 1800",
     reply:
-      "42000000 0100 1c00 0100000000000000 0700000000000000 " +
-      "0300000000000000 0100000000000000 0b00000000000000 0500000000000000 00 02 00000000",
+      "3e000000 0100 1c00 0100000000000000 0700000000000000 " +
+      "0300000000000000 0100000000000000 0b00000000000000 0500000000000000 02 01 00000000",
   };
 
   const state = {
@@ -243,11 +243,11 @@
         pn.agentLabel = approved ? "working" : "quiet";
         pn.lines.push(
           approved
-            ? "[Reply Action=0] Approved — continuing agent run..."
-            : "[Reply Action=1] Rejected by operator."
+            ? "[Reply Action=1] Approved — continuing agent run..."
+            : "[Reply Action=2] Rejected by operator."
         );
         pn.prompt = "";
-        logWire("C→H", 28, 66, `Reply pane-${paneID} action=${approved ? 0 : 1}`);
+        logWire("C→H", 28, 62, `Reply pane-${paneID} action=${approved ? 1 : 2}`);
         render();
         return;
       }

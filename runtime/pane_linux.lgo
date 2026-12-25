@@ -50,6 +50,7 @@ type pendingInput struct {
 	peerID  uint64
 	watchID uint64
 	req     uint64
+	seq     uint64
 	ev      vt.InputEvent
 }
 
@@ -169,6 +170,9 @@ func (lp *livePane) wakeFlush() {
 func (lp *livePane) onOSC7501(body string) {
 	rep, err := agent.ParseOSC7501(body)
 	if err != nil {
+		if errors.Is(err, agent.ErrQuery) {
+			lp.adapter.EnqueueReply([]byte("\x1b]7501;" + agent.QueryReply + "\x1b\\"))
+		}
 		return
 	}
 	now := lp.host.nowDur()
@@ -227,10 +231,7 @@ func (lp *livePane) ingestOutput(chunk []byte) {
 	prevDropped := lp.adapter.DroppedReplies()
 	prevView := lp.tracker.View(0)
 	lp.adapter.FeedOutput(chunk)
-	_ = lp.adapter.FlushWrites(lp.pty.WriteOnce)
-	if !lp.adapter.HasPendingWrites() && len(lp.inputQ) > 0 {
-		lp.drainQueuedInputsLocked()
-	}
+	lp.drainWriteQueueLocked()
 	if lp.adapter.HasPendingWrites() || len(lp.inputQ) > 0 {
 		lp.wakeFlush()
 	}
@@ -292,10 +293,7 @@ func (lp *livePane) flushPTYLoop() {
 			return
 		}
 		lp.host.mu.Lock()
-		_ = lp.adapter.FlushWrites(lp.pty.WriteOnce)
-		if !lp.adapter.HasPendingWrites() && len(lp.inputQ) > 0 {
-			lp.drainQueuedInputsLocked()
-		}
+		lp.drainWriteQueueLocked()
 		stillPending := !lp.exited && (lp.adapter.HasPendingWrites() || len(lp.inputQ) > 0)
 		lp.host.mu.Unlock()
 		if stillPending {
@@ -304,9 +302,17 @@ func (lp *livePane) flushPTYLoop() {
 	}
 }
 
-func (lp *livePane) drainQueuedInputsLocked() {
-	for !lp.adapter.HasPendingWrites() && len(lp.inputQ) > 0 {
+func (lp *livePane) drainWriteQueueLocked() {
+	for {
+		if len(lp.inputQ) == 0 {
+			_ = lp.adapter.FlushWrites(lp.pty.WriteOnce)
+			return
+		}
 		pi := lp.inputQ[0]
+		_ = lp.adapter.FlushWritesBefore(pi.seq, lp.pty.WriteOnce)
+		if lp.adapter.HasWriteBefore(pi.seq) {
+			return
+		}
 		if pi.conn.closed {
 			lp.popFrontInputLocked()
 			continue
@@ -322,7 +328,7 @@ func (lp *livePane) drainQueuedInputsLocked() {
 			lp.popFrontInputLocked()
 			continue
 		}
-		committed, ierr := lp.adapter.TryInput(pi.peerID, pi.ev, lp.pty.WriteOnce)
+		committed, ierr := lp.adapter.TryInputAtSeq(pi.peerID, pi.seq, pi.ev, lp.pty.WriteOnce)
 		if ierr != nil {
 			pi.conn.sendFailureLocked(pi.req, codeOrDefault(ierr, wire.Failed))
 			lp.popFrontInputLocked()
@@ -488,6 +494,7 @@ func (lp *livePane) cancelAllLeasesLocked(waiterCode wire.Code) {
 
 func (lp *livePane) endActiveLeaseLocked(cur *activeLease, beforeStartCode wire.Code) {
 	if cur.started {
+		lp.adapter.EndWatch(cur.conn.peerID)
 		frame, err := wire.AppendLeaseEnded(nil, cur.conn.selected, wire.LeaseEndedNt{
 			Pane:  uint64(lp.id),
 			Lease: cur.leaseID,

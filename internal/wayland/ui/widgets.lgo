@@ -119,6 +119,7 @@ var guiLayoutNames = [...]string{"Rail", "Tiles", "Studio", "Focus"}
 // PaintWorkspace renders the complete desktop GUI frame into cv and returns
 // clickable hit zones, computed terminal cell slots, and draggable split dividers.
 func PaintWorkspace(cv *Canvas, st GUIState) ([]HitZone, []PixelPaneSlot, []PixelSplitDivider) {
+	st.Tree = st.Tree.Active()
 	th := GUIThemes[st.ThemeIndex%len(GUIThemes)]
 	cv.FillRect(0, 0, cv.Width, cv.Height, th.Ground)
 
@@ -504,7 +505,7 @@ func paintSinglePaneCard(cv *Canvas, st GUIState, th GUITheme, slot *PixelPaneSl
 	hits = append(hits, HitZone{X: closeX, Y: slot.Y + 4, W: 22, H: 22, Kind: HitParkPane, TargetID: slot.Pane})
 
 	promptH := 0
-	if needsYou && ps.Agent.Prompt.Serial != 0 && slot.H >= 96 {
+	if needsYou && ps.Agent.Prompt.Serial != 0 && slot.H >= 96 && slot.W >= 200 {
 		promptH = 34
 		by := slot.Y + slot.H - promptH - 4
 		cv.FillRoundedRect(slot.X+6, by, max(slot.W-12, 0), 30, 6, th.Card)

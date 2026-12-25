@@ -237,11 +237,12 @@ func CanonicalTitle(raw string) string {
 	return ""
 }
 
-//PaneWriteFunc attempts one non-blocking write to the child PTY. Returning
+// PaneWriteFunc attempts one non-blocking write to the child PTY. Returning
 // blocked == true with n == 0 indicates temporary EAGAIN backpressure.
 type PaneWriteFunc func(data []byte) (n int, blocked bool, err error)
 
 type paneChunk struct {
+	seq   uint64
 	data  []byte
 	reply bool
 }
@@ -258,6 +259,7 @@ type PaneAdapter struct {
 	term           *Terminal
 	pointer        PointerState
 	peerHeld       map[uint64]MouseButtonMask
+	nextSeq        uint64
 	queue          []paneChunk
 	replyPending   int
 	droppedReplies uint64
@@ -298,6 +300,18 @@ func (a *PaneAdapter) HasPendingWrites() bool {
 	return len(a.queue) > 0
 }
 
+// ReserveSeq allocates the next monotonic stream sequence slot for ordering
+// queued user input relative to terminal and OSC 7501 replies.
+func (a *PaneAdapter) ReserveSeq() uint64 {
+	a.nextSeq++
+	return a.nextSeq
+}
+
+// HasWriteBefore reports whether any queued chunk precedes maxSeq.
+func (a *PaneAdapter) HasWriteBefore(maxSeq uint64) bool {
+	return len(a.queue) > 0 && a.queue[0].seq < maxSeq
+}
+
 func (a *PaneAdapter) PointerState() PointerState {
 	return a.pointer
 }
@@ -326,32 +340,51 @@ func (a *PaneAdapter) CloseWriter() {
 	a.writerClosed = true
 	a.queue = nil
 	a.replyPending = 0
+	clear(a.peerHeld)
+}
+
+// EnqueueReply admits one complete reply frame into the 65,536-byte unwritten
+// reply budget at the current stream sequence position, dropping it and
+// incrementing DroppedReplies if admitting it would exceed the budget.
+func (a *PaneAdapter) EnqueueReply(answer []byte) {
+	if len(answer) == 0 || a.writerClosed {
+		return
+	}
+	if len(answer) > MaxPaneReplyBytes-a.replyPending {
+		if a.droppedReplies < math.MaxUint64 {
+			a.droppedReplies++
+		}
+		return
+	}
+	seq := a.ReserveSeq()
+	a.replyPending += len(answer)
+	a.queue = append(a.queue, paneChunk{
+		seq:   seq,
+		data:  slices.Clone(answer),
+		reply: true,
+	})
 }
 
 // FeedOutput feeds child PTY output into the terminal while admitting complete
 // terminal replies that fit inside the remaining 65,536-byte unwritten budget.
 func (a *PaneAdapter) FeedOutput(data []byte) {
 	a.term.FeedReplies(data, func(answer []byte) {
-		if len(answer) == 0 || a.writerClosed {
-			return
-		}
-		if len(answer) > MaxPaneReplyBytes-a.replyPending {
-			if a.droppedReplies < math.MaxUint64 {
-				a.droppedReplies++
-			}
-			return
-		}
-		a.replyPending += len(answer)
-		a.queue = append(a.queue, paneChunk{data: slices.Clone(answer), reply: true})
+		a.EnqueueReply(answer)
 	})
 }
 
-// FlushWrites drains queued replies and committed input suffixes in FIFO order.
+// FlushWrites drains all queued replies and committed input suffixes in FIFO order.
 func (a *PaneAdapter) FlushWrites(writeOnce PaneWriteFunc) error {
+	return a.FlushWritesBefore(math.MaxUint64, writeOnce)
+}
+
+// FlushWritesBefore drains queued chunks whose stream sequence is strictly less
+// than maxSeq so newer replies never overtake earlier queued user inputs.
+func (a *PaneAdapter) FlushWritesBefore(maxSeq uint64, writeOnce PaneWriteFunc) error {
 	if a.writerClosed {
 		return ErrPaneWriterClosed
 	}
-	for len(a.queue) > 0 {
+	for len(a.queue) > 0 && a.queue[0].seq < maxSeq {
 		head := &a.queue[0]
 		n, blocked, err := writeOnce(head.data)
 		if n > 0 {
@@ -384,22 +417,26 @@ func (a *PaneAdapter) FlushWrites(writeOnce PaneWriteFunc) error {
 	return nil
 }
 
-// TryInput attempts to encode and commit one peer input event under current
-// pane modes. Focus events are forbidden in version 1. On temporary writer
-// backpressure (committed == false, err == nil), neither held buttons nor
-// last-cell pointer state is mutated so retries resample current modes/holds.
+// TryInput attempts to encode and commit one peer input event after all
+// currently queued chunks.
 func (a *PaneAdapter) TryInput(peerID uint64, ev InputEvent, writeOnce PaneWriteFunc) (bool, error) {
+	return a.TryInputAtSeq(peerID, math.MaxUint64, ev, writeOnce)
+}
+
+// TryInputAtSeq flushes queued chunks older than seq and attempts to encode and
+// commit ev at stream position seq under current pane modes.
+func (a *PaneAdapter) TryInputAtSeq(peerID, seq uint64, ev InputEvent, writeOnce PaneWriteFunc) (bool, error) {
 	if _, isFocus := ev.(Focus); isFocus {
 		return false, ErrInputEvent
 	}
 	if a.writerClosed {
 		return false, ErrPaneWriterClosed
 	}
-	if len(a.queue) > 0 {
-		if err := a.FlushWrites(writeOnce); err != nil {
+	if a.HasWriteBefore(seq) {
+		if err := a.FlushWritesBefore(seq, writeOnce); err != nil {
 			return false, err
 		}
-		if len(a.queue) > 0 {
+		if a.HasWriteBefore(seq) {
 			return false, nil
 		}
 	}
@@ -443,7 +480,12 @@ func (a *PaneAdapter) TryInput(peerID uint64, ev InputEvent, writeOnce PaneWrite
 		return true, nil
 	}
 	if n < len(encoded) {
-		a.queue = append(a.queue, paneChunk{data: slices.Clone(encoded[n:]), reply: false})
+		rem := paneChunk{
+			seq:   seq,
+			data:  slices.Clone(encoded[n:]),
+			reply: false,
+		}
+		a.queue = slices.Insert(a.queue, 0, rem)
 	}
 	return true, nil
 }

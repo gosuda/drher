@@ -487,8 +487,9 @@ func (c *connEpoch) handleInput(frame const []byte) error {
 }
 
 func (c *connEpoch) commitOrQueuePaneInputLocked(lp *livePane, watchID uint64, vtEv vt.InputEvent, req uint64) {
+	seq := lp.adapter.ReserveSeq()
 	if len(lp.inputQ) == 0 {
-		committed, ierr := lp.adapter.TryInput(c.peerID, vtEv, lp.pty.WriteOnce)
+		committed, ierr := lp.adapter.TryInputAtSeq(c.peerID, seq, vtEv, lp.pty.WriteOnce)
 		if ierr != nil {
 			c.sendFailureLocked(req, codeOrDefault(ierr, wire.Failed))
 			return
@@ -512,6 +513,7 @@ func (c *connEpoch) commitOrQueuePaneInputLocked(lp *livePane, watchID uint64, v
 		peerID:  c.peerID,
 		watchID: watchID,
 		req:     req,
+		seq:     seq,
 		ev:      vtEv,
 	})
 	lp.wakeFlush()

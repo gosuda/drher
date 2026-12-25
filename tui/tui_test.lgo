@@ -8,6 +8,7 @@ import (
 	"github.com/gosuda/drher/agent"
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/session"
 	"github.com/gosuda/drher/vt"
 	"github.com/gosuda/drher/wire"
 )
@@ -63,11 +64,12 @@ func TestComputeLayoutSplitsDividersAndDragProportionOverrides(t *testing.T) {
 	}
 }
 
-func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAndPalette(t *testing.T) {
+func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAndHidesParkedPanes(t *testing.T) {
 	st, err := screen.New(screen.Size{Columns: 40, Rows: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
+	boldInv := screen.Style{Attributes: screen.Bold | screen.Inverse}
 	patch := st.Edit()
 	patch.Spans = []screen.Span{{
 		Row:    0,
@@ -77,6 +79,8 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 			{Cluster: "I", Width: screen.Narrow},
 			{Cluster: "한", Width: screen.WideHead},
 			{Cluster: "", Width: screen.WideTail},
+			{Cluster: "\x1b]52;c;evil\x07", Width: screen.Narrow},
+			{Cluster: "Z", Width: screen.Narrow, Style: boldInv},
 		},
 	}}
 	st, err = screen.Apply(st, patch)
@@ -84,6 +88,8 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 		t.Fatal(err)
 	}
 
+	leaf3 := client.NodeState{Pane: 3}
+	leaf7 := client.NodeState{Pane: 7}
 	baseTime := time.Now()
 	ts := client.TreeState{
 		Scopes: []client.ScopeState{{
@@ -91,32 +97,48 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 			Limits: wire.Counts{Projects: 64, Views: 128, Panes: 512, Parks: 512},
 			Projects: []client.ProjectState{{
 				ID:   1,
-				Name: "/home/dev/drher",
+				Name: "/home/dev/프로젝트한글이름",
 				Views: []client.ViewState{{
 					ID:   2,
-					Name: "main",
-					Root: client.NodeState{Pane: 3},
-				}},
-				Panes: []client.PaneState{{
-					ID: 3,
-					Agent: client.AgentState{
-						Run:           11,
-						Name:          "claude",
-						Label:         uint8(agent.NeedsYou),
-						Authenticated: true,
-						Prompt: client.PromptState{
-							Serial:   5,
-							Kind:     2,
-							Actions:  3,
-							Question: "Apply migration?",
-						},
+					Name: "메인뷰",
+					Root: client.NodeState{
+						Split:  true,
+						Axis:   0,
+						Ratio:  5000,
+						First:  &leaf3,
+						Second: &leaf7,
 					},
 				}},
+				Panes: []client.PaneState{
+					{
+						ID: 3,
+						Agent: client.AgentState{
+							Run:           11,
+							Name:          "claude",
+							Label:         uint8(agent.NeedsYou),
+							Authenticated: true,
+							Prompt: client.PromptState{
+								Serial:   5,
+								Kind:     2,
+								Actions:  6,
+								Question: "Apply migration?",
+							},
+						},
+					},
+					{
+						ID: 7,
+						Agent: client.AgentState{
+							Run:   22,
+							Name:  "parked-agent",
+							Label: uint8(agent.NeedsYou),
+						},
+					},
+				},
 			}},
 			Parks: []client.ParkState{{
 				ID:          9,
 				Project:     1,
-				Kind:        0,
+				Kind:        uint8(session.PaneKind),
 				Target:      7,
 				RemainingMs: 7400,
 				Charge:      wire.Counts{Panes: 1, Parks: 1},
@@ -141,12 +163,25 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 		},
 	})
 
-	term, err := vt.New(screen.Size{Columns: 110, Rows: 28})
+	if strings.Contains(string(raw), "evil") {
+		t.Fatal("RenderFrame leaked raw OSC escape sequence from cell.Cluster")
+	}
+
+	term, err := vt.NewTerminal(screen.Size{Columns: 110, Rows: 28})
 	if err != nil {
-		t.Fatalf("vt.New: %v", err)
+		t.Fatalf("vt.NewTerminal: %v", err)
 	}
 	term.Feed(raw)
-	parsed := term.Screen()
+	parsed, err := term.Snapshot()
+	if err != nil {
+		t.Fatalf("term.Snapshot: %v", err)
+	}
+
+	// Bottom bar cell must NOT inherit Bold or Inverse from the terminal's last cell.
+	bottomCell := parsed.Row(27)[2]
+	if bottomCell.Style.Attributes&(screen.Bold|screen.Inverse) != 0 {
+		t.Fatalf("terminal cell attributes leaked into bottom chrome: %+v", bottomCell.Style)
+	}
 
 	var screenText strings.Builder
 	for r := range parsed.Size().Rows {
@@ -164,10 +199,13 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 	}
 	visible := screenText.String()
 
+	if strings.Contains(visible, "pane-7") {
+		t.Fatalf("parked pane-7 remained visible in rendered frame:\n%s", visible)
+	}
 	for _, want := range []string{
 		"drher @prod-box",
 		"1 NeedsYou",
-		"HI한",
+		"HI한 Z",
 		"[AUTH] Apply migration?",
 		"5.2s",
 	} {
@@ -177,7 +215,7 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 	}
 }
 
-func TestStatefulInputDecoderHandlesSplitReadsPaletteModeIdleEscapeAndSGRMouse(t *testing.T) {
+func TestStatefulInputDecoderHandlesSplitReadsModifiedKeysPaletteCatalogAndSGRMouse(t *testing.T) {
 	var dec InputDecoder
 
 	// 1. Split 3-byte UTF-8 rune ("한") across two reads: must NOT report pending Escape.
@@ -195,19 +233,29 @@ func TestStatefulInputDecoderHandlesSplitReadsPaletteModeIdleEscapeAndSGRMouse(t
 		t.Fatalf("reassembled UTF-8 expected Commit '한', got (%+v, %v)", act, ok)
 	}
 
-	// 2. Split CSI ArrowUp ("\x1b[" then "A") across two reads.
-	dec.Feed([]byte("\x1b["))
-	if early, hasEarly := dec.Next(); hasEarly {
-		t.Fatalf("expected split CSI to wait, got %+v", early)
+	// 2. Modified CSI Ctrl+ArrowRight ("\x1b[1;5C"), Shift+F5 ("\x1b[15;2~"), and Alt+f ("\x1bf").
+	dec.Feed([]byte("\x1b[1;5C\x1b[15;2~\x1bf"))
+	ctrlRight, ok := dec.Next()
+	if !ok || string(ctrlRight.Event.Key.Key) != "ArrowRight" || vt.Mods(ctrlRight.Event.Key.Mods) != vt.Ctrl {
+		t.Fatalf("Ctrl+ArrowRight = (%+v, %v)", ctrlRight, ok)
 	}
-	dec.Feed([]byte("A"))
-	act, ok = dec.Next()
-	if !ok || act.Kind != ActionForwardKey || string(act.Event.Key.Key) != "ArrowUp" {
-		t.Fatalf("reassembled CSI A expected ArrowUp, got (%+v, %v)", act, ok)
+	shiftF5, ok := dec.Next()
+	if !ok || string(shiftF5.Event.Key.Key) != "F5" || vt.Mods(shiftF5.Event.Key.Mods) != vt.Shift {
+		t.Fatalf("Shift+F5 = (%+v, %v)", shiftF5, ok)
+	}
+	altF, ok := dec.Next()
+	if !ok || string(altF.Event.Key.Key) != "KeyF" || vt.Mods(altF.Event.Key.Mods) != vt.Alt || string(altF.Event.Key.Text) != "f" {
+		t.Fatalf("Alt+f = (%+v, %v)", altF, ok)
 	}
 
-	// 3. Ctrl+P followed immediately by "park" in the SAME read routes "park" into palette,
-	// and standalone Esc flushes via FlushEscape after the idle interval.
+	// 3. Every PaletteCatalog item key must map to a non-ActionNone command.
+	for _, item := range PaletteCatalog {
+		if MapPaletteCommand(item.Key) == ActionNone {
+			t.Fatalf("PaletteCatalog key %q mapped to ActionNone", item.Key)
+		}
+	}
+
+	// 4. Ctrl+P followed immediately by "park" in the SAME read routes "park" into palette.
 	dec.Feed([]byte("\x10park"))
 	toggle, ok := dec.Next()
 	if !ok || toggle.Kind != ActionPaletteToggle || !dec.PaletteOpen {
@@ -233,7 +281,7 @@ func TestStatefulInputDecoderHandlesSplitReadsPaletteModeIdleEscapeAndSGRMouse(t
 		t.Fatalf("FlushEscape in palette expected ActionPaletteCancel, got (%+v, %v)", cancelAct, ok)
 	}
 
-	// 4. Split SGR mouse drag sequence "\x1b[<32;45;10M" across reads.
+	// 5. Split SGR mouse drag sequence "\x1b[<32;45;10M" across reads.
 	dec.Feed([]byte("\x1b[<32;45;"))
 	if early, hasEarly := dec.Next(); hasEarly {
 		t.Fatalf("incomplete SGR mouse should buffer, got %+v", early)

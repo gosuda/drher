@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/signal"
@@ -188,7 +190,8 @@ func waitAttachPaneInTree(ctx context.Context, peer *client.Peer, projID uint64)
 }
 
 func firstExistingPane(ts client.TreeState, projID uint64) uint64 {
-	for _, sc := range ts.Scopes {
+	active := ts.Active()
+	for _, sc := range active.Scopes {
 		for _, pr := range sc.Projects {
 			if projID != 0 && pr.ID != projID {
 				continue
@@ -227,60 +230,134 @@ func runAttachedSession(
 	isOutTTY bool,
 	stdout io.Writer,
 ) error {
+	_ = isInTTY
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	inCh := make(chan []byte, 16)
 	go group (ctx) {
 		go {
-			pumpAttachInput(ctx, stdin, inFile, isInTTY, inCh)
+			pumpAttachInput(ctx, stdin, inFile, inCh)
 		}
 		driveAttachedLoop(ctx, cancel, peer, paneID, watchID, inCh, outFile, isOutTTY, stdout)
 	}
 	return nil
 }
 
-func pumpAttachInput(ctx context.Context, stdin io.Reader, inFile *os.File?, isInTTY bool, out chan<- []byte) {
+func sendAttachChunk(ctx context.Context, out chan<- []byte, cp []byte) bool {
+	select {
+	case out <- cp:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func pumpAttachInput(ctx context.Context, stdin io.Reader, inFile *os.File?, out chan<- []byte) {
 	defer close(out)
 	if stdin == nil {
 		return
 	}
 	var buf [256]byte
-	if isInTTY && inFile != nil {
+	if inFile != nil {
 		fd := int(inFile.Fd())
 		for ctx.Err() == nil {
 			pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-			n, err := unix.Poll(pfd, 50)
+			n, err := unix.Poll(pfd, 20)
 			if err != nil {
-				if err == syscall.EINTR {
+				if errors.Is(err, syscall.EINTR) {
 					continue
 				}
 				return
 			}
-			if n == 0 || pfd[0].Revents&unix.POLLIN == 0 {
+			if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
 				continue
 			}
 			nr, rerr := unix.Read(fd, buf[:])
 			if nr > 0 {
 				cp := make([]byte, nr)
 				copy(cp, buf[:nr])
-				out <- cp
+				if !sendAttachChunk(ctx, out, cp) {
+					return
+				}
+				if bytes.IndexByte(cp, 0x1d) >= 0 {
+					return
+				}
 			}
-			if rerr != nil {
+			if rerr != nil || nr == 0 {
 				return
 			}
 		}
 		return
 	}
-	for ctx.Err() == nil {
-		nr, rerr := stdin.Read(buf[:])
-		if nr > 0 {
-			cp := make([]byte, nr)
-			copy(cp, buf[:nr])
-			out <- cp
+	if dl, ok := stdin.(interface{ SetReadDeadline(time.Time) error }); ok {
+		defer func() { _ = dl.SetReadDeadline(time.Time{}) }()
+		for ctx.Err() == nil {
+			_ = dl.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			nr, rerr := stdin.Read(buf[:])
+			if nr > 0 {
+				cp := make([]byte, nr)
+				copy(cp, buf[:nr])
+				if !sendAttachChunk(ctx, out, cp) || bytes.IndexByte(cp, 0x1d) >= 0 {
+					return
+				}
+			}
+			if rerr != nil {
+				if errors.Is(rerr, os.ErrDeadlineExceeded) {
+					continue
+				}
+				return
+			}
 		}
-		if rerr != nil {
+		return
+	}
+	pumpGenericAttachReader(ctx, stdin, out)
+}
+
+func pumpGenericAttachReader(ctx context.Context, stdin io.Reader, out chan<- []byte) {
+	type readStep struct {
+		data []byte
+		done bool
+	}
+	stepCh := make(chan readStep, 4)
+	time.AfterFunc(0, func() {
+		var buf [256]byte
+		for {
+			nr, rerr := stdin.Read(buf[:])
+			if nr > 0 {
+				cp := make([]byte, nr)
+				copy(cp, buf[:nr])
+				stop := bytes.IndexByte(cp, 0x1d) >= 0 || rerr != nil
+				select {
+				case stepCh <- readStep{data: cp, done: stop}:
+				case <-ctx.Done():
+					return
+				}
+				if stop {
+					return
+				}
+				continue
+			}
+			if rerr != nil {
+				select {
+				case stepCh <- readStep{done: true}:
+				case <-ctx.Done():
+				}
+				return
+			}
+		}
+	})
+	for {
+		select {
+		case <-ctx.Done():
 			return
+		case st := <-stepCh:
+			if len(st.data) > 0 && !sendAttachChunk(ctx, out, st.data) {
+				return
+			}
+			if st.done {
+				return
+			}
 		}
 	}
 }
@@ -329,7 +406,7 @@ func driveAttachedLoop(
 		case <-updates:
 			paintIfNewer()
 			if ts, ok := peer.Tree(); ok {
-				if pn, _, _, found := ts.FindPane(paneID); !found || pn.Status == 1 {
+				if pn, _, _, found := ts.Active().FindPane(paneID); !found || pn.Status == 1 {
 					cancel()
 					return
 				}
@@ -379,73 +456,55 @@ func dispatchAttachedBytes(ctx context.Context, peer *client.Peer, paneID, watch
 }
 
 func decodeOneAttachEvent(data []byte, eof bool) (wire.Event, int, bool) {
+	acts, _ := tui.DecodeRawInput(data, false, false, false)
+	if !eof && len(data) > 0 && data[0] == 0x1b {
+		var dec tui.InputDecoder
+		dec.Feed(data)
+		act, ok := dec.Next()
+		if !ok {
+			return wire.Event{}, 0, true
+		}
+		if act.Kind == tui.ActionForwardKey {
+			return act.Event, len(data) - dec.BufferedLen(), false
+		}
+	}
+	if !eof && len(data) > 0 && !utf8.FullRune(data) && data[0] >= 0x80 {
+		return wire.Event{}, 0, true
+	}
+	if len(acts) > 0 && acts[0].Kind == tui.ActionForwardKey {
+		var dec tui.InputDecoder
+		dec.Feed(data)
+		act, ok := dec.FlushNext()
+		if ok && act.Kind == tui.ActionForwardKey {
+			return act.Event, max(len(data)-dec.BufferedLen(), 1), false
+		}
+	}
 	b := data[0]
-	switch {
-	case b == '\r' || b == '\n':
-		return attachNamedKey("Enter", 0), 1, false
-	case b == '\t':
-		return attachNamedKey("Tab", 0), 1, false
-	case b == 0x7f || b == 0x08:
-		return attachNamedKey("Backspace", 0), 1, false
-	case b == 0x1b:
-		return decodeAttachEscape(data, eof)
-	case b >= 1 && b <= 26:
-		ch := 'a' + rune(b-1)
-		w3c := "Key" + string('A'+byte(b-1))
+	if b == 0x02 {
 		return wire.Event{
 			Tag: 0,
 			Key: wire.Key{
 				Action:    uint8(vt.KeyPress),
-				Key:       const []byte(w3c),
+				Key:       const []byte("KeyB"),
 				Mods:      uint16(vt.Ctrl),
-				Text:      const []byte(string(ch)),
-				Unshifted: uint32(ch),
+				Text:      const []byte("b"),
+				Unshifted: uint32('b'),
 			},
 		}, 1, false
-	default:
-		if !utf8.FullRune(data) && !eof {
-			return wire.Event{}, 0, true
-		}
-		r, n := utf8.DecodeRune(data)
-		if r == utf8.RuneError || r < 0x20 {
-			return attachNamedKey("Unidentified", 0), 1, false
-		}
-		return wire.Event{Tag: 3, Commit: const []byte(string(r))}, n, false
 	}
-}
-
-func decodeAttachEscape(data []byte, eof bool) (wire.Event, int, bool) {
-	if len(data) == 1 {
-		if !eof {
-			return wire.Event{}, 0, true
-		}
-		return attachNamedKey("Escape", 0), 1, false
+	if b == 0x10 {
+		return wire.Event{
+			Tag: 0,
+			Key: wire.Key{
+				Action:    uint8(vt.KeyPress),
+				Key:       const []byte("KeyP"),
+				Mods:      uint16(vt.Ctrl),
+				Text:      const []byte("p"),
+				Unshifted: uint32('p'),
+			},
+		}, 1, false
 	}
-	if data[1] == '[' {
-		if len(data) < 3 {
-			if !eof {
-				return wire.Event{}, 0, true
-			}
-			return attachNamedKey("Escape", 0), 1, false
-		}
-		switch data[2] {
-		case 'A':
-			return attachNamedKey("ArrowUp", 0), 3, false
-		case 'B':
-			return attachNamedKey("ArrowDown", 0), 3, false
-		case 'C':
-			return attachNamedKey("ArrowRight", 0), 3, false
-		case 'D':
-			return attachNamedKey("ArrowLeft", 0), 3, false
-		case 'H':
-			return attachNamedKey("Home", 0), 3, false
-		case 'F':
-			return attachNamedKey("End", 0), 3, false
-		case 'Z':
-			return attachNamedKey("Tab", uint16(vt.Shift)), 3, false
-		}
-	}
-	return attachNamedKey("Escape", 0), 1, false
+	return attachNamedKey("Unidentified", 0), 1, false
 }
 
 func attachNamedKey(w3c string, mods uint16) wire.Event {
@@ -457,6 +516,22 @@ func attachNamedKey(w3c string, mods uint16) wire.Event {
 			Mods:   mods,
 		},
 	}
+}
+
+func sanitizeAttachCellCluster(s string, wide bool) string {
+	fallback := " "
+	if wide {
+		fallback = "  "
+	}
+	if s == "" || !utf8.ValidString(s) {
+		return fallback
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return fallback
+		}
+	}
+	return s
 }
 
 func renderAttachedScreen(st screen.State) []byte {
@@ -473,11 +548,7 @@ func renderAttachedScreen(st screen.State) []byte {
 			if cell.Width == screen.WideTail {
 				continue
 			}
-			if cell.Cluster == "" {
-				out = append(out, ' ')
-			} else {
-				out = append(out, cell.Cluster...)
-			}
+			out = append(out, sanitizeAttachCellCluster(cell.Cluster, cell.Width == screen.WideHead)...)
 		}
 		out = append(out, "\x1b[K"...)
 	}

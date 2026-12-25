@@ -301,6 +301,7 @@ func (h *Host) detachConnResourcesLocked(c *connEpoch) {
 		}
 		if cur := lp.lease; cur != nil && cur.conn == c {
 			lp.lease = nil
+			lp.adapter.EndWatch(c.peerID)
 			lp.grantNextWaiterLocked(now)
 		}
 		if len(lp.waiters) > 0 {
@@ -364,6 +365,21 @@ func (c *connEpoch) enqueueFrame(data []byte, onStart func(), closeAfter bool) {
 	if !c.outStop {
 		c.outQ = append(c.outQ, outItem{data: data, onStart: onStart, closeAfter: closeAfter})
 		c.outCond.Signal()
+	}
+	c.outMu.Unlock()
+}
+
+// enqueueFatalClose discards all unsent queued frames and schedules only the
+// terminal Failure frame followed by transport close so no extra frames follow
+// a fatal protocol error.
+func (c *connEpoch) enqueueFatalClose(reply []byte) {
+	c.outMu.Lock()
+	if !c.outStop {
+		c.outQ = []outItem{{data: reply, closeAfter: true}}
+		c.treeInQueue = false
+		c.treeSentGen = c.treeDirtyGen
+		c.outStop = true
+		c.outCond.Broadcast()
 	}
 	c.outMu.Unlock()
 }
@@ -464,9 +480,6 @@ func (c *connEpoch) buildLatestTreeFrame() ([]byte, bool) {
 			c.outQ = c.outQ[:0]
 			c.treeInQueue = false
 		} else {
-			// Another state change re-queued a Tree marker behind intervening
-			// frames (such as Watch OK and Picture) after this marker was popped.
-			// Defer materialization to that tail marker so causal ordering holds.
 			c.outMu.Unlock()
 			h.mu.Unlock()
 			return nil, false
@@ -578,9 +591,10 @@ func (c *connEpoch) runSessionReader(rd *wire.Reader) {
 
 func (c *connEpoch) finishFatalReadError(err error) {
 	if reply, ok := wire.AppendFatalReply(nil, c.selected, wire.Host, err); ok {
-		c.enqueueFrame(reply, nil, true)
+		c.enqueueFatalClose(reply)
 		return
 	}
+	c.stopWriter(true)
 	_ = c.conn.Close()
 }
 

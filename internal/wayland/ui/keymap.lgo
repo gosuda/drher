@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/binary"
 	"strconv"
 	"strings"
 	"unicode"
@@ -206,10 +207,47 @@ func keysymToText(sym string) (string, bool) {
 	return "", false
 }
 
-// UpdateWaylandModifiers updates depressed/latched/locked modifier masks from wl_keyboard.modifiers.
+// ResetFocus clears saved physical modifier state when keyboard focus leaves the window.
+func (k *KeymapState) ResetFocus() {
+	k.wlMods = 0
+	k.wlLocked = 0
+	k.heldShift = 0
+	k.heldCtrl = 0
+	k.heldAlt = 0
+	k.heldSuper = 0
+	k.toggledCap = false
+}
+
+// SyncEnteredKeys clears saved physical modifiers and rebuilds them from wl_keyboard.enter's
+// pressed-key array before subsequent wl_keyboard.modifiers events arrive.
+func (k *KeymapState) SyncEnteredKeys(keys []byte) {
+	k.ResetFocus()
+	for i := 0; i+4 <= len(keys); i += 4 {
+		code := binary.NativeEndian.Uint32(keys[i : i+4])
+		if code != 58 {
+			_ = k.UpdateEvdevModifier(code, 1)
+		}
+	}
+}
+
+// UpdateWaylandModifiers updates depressed/latched/locked modifier masks from
+// wl_keyboard.modifiers and reconciles physical modifier latches against the compositor's state.
 func (k *KeymapState) UpdateWaylandModifiers(depressed, latched, locked uint32) {
 	k.wlMods = depressed | latched
 	k.wlLocked = locked
+	if k.wlMods&k.shiftBit == 0 {
+		k.heldShift = 0
+	}
+	if k.wlMods&k.ctrlBit == 0 {
+		k.heldCtrl = 0
+	}
+	if k.wlMods&k.altBit == 0 {
+		k.heldAlt = 0
+	}
+	if k.wlMods&k.superBit == 0 {
+		k.heldSuper = 0
+	}
+	k.toggledCap = locked&k.capsBit != 0
 }
 
 // UpdateEvdevModifier updates physical modifier press/release tracking and returns

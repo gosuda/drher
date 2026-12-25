@@ -81,6 +81,11 @@ func (d *InputDecoder) Feed(chunk []byte) {
 	}
 }
 
+// BufferedLen returns the number of unconsumed bytes remaining in the decoder.
+func (d *InputDecoder) BufferedLen() int {
+	return len(d.buf)
+}
+
 // Next consumes and returns one complete DecodedAction when enough bytes are buffered.
 func (d *InputDecoder) Next() (DecodedAction, bool) {
 	return d.next(false)
@@ -175,11 +180,14 @@ func (d *InputDecoder) next(flush bool) (DecodedAction, bool) {
 			d.PaletteOpen = true
 			return DecodedAction{Kind: ActionPaletteToggle}, true
 		}
-		ev, step, needMore := decodeTerminalEvent(d.buf, flush)
+		ev, step, ok, needMore := decodeTerminalEvent(d.buf, flush)
 		if needMore {
 			return DecodedAction{}, false
 		}
 		d.consume(step)
+		if !ok {
+			continue
+		}
 		return DecodedAction{Kind: ActionForwardKey, Event: ev}, true
 	}
 	return DecodedAction{}, false
@@ -386,7 +394,7 @@ func classifySGRMouse(cb, cx, cy int, released bool) MouseEvent {
 func decodePrefixCommand(b byte) DecodedAction {
 	switch b {
 	case 0x02:
-		return DecodedAction{Kind: ActionForwardKey, Event: ctrlKeyEvent('b', "KeyB")}
+		return DecodedAction{Kind: ActionForwardKey, Event: ctrlKeyEvent('b', "KeyB", 0)}
 	case 'p', 'P', ':':
 		return DecodedAction{Kind: ActionPaletteToggle}
 	case 'o', '\t':
@@ -424,80 +432,401 @@ func decodePrefixCommand(b byte) DecodedAction {
 	}
 }
 
-func decodeTerminalEvent(data []byte, flush bool) (wire.Event, int, bool) {
+func decodeTerminalEvent(data []byte, flush bool) (wire.Event, int, bool, bool) {
 	b := data[0]
 	switch {
 	case b == '\r' || b == '\n':
-		return namedKeyEvent("Enter", 0), 1, false
+		return namedKeyEvent("Enter", 0), 1, true, false
 	case b == '\t':
-		return namedKeyEvent("Tab", 0), 1, false
+		return namedKeyEvent("Tab", 0), 1, true, false
 	case b == 0x7f || b == 0x08:
-		return namedKeyEvent("Backspace", 0), 1, false
+		return namedKeyEvent("Backspace", 0), 1, true, false
+	case b == 0x00:
+		return ctrlKeyEvent(' ', "Space", 0), 1, true, false
 	case b == 0x1b:
 		return decodeEscapeSeq(data, flush)
 	case b >= 1 && b <= 26:
 		letter := 'a' + rune(b-1)
 		w3c := "Key" + string('A'+byte(b-1))
-		return ctrlKeyEvent(letter, w3c), 1, false
+		return ctrlKeyEvent(letter, w3c, 0), 1, true, false
 	default:
 		if !utf8.FullRune(data) && !flush {
-			return wire.Event{}, 0, true
+			return wire.Event{}, 0, false, true
 		}
 		r, n := utf8.DecodeRune(data)
 		if r == utf8.RuneError || r < 0x20 {
-			return namedKeyEvent("Unidentified", 0), 1, false
+			return namedKeyEvent("Unidentified", 0), 1, true, false
 		}
-		return wire.Event{Tag: 3, Commit: const []byte(string(r))}, n, false
+		return wire.Event{Tag: 3, Commit: const []byte(string(r))}, n, true, false
 	}
 }
 
-func decodeEscapeSeq(data []byte, flush bool) (wire.Event, int, bool) {
-	final, step, needMore := skipEscapeSequence(data, flush)
-	if needMore {
-		return wire.Event{}, 0, true
+func decodeEscapeSeq(data []byte, flush bool) (wire.Event, int, bool, bool) {
+	if len(data) == 1 {
+		if !flush {
+			return wire.Event{}, 0, false, true
+		}
+		return namedKeyEvent("Escape", 0), 1, true, false
 	}
-	if step >= 3 && data[1] == '[' {
-		switch final {
-		case 'A':
-			return namedKeyEvent("ArrowUp", 0), step, false
-		case 'B':
-			return namedKeyEvent("ArrowDown", 0), step, false
-		case 'C':
-			return namedKeyEvent("ArrowRight", 0), step, false
-		case 'D':
-			return namedKeyEvent("ArrowLeft", 0), step, false
-		case 'H':
-			return namedKeyEvent("Home", 0), step, false
-		case 'F':
-			return namedKeyEvent("End", 0), step, false
-		case 'Z':
-			return namedKeyEvent("Tab", uint16(vt.Shift)), step, false
-		case '~':
-			if step == 4 {
-				switch data[2] {
-				case '3':
-					return namedKeyEvent("Delete", 0), step, false
-				case '5':
-					return namedKeyEvent("PageUp", 0), step, false
-				case '6':
-					return namedKeyEvent("PageDown", 0), step, false
-				}
+	if data[1] == '[' {
+		final, step, needMore := skipEscapeSequence(data, flush)
+		if needMore {
+			return wire.Event{}, 0, false, true
+		}
+		if step == 2 {
+			// Flushed 2-byte ESC [ -> Alt+BracketLeft.
+			return asciiModifiedKeyEvent('[', uint16(vt.Alt)), 2, true, false
+		}
+		if ev, ok := decodeCSISequence(data[2:step-1], final); ok {
+			return ev, step, true, false
+		}
+		// Consume unrecognized complete CSI sequence cleanly without leaking raw params.
+		return wire.Event{}, step, false, false
+	}
+	if data[1] == 'O' {
+		if len(data) < 3 {
+			if !flush {
+				return wire.Event{}, 0, false, true
 			}
+			return asciiModifiedKeyEvent('O', uint16(vt.Alt)), 2, true, false
+		}
+		if ev, ok := decodeSS3Sequence(data[2]); ok {
+			return ev, 3, true, false
+		}
+		return asciiModifiedKeyEvent('O', uint16(vt.Alt)), 2, true, false
+	}
+	return decodeAltPrefixedKey(data[1:], flush)
+}
+
+func decodeSS3Sequence(final byte) (wire.Event, bool) {
+	switch final {
+	case 'A':
+		return namedKeyEvent("ArrowUp", 0), true
+	case 'B':
+		return namedKeyEvent("ArrowDown", 0), true
+	case 'C':
+		return namedKeyEvent("ArrowRight", 0), true
+	case 'D':
+		return namedKeyEvent("ArrowLeft", 0), true
+	case 'H':
+		return namedKeyEvent("Home", 0), true
+	case 'F':
+		return namedKeyEvent("End", 0), true
+	case 'M':
+		return namedKeyEvent("NumpadEnter", 0), true
+	case 'P':
+		return namedKeyEvent("F1", 0), true
+	case 'Q':
+		return namedKeyEvent("F2", 0), true
+	case 'R':
+		return namedKeyEvent("F3", 0), true
+	case 'S':
+		return namedKeyEvent("F4", 0), true
+	default:
+		return wire.Event{}, false
+	}
+}
+
+func parseCSIParams(body []byte) ([]int, bool) {
+	if len(body) == 0 {
+		return nil, true
+	}
+	var out []int
+	cur := 0
+	hasDigit := false
+	for _, b := range body {
+		if b == ';' || b == ':' {
+			if !hasDigit {
+				out = append(out, 0)
+			} else {
+				out = append(out, cur)
+			}
+			cur = 0
+			hasDigit = false
+			continue
+		}
+		if b < '0' || b > '9' {
+			return nil, false
+		}
+		hasDigit = true
+		cur = min(cur*10+int(b-'0'), 0x10ffff)
+	}
+	if hasDigit {
+		out = append(out, cur)
+	} else {
+		out = append(out, 0)
+	}
+	return out, true
+}
+
+func xtermParamToMods(param int) uint16 {
+	if param <= 1 {
+		return 0
+	}
+	bits := param - 1
+	var mods uint16
+	if bits&1 != 0 {
+		mods |= uint16(vt.Shift)
+	}
+	if bits&2 != 0 {
+		mods |= uint16(vt.Alt)
+	}
+	if bits&4 != 0 {
+		mods |= uint16(vt.Ctrl)
+	}
+	if bits&8 != 0 {
+		mods |= uint16(vt.Super)
+	}
+	return mods
+}
+
+func decodeCSISequence(body []byte, final byte) (wire.Event, bool) {
+	params, ok := parseCSIParams(body)
+	if !ok {
+		return wire.Event{}, false
+	}
+	var mods uint16
+	if len(params) >= 2 {
+		mods = xtermParamToMods(params[1])
+	}
+	switch final {
+	case 'A':
+		return namedKeyEvent("ArrowUp", mods), true
+	case 'B':
+		return namedKeyEvent("ArrowDown", mods), true
+	case 'C':
+		return namedKeyEvent("ArrowRight", mods), true
+	case 'D':
+		return namedKeyEvent("ArrowLeft", mods), true
+	case 'H':
+		return namedKeyEvent("Home", mods), true
+	case 'F':
+		return namedKeyEvent("End", mods), true
+	case 'P':
+		return namedKeyEvent("F1", mods), true
+	case 'Q':
+		return namedKeyEvent("F2", mods), true
+	case 'R':
+		return namedKeyEvent("F3", mods), true
+	case 'S':
+		return namedKeyEvent("F4", mods), true
+	case 'Z':
+		return namedKeyEvent("Tab", mods|uint16(vt.Shift)), true
+	case 'u':
+		if len(params) >= 1 && params[0] > 0 {
+			return codepointModifiedEvent(rune(params[0]), mods), true
+		}
+	case '~':
+		if len(params) == 0 {
+			return wire.Event{}, false
+		}
+		if params[0] == 27 && len(params) >= 3 && params[2] > 0 {
+			return codepointModifiedEvent(rune(params[2]), xtermParamToMods(params[1])), true
+		}
+		if name, found := csiTildeKeyName(params[0]); found {
+			return namedKeyEvent(name, mods), true
 		}
 	}
-	if step == 3 && data[1] == 'O' {
-		switch final {
-		case 'P':
-			return namedKeyEvent("F1", 0), 3, false
-		case 'Q':
-			return namedKeyEvent("F2", 0), 3, false
-		case 'R':
-			return namedKeyEvent("F3", 0), 3, false
-		case 'S':
-			return namedKeyEvent("F4", 0), 3, false
-		}
+	return wire.Event{}, false
+}
+
+func csiTildeKeyName(code int) (string, bool) {
+	switch code {
+	case 1, 7:
+		return "Home", true
+	case 2:
+		return "Insert", true
+	case 3:
+		return "Delete", true
+	case 4, 8:
+		return "End", true
+	case 5:
+		return "PageUp", true
+	case 6:
+		return "PageDown", true
+	case 11:
+		return "F1", true
+	case 12:
+		return "F2", true
+	case 13:
+		return "F3", true
+	case 14:
+		return "F4", true
+	case 15:
+		return "F5", true
+	case 17:
+		return "F6", true
+	case 18:
+		return "F7", true
+	case 19:
+		return "F8", true
+	case 20:
+		return "F9", true
+	case 21:
+		return "F10", true
+	case 23:
+		return "F11", true
+	case 24:
+		return "F12", true
+	default:
+		return "", false
 	}
-	return namedKeyEvent("Escape", 0), 1, false
+}
+
+func decodeAltPrefixedKey(rest []byte, flush bool) (wire.Event, int, bool, bool) {
+	b := rest[0]
+	switch {
+	case b == '\r' || b == '\n':
+		return namedKeyEvent("Enter", uint16(vt.Alt)), 2, true, false
+	case b == '\t':
+		return namedKeyEvent("Tab", uint16(vt.Alt)), 2, true, false
+	case b == 0x7f || b == 0x08:
+		return namedKeyEvent("Backspace", uint16(vt.Alt)), 2, true, false
+	case b == 0x1b:
+		return namedKeyEvent("Escape", uint16(vt.Alt)), 2, true, false
+	case b >= 1 && b <= 26:
+		letter := 'a' + rune(b-1)
+		w3c := "Key" + string('A'+byte(b-1))
+		return ctrlKeyEvent(letter, w3c, uint16(vt.Alt)), 2, true, false
+	case b >= 0x20 && b < 0x7f:
+		return asciiModifiedKeyEvent(b, uint16(vt.Alt)), 2, true, false
+	default:
+		if !utf8.FullRune(rest) && !flush {
+			return wire.Event{}, 0, false, true
+		}
+		r, n := utf8.DecodeRune(rest)
+		if r == utf8.RuneError || r < 0x20 {
+			return namedKeyEvent("Unidentified", uint16(vt.Alt)), 2, true, false
+		}
+		return codepointModifiedEvent(r, uint16(vt.Alt)), 1 + n, true, false
+	}
+}
+
+func codepointModifiedEvent(r rune, mods uint16) wire.Event {
+	switch r {
+	case '\r', '\n':
+		return namedKeyEvent("Enter", mods)
+	case '\t':
+		return namedKeyEvent("Tab", mods)
+	case 0x1b:
+		return namedKeyEvent("Escape", mods)
+	case 0x7f, 0x08:
+		return namedKeyEvent("Backspace", mods)
+	}
+	if r >= 0x20 && r < 0x7f {
+		return asciiModifiedKeyEvent(byte(r), mods)
+	}
+	txt := string(r)
+	return wire.Event{
+		Tag: 0,
+		Key: wire.Key{
+			Action:    uint8(vt.KeyPress),
+			Key:       const []byte("Unidentified"),
+			Mods:      mods,
+			Text:      const []byte(txt),
+			Unshifted: uint32(r),
+		},
+	}
+}
+
+func asciiModifiedKeyEvent(b byte, mods uint16) wire.Event {
+	w3c, unshifted, shifted := lookupASCIIPhysicalKey(b)
+	if shifted {
+		mods |= uint16(vt.Shift)
+	}
+	txt := string(b)
+	return wire.Event{
+		Tag: 0,
+		Key: wire.Key{
+			Action:    uint8(vt.KeyPress),
+			Key:       const []byte(w3c),
+			Mods:      mods,
+			Text:      const []byte(txt),
+			Unshifted: uint32(unshifted),
+		},
+	}
+}
+
+func lookupASCIIPhysicalKey(b byte) (string, rune, bool) {
+	if b >= 'a' && b <= 'z' {
+		return "Key" + string(b-'a'+'A'), rune(b), false
+	}
+	if b >= 'A' && b <= 'Z' {
+		return "Key" + string(b), rune(b - 'A' + 'a'), true
+	}
+	if b >= '0' && b <= '9' {
+		return "Digit" + string(b), rune(b), false
+	}
+	switch b {
+	case ' ':
+		return "Space", ' ', false
+	case '`':
+		return "Backquote", '`', false
+	case '~':
+		return "Backquote", '`', true
+	case '!':
+		return "Digit1", '1', true
+	case '@':
+		return "Digit2", '2', true
+	case '#':
+		return "Digit3", '3', true
+	case '$':
+		return "Digit4", '4', true
+	case '%':
+		return "Digit5", '5', true
+	case '^':
+		return "Digit6", '6', true
+	case '&':
+		return "Digit7", '7', true
+	case '*':
+		return "Digit8", '8', true
+	case '(':
+		return "Digit9", '9', true
+	case ')':
+		return "Digit0", '0', true
+	case '-':
+		return "Minus", '-', false
+	case '_':
+		return "Minus", '-', true
+	case '=':
+		return "Equal", '=', false
+	case '+':
+		return "Equal", '=', true
+	case '[':
+		return "BracketLeft", '[', false
+	case '{':
+		return "BracketLeft", '[', true
+	case ']':
+		return "BracketRight", ']', false
+	case '}':
+		return "BracketRight", ']', true
+	case '\\':
+		return "Backslash", '\\', false
+	case '|':
+		return "Backslash", '\\', true
+	case ';':
+		return "Semicolon", ';', false
+	case ':':
+		return "Semicolon", ';', true
+	case '\'':
+		return "Quote", '\'', false
+	case '"':
+		return "Quote", '\'', true
+	case ',':
+		return "Comma", ',', false
+	case '<':
+		return "Comma", ',', true
+	case '.':
+		return "Period", '.', false
+	case '>':
+		return "Period", '.', true
+	case '/':
+		return "Slash", '/', false
+	case '?':
+		return "Slash", '/', true
+	default:
+		return "Unidentified", rune(b), false
+	}
 }
 
 func namedKeyEvent(w3c string, mods uint16) wire.Event {
@@ -511,14 +840,14 @@ func namedKeyEvent(w3c string, mods uint16) wire.Event {
 	}
 }
 
-func ctrlKeyEvent(ch rune, w3c string) wire.Event {
+func ctrlKeyEvent(ch rune, w3c string, extraMods uint16) wire.Event {
 	s := string(ch)
 	return wire.Event{
 		Tag: 0,
 		Key: wire.Key{
 			Action:    uint8(vt.KeyPress),
 			Key:       const []byte(w3c),
-			Mods:      uint16(vt.Ctrl),
+			Mods:      uint16(vt.Ctrl) | extraMods,
 			Text:      const []byte(s),
 			Unshifted: uint32(ch),
 		},
@@ -535,19 +864,19 @@ func MapPaletteCommand(key string) ActionKind {
 		return ActionNewView
 	case "park-pane":
 		return ActionParkPane
-	case "restore":
+	case "restore-park", "restore":
 		return ActionRestorePark
-	case "approve":
+	case "approve-agent", "approve":
 		return ActionApprovePrompt
-	case "reject":
+	case "reject-agent", "reject":
 		return ActionRejectPrompt
-	case "seen":
+	case "mark-seen", "seen":
 		return ActionMarkSeen
 	case "scrollback":
 		return ActionToggleScrollback
-	case "layout":
+	case "cycle-layout", "layout":
 		return ActionCycleLayout
-	case "theme":
+	case "cycle-theme", "theme":
 		return ActionCycleTheme
 	case "detach":
 		return ActionDetach

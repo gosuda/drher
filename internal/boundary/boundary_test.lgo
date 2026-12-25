@@ -154,7 +154,7 @@ var grants = map[string][3][]string{
 	"unsafe": {ordinary: {"internal/sigexec"}, internalTest: {"machine"}},
 	"os/exec": {
 		ordinary:     {"machine", "pty", "internal/parity"},
-		internalTest: {"machine", "pty", "internal/parity", "internal/boundary", "internal/sigexec"},
+		internalTest: {"machine", "pty", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"},
 		externalTest: {"vt"},
 	},
 }
