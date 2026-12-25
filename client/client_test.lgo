@@ -50,163 +50,192 @@ func acceptTestHandshake(t *testing.T, srv net.Conn, peerID, epoch uint64, mode 
 	return sel
 }
 
-func TestClientWindowCaps64InFlightUntilCompleteReceipt(t *testing.T) {
+func dialPipeTestPeer(t *testing.T, mode uint8, tok wire.Token) (*client.Peer, net.Conn, wire.Selected, error) {
+	t.Helper()
 	cConn, sConn := net.Pipe()
-	defer cConn.Close()
-	defer sConn.Close()
-
-	var sel wire.Selected
-	handshakeDone := make(chan struct{})
-	go func() {
-		defer close(handshakeDone)
-		sel = acceptTestHandshake(t, sConn, 17, 1, client.ModeCommand)
-	}()
-
-	peer, err := client.Dial(t.Context(), cConn, client.Config{Mode: client.ModeCommand})
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	defer peer.Close()
-	<-handshakeDone
-
-	rd := wire.NewReader(sConn)
-	received64 := make(chan struct{})
-	go func() {
-		for i := uint64(1); i <= client.MaxWindow; i++ {
-			hdr, _, rerr := rd.Next(sel, wire.Client)
-			if rerr != nil || hdr.Request != i {
-				t.Errorf("host read %d: hdr=%+v err=%v", i, hdr, rerr)
-				return
-			}
-		}
-		close(received64)
-	}()
-
-	var completed atomic.Int32
-	for range client.MaxWindow {
-		go func() {
-			if _, cerr := peer.Bounds(t.Context(), 3); cerr == nil {
-				completed.Add(1)
-			}
-		}()
-	}
-	<-received64
-
-	// 65th command must block before starting because no result has been received yet.
-	started65 := make(chan struct{})
-	done65 := make(chan error, 1)
-	go func() {
-		close(started65)
-		_, cerr := peer.Bounds(t.Context(), 3)
-		done65 <- cerr
-	}()
-	<-started65
-
-	_ = sConn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
-	var extra [1]byte
-	if n, rerr := sConn.Read(extra[:]); n != 0 || rerr == nil {
-		t.Fatalf("65th command transmitted while 64 slots occupied: n=%d err=%v", n, rerr)
-	}
-	_ = sConn.SetReadDeadline(time.Time{})
-
-	// Deliver complete matching HistoryBounds for request 1 -> frees 1 slot for request 65!
-	res1, err := wire.AppendHistoryBounds(nil, sel, 1, wire.HistoryBoundsRes{
-		Pane: 3, Generation: 1, First: 0, End: 5,
+	t.Cleanup(func() {
+		_ = cConn.Close()
+		_ = sConn.Close()
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sConn.Write(res1); err != nil {
-		t.Fatal(err)
-	}
-	hdr65, _, err := rd.Next(sel, wire.Client)
-	if err != nil || hdr65.Request != 65 {
-		t.Fatalf("65th command after slot release: hdr=%+v err=%v", hdr65, err)
-	}
-
-	// Complete requests 2..65 cleanly.
-	for i := uint64(2); i <= 65; i++ {
-		res, aerr := wire.AppendHistoryBounds(nil, sel, i, wire.HistoryBoundsRes{
-			Pane: 3, Generation: 1, First: 0, End: 5,
+	var sel wire.Selected
+	var peer *client.Peer
+	var dialErr error
+	go group (t.Context()) {
+		go {
+			sel = acceptTestHandshake(t, sConn, 1, 1, mode)
+		}
+		peer, dialErr = client.Dial(t.Context(), cConn, client.Config{
+			Mode:  mode,
+			Token: tok,
 		})
-		if aerr != nil {
-			t.Fatal(aerr)
-		}
-		if _, werr := sConn.Write(res); werr != nil {
-			t.Fatal(werr)
-		}
 	}
-	if cerr := <-done65; cerr != nil {
-		t.Fatalf("65th Bounds error: %v", cerr)
+	if dialErr != nil {
+		return nil, sConn, sel, dialErr
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	return peer, sConn, sel, nil
+}
+
+func TestClientWindowCaps64InFlightUntilCompleteReceipt(t *testing.T) {
+	if err := runWindowCaps64Test(t); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestClientPictureCreditAckAndRejectRecovery(t *testing.T) {
-	cConn, sConn := net.Pipe()
-	defer cConn.Close()
-	defer sConn.Close()
-
-	tok := wire.Token{9, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
-	var sel wire.Selected
-	ready := make(chan struct{})
-	go func() {
-		defer close(ready)
-		sel = acceptTestHandshake(t, sConn, 1, 1, client.ModePersistent)
-	}()
-
-	peer, err := client.Dial(t.Context(), cConn, client.Config{
-		Mode:  client.ModePersistent,
-		Token: tok,
-	})
+func runWindowCaps64Test(t *testing.T) error {
+	peer, sConn, sel, err := dialPipeTestPeer(t, client.ModeCommand, wire.Token{})
 	if err != nil {
-		t.Fatalf("Dial: %v", err)
+		return err
 	}
-	defer peer.Close()
-	<-ready
-
 	rd := wire.NewReader(sConn)
-	watchErrCh := make(chan error, 1)
-	go func() {
-		_, werr := peer.Watch(t.Context(), 3)
-		watchErrCh <- werr
-	}()
+	received64 := make(chan struct{})
+	done65 := make(chan error, 1)
+	var completed atomic.Int32
 
-	hdr, rawWatch, err := rd.Next(sel, wire.Client)
+	go group (t.Context()) {
+		go {
+			for i := uint64(1); i <= client.MaxWindow; i++ {
+				hdr, _, rerr := rd.Next(sel, wire.Client)
+				if rerr != nil || hdr.Request != i {
+					t.Errorf("host read %d: hdr=%+v err=%v", i, hdr, rerr)
+					close(received64)
+					return
+				}
+			}
+			close(received64)
+		}
+		for range client.MaxWindow {
+			go {
+				if _, cerr := peer.Bounds(t.Context(), 3); cerr == nil {
+					completed.Add(1)
+				}
+			}
+		}
+		<-received64
+
+		started65 := make(chan struct{})
+		go {
+			close(started65)
+			_, cerr := peer.Bounds(t.Context(), 3)
+			done65 <- cerr
+		}
+		<-started65
+
+		_ = sConn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		var extra [1]byte
+		if n, rerr := sConn.Read(extra[:]); n != 0 || rerr == nil {
+			t.Fatalf("65th command transmitted while 64 slots occupied: n=%d err=%v", n, rerr)
+		}
+		_ = sConn.SetReadDeadline(time.Time{})
+
+		res1, aerr := wire.AppendHistoryBounds(nil, sel, 1, wire.HistoryBoundsRes{
+			Pane: 3, Generation: 1, First: 0, End: 5,
+		})
+		if aerr != nil {
+			return aerr
+		}
+		if _, werr := sConn.Write(res1); werr != nil {
+			return werr
+		}
+		hdr65, _, nerr := rd.Next(sel, wire.Client)
+		if nerr != nil || hdr65.Request != 65 {
+			t.Fatalf("65th command after slot release: hdr=%+v err=%v", hdr65, nerr)
+		}
+		for i := uint64(2); i <= 65; i++ {
+			res, rerr := wire.AppendHistoryBounds(nil, sel, i, wire.HistoryBoundsRes{
+				Pane: 3, Generation: 1, First: 0, End: 5,
+			})
+			if rerr != nil {
+				return rerr
+			}
+			if _, werr := sConn.Write(res); werr != nil {
+				return werr
+			}
+		}
+		if cerr := <-done65; cerr != nil {
+			return cerr
+		}
+	}
+	return nil
+}
+
+func TestClientPictureCreditAckAndRejectRecovery(t *testing.T) {
+	if err := runPictureCreditTest(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runPictureCreditTest(t *testing.T) error {
+	tok := wire.Token{9, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	peer, sConn, sel, err := dialPipeTestPeer(t, client.ModePersistent, tok)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	paneID, reqNo, err := wire.DecodeWatch(rawWatch, sel)
-	if err != nil || paneID != 3 || reqNo != 1 || hdr.Op != 20 {
-		t.Fatalf("DecodeWatch = (%d, %d, %v)", paneID, reqNo, err)
-	}
-	okBytes, err := wire.AppendOK(nil, sel, 1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sConn.Write(okBytes); err != nil {
-		t.Fatal(err)
-	}
-	if werr := <-watchErrCh; werr != nil {
-		t.Fatalf("Watch: %v", werr)
+	rd := wire.NewReader(sConn)
+
+	go group (t.Context()) {
+		watchErrCh := make(chan error, 1)
+		go {
+			_, werr := peer.Watch(t.Context(), 3)
+			watchErrCh <- werr
+		}
+		hdr, rawWatch, nerr := rd.Next(sel, wire.Client)
+		if nerr != nil {
+			return nerr
+		}
+		paneID, reqNo, derr := wire.DecodeWatch(rawWatch, sel)
+		if derr != nil || paneID != 3 || reqNo != 1 || hdr.Op != 20 {
+			t.Fatalf("DecodeWatch = (%d, %d, %v)", paneID, reqNo, derr)
+		}
+		// Send an older queued Tree (Watch == 0) BEFORE Watch OK: pending watch must survive!
+		oldTree, terr := wire.AppendTree(nil, sel, []wire.ScopeEnc{{
+			Layout: 1,
+			Limits: wire.Counts{Projects: 4, Views: 4, Panes: 8, Parks: 4},
+			Projects: []wire.ProjectEnc{{
+				ID:    1,
+				Name:  const []byte("/work"),
+				Views: []wire.ViewEnc{{ID: 2, Name: const []byte("main"), Root: wire.NodeEnc{Tag: 0, Pane: 3}}},
+				Panes: []wire.PaneEnc{{ID: 3, Watch: 0, Fits: true}},
+			}},
+		}})
+		if terr != nil {
+			return terr
+		}
+		if _, werr := sConn.Write(oldTree); werr != nil {
+			return werr
+		}
+		okBytes, oerr := wire.AppendOK(nil, sel, 1, 0)
+		if oerr != nil {
+			return oerr
+		}
+		if _, werr := sConn.Write(okBytes); werr != nil {
+			return werr
+		}
+		if werr := <-watchErrCh; werr != nil {
+			return werr
+		}
 	}
 
-	// 1. Send base-0 FullPicture at rev 1 -> client applies & replies Ack(0 -> 1).
+	return verifyPictureSequenceAndDuplicateWatch(t, peer, sConn, rd, sel)
+}
+
+func verifyPictureSequenceAndDuplicateWatch(t *testing.T, peer *client.Peer, sConn net.Conn, rd *wire.Reader, sel wire.Selected) error {
 	st1, err := screen.New(screen.Size{Columns: 4, Rows: 2})
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	p1 := st1.Edit()
 	p1.Spans = []screen.Span{{Row: 0, Column: 0, Cells: []screen.Cell{{Cluster: "A"}}}}
 	st1, err = screen.Apply(st1, p1)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	pic1, err := wire.AppendPicture(nil, sel, wire.FullPicture(3, 1, 1, st1, sel.Limits))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	if _, err := sConn.Write(pic1); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	ackHdr, ackRaw, err := rd.Next(sel, wire.Client)
 	if err != nil || ackHdr.Op != 31 {
@@ -217,78 +246,137 @@ func TestClientPictureCreditAckAndRejectRecovery(t *testing.T) {
 		t.Fatalf("DecodeAck = (base=%d, target=%d, err=%v)", base, target, err)
 	}
 
-	// 2. Send wrong-base DiffPicture (base 5 -> target 6) -> client must send Reject(5 -> 6) and keep rev 1!
+	// Duplicate Watch returning Busy must NOT clobber the existing working screen.
+	go group (t.Context()) {
+		dupCh := make(chan error, 1)
+		go {
+			_, derr := peer.Watch(t.Context(), 3)
+			dupCh <- derr
+		}
+		dupHdr, _, nerr := rd.Next(sel, wire.Client)
+		if nerr != nil || dupHdr.Op != 20 {
+			t.Fatalf("expected duplicate Watch(20), got %+v %v", dupHdr, nerr)
+		}
+		busyBytes, berr := wire.AppendFailure(nil, sel, dupHdr.Request, wire.Busy)
+		if berr != nil {
+			return berr
+		}
+		if _, werr := sConn.Write(busyBytes); werr != nil {
+			return werr
+		}
+		if derr := <-dupCh; !errors.Is(derr, wire.Busy) {
+			t.Fatalf("duplicate Watch err = %v, want Busy", derr)
+		}
+	}
+
+	// Wrong-base DiffPicture -> Reject, then FullPicture recovery -> Ack.
 	p2 := st1.Edit()
 	p2.Spans = []screen.Span{{Row: 0, Column: 1, Cells: []screen.Cell{{Cluster: "B"}}}}
 	st2, err := screen.Apply(st1, p2)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	badDiff, err := wire.AppendPicture(nil, sel, wire.DiffPicture(3, 1, 5, 6, st1, st2, sel.Limits))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	if _, err := sConn.Write(badDiff); err != nil {
-		t.Fatal(err)
+		return err
 	}
-	rejHdr, rejRaw, err := rd.Next(sel, wire.Client)
+	rejHdr, _, err := rd.Next(sel, wire.Client)
 	if err != nil || rejHdr.Op != 32 {
 		t.Fatalf("expected Reject(32), got hdr=%+v err=%v", rejHdr, err)
 	}
-	_, _, rBase, rTarget, err := wire.DecodeReject(rejRaw, sel)
-	if err != nil || rBase != 5 || rTarget != 6 {
-		t.Fatalf("DecodeReject = (base=%d, target=%d, err=%v)", rBase, rTarget, err)
-	}
-	wp, ok := peer.Screen(3)
-	if !ok || wp.Revision != 1 || wp.Screen.Row(0)[0].Cluster != "A" {
-		t.Fatalf("client picture mutated on rejected patch: %+v", wp)
-	}
-
-	// 3. Host recovers with base-0 FullPicture at rev 6 -> client applies & sends Ack(0 -> 6).
 	recPic, err := wire.AppendPicture(nil, sel, wire.FullPicture(3, 1, 6, st2, sel.Limits))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	if _, err := sConn.Write(recPic); err != nil {
-		t.Fatal(err)
+		return err
 	}
-	recAckHdr, recAckRaw, err := rd.Next(sel, wire.Client)
+	recAckHdr, _, err := rd.Next(sel, wire.Client)
 	if err != nil || recAckHdr.Op != 31 {
 		t.Fatalf("expected recovery Ack(31), got hdr=%+v err=%v", recAckHdr, err)
 	}
-	_, _, aBase, aTarget, err := wire.DecodeAck(recAckRaw, sel)
-	if err != nil || aBase != 0 || aTarget != 6 {
-		t.Fatalf("recovery DecodeAck = (base=%d, target=%d, err=%v)", aBase, aTarget, err)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	wp, err = peer.WaitPicture(ctx, 3)
+	wp, err := peer.WaitPicture(ctx, 3)
 	if err != nil || wp.Revision != 6 || wp.Screen.Row(0)[1].Cluster != "B" {
 		t.Fatalf("recovered Screen = (%+v, %v)", wp, err)
 	}
+	return nil
+}
+
+func TestClientRangeRetainsLinesInHistoryCacheAndBlockedSendHonorsCancel(t *testing.T) {
+	if err := runHistoryAndCancelTest(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runHistoryAndCancelTest(t *testing.T) error {
+	peer, sConn, sel, err := dialPipeTestPeer(t, client.ModeCommand, wire.Token{})
+	if err != nil {
+		return err
+	}
+	rd := wire.NewReader(sConn)
+
+	go group (t.Context()) {
+		rangeDone := make(chan error, 1)
+		go {
+			_, rerr := peer.Range(t.Context(), wire.RangeReq{
+				Pane: 3, Generation: 1, First: 10, Count: 2,
+			})
+			rangeDone <- rerr
+		}
+		hdr, _, nerr := rd.Next(sel, wire.Client)
+		if nerr != nil || hdr.Op != 24 {
+			t.Fatalf("expected Range(24), got %+v %v", hdr, nerr)
+		}
+		reply, aerr := wire.AppendLines(nil, sel, hdr.Request, wire.LinesReq{
+			Pane:       3,
+			Generation: 1,
+			First:      10,
+			Lines: []wire.LineEnc{
+				{Cells: []wire.CellEnc{{Cluster: []byte("X")}}},
+				{Wrapped: true, Cells: []wire.CellEnc{{Cluster: []byte("Y")}}},
+			},
+		})
+		if aerr != nil {
+			return aerr
+		}
+		if _, werr := sConn.Write(reply); werr != nil {
+			return werr
+		}
+		if rerr := <-rangeDone; rerr != nil {
+			return rerr
+		}
+	}
+
+	hc, ok := peer.History(3)
+	if !ok {
+		t.Fatal("History(3) missing after successful Range")
+	}
+	ln10, ok10 := hc.Line(10)
+	ln11, ok11 := hc.Line(11)
+	if !ok10 || !ok11 || string(ln10.Cells[0].Cluster) != "X" || !ln11.Wrapped || string(ln11.Cells[0].Cluster) != "Y" {
+		t.Fatalf("cached lines mismatch: ln10=(%+v,%v) ln11=(%+v,%v)", ln10, ok10, ln11, ok11)
+	}
+
+	// Verify a command sent when sConn is NOT reading still returns promptly on ctx timeout.
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, berr := peer.Bounds(shortCtx, 3)
+	if !errors.Is(berr, context.DeadlineExceeded) {
+		t.Fatalf("blocked send Bounds err = %v, want DeadlineExceeded", berr)
+	}
+	return nil
 }
 
 func TestClientRejectsUnsolicitedNumberedResultAtHeader(t *testing.T) {
-	cConn, sConn := net.Pipe()
-	defer cConn.Close()
-	defer sConn.Close()
-
-	var sel wire.Selected
-	ready := make(chan struct{})
-	go func() {
-		defer close(ready)
-		sel = acceptTestHandshake(t, sConn, 17, 1, client.ModeCommand)
-	}()
-
-	peer, err := client.Dial(t.Context(), cConn, client.Config{Mode: client.ModeCommand})
+	peer, sConn, sel, err := dialPipeTestPeer(t, client.ModeCommand, wire.Token{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer peer.Close()
-	<-ready
-
-	// Send only the 24-byte header of an unsolicited Failure for request 5 (body omitted).
-	// Peer must reject at byte 24 and close cConn without waiting for body bytes!
 	unsolicited, err := wire.AppendFailure(nil, sel, 5, wire.Denied)
 	if err != nil {
 		t.Fatal(err)

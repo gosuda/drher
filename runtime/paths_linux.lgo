@@ -19,8 +19,9 @@ import (
 const invalidUID = ^uint32(0)
 
 var (
-	ErrSocketDenied = errors.New("runtime: peer credentials rejected")
-	ErrBadRuntime   = errors.New("runtime: invalid runtime directory")
+	ErrSocketDenied   = errors.New("runtime: peer credentials rejected")
+	ErrBadRuntime     = errors.New("runtime: invalid runtime directory")
+	ErrAlreadyRunning = errors.New("runtime: host daemon is already running")
 )
 
 // DefaultRuntimeDir returns the private runtime directory for the current UID,
@@ -69,6 +70,10 @@ func SocketPath(dir string) string {
 
 func ControlSocketPath(dir string) string {
 	return filepath.Join(dir, "control.sock")
+}
+
+func LockFilePath(dir string) string {
+	return filepath.Join(dir, "host.lock")
 }
 
 func TokenFilePath(dir string) string {

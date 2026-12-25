@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gosuda/drher/agent"
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/tailnet"
 	"github.com/gosuda/drher/wire"
@@ -22,17 +23,19 @@ func paneStatusLabel(status uint8) string {
 }
 
 func agentLabelName(label uint8) string {
-	switch label {
-	case 1:
-		return "working"
-	case 2:
+	switch agent.Label(label) {
+	case agent.NeedsYou:
 		return "needs_you"
-	case 3:
+	case agent.Working:
+		return "working"
+	case agent.Done:
 		return "done"
-	case 4:
-		return "error"
+	case agent.Quiet:
+		return "quiet"
+	case agent.Exited:
+		return "exited"
 	default:
-		return "idle"
+		return "unknown"
 	}
 }
 

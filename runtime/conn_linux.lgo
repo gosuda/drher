@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 type outItem struct {
 	data       []byte
+	build      func() ([]byte, bool)
 	onStart    func()
 	closeAfter bool
 }
@@ -61,25 +63,31 @@ func (h *Host) serveConn(uconn *net.UnixConn) {
 	defer h.cleanupConn(c)
 
 	rd, ok := h.handshakeConn(c)
-	if !ok {
+	if !ok || rd == nil {
 		return
 	}
-
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		c.runWriter()
-	}()
-	if c.mode == 1 {
-		go c.watchCommandTimers()
-	}
-
-	c.runSessionReader(rd)
-	c.stopWriter(false)
-	<-writerDone
+	_ = c.runConnSession(rd)
 }
 
-func (h *Host) handshakeConn(c *connEpoch) (*wire.Reader, bool) {
+func (c *connEpoch) runConnSession(rd *wire.Reader) error {
+	timerStop := make(chan struct{})
+	go group (context.Background()) {
+		go {
+			c.runWriter()
+		}
+		if c.mode == 1 {
+			go {
+				c.watchCommandTimers(timerStop)
+			}
+		}
+		c.runSessionReader(rd)
+		close(timerStop)
+		c.stopWriter(false)
+	}
+	return nil
+}
+
+func (h *Host) handshakeConn(c *connEpoch) (*wire.Reader?, bool) {
 	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	rd := wire.NewTimedReader(c.conn, time.Now)
 	rawHello, err := rd.NextHello(h.hostOffer)
@@ -213,8 +221,6 @@ func (h *Host) resumePersistentWatchesLocked(c *connEpoch) {
 	if slot == nil || len(slot.watches) == 0 {
 		return
 	}
-	// Persistent bindings remember durable registrations; fresh epoch watches
-	// are established with explicit Watch commands numbered in the new epoch.
 }
 
 func (h *Host) retireConnLocked(old *connEpoch) {
@@ -248,6 +254,8 @@ func (h *Host) cleanupConn(c *connEpoch) {
 func (h *Host) detachConnResourcesLocked(c *connEpoch) {
 	now := h.nowDur()
 	for _, lp := range h.panes {
+		delete(lp.peerFits, c)
+		lp.dropQueuedInputsForConnLocked(c)
 		if _, ok := lp.watches[c]; ok {
 			delete(lp.watches, c)
 			lp.adapter.EndWatch(c.peerID)
@@ -300,6 +308,20 @@ func (c *connEpoch) enqueueResultLocked(data []byte, extraOnStart func()) {
 			extraOnStart()
 		}
 	}, false)
+}
+
+func (c *connEpoch) enqueueDynamicResultLocked(build func() ([]byte, bool)) {
+	c.outMu.Lock()
+	if !c.outStop {
+		c.outQ = append(c.outQ, outItem{
+			build: build,
+			onStart: func() {
+				c.releaseCommandSlot()
+			},
+		})
+		c.outCond.Signal()
+	}
+	c.outMu.Unlock()
 }
 
 func (c *connEpoch) sendOKLocked(req, id uint64) {
@@ -358,11 +380,22 @@ func (c *connEpoch) runWriter() {
 		c.outQ = c.outQ[1:]
 		c.outMu.Unlock()
 
+		data := item.data
+		if item.build != nil {
+			built, ok := item.build()
+			if !ok {
+				if item.onStart != nil {
+					item.onStart()
+				}
+				continue
+			}
+			data = built
+		}
 		if item.onStart != nil {
 			item.onStart()
 		}
 		_ = c.conn.SetWriteDeadline(time.Now().Add(WriteProgressTimeout))
-		_, err := c.conn.Write(item.data)
+		_, err := c.conn.Write(data)
 		_ = c.conn.SetWriteDeadline(time.Time{})
 		if err != nil || item.closeAfter {
 			_ = c.conn.Close()
@@ -371,12 +404,14 @@ func (c *connEpoch) runWriter() {
 	}
 }
 
-func (c *connEpoch) watchCommandTimers() {
+func (c *connEpoch) watchCommandTimers(timerStop <-chan struct{}) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-c.host.stopCh:
+			return
+		case <-timerStop:
 			return
 		case now := <-ticker.C:
 			c.host.mu.Lock()

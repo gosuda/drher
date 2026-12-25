@@ -19,7 +19,6 @@ import (
 
 func startTestHost(t *testing.T) *runtime.Host {
 	t.Helper()
-	// Use a short /tmp path so Unix domain socket sun_path stays well under 108 bytes.
 	dir, err := os.MkdirTemp("", "drh-")
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +67,30 @@ func screenContainsText(wp client.WatchedPane, sub string) bool {
 	return false
 }
 
+func TestSingleInstanceRuntimeLockRejectsSecondHostWithoutClobberingSockets(t *testing.T) {
+	host1 := startTestHost(t)
+	host2, err := runtime.NewHost(runtime.Config{
+		RuntimeDir:   host1.RuntimeDir(),
+		DefaultShell: "/bin/sh",
+	})
+	if err != nil {
+		t.Fatalf("second NewHost: %v", err)
+	}
+	err = host2.Start(t.Context())
+	if !errors.Is(err, runtime.ErrAlreadyRunning) {
+		t.Fatalf("second Start = %v, want ErrAlreadyRunning", err)
+	}
+	// First host must still accept connections cleanly on its untouched socket.
+	peer, err := client.DialUnix(t.Context(), host1.Socket(), client.Config{Mode: client.ModeCommand})
+	if err != nil {
+		t.Fatalf("first host socket broken after rejected second Start: %v", err)
+	}
+	defer peer.Close()
+	if peer.Instance() != host1.Instance() {
+		t.Fatalf("connected instance = %x, want %x", peer.Instance(), host1.Instance())
+	}
+}
+
 func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 	host := startTestHost(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -100,7 +123,6 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 		t.Fatalf("Open(%q) = (%d, %v)", workDir, projID, err)
 	}
 
-	// Wait until Tree includes the newly opened project and pane.
 	var paneID uint64
 	for paneID == 0 {
 		seq := peer.TreeSeq()
@@ -124,7 +146,6 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 		t.Fatalf("initial WaitPicture: (%+v, %v)", wp, err)
 	}
 
-	// Send shell command producing scrollback and a distinctive marker.
 	cmdText := "i=1; while [ $i -le 30 ]; do printf 'LINE-%02d\\n' $i; i=$((i+1)); done; printf 'DRHER-READY\\n'\n"
 	err = peer.SendInput(ctx, wire.Input{
 		Pane:  paneID,
@@ -147,7 +168,6 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// Verify scrollback Bounds + Range.
 	bounds, err := peer.Bounds(ctx, paneID)
 	if err != nil || bounds.End <= bounds.First {
 		t.Fatalf("Bounds = (%+v, %v), want non-empty scrollback", bounds, err)
@@ -162,10 +182,16 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 	if err != nil || len(lines) != int(count) {
 		t.Fatalf("Range = (%d lines, %v), want %d", len(lines), err, count)
 	}
+	hc, hasHist := peer.History(paneID)
+	if !hasHist {
+		t.Fatal("expected History(paneID) to retain fetched Range lines")
+	}
+	if _, hasFirstLine := hc.Line(bounds.First); !hasFirstLine {
+		t.Fatalf("History(%d).Line(%d) missing after Range", paneID, bounds.First)
+	}
 
-	// Verify Acquire -> Resize -> Release size lease cycle.
 	grant, err := peer.Acquire(ctx, paneID)
-	if err != nil || grant.Lease == 0 {
+	if err != nil || grant.Lease == 0 || grant.Duration == 0 || grant.Duration > 30000 {
 		t.Fatalf("Acquire = (%+v, %v)", grant, err)
 	}
 	if err := peer.Resize(ctx, paneID, grant.Lease, wire.Size{Columns: 100, Rows: 30}); err != nil {
@@ -175,8 +201,19 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 		t.Fatalf("Release: %v", err)
 	}
 
-	// Verify Divide + Close (park) + Restore cycle.
-	ts, _ = peer.Tree()
+	verifyDivideParkRestoreAndReconnect(t, ctx, host, peer, tok, paneID)
+}
+
+func verifyDivideParkRestoreAndReconnect(
+	t *testing.T,
+	ctx context.Context,
+	host *runtime.Host,
+	peer *client.Peer,
+	tok wire.Token,
+	paneID uint64,
+) {
+	t.Helper()
+	ts, _ := peer.Tree()
 	pane2, err := peer.Divide(ctx, ts.ScopeLayout(0), paneID, session.LeftRight, "", wire.Size{Columns: 50, Rows: 30})
 	if err != nil || pane2 == 0 {
 		t.Fatalf("Divide = (%d, %v)", pane2, err)
@@ -200,7 +237,6 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 		t.Fatalf("Restore = (%d, %v), want %d", restoredID, err, pane2)
 	}
 
-	// Persistent reconnect with same token must retire old epoch and bump Epoch to 2.
 	peer2, err := client.DialUnix(ctx, host.Socket(), client.Config{
 		Mode:  client.ModePersistent,
 		Token: tok,
@@ -218,7 +254,6 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 		t.Fatal("retired epoch connection was not closed on resume")
 	}
 
-	// Control socket RequestStop shuts down daemon cleanly.
 	if err := runtime.RequestStop(ctx, host.RuntimeDir()); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("RequestStop: %v", err)
 	}

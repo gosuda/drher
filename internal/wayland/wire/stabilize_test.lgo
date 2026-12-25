@@ -42,8 +42,8 @@ func TestOutQueueRejectsEmptyFrameWithDescriptorsWhenEmpty(t *testing.T) {
 	log := newStabilizeFdLog()
 	q := NewOutQueue(0, 0, log.closer())
 	err := q.Push(nil, []int{81, 82})
-	var sizeErr *SizeError
-	if !errors.As(err, &sizeErr) || sizeErr.Size != 0 {
+	sizeErr, ok := errors.AsType[*SizeError](err)
+	if !ok || sizeErr.Size != 0 {
 		t.Fatalf("Push(nil, fds) = %v, want *SizeError{Size: 0}", err)
 	}
 	if !q.Empty() || q.PendingFds() != 0 {
@@ -67,8 +67,8 @@ func TestOutQueueRejectsEmptyFrameWithDescriptorsBehindQueuedFrame(t *testing.T)
 		t.Fatalf("initial Push: %v", err)
 	}
 	err := q.Push([]byte{}, []int{92, 93})
-	var sizeErr *SizeError
-	if !errors.As(err, &sizeErr) || sizeErr.Size != 0 {
+	sizeErr, ok := errors.AsType[*SizeError](err)
+	if !ok || sizeErr.Size != 0 {
 		t.Fatalf("second Push(empty, fds) = %v, want *SizeError{Size: 0}", err)
 	}
 	if !q.Empty() || q.PendingFds() != 0 {
@@ -177,6 +177,72 @@ func TestConnDrainBlocksLaterEventsBehindPendingDescriptorFrame(t *testing.T) {
 	}
 }
 
+func TestConnDrainNilHandlerClosesDeliveredEventDescriptors(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, _, kb := setupKeyboardConn(t, log)
+	keymapFrame, fds := encodeTestEvent(t, "wl_keyboard", 0, kb, []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TFd, Num: 707},
+		{Kind: proto.TUint, Num: 64},
+	})
+	if err := c.PushIn(keymapFrame, fds, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Finish(nil); err != nil {
+		t.Fatalf("Finish(nil): %v", err)
+	}
+	log.requireClosedOnce(t, []int{707})
+}
+
+func TestConnFlushPartialSendWithErrorDoesNotDoubleCloseTransferredDescriptors(t *testing.T) {
+	log := newStabilizeFdLog()
+	c := NewConn(0, 0, 0, 0, log.closer())
+	reg, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(DisplayID, 1, []Value{{Kind: proto.TNewID, Num: uint64(reg)}}); err != nil {
+		t.Fatal(err)
+	}
+	shm, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(reg, 0, []Value{
+		{Kind: proto.TUint, Num: 2},
+		{Kind: proto.TNewID, Bytes: []byte("wl_shm"), Ver: 1, Num: uint64(shm)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(shm, 0, []Value{
+		{Kind: proto.TNewID, Num: uint64(pool)},
+		{Kind: proto.TFd, Num: 808},
+		{Kind: proto.TInt, Num: 4096},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("short send error")
+	var senderOwned []int
+	err = c.Flush(func(data []byte, fds []int) (int, bool, error) {
+		senderOwned = append(senderOwned, fds...)
+		for _, fd := range fds {
+			log.closer()(fd)
+		}
+		return 4, false, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("Flush = %v, want %v", err, boom)
+	}
+	if !slices.Equal(senderOwned, []int{808}) {
+		t.Fatalf("senderOwned = %v, want [808]", senderOwned)
+	}
+	log.requireClosedOnce(t, []int{808})
+}
+
 func TestConnFinishReportsPendingDescriptorFrameAsTruncated(t *testing.T) {
 	log := newStabilizeFdLog()
 	c, _, kb := setupKeyboardConn(t, log)
@@ -193,8 +259,8 @@ func TestConnFinishReportsPendingDescriptorFrameAsTruncated(t *testing.T) {
 		t.Fatalf("Drain before EOF: %v", err)
 	}
 	err := c.Finish(nil)
-	var truncErr *TruncatedError
-	if !errors.As(err, &truncErr) {
+	truncErr, ok := errors.AsType[*TruncatedError](err)
+	if !ok {
 		t.Fatalf("Finish at EOF missing fd = %v, want *TruncatedError", err)
 	}
 	wantBytes := len(keymapFrame) + len(trailingPartial)
@@ -209,8 +275,6 @@ func TestConnFinishReportsPendingDescriptorFrameAsTruncated(t *testing.T) {
 func TestConnRetiresObjectMapOnSendFailureAndRecoversViaFreshConn(t *testing.T) {
 	log := newStabilizeFdLog()
 	c, seat, _ := setupKeyboardConn(t, log)
-	// Queue a descriptor-bearing data_source or seat request? Flush existing requests first
-	// with a retry followed by a permanent transport failure.
 	attempts := 0
 	boom := errors.New("broken pipe")
 	err := c.Flush(func(data []byte, fds []int) (int, bool, error) {
@@ -244,7 +308,6 @@ func TestConnRetiresObjectMapOnSendFailureAndRecoversViaFreshConn(t *testing.T) 
 	if err := c.Request(DisplayID, 1, []Value{{Kind: proto.TNewID, Num: 99}}); !errors.Is(err, boom) {
 		t.Fatalf("Request on retired Conn = %v, want %v", err, boom)
 	}
-	// Reconnecting allocates a brand-new Conn whose client IDs start cleanly at ClientIDMin.
 	fresh := NewConn(0, 0, 0, 0, log.closer())
 	firstID, err := fresh.NextClientID()
 	if err != nil || firstID != ClientIDMin {

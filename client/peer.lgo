@@ -13,12 +13,15 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
+const peerWriteProgressTimeout = 5 * time.Second
+
 type callOutcome struct {
-	id     uint64
-	bounds wire.HistoryBoundsRes
-	lines  []wire.CachedLine
-	lease  wire.LeaseGrant
-	err    error
+	id        uint64
+	bounds    wire.HistoryBoundsRes
+	lines     []wire.CachedLine
+	linesHead wire.LinesHead
+	lease     wire.LeaseGrant
+	err       error
 }
 
 type pendingCall struct {
@@ -37,8 +40,12 @@ type Peer struct {
 	clock    func() time.Time
 	onUpdate func()
 
-	slots   chan struct{}
-	writeMu sync.Mutex
+	slots chan struct{}
+
+	outMu   sync.Mutex
+	outCond *sync.Cond
+	outQ    [][]byte
+	outStop bool
 
 	mu        sync.Mutex
 	nextReq   uint64
@@ -55,6 +62,7 @@ type Peer struct {
 	closed    bool
 
 	readerDone chan struct{}
+	writerDone chan struct{}
 }
 
 // DialUnix connects to a local Host Unix domain socket and completes handshake.
@@ -73,7 +81,7 @@ func DialUnix(ctx context.Context, socketPath string, cfg Config) (*Peer, error)
 }
 
 // Dial performs version-1 Hello/Welcome negotiation on conn and starts the
-// background frame reader for the accepted epoch.
+// background frame reader and ordered writer for the accepted epoch.
 func Dial(ctx context.Context, conn io.ReadWriteCloser, cfg Config) (*Peer, error) {
 	clock := cfg.Clock
 	if clock == nil {
@@ -92,13 +100,20 @@ func Dial(ctx context.Context, conn io.ReadWriteCloser, cfg Config) (*Peer, erro
 	if err != nil {
 		return nil, err
 	}
+	var cancelWG sync.WaitGroup
+	cancelWG.Add(1)
 	stopCancel := context.AfterFunc(ctx, func() {
+		defer cancelWG.Done()
 		_ = conn.Close()
 	})
 	rd, welcome, err := negotiateClient(conn, clock, &hello, helloBytes)
-	if !stopCancel() && err == nil {
+	if !stopCancel() {
+		cancelWG.Wait()
 		_ = conn.Close()
-		return nil, ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, ErrClosed
 	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -152,8 +167,15 @@ func startPeer(conn io.ReadWriteCloser, rd *wire.Reader, w wire.Welcome, clock f
 		leases:     make(map[uint64]LeaseState),
 		notifyCh:   make(chan struct{}),
 		readerDone: make(chan struct{}),
+		writerDone: make(chan struct{}),
 	}
-	go p.runReader(rd)
+	p.outCond = sync.NewCond(&p.outMu)
+	time.AfterFunc(0, func() {
+		p.runWriter()
+	})
+	time.AfterFunc(0, func() {
+		p.runReader(rd)
+	})
 	return p
 }
 
@@ -162,11 +184,19 @@ func (p *Peer) Selected() wire.Selected { return p.selected }
 func (p *Peer) Instance() wire.Token    { return p.welcome.Instance }
 func (p *Peer) Done() <-chan struct{}   { return p.readerDone }
 
-// Close terminates the transport and wakes all pending callers.
+// Updates returns a channel closed on the next state transition or Peer close.
+func (p *Peer) Updates() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.notifyCh
+}
+
+// Close terminates the transport and joins both background reader and writer.
 func (p *Peer) Close() error {
 	p.failWith(ErrClosed)
 	err := p.conn.Close()
 	<-p.readerDone
+	<-p.writerDone
 	return err
 }
 
@@ -186,13 +216,72 @@ func (p *Peer) failWith(cause error) {
 	close(p.notifyCh)
 	p.mu.Unlock()
 
+	p.stopWriter(true)
 	_ = p.conn.Close()
 	for _, call := range waiters {
 		call.done <- callOutcome{err: cause}
 	}
 }
 
+func (p *Peer) stopWriter(discard bool) {
+	p.outMu.Lock()
+	if discard {
+		p.outQ = nil
+	}
+	p.outStop = true
+	p.outCond.Broadcast()
+	p.outMu.Unlock()
+}
+
+func (p *Peer) enqueueWrite(raw []byte) bool {
+	p.outMu.Lock()
+	if p.outStop {
+		p.outMu.Unlock()
+		return false
+	}
+	p.outQ = append(p.outQ, raw)
+	p.outCond.Signal()
+	p.outMu.Unlock()
+	return true
+}
+
+func (p *Peer) runWriter() {
+	defer close(p.writerDone)
+	deadlineConn, hasDeadline := p.conn.(interface {
+		SetWriteDeadline(time.Time) error
+	})
+	for {
+		p.outMu.Lock()
+		for len(p.outQ) == 0 && !p.outStop {
+			p.outCond.Wait()
+		}
+		if len(p.outQ) == 0 && p.outStop {
+			p.outMu.Unlock()
+			return
+		}
+		frame := p.outQ[0]
+		p.outQ[0] = nil
+		p.outQ = p.outQ[1:]
+		p.outMu.Unlock()
+
+		if hasDeadline {
+			_ = deadlineConn.SetWriteDeadline(p.clock().Add(peerWriteProgressTimeout))
+		}
+		_, err := p.conn.Write(frame)
+		if hasDeadline {
+			_ = deadlineConn.SetWriteDeadline(time.Time{})
+		}
+		if err != nil {
+			p.failWith(err)
+			return
+		}
+	}
+}
+
 func (p *Peer) signalUpdateLocked() {
+	if p.closed {
+		return
+	}
 	old := p.notifyCh
 	p.notifyCh = make(chan struct{})
 	close(old)
@@ -223,7 +312,7 @@ func (p *Peer) Screen(paneID uint64) (WatchedPane, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	wp, ok := p.watches[paneID]
-	if !ok || wp == nil {
+	if !ok {
 		return WatchedPane{}, false
 	}
 	return *wp, true
@@ -234,7 +323,7 @@ func (p *Peer) History(paneID uint64) (wire.HistoryCache, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	hc, ok := p.histories[paneID]
-	if !ok || hc == nil || !hc.Valid {
+	if !ok || !hc.Valid {
 		return wire.HistoryCache{}, false
 	}
 	return *hc, true
@@ -290,7 +379,7 @@ func (p *Peer) WaitPicture(ctx context.Context, paneID uint64) (WatchedPane, err
 	for {
 		p.mu.Lock()
 		wp, ok := p.watches[paneID]
-		if ok && wp != nil && wp.Ready {
+		if ok && wp.Ready {
 			out := *wp
 			p.mu.Unlock()
 			return out, nil
@@ -402,10 +491,8 @@ func (p *Peer) reconcileWatchesLocked(ts TreeState) {
 		}
 	}
 	for paneID, wp := range p.watches {
-		if wID, ok := active[paneID]; !ok || (wp.Ready && wID != wp.Watch) {
-			if !ok {
-				delete(p.watches, paneID)
-			}
+		if wID, ok := active[paneID]; !ok || wID != wp.Watch {
+			delete(p.watches, paneID)
 		}
 	}
 }
@@ -417,7 +504,7 @@ func (p *Peer) handlePicture(frame const []byte) error {
 	}
 	p.mu.Lock()
 	wp, ok := p.watches[head.Pane]
-	if !ok || wp == nil || wp.Watch != head.Watch {
+	if !ok || wp.Watch != head.Watch {
 		p.mu.Unlock()
 		return nil
 	}
@@ -425,7 +512,7 @@ func (p *Peer) handlePicture(frame const []byte) error {
 		p.mu.Unlock()
 		return p.sendCreditFrame(false, head.Pane, head.Watch, head.Base, head.Target)
 	}
-	var prev *screen.State
+	var prev *screen.State?
 	if head.Base > 0 {
 		cur := wp.Screen
 		prev = &cur
@@ -475,10 +562,10 @@ func (p *Peer) sendCreditFrame(ack bool, pane, watch, base, target uint64) error
 	if err != nil {
 		return err
 	}
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-	_, err = p.conn.Write(raw)
-	return err
+	if !p.enqueueWrite(raw) {
+		return p.closedError()
+	}
+	return nil
 }
 
 func (p *Peer) handleLeaseEnded(frame const []byte) error {
@@ -576,26 +663,25 @@ func (p *Peer) decodeLinesResult(frame const []byte, wantReq uint64, rReq wire.R
 		}
 		lines = append(lines, ln)
 	}
-	return callOutcome{lines: lines}, nil
+	return callOutcome{lines: lines, linesHead: head}, nil
 }
 
 func (p *Peer) applySuccessSideEffectsLocked(req uint64, call *pendingCall, out callOutcome) {
 	if out.err != nil {
-		if call.op == 20 {
-			if wp, ok := p.watches[call.pane]; ok && wp.Watch == req {
-				delete(p.watches, call.pane)
-			}
-		}
 		return
 	}
 	switch call.op {
+	case 20:
+		p.watches[call.pane] = &WatchedPane{Pane: call.pane, Watch: req}
+		p.signalUpdateLocked()
 	case 21:
 		delete(p.watches, call.pane)
+		p.signalUpdateLocked()
 	case 23:
 		hc := p.ensureHistoryLocked(call.pane)
 		_ = hc.ApplyBounds(call.pane, out.bounds)
 	case 24:
-		p.recordRangeBoundsLocked(call, len(out.lines))
+		p.recordRangeLinesLocked(call, out.linesHead)
 	case 25:
 		p.leases[call.pane] = LeaseState{
 			Pane:      call.pane,
@@ -609,31 +695,33 @@ func (p *Peer) applySuccessSideEffectsLocked(req uint64, call *pendingCall, out 
 }
 
 func (p *Peer) ensureHistoryLocked(pane uint64) *wire.HistoryCache {
-	hc := p.histories[pane]
-	if hc == nil {
+	hc, ok := p.histories[pane]
+	if !ok {
 		hc = &wire.HistoryCache{}
 		p.histories[pane] = hc
 	}
 	return hc
 }
 
-func (p *Peer) recordRangeBoundsLocked(call *pendingCall, lineCount int) {
+func (p *Peer) recordRangeLinesLocked(call *pendingCall, head wire.LinesHead) {
 	hc := p.ensureHistoryLocked(call.pane)
+	end := call.rangeReq.First + uint64(call.rangeReq.Count)
 	if !hc.Valid || hc.Pane != call.pane || hc.Generation != call.rangeReq.Generation {
 		_ = hc.ApplyBounds(call.pane, wire.HistoryBoundsRes{
 			Pane:       call.pane,
 			Generation: call.rangeReq.Generation,
 			First:      call.rangeReq.First,
-			End:        call.rangeReq.First + uint64(lineCount),
+			End:        end,
 		})
+	} else {
+		if call.rangeReq.First < hc.First {
+			hc.First = call.rangeReq.First
+		}
+		if end > hc.End {
+			hc.End = end
+		}
 	}
-	end := call.rangeReq.First + uint64(lineCount)
-	if call.rangeReq.First < hc.First {
-		hc.First = call.rangeReq.First
-	}
-	if end > hc.End {
-		hc.End = end
-	}
+	_ = hc.ApplyLines(call.rangeReq, head)
 }
 
 func (p *Peer) doCommand(
@@ -652,7 +740,7 @@ func (p *Peer) doCommand(
 		return callOutcome{}, ctx.Err()
 	}
 
-	_, call, err := p.sendCommandFrame(op, wantReply, pane, rangeReq, encode)
+	call, err := p.enqueueCommand(op, wantReply, pane, rangeReq, encode)
 	if err != nil {
 		return callOutcome{}, err
 	}
@@ -660,39 +748,38 @@ func (p *Peer) doCommand(
 	select {
 	case out := <-call.done:
 		return out, out.err
+	case <-p.readerDone:
+		return callOutcome{}, p.closedError()
 	case <-ctx.Done():
 		return callOutcome{}, ctx.Err()
 	}
 }
 
-func (p *Peer) sendCommandFrame(
+func (p *Peer) enqueueCommand(
 	op wire.Op,
 	wantReply wire.Op,
 	pane uint64,
 	rangeReq wire.RangeReq,
 	encode func(req uint64) ([]byte, error),
-) (uint64, *pendingCall, error) {
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-
+) (*pendingCall, error) {
 	p.mu.Lock()
 	if p.closed {
 		err := p.closeErr
 		p.mu.Unlock()
 		<-p.slots
-		return 0, nil, err
+		return nil, err
 	}
 	if p.nextReq == math.MaxUint64 {
 		p.mu.Unlock()
 		<-p.slots
-		return 0, nil, ErrExhausted
+		return nil, ErrExhausted
 	}
 	req := p.nextReq + 1
 	frame, encErr := encode(req)
 	if encErr != nil {
 		p.mu.Unlock()
 		<-p.slots
-		return 0, nil, encErr
+		return nil, encErr
 	}
 	p.nextReq = req
 	call := &pendingCall{
@@ -703,16 +790,19 @@ func (p *Peer) sendCommandFrame(
 		done:      make(chan callOutcome, 1),
 	}
 	p.pending[req] = call
-	if op == 20 {
-		p.watches[pane] = &WatchedPane{Pane: pane, Watch: req}
+	queued := p.enqueueWrite(frame)
+	if !queued {
+		delete(p.pending, req)
+		err := p.closeErr
+		if err == nil {
+			err = ErrClosed
+		}
+		p.mu.Unlock()
+		<-p.slots
+		return nil, err
 	}
 	p.mu.Unlock()
-
-	if _, werr := p.conn.Write(frame); werr != nil {
-		p.failWith(werr)
-		return req, call, werr
-	}
-	return req, call, nil
+	return call, nil
 }
 
 func (p *Peer) closedError() error {

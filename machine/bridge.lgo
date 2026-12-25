@@ -92,7 +92,35 @@ func ConnectBridge(ctx context.Context, rawDest, ownTrustPath, agentSocket, remo
 		_ = signers.Close()
 		return nil, err
 	}
-	cc, chans, reqs, err := ssh.NewClientConn(netConn, target.Address(), &cfg)
+	var cancelWG sync.WaitGroup
+	cancelWG.Add(1)
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer cancelWG.Done()
+		_ = netConn.Close()
+	})
+	stream, setupErr := setupSSHBridge(netConn, target.Address(), &cfg, signers, remoteCmd)
+	if !stopCancel() {
+		cancelWG.Wait()
+		if stream != nil {
+			_ = stream.Close()
+		}
+		_ = signers.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, net.ErrClosed
+	}
+	if setupErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, setupErr
+	}
+	return stream, nil
+}
+
+func setupSSHBridge(netConn net.Conn, addr string, cfg *ssh.ClientConfig, signers *IdentitySet, remoteCmd string) (io.ReadWriteCloser, error) {
+	cc, chans, reqs, err := ssh.NewClientConn(netConn, addr, cfg)
 	if err != nil {
 		_ = netConn.Close()
 		_ = signers.Close()
@@ -144,7 +172,8 @@ func startBridgeSession(sshClient *ssh.Client, netConn net.Conn, signers *Identi
 	}, nil
 }
 
-// RunRemoteCommand executes remoteCmd on rawDest and waits for exit status 0.
+// RunRemoteCommand executes remoteCmd on rawDest and waits for exit status 0
+// while honoring ctx cancellation throughout output drain and command exit.
 func RunRemoteCommand(ctx context.Context, rawDest, ownTrustPath, agentSocket, remoteCmd string) error {
 	stream, err := ConnectBridge(ctx, rawDest, ownTrustPath, agentSocket, remoteCmd)
 	if err != nil {
@@ -154,9 +183,21 @@ func RunRemoteCommand(ctx context.Context, rawDest, ownTrustPath, agentSocket, r
 	if !ok {
 		return stream.Close()
 	}
+	var cancelWG sync.WaitGroup
+	cancelWG.Add(1)
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer cancelWG.Done()
+		_ = bs.Close()
+	})
 	_ = bs.stdin.Close()
 	_, _ = io.Copy(io.Discard, bs.stdout)
 	waitErr := bs.sess.Wait()
 	_ = bs.Close()
+	if !stopCancel() {
+		cancelWG.Wait()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
 	return waitErr
 }

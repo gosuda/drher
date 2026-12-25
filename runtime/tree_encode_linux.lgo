@@ -40,16 +40,20 @@ func (h *Host) buildScopesForConnLocked(c *connEpoch, now time.Duration) []wire.
 
 	viewsByProj := make(map[session.ID][]session.View, len(projects))
 	for _, vw := range views {
-		viewsByProj[vw.Project] = append(viewsByProj[vw.Project], vw)
+		prev, _ := viewsByProj[vw.Project]
+		viewsByProj[vw.Project] = append(prev, vw)
 	}
 	panesByProj := make(map[session.ID][]session.Pane, len(projects))
 	for _, pn := range panes {
-		panesByProj[pn.Project] = append(panesByProj[pn.Project], pn)
+		prev, _ := panesByProj[pn.Project]
+		panesByProj[pn.Project] = append(prev, pn)
 	}
 
 	projEncs := make([]wire.ProjectEnc, 0, len(projects))
 	for _, pr := range projects {
-		projEncs = append(projEncs, h.encodeProjectLocked(c, pr, viewsByProj[pr.ID], panesByProj[pr.ID], now))
+		vList, _ := viewsByProj[pr.ID]
+		pList, _ := panesByProj[pr.ID]
+		projEncs = append(projEncs, h.encodeProjectLocked(c, pr, vList, pList, now))
 	}
 
 	parkEncs := make([]wire.ParkEnc, 0, len(parks))
@@ -135,7 +139,7 @@ func decodeLayoutPreorder(nodes []session.Node, idx int) (wire.NodeEnc, int) {
 
 func (h *Host) encodePaneLocked(c *connEpoch, pn session.Pane, now time.Duration) wire.PaneEnc {
 	status := uint8(pn.Status)
-	lp := h.panes[pn.ID]
+	lp, hasLP := h.panes[pn.ID]
 	var watchID uint64
 	fits := true
 	var dropped uint64
@@ -143,11 +147,12 @@ func (h *Host) encodePaneLocked(c *connEpoch, pn session.Pane, now time.Duration
 	if status == 1 {
 		ag = wire.AgentEnc{Label: uint8(agent.Exited)}
 	}
-	if lp != nil {
+	if hasLP {
 		dropped = lp.adapter.DroppedReplies()
 		fits = lp.fullFits(c.selected)
+		lp.peerFits[c] = fits
 		if pn.Park == 0 {
-			if sub, ok := lp.watches[c]; ok && sub != nil {
+			if sub, ok := lp.watches[c]; ok {
 				watchID = sub.watchID
 			}
 		}
