@@ -127,8 +127,11 @@ var layers = map[string][]string{
 	"agent":                  {"screen", "session"},
 	"runtime":                {"pty", "vt", "screen", "session", "wire", "agent"},
 	"client":                 {"screen", "session", "wire"},
+	"tui":                    {"client", "screen", "session", "wire", "vt", "agent"},
 	"internal/wayland/proto": nil,
 	"internal/wayland/wire":  {"internal/wayland/proto"},
+	"internal/wayland/ui":    {"client", "screen", "session", "wire", "vt", "agent", "internal/wayland/wire", "internal/wayland/proto"},
+	"cmd/drher-gui":          {"client", "runtime", "machine", "screen", "session", "wire", "vt", "agent", "internal/wayland/ui", "internal/wayland/wire", "internal/wayland/proto"},
 	"tools/wlgen":            nil,
 }
 
@@ -140,18 +143,18 @@ const (
 
 var grants = map[string][3][]string{
 	"golang.org/x/sys": {
-		ordinary:     {"pty", "internal/sigexec", "cmd/drher"},
-		internalTest: {"pty", "internal/sigexec", "cmd/drher"},
+		ordinary:     {"pty", "internal/sigexec", "tui", "internal/wayland/ui", "cmd/drher"},
+		internalTest: {"pty", "internal/sigexec", "tui", "internal/wayland/ui", "cmd/drher"},
 	},
 	"syscall": {
-		ordinary:     {"machine", "pty", "runtime", "tailnet", "cmd/drher"},
-		internalTest: {"machine", "pty", "runtime", "tailnet", "internal/sigexec", "cmd/drher"},
+		ordinary:     {"machine", "pty", "runtime", "tailnet", "tui", "internal/wayland/ui", "cmd/drher", "cmd/drher-gui"},
+		internalTest: {"machine", "pty", "runtime", "tailnet", "tui", "internal/wayland/ui", "internal/sigexec", "cmd/drher", "cmd/drher-gui"},
 		externalTest: {"tailnet"},
 	},
 	"unsafe": {ordinary: {"internal/sigexec"}, internalTest: {"machine"}},
 	"os/exec": {
 		ordinary:     {"machine", "pty", "internal/parity"},
-		internalTest: {"machine", "pty", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"},
+		internalTest: {"machine", "pty", "internal/parity", "internal/boundary", "internal/sigexec"},
 		externalTest: {"vt"},
 	},
 }
@@ -307,7 +310,11 @@ func checkMatrix(ctx context.Context, dir string, roots, extraEnv []string) erro
 }
 
 func TestModuleImports(t *testing.T) {
-	roots := []string{"agent", "client", "machine", "pty", "runtime", "tailnet", "vt", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"}
+	roots := []string{
+		"agent", "client", "machine", "pty", "runtime", "tailnet", "tui", "vt",
+		"internal/parity", "internal/boundary", "internal/sigexec", "internal/wayland/ui",
+		"cmd/drher", "cmd/drher-gui",
+	}
 	if err := checkMatrix(t.Context(), "../..", roots, nil); err != nil {
 		t.Fatal(err)
 	}

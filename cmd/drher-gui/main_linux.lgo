@@ -1,0 +1,129 @@
+//go:build linux
+
+// Command drher-gui launches the pure-LoGOs Wayland XDG-shell desktop GUI
+// workspace studio for drher.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/internal/wayland/ui"
+	"github.com/gosuda/drher/machine"
+	"github.com/gosuda/drher/runtime"
+	"github.com/gosuda/drher/wire"
+)
+
+func runGUI(argv []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("drher-gui", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	target := fs.String("m", "", "remote SSH machine target ([user@]host[:port])")
+	width := fs.Int("width", 1220, "initial window width in pixels")
+	height := fs.Int("height", 760, "initial window height in pixels")
+	headlessCheck := fs.Bool("check-render", false, "render one headless frame and exit 0")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+	if *headlessCheck {
+		cv := ui.NewMemoryCanvas(*width, *height)
+		ui.PaintWorkspace(&cv, ui.GUIState{Width: *width, Height: *height, TargetLabel: *target})
+		_, _ = fmt.Fprintf(stdout, "drher-gui headless frame ok (%dx%d)\n", cv.Width, cv.Height)
+		return 0
+	}
+	folder := ""
+	if fs.NArg() > 0 {
+		abs, err := filepath.Abs(fs.Arg(0))
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "drher-gui: bad folder: %v\n", err)
+			return 2
+		}
+		folder = abs
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	peer, err := connectGUIPeer(ctx, *target)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "drher-gui: %v\n", err)
+		return 5
+	}
+	defer peer.Close()
+
+	err = ui.RunWindow(ctx, peer, ui.WindowConfig{
+		Width:         *width,
+		Height:        *height,
+		Title:         "drher Studio",
+		TargetLabel:   *target,
+		InitialFolder: folder,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "drher-gui: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func guiAffinityPrefix(rawTarget string) string {
+	if rawTarget == "" {
+		return "pool-local"
+	}
+	h := fnv.New32a()
+	_, _ = io.WriteString(h, rawTarget)
+	return fmt.Sprintf("pool-m%08x", h.Sum32())
+}
+
+func connectGUIPeer(ctx context.Context, rawTarget string) (*client.Peer, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	dir, err := runtime.DefaultRuntimeDir()
+	if err != nil {
+		return nil, err
+	}
+	lease, err := runtime.AcquireClientToken(dir, guiAffinityPrefix(rawTarget))
+	if err != nil {
+		return nil, err
+	}
+	cfg := client.Config{
+		Mode:    client.ModePersistent,
+		Token:   lease.Token(),
+		Limits:  wire.MaxLimits,
+		OnClose: lease.Release,
+	}
+	if rawTarget != "" {
+		trustPath := filepath.Join(dir, "known_hosts")
+		if ucfg, uerr := os.UserConfigDir(); uerr == nil && ucfg != "" {
+			trustPath = filepath.Join(ucfg, "drher", "known_hosts")
+		}
+		stream, err := machine.ConnectBridge(dialCtx, rawTarget, trustPath, os.Getenv("SSH_AUTH_SOCK"), "drher connect")
+		if err != nil {
+			lease.Release()
+			return nil, err
+		}
+		peer, err := client.Dial(dialCtx, stream, cfg)
+		if err != nil {
+			_ = stream.Close()
+			lease.Release()
+			return nil, err
+		}
+		return peer, nil
+	}
+	peer, err := client.DialUnix(dialCtx, runtime.SocketPath(dir), cfg)
+	if err != nil {
+		lease.Release()
+		return nil, err
+	}
+	return peer, nil
+}
+
+func main() {
+	os.Exit(runGUI(os.Args[1:], os.Stdout, os.Stderr))
+}

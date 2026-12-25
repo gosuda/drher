@@ -1,0 +1,4 @@
+// Package ui implements the pure-LoGOs Wayland XDG-shell desktop GUI client
+// for drher on top of internal/wayland/proto, internal/wayland/wire, and
+// wl_shm shared-memory ARGB8888 double buffering.
+package ui
