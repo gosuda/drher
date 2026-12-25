@@ -1,0 +1,298 @@
+package wire
+
+import (
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+)
+
+const (
+	ModeFlagAppCursorKeys uint8 = 1 << iota
+	ModeFlagAppKeypad
+	ModeFlagBracketedPaste
+	ModeFlagFocusReporting
+	ModeFlagAlternateScreen
+)
+
+// CanonicalTitle strips at most one trailing incomplete UTF-8 scalar produced
+// by a fixed byte-prefix cut while rejecting interior invalid UTF-8.
+func CanonicalTitle(raw string) string {
+	if utf8.ValidString(raw) {
+		return raw
+	}
+	for trim := 1; trim <= min(3, len(raw)); trim++ {
+		prefix := raw[:len(raw)-trim]
+		if utf8.ValidString(prefix) {
+			return prefix
+		}
+	}
+	return ""
+}
+
+// TruncateUTF8 returns the longest valid UTF-8 prefix of s within maxBytes.
+func TruncateUTF8(s string, maxBytes int) []byte {
+	if maxBytes <= 0 || len(s) == 0 {
+		return nil
+	}
+	if len(s) <= maxBytes {
+		return []byte(s)
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return []byte(s[:end])
+}
+
+func encodeScreenColor(c screen.Color) Color {
+	return Color{
+		Kind:       uint8(c.Kind),
+		RedOrIndex: c.RedOrIndex,
+		Green:      c.Green,
+		Blue:       c.Blue,
+	}
+}
+
+func decodeScreenColor(c Color) screen.Color {
+	return screen.Color{
+		Kind:       screen.ColorKind(c.Kind),
+		RedOrIndex: c.RedOrIndex,
+		Green:      c.Green,
+		Blue:       c.Blue,
+	}
+}
+
+func encodeScreenModes(m screen.Modes) Modes {
+	var flags uint8
+	if m.ApplicationCursorKeys {
+		flags |= ModeFlagAppCursorKeys
+	}
+	if m.ApplicationKeypad {
+		flags |= ModeFlagAppKeypad
+	}
+	if m.BracketedPaste {
+		flags |= ModeFlagBracketedPaste
+	}
+	if m.FocusReporting {
+		flags |= ModeFlagFocusReporting
+	}
+	if m.AlternateScreen {
+		flags |= ModeFlagAlternateScreen
+	}
+	enc := uint8(m.MouseEncoding)
+	if m.MouseEncoding > screen.EncodingURXVT {
+		enc = uint8(screen.EncodingX10)
+	}
+	return Modes{
+		Flags:     flags,
+		Reporting: uint8(m.MouseReporting),
+		Encoding:  enc,
+	}
+}
+
+func decodeScreenModes(m Modes) screen.Modes {
+	return screen.Modes{
+		ApplicationCursorKeys: m.Flags&ModeFlagAppCursorKeys != 0,
+		ApplicationKeypad:     m.Flags&ModeFlagAppKeypad != 0,
+		BracketedPaste:        m.Flags&ModeFlagBracketedPaste != 0,
+		FocusReporting:        m.Flags&ModeFlagFocusReporting != 0,
+		AlternateScreen:       m.Flags&ModeFlagAlternateScreen != 0,
+		MouseReporting:        screen.MouseReporting(m.Reporting),
+		MouseEncoding:         screen.MouseEncoding(m.Encoding),
+	}
+}
+
+func encodeScreenCells(cells const []screen.Cell) []CellEnc {
+	out := make([]CellEnc, len(cells))
+	for i, c := range cells {
+		var cluster []byte
+		if len(c.Cluster) > 0 {
+			cluster = []byte(c.Cluster)
+		}
+		out[i] = CellEnc{
+			Width:      uint8(c.Width),
+			Link:       c.Hyperlink,
+			Foreground: encodeScreenColor(c.Style.Foreground),
+			Background: encodeScreenColor(c.Style.Background),
+			LineColor:  encodeScreenColor(c.Style.UnderlineColor),
+			Attributes: uint8(c.Style.Attributes),
+			Underline:  uint8(c.Style.Underline),
+			Cluster:    cluster,
+		}
+	}
+	return out
+}
+
+func encodePatchSpans(spans []screen.Span) []SpanEnc {
+	out := make([]SpanEnc, len(spans))
+	for i, sp := range spans {
+		out[i] = SpanEnc{
+			Row:     uint16(sp.Row),
+			Column:  uint16(sp.Column),
+			Wrapped: sp.Wrapped,
+			Cells:   encodeScreenCells(sp.Cells),
+		}
+	}
+	return out
+}
+
+// FullPicture constructs a base-zero full PictureEnc from target using
+// screen.Full so even a blank 1x1 initial or post-Reject screen carries one
+// complete span per row and an absent From source size.
+func FullPicture(pane, watch, targetRev uint64, target screen.State, lim Limits) PictureEnc {
+	p := screen.Full(target)
+	meta := p.Metadata
+	title := TruncateUTF8(CanonicalTitle(meta.Title), int(lim.Title))
+	return PictureEnc{
+		Head: PictureHead{
+			Pane:   pane,
+			Watch:  watch,
+			Base:   0,
+			Target: targetRev,
+			From:   SourceSize{},
+			To:     Size{Columns: uint16(p.Size.Columns), Rows: uint16(p.Size.Rows)},
+			Cursor: Cursor{
+				Column:  uint16(meta.Cursor.Column),
+				Row:     uint16(meta.Cursor.Row),
+				Shape:   uint8(meta.Cursor.Shape),
+				Visible: meta.Cursor.Visible,
+			},
+			Modes: encodeScreenModes(meta.Modes),
+			Title: title,
+			Moves: 0,
+			Spans: uint16(len(p.Spans)),
+		},
+		Spans: encodePatchSpans(p.Spans),
+	}
+}
+
+// DiffPicture constructs an incremental PictureEnc between base and target.
+func DiffPicture(pane, watch, baseRev, targetRev uint64, base, target screen.State, lim Limits) PictureEnc {
+	if baseRev == 0 {
+		return FullPicture(pane, watch, targetRev, target, lim)
+	}
+	p := screen.Diff(base, target)
+	meta := p.Metadata
+	title := TruncateUTF8(CanonicalTitle(meta.Title), int(lim.Title))
+	var moves []MoveRows
+	if len(p.Moves) > 0 {
+		moves = make([]MoveRows, len(p.Moves))
+		for i, m := range p.Moves {
+			moves[i] = MoveRows{
+				Source:      uint16(m.From),
+				Destination: uint16(m.To),
+				Count:       uint16(m.Count),
+			}
+		}
+	}
+	return PictureEnc{
+		Head: PictureHead{
+			Pane:   pane,
+			Watch:  watch,
+			Base:   baseRev,
+			Target: targetRev,
+			From:   SourceSize{Columns: uint16(p.Base.Columns), Rows: uint16(p.Base.Rows)},
+			To:     Size{Columns: uint16(p.Size.Columns), Rows: uint16(p.Size.Rows)},
+			Cursor: Cursor{
+				Column:  uint16(meta.Cursor.Column),
+				Row:     uint16(meta.Cursor.Row),
+				Shape:   uint8(meta.Cursor.Shape),
+				Visible: meta.Cursor.Visible,
+			},
+			Modes: encodeScreenModes(meta.Modes),
+			Title: title,
+			Moves: uint16(len(moves)),
+			Spans: uint16(len(p.Spans)),
+		},
+		Moves: moves,
+		Spans: encodePatchSpans(p.Spans),
+	}
+}
+
+// ApplyPicture applies a decoded PictureHead to prev (when h.Base > 0) or
+// materializes a fresh screen.State (when h.Base == 0).
+func ApplyPicture(prev *screen.State, h PictureHead) (screen.State, error) {
+	toSize := screen.Size{Columns: int(h.To.Columns), Rows: int(h.To.Rows)}
+	var baseState screen.State
+	var baseSize screen.Size
+	if h.Base == 0 {
+		var err error
+		baseState, err = screen.New(toSize)
+		if err != nil {
+			return screen.State{}, Invalid
+		}
+		baseSize = toSize
+	} else {
+		if prev == nil {
+			return screen.State{}, Invalid
+		}
+		baseState = *prev
+		baseSize = screen.Size{Columns: int(h.From.Columns), Rows: int(h.From.Rows)}
+		if baseState.Size() != baseSize {
+			return screen.State{}, Invalid
+		}
+	}
+	patch, err := decodePicturePatch(h, baseSize, toSize)
+	if err != nil {
+		return screen.State{}, err
+	}
+	next, err := screen.Apply(baseState, patch)
+	if err != nil {
+		return screen.State{}, Invalid
+	}
+	return next, nil
+}
+
+func decodePicturePatch(h PictureHead, baseSize, toSize screen.Size) (screen.Patch, error) {
+	patch := screen.Patch{
+		Base: baseSize,
+		Size: toSize,
+		Metadata: screen.Metadata{
+			Title: string(h.Title),
+			Cursor: screen.Cursor{
+				Column:  int(h.Cursor.Column),
+				Row:     int(h.Cursor.Row),
+				Shape:   screen.CursorShape(h.Cursor.Shape),
+				Visible: h.Cursor.Visible,
+			},
+			Modes: decodeScreenModes(h.Modes),
+		},
+	}
+	if h.Moves > 0 {
+		patch.Moves = make([]screen.Move, 0, h.Moves)
+		for m := range h.AllMoves() {
+			patch.Moves = append(patch.Moves, screen.Move{
+				From:  int(m.Source),
+				To:    int(m.Destination),
+				Count: int(m.Count),
+			})
+		}
+	}
+	if h.Spans > 0 {
+		patch.Spans = make([]screen.Span, 0, h.Spans)
+		for sv := range h.AllSpans() {
+			cells := make([]screen.Cell, 0, sv.Count)
+			for c := range sv.AllCells() {
+				cells = append(cells, screen.Cell{
+					Cluster:   string(c.Cluster),
+					Width:     screen.Width(c.Width),
+					Hyperlink: c.Link,
+					Style: screen.Style{
+						Foreground:     decodeScreenColor(c.Foreground),
+						Background:     decodeScreenColor(c.Background),
+						UnderlineColor: decodeScreenColor(c.LineColor),
+						Attributes:     screen.Attributes(c.Attributes),
+						Underline:      screen.Underline(c.Underline),
+					},
+				})
+			}
+			patch.Spans = append(patch.Spans, screen.Span{
+				Row:     int(sv.Row),
+				Column:  int(sv.Column),
+				Wrapped: sv.Wrapped,
+				Cells:   cells,
+			})
+		}
+	}
+	return patch, nil
+}

@@ -1,5 +1,19 @@
 package screen
 
+// Full builds a base-zero full-screen patch with zero moves and one complete
+// row span for every row of target, even when target is a blank 1x1 grid that
+// matches the zero State value.
+func Full(target State) Patch {
+	patch := target.Edit()
+	patch.Base = Size{}
+	rows := target.grid()
+	patch.Spans = make([]Span, len(rows))
+	for y, r := range rows {
+		patch.Spans[y] = Span{Row: y, Column: 0, Cells: r.cells, Wrapped: r.wrapped}
+	}
+	return patch
+}
+
 func Diff(a, b State) Patch {
 	patch := b.Edit()
 	patch.Base = a.Size()

@@ -1,0 +1,40 @@
+package screen_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func TestFullEmitsCompleteRowForBlankUnitGrid(t *testing.T) {
+	var zero screen.State
+	blankUnit, err := screen.New(screen.Size{Columns: 1, Rows: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := screen.Diff(zero, blankUnit); len(diff.Spans) != 0 {
+		t.Fatalf("Diff(zero, blank 1x1) emitted %d spans, expected 0", len(diff.Spans))
+	}
+	for name, target := range map[string]screen.State{
+		"zero":      zero,
+		"blank_1x1": blankUnit,
+	} {
+		full := screen.Full(target)
+		if full.Base != (screen.Size{}) {
+			t.Fatalf("%s: Full.Base = %+v, want zero Size", name, full.Base)
+		}
+		if full.Size != (screen.Size{Columns: 1, Rows: 1}) {
+			t.Fatalf("%s: Full.Size = %+v, want 1x1", name, full.Size)
+		}
+		if len(full.Moves) != 0 {
+			t.Fatalf("%s: Full.Moves = %d, want 0", name, len(full.Moves))
+		}
+		if len(full.Spans) != 1 {
+			t.Fatalf("%s: Full.Spans = %d, want 1", name, len(full.Spans))
+		}
+		sp := full.Spans[0]
+		if sp.Row != 0 || sp.Column != 0 || len(sp.Cells) != 1 || sp.Wrapped {
+			t.Fatalf("%s: Full.Spans[0] = %+v, want row=0 col=0 len=1", name, sp)
+		}
+	}
+}
