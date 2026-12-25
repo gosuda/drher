@@ -350,14 +350,28 @@ func (m *model) addView(n int, project session.ID) (session.ID, session.ID) {
 
 // oversized is the protocol's step 9 for a Start: a positive size above the
 // negotiated maximum.
-func (m *model) oversized(size, grid session.Size) bool { return size.Columns > grid.Columns || size.Rows > grid.Rows }
+func (m *model) oversized(size, grid session.Size) bool {
+	return size.Columns > grid.Columns || size.Rows > grid.Rows
+}
 
 func okText(text string, limit int) bool {
 	return text != "" && len(text) <= limit && utf8.ValidString(text)
 }
 
+func okProgram(s string) bool {
+	if len(s) > 255 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x1f || r == 0x7f || r >= 0x80 && r <= 0x9f {
+			return false
+		}
+	}
+	return true
+}
+
 func okStart(st session.Start) bool {
-	return st.Size.Columns >= 1 && st.Size.Rows >= 1 && len(st.Program) <= 255 && utf8.ValidString(st.Program)
+	return st.Size.Columns >= 1 && st.Size.Rows >= 1 && okProgram(st.Program)
 }
 
 func nameOf(folder string) string {
@@ -422,7 +436,9 @@ func (m *model) open(c session.Open, call mcall) outcome {
 		}},
 		rule{session.Invalid, func() bool { return c.Layout != 0 && (int(c.Layout>>scopeShift) != n || c.Layout&serialLimit == 0) }},
 		rule{session.Denied, func() bool { return pi >= 0 && s.projects[pi].park != 0 }},
-		rule{session.Conflict, func() bool { return call.base != 0 && call.base != s.serial || c.Layout != 0 && c.Layout&serialLimit != s.serial }},
+		rule{session.Conflict, func() bool {
+			return call.base != 0 && call.base != s.serial || c.Layout != 0 && c.Layout&serialLimit != s.serial
+		}},
 		rule{session.Limit, func() bool {
 			return m.oversized(c.Start.Size, call.grid) || pi < 0 && (!s.fits(session.Counts{Projects: 1, Views: 1, Panes: 1}) || s.exhausted(3, 0))
 		}},
@@ -498,11 +514,11 @@ func (m *model) splitFails(c session.Divide, root int) bool {
 }
 
 type mpair struct {
-	n       int
-	other   int
-	va      int
-	vb      int
-	same    bool
+	n     int
+	other int
+	va    int
+	vb    int
+	same  bool
 }
 
 func (m *model) pair(layout uint64, a, b session.ID, call mcall) (mpair, error) {

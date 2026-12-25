@@ -141,8 +141,20 @@ func (k attempt) exceeds(s Size) bool {
 	return s.Columns > k.grid.Columns || s.Rows > k.grid.Rows
 }
 
+func validProgram(s string) bool {
+	if len(s) > maxProgram || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x1f || r == 0x7f || r >= 0x80 && r <= 0x9f {
+			return false
+		}
+	}
+	return true
+}
+
 func (st Start) valid() bool {
-	return st.Size.Columns > 0 && st.Size.Rows > 0 && len(st.Program) <= maxProgram && utf8.ValidString(st.Program)
+	return st.Size.Columns > 0 && st.Size.Rows > 0 && validProgram(st.Program)
 }
 
 type pathRules uint8

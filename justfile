@@ -69,17 +69,17 @@ parity: drivers
     cache="$(realpath -m -- "$base")"
     case "$cache/" in "$repository"/*) echo "the probe cache must be outside the repository: $cache" >&2; exit 1 ;; esac
     case "$repository/" in "$cache"/*) echo "the repository must not be inside the probe cache: $cache" >&2; exit 1 ;; esac
-    for part in tmp zig-global zig-local zig-pkg out; do
+    for part in tmp zig-global zig-local zig-pkg; do
         mkdir -p "$cache/$part"
         [ "$(realpath -- "$cache/$part")" = "$cache/$part" ] || { echo "$cache/$part is not a plain directory of the cache" >&2; exit 1; }
     done
-    export TMPDIR="$cache/tmp" GOTMPDIR="$cache/tmp"
-    export ZIG_GLOBAL_CACHE_DIR="$cache/zig-global" ZIG_LOCAL_CACHE_DIR="$cache/zig-local" ZIG_LOCAL_PKG_DIR="$cache/zig-pkg"
-    env -C tools/ghostty-probe zig build --prefix "$cache/out" -Doptimize=ReleaseFast -j2
-    export DRHER_GHOSTTY_PROBE="$cache/out/bin/ghostty-probe"
-    root="$(realpath -- "$LOGOS_ROOT")"
     scratch="$(mktemp -d)"
     trap 'rm -rf -- "${scratch:?}"' EXIT
+    export TMPDIR="$cache/tmp" GOTMPDIR="$cache/tmp"
+    export ZIG_GLOBAL_CACHE_DIR="$cache/zig-global" ZIG_LOCAL_CACHE_DIR="$cache/zig-local" ZIG_LOCAL_PKG_DIR="$cache/zig-pkg"
+    env -C tools/ghostty-probe zig build --prefix "$scratch/out" -Doptimize=ReleaseFast -j2
+    export DRHER_GHOSTTY_PROBE="$scratch/out/bin/ghostty-probe"
+    root="$(realpath -- "$LOGOS_ROOT")"
     launcher="$scratch/sigexec"
     case $launcher in
         *$'\n'*|*\"*\'*|*\'*\"*) echo "cannot name the launcher in -exec: $launcher" >&2; exit 2 ;;

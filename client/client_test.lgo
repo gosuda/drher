@@ -1,0 +1,537 @@
+package client_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+func acceptTestHandshake(t *testing.T, srv net.Conn, peerID, epoch uint64, mode uint8) wire.Selected {
+	t.Helper()
+	hostOffer := wire.Offer{Low: 1, High: 1, Limits: wire.MaxLimits}
+	rd := wire.NewReader(srv)
+	rawHello, err := rd.NextHello(hostOffer)
+	if err != nil {
+		t.Fatalf("NextHello: %v", err)
+	}
+	hello, err := wire.DecodeHello(rawHello, hostOffer)
+	if err != nil {
+		t.Fatalf("DecodeHello: %v", err)
+	}
+	sel, code := wire.Select(&hello, hostOffer)
+	if code != 0 {
+		t.Fatalf("Select failed with %v", code)
+	}
+	sel.Epoch = epoch
+	inst := wire.Token{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	welcome := wire.Welcome{
+		Instance: inst,
+		Peer:     peerID,
+		Epoch:    epoch,
+		Version:  sel.Version,
+		Features: sel.Features,
+		Limits:   sel.Limits,
+		PeerMode: mode,
+	}
+	frame, err := wire.AppendWelcome(nil, &welcome, nil)
+	if err != nil {
+		t.Fatalf("AppendWelcome: %v", err)
+	}
+	if _, err := srv.Write(frame); err != nil {
+		t.Fatalf("write Welcome: %v", err)
+	}
+	return sel
+}
+
+func dialPipeTestPeer(t *testing.T, mode uint8, tok wire.Token) (*client.Peer, net.Conn, wire.Selected, error) {
+	t.Helper()
+	cConn, sConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = cConn.Close()
+		_ = sConn.Close()
+	})
+	var sel wire.Selected
+	var peer *client.Peer
+	var dialErr error
+	go group (t.Context()) {
+		go {
+			sel = acceptTestHandshake(t, sConn, 1, 1, mode)
+		}
+		peer, dialErr = client.Dial(t.Context(), cConn, client.Config{
+			Mode:  mode,
+			Token: tok,
+		})
+	}
+	if dialErr != nil {
+		return nil, sConn, sel, dialErr
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	return peer, sConn, sel, nil
+}
+
+func TestClientWindowCaps64InFlightUntilCompleteReceipt(t *testing.T) {
+	if err := runWindowCaps64Test(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runWindowCaps64Test(t *testing.T) error {
+	peer, sConn, sel, err := dialPipeTestPeer(t, client.ModeCommand, wire.Token{})
+	if err != nil {
+		return err
+	}
+	rd := wire.NewReader(sConn)
+	received64 := make(chan struct{})
+	done65 := make(chan error, 1)
+	var completed atomic.Int32
+
+	go group (t.Context()) {
+		go {
+			for i := uint64(1); i <= client.MaxWindow; i++ {
+				hdr, _, rerr := rd.Next(sel, wire.Client)
+				if rerr != nil || hdr.Request != i {
+					t.Errorf("host read %d: hdr=%+v err=%v", i, hdr, rerr)
+					close(received64)
+					return
+				}
+			}
+			close(received64)
+		}
+		for range client.MaxWindow {
+			go {
+				if _, cerr := peer.Bounds(t.Context(), 3); cerr == nil {
+					completed.Add(1)
+				}
+			}
+		}
+		<-received64
+
+		started65 := make(chan struct{})
+		go {
+			close(started65)
+			_, cerr := peer.Bounds(t.Context(), 3)
+			done65 <- cerr
+		}
+		<-started65
+
+		_ = sConn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		var extra [1]byte
+		if n, rerr := sConn.Read(extra[:]); n != 0 || rerr == nil {
+			t.Fatalf("65th command transmitted while 64 slots occupied: n=%d err=%v", n, rerr)
+		}
+		_ = sConn.SetReadDeadline(time.Time{})
+
+		res1, aerr := wire.AppendHistoryBounds(nil, sel, 1, wire.HistoryBoundsRes{
+			Pane: 3, Generation: 1, First: 0, End: 5,
+		})
+		if aerr != nil {
+			return aerr
+		}
+		if _, werr := sConn.Write(res1); werr != nil {
+			return werr
+		}
+		hdr65, _, nerr := rd.Next(sel, wire.Client)
+		if nerr != nil || hdr65.Request != 65 {
+			t.Fatalf("65th command after slot release: hdr=%+v err=%v", hdr65, nerr)
+		}
+		for i := uint64(2); i <= 65; i++ {
+			res, rerr := wire.AppendHistoryBounds(nil, sel, i, wire.HistoryBoundsRes{
+				Pane: 3, Generation: 1, First: 0, End: 5,
+			})
+			if rerr != nil {
+				return rerr
+			}
+			if _, werr := sConn.Write(res); werr != nil {
+				return werr
+			}
+		}
+		if cerr := <-done65; cerr != nil {
+			return cerr
+		}
+	}
+	return nil
+}
+
+func TestClientPictureCreditAckAndRejectRecovery(t *testing.T) {
+	if err := runPictureCreditTest(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runPictureCreditTest(t *testing.T) error {
+	tok := wire.Token{9, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	peer, sConn, sel, err := dialPipeTestPeer(t, client.ModePersistent, tok)
+	if err != nil {
+		return err
+	}
+	rd := wire.NewReader(sConn)
+
+	go group (t.Context()) {
+		watchErrCh := make(chan error, 1)
+		go {
+			_, werr := peer.Watch(t.Context(), 3)
+			watchErrCh <- werr
+		}
+		hdr, rawWatch, nerr := rd.Next(sel, wire.Client)
+		if nerr != nil {
+			return nerr
+		}
+		paneID, reqNo, derr := wire.DecodeWatch(rawWatch, sel)
+		if derr != nil || paneID != 3 || reqNo != 1 || hdr.Op != 20 {
+			t.Fatalf("DecodeWatch = (%d, %d, %v)", paneID, reqNo, derr)
+		}
+		oldTree, terr := wire.AppendTree(nil, sel, []wire.ScopeEnc{{
+			Layout: 1,
+			Limits: wire.Counts{Projects: 4, Views: 4, Panes: 8, Parks: 4},
+			Projects: []wire.ProjectEnc{{
+				ID:    1,
+				Name:  const []byte("/work"),
+				Views: []wire.ViewEnc{{ID: 2, Name: const []byte("main"), Root: wire.NodeEnc{Tag: 0, Pane: 3}}},
+				Panes: []wire.PaneEnc{{ID: 3, Watch: 0, Fits: true}},
+			}},
+		}})
+		if terr != nil {
+			return terr
+		}
+		if _, werr := sConn.Write(oldTree); werr != nil {
+			return werr
+		}
+		okBytes, oerr := wire.AppendOK(nil, sel, 1, 0)
+		if oerr != nil {
+			return oerr
+		}
+		if _, werr := sConn.Write(okBytes); werr != nil {
+			return werr
+		}
+		if werr := <-watchErrCh; werr != nil {
+			return werr
+		}
+	}
+
+	return verifyPictureSequenceAndDuplicateWatch(t, peer, sConn, rd, sel)
+}
+
+func verifyPictureSequenceAndDuplicateWatch(t *testing.T, peer *client.Peer, sConn net.Conn, rd *wire.Reader, sel wire.Selected) error {
+	st1, err := screen.New(screen.Size{Columns: 4, Rows: 2})
+	if err != nil {
+		return err
+	}
+	p1 := st1.Edit()
+	p1.Spans = []screen.Span{{Row: 0, Column: 0, Cells: []screen.Cell{{Cluster: "A"}}}}
+	st1, err = screen.Apply(st1, p1)
+	if err != nil {
+		return err
+	}
+	pic1, err := wire.AppendPicture(nil, sel, wire.FullPicture(3, 1, 1, st1, sel.Limits))
+	if err != nil {
+		return err
+	}
+	if _, err := sConn.Write(pic1); err != nil {
+		return err
+	}
+	ackHdr, ackRaw, err := rd.Next(sel, wire.Client)
+	if err != nil || ackHdr.Op != 31 {
+		t.Fatalf("expected Ack(31), got hdr=%+v err=%v", ackHdr, err)
+	}
+	_, _, base, target, err := wire.DecodeAck(ackRaw, sel)
+	if err != nil || base != 0 || target != 1 {
+		t.Fatalf("DecodeAck = (base=%d, target=%d, err=%v)", base, target, err)
+	}
+
+	go group (t.Context()) {
+		dupCh := make(chan error, 1)
+		go {
+			_, derr := peer.Watch(t.Context(), 3)
+			dupCh <- derr
+		}
+		dupHdr, _, nerr := rd.Next(sel, wire.Client)
+		if nerr != nil || dupHdr.Op != 20 {
+			t.Fatalf("expected duplicate Watch(20), got %+v %v", dupHdr, nerr)
+		}
+		busyBytes, berr := wire.AppendFailure(nil, sel, dupHdr.Request, wire.Busy)
+		if berr != nil {
+			return berr
+		}
+		if _, werr := sConn.Write(busyBytes); werr != nil {
+			return werr
+		}
+		if derr := <-dupCh; !errors.Is(derr, wire.Busy) {
+			t.Fatalf("duplicate Watch err = %v, want Busy", derr)
+		}
+	}
+
+	p2 := st1.Edit()
+	p2.Spans = []screen.Span{{Row: 0, Column: 1, Cells: []screen.Cell{{Cluster: "B"}}}}
+	st2, err := screen.Apply(st1, p2)
+	if err != nil {
+		return err
+	}
+	badDiff, err := wire.AppendPicture(nil, sel, wire.DiffPicture(3, 1, 5, 6, st1, st2, sel.Limits))
+	if err != nil {
+		return err
+	}
+	if _, err := sConn.Write(badDiff); err != nil {
+		return err
+	}
+	rejHdr, _, err := rd.Next(sel, wire.Client)
+	if err != nil || rejHdr.Op != 32 {
+		t.Fatalf("expected Reject(32), got hdr=%+v err=%v", rejHdr, err)
+	}
+	recPic, err := wire.AppendPicture(nil, sel, wire.FullPicture(3, 1, 6, st2, sel.Limits))
+	if err != nil {
+		return err
+	}
+	if _, err := sConn.Write(recPic); err != nil {
+		return err
+	}
+	recAckHdr, _, err := rd.Next(sel, wire.Client)
+	if err != nil || recAckHdr.Op != 31 {
+		t.Fatalf("expected recovery Ack(31), got hdr=%+v err=%v", recAckHdr, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	wp, err := peer.WaitPicture(ctx, 3)
+	if err != nil || wp.Revision != 6 || wp.Screen.Row(0)[1].Cluster != "B" {
+		t.Fatalf("recovered Screen = (%+v, %v)", wp, err)
+	}
+	return nil
+}
+
+func TestClientRangeRetainsLinesInHistoryCacheAndBlockedSendHonorsCancel(t *testing.T) {
+	if err := runHistoryAndCancelTest(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runHistoryAndCancelTest(t *testing.T) error {
+	peer, sConn, sel, err := dialPipeTestPeer(t, client.ModeCommand, wire.Token{})
+	if err != nil {
+		return err
+	}
+	rd := wire.NewReader(sConn)
+
+	if err := fetchTestRange(t, peer, sConn, rd, sel, 10, "X", "Y"); err != nil {
+		return err
+	}
+	snap, ok := peer.History(3)
+	if !ok {
+		t.Fatal("History(3) missing after successful Range")
+	}
+
+	stopReads := make(chan struct{})
+	go group (t.Context()) {
+		go {
+			for {
+				select {
+				case <-stopReads:
+					return
+				default:
+					ln, exists := snap.Line(10)
+					if !exists || string(ln.Cells[0].Cluster) != "X" {
+						t.Errorf("snapshot mutated or missing line 10: %+v %v", ln, exists)
+						return
+					}
+					if _, hasNew := snap.Line(12); hasNew {
+						t.Errorf("snapshot leaked concurrent map write for line 12")
+						return
+					}
+				}
+			}
+		}
+		err = fetchTestRange(t, peer, sConn, rd, sel, 12, "M", "N")
+		close(stopReads)
+	}
+	if err != nil {
+		return err
+	}
+	latest, ok := peer.History(3)
+	if !ok {
+		t.Fatal("latest History(3) missing")
+	}
+	ln12, ok12 := latest.Line(12)
+	if !ok12 || string(ln12.Cells[0].Cluster) != "M" {
+		t.Fatalf("latest cached line 12 = (%+v, %v)", ln12, ok12)
+	}
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, berr := peer.Bounds(shortCtx, 3)
+	if !errors.Is(berr, context.DeadlineExceeded) {
+		t.Fatalf("blocked send Bounds err = %v, want DeadlineExceeded", berr)
+	}
+	return nil
+}
+
+func fetchTestRange(
+	t *testing.T,
+	peer *client.Peer,
+	sConn net.Conn,
+	rd *wire.Reader,
+	sel wire.Selected,
+	first uint64,
+	c0, c1 string,
+) error {
+	go group (t.Context()) {
+		rangeDone := make(chan error, 1)
+		go {
+			_, rerr := peer.Range(t.Context(), wire.RangeReq{
+				Pane: 3, Generation: 1, First: first, Count: 2,
+			})
+			rangeDone <- rerr
+		}
+		hdr, _, nerr := rd.Next(sel, wire.Client)
+		if nerr != nil || hdr.Op != 24 {
+			t.Fatalf("expected Range(24), got %+v %v", hdr, nerr)
+		}
+		reply, aerr := wire.AppendLines(nil, sel, hdr.Request, wire.LinesReq{
+			Pane:       3,
+			Generation: 1,
+			First:      first,
+			Lines: []wire.LineEnc{
+				{Cells: []wire.CellEnc{{Cluster: []byte(c0)}}},
+				{Wrapped: true, Cells: []wire.CellEnc{{Cluster: []byte(c1)}}},
+			},
+		})
+		if aerr != nil {
+			return aerr
+		}
+		if _, werr := sConn.Write(reply); werr != nil {
+			return werr
+		}
+		if rerr := <-rangeDone; rerr != nil {
+			return rerr
+		}
+	}
+	return nil
+}
+
+func TestClientRejectsUnsolicitedNumberedResultAtHeader(t *testing.T) {
+	peer, sConn, sel, err := dialPipeTestPeer(t, client.ModeCommand, wire.Token{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsolicited, err := wire.AppendFailure(nil, sel, 5, wire.Denied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sConn.Write(unsolicited[:wire.HeaderSize]); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-peer.Done():
+	case <-time.After(time.Second):
+		t.Fatal("client waited past byte 24 on unsolicited numbered Failure")
+	}
+	_, berr := peer.Bounds(t.Context(), 3)
+	if !errors.Is(berr, wire.Invalid) {
+		t.Fatalf("post-close error = %v, want wire.Invalid", berr)
+	}
+}
+
+func TestClientStalledPartialFrameExpiresWithFrameTimeout(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	var clockMu sync.Mutex
+	now := time.Unix(1_700_000_000, 0)
+	fakeClock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	var sel wire.Selected
+	var peer *client.Peer
+	var dialErr error
+	go group (t.Context()) {
+		go {
+			sel = acceptTestHandshake(t, sConn, 1, 1, client.ModePersistent)
+		}
+		peer, dialErr = client.Dial(t.Context(), cConn, client.Config{
+			Mode:  client.ModePersistent,
+			Clock: fakeClock,
+		})
+	}
+	if dialErr != nil {
+		t.Fatalf("Dial: %v", dialErr)
+	}
+	defer peer.Close()
+
+	// Advance fake clock nearly to FrameTimeout so the stalled body expires promptly.
+	clockMu.Lock()
+	now = now.Add(wire.FrameTimeout - 30*time.Millisecond)
+	clockMu.Unlock()
+
+	treeFrame, err := wire.AppendTree(nil, sel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Send only the first 10 bytes of the 24-byte header, then stall.
+	if _, err := sConn.Write(treeFrame[:10]); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-peer.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled partial frame did not expire")
+	}
+	_, berr := peer.Bounds(t.Context(), 3)
+	if !errors.Is(berr, wire.ErrFrameTimeout) {
+		t.Fatalf("post-timeout error = %v, want wire.ErrFrameTimeout", berr)
+	}
+}
+
+func TestTreeStateActiveFiltersParkedPanesViewsAndProjects(t *testing.T) {
+	leaf3 := client.NodeState{Pane: 3}
+	leaf4 := client.NodeState{Pane: 4}
+	ts := client.TreeState{
+		Scopes: []client.ScopeState{{
+			Layout: 1,
+			Projects: []client.ProjectState{{
+				ID:   1,
+				Name: "/work",
+				Views: []client.ViewState{{
+					ID:   2,
+					Name: "main",
+					Root: client.NodeState{
+						Split:  true,
+						Axis:   0,
+						Ratio:  5000,
+						First:  &leaf3,
+						Second: &leaf4,
+					},
+				}},
+				Panes: []client.PaneState{{ID: 3}, {ID: 4}},
+			}},
+			Parks: []client.ParkState{{
+				ID:     9,
+				Kind:   uint8(session.PaneKind),
+				Target: 4,
+			}},
+		}},
+	}
+	act := ts.Active()
+	if len(act.Scopes) != 1 || len(act.Scopes[0].Projects) != 1 {
+		t.Fatalf("unexpected active scopes: %+v", act)
+	}
+	pr := act.Scopes[0].Projects[0]
+	if len(pr.Panes) != 1 || pr.Panes[0].ID != 3 {
+		t.Fatalf("expected parked pane 4 filtered out, got panes=%+v", pr.Panes)
+	}
+	if len(pr.Views) != 1 || pr.Views[0].Root.Split || pr.Views[0].Root.Pane != 3 {
+		t.Fatalf("expected split collapsed to active leaf 3, got view=%+v", pr.Views)
+	}
+	if len(act.Scopes[0].Parks) != 1 {
+		t.Fatalf("expected Parks preserved for undo UI, got %+v", act.Scopes[0].Parks)
+	}
+}

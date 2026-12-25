@@ -1,0 +1,143 @@
+package tui
+
+import "strconv"
+
+// LayoutMode selects one of the workspace chrome presets inspired by Tern.
+type LayoutMode uint8
+
+const (
+	LayoutRail LayoutMode = iota
+	LayoutTiles
+	LayoutStudio
+	LayoutFocus
+)
+
+func (m LayoutMode) String() string {
+	switch m {
+	case LayoutTiles:
+		return "Tiles"
+	case LayoutStudio:
+		return "Studio"
+	case LayoutFocus:
+		return "Focus"
+	default:
+		return "Rail"
+	}
+}
+
+func (m LayoutMode) Next() LayoutMode {
+	return (m + 1) % 4
+}
+
+// RGB holds a 24-bit truecolor value for ANSI SGR foreground/background emission.
+type RGB struct {
+	R, G, B uint8
+}
+
+// Theme defines a complete ground-and-ink color scheme for the TUI chrome.
+type Theme struct {
+	Name       string
+	Ground     RGB
+	Surface    RGB
+	Elevated   RGB
+	Border     RGB
+	Focus      RGB
+	Ink        RGB
+	Muted      RGB
+	Working    RGB
+	NeedsYou   RGB
+	Done       RGB
+	Alert      RGB
+	ParkAccent RGB
+}
+
+var Themes = [...]Theme{
+	{
+		Name:       "Obsidian Geist",
+		Ground:     RGB{11, 13, 17},
+		Surface:    RGB{18, 21, 28},
+		Elevated:   RGB{26, 31, 41},
+		Border:     RGB{49, 57, 74},
+		Focus:      RGB{92, 168, 255},
+		Ink:        RGB{235, 240, 248},
+		Muted:      RGB{138, 148, 168},
+		Working:    RGB{88, 166, 255},
+		NeedsYou:   RGB{245, 178, 66},
+		Done:       RGB{64, 208, 132},
+		Alert:      RGB{248, 92, 88},
+		ParkAccent: RGB{186, 136, 255},
+	},
+	{
+		Name:       "Tokyo Night",
+		Ground:     RGB{22, 22, 30},
+		Surface:    RGB{26, 27, 38},
+		Elevated:   RGB{36, 40, 59},
+		Border:     RGB{65, 72, 104},
+		Focus:      RGB{122, 162, 247},
+		Ink:        RGB{192, 202, 245},
+		Muted:      RGB{115, 122, 162},
+		Working:    RGB{125, 207, 255},
+		NeedsYou:   RGB{224, 175, 104},
+		Done:       RGB{158, 206, 106},
+		Alert:      RGB{247, 118, 142},
+		ParkAccent: RGB{187, 154, 247},
+	},
+	{
+		Name:       "Catppuccin Mocha",
+		Ground:     RGB{24, 24, 37},
+		Surface:    RGB{30, 30, 46},
+		Elevated:   RGB{49, 50, 68},
+		Border:     RGB{88, 91, 112},
+		Focus:      RGB{137, 180, 250},
+		Ink:        RGB{205, 214, 244},
+		Muted:      RGB{147, 153, 178},
+		Working:    RGB{116, 199, 236},
+		NeedsYou:   RGB{249, 226, 175},
+		Done:       RGB{166, 227, 161},
+		Alert:      RGB{243, 139, 168},
+		ParkAccent: RGB{203, 166, 247},
+	},
+	{
+		Name:       "Solar Daylight",
+		Ground:     RGB{248, 247, 243},
+		Surface:    RGB{239, 237, 230},
+		Elevated:   RGB{228, 225, 216},
+		Border:     RGB{188, 184, 172},
+		Focus:      RGB{24, 112, 216},
+		Ink:        RGB{24, 28, 36},
+		Muted:      RGB{102, 108, 120},
+		Working:    RGB{18, 116, 218},
+		NeedsYou:   RGB{186, 112, 12},
+		Done:       RGB{24, 138, 76},
+		Alert:      RGB{204, 42, 42},
+		ParkAccent: RGB{118, 66, 196},
+	},
+}
+
+func appendFG(dst []byte, c RGB) []byte {
+	dst = append(dst, "\x1b[38;2;"...)
+	dst = strconv.AppendUint(dst, uint64(c.R), 10)
+	dst = append(dst, ';')
+	dst = strconv.AppendUint(dst, uint64(c.G), 10)
+	dst = append(dst, ';')
+	dst = strconv.AppendUint(dst, uint64(c.B), 10)
+	return append(dst, 'm')
+}
+
+func appendBG(dst []byte, c RGB) []byte {
+	dst = append(dst, "\x1b[48;2;"...)
+	dst = strconv.AppendUint(dst, uint64(c.R), 10)
+	dst = append(dst, ';')
+	dst = strconv.AppendUint(dst, uint64(c.G), 10)
+	dst = append(dst, ';')
+	dst = strconv.AppendUint(dst, uint64(c.B), 10)
+	return append(dst, 'm')
+}
+
+func appendCup(dst []byte, row, col int) []byte {
+	dst = append(dst, "\x1b["...)
+	dst = strconv.AppendInt(dst, int64(max(row, 1)), 10)
+	dst = append(dst, ';')
+	dst = strconv.AppendInt(dst, int64(max(col, 1)), 10)
+	return append(dst, 'H')
+}

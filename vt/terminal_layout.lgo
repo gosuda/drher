@@ -134,6 +134,10 @@ func (l *layout) resizePage(p *page, base screen.State, history *scrollback) {
 			r.source, r.end = y, uint16(l.cols)
 		}
 	}
+	if l.capture {
+		l.history.gen = history.generation() + 1
+		l.history.evicted = 0
+	}
 	l.finishResize(p, history, offset, activeStart)
 }
 
@@ -215,14 +219,14 @@ func (p *page) screenRow(y int) *line {
 	if y < p.history.count {
 		return p.history.row(y)
 	}
-	return p.row(y-p.history.count)
+	return p.row(y - p.history.count)
 }
 
 func (l *layout) trimReflow(p *page, offset, height int) int {
 	p.linearize()
 	p.y, p.saved.y = l.cursor.y-offset, l.saved.y-offset
 	end := p.trimBottom(height, l.cols)
-	start := end-height
+	start := end - height
 	for y := range start {
 		p.rows[y].page = nil
 		l.dropped += l.evict(&p.rows[y])
@@ -272,7 +276,7 @@ func (l *layout) activeRows(p *page, history *scrollback) int {
 	}
 	total := max(l.y, l.cursor.y+1+below)
 	if p.y < len(p.rows)-1 {
-		total += len(l.rows)-viewport
+		total += len(l.rows) - viewport
 	}
 	l.padding = true
 	for l.y < max(total, len(l.rows)) {
@@ -291,7 +295,7 @@ func (l *layout) extraWraps(p *page, viewport, first int, history *scrollback) i
 		}
 	}
 	for i := first; i < 0; i++ {
-		if history.row(history.count+i).continuation {
+		if history.row(history.count + i).continuation {
 			count--
 		}
 	}

@@ -1,18 +1,19 @@
 package vt
 
 const (
-	// MaxParams covers the fullest SGR status reply: the initial reset,
+	MaxParams = 24
+	// MaxSGRParams covers the fullest plain SGR status reply: the initial reset,
 	// three direct colors, a styled underline, and every attribute need 29 parameters.
-	MaxParams         = 30
-	MaxParamValue     = 65535
-	MaxIntermediates  = 4
-	MaxTextBytes      = 4096
-	MaxOSCBytes       = 2048
-	MaxLargeOSCBytes  = 8 << 20
-	MaxDCSBytes       = 1 << 20
-	MaxStringBytes    = 1 << 20
-	MaxKittyBytes     = 65 << 20
-	maxDECRQSSBytes   = 3
+	MaxSGRParams     = 30
+	MaxParamValue    = 65535
+	MaxIntermediates = 4
+	MaxTextBytes     = 4096
+	MaxOSCBytes      = 2048
+	MaxLargeOSCBytes = 8 << 20
+	MaxDCSBytes      = 1 << 20
+	MaxStringBytes   = 1 << 20
+	MaxKittyBytes    = 65 << 20
+	maxDECRQSSBytes  = 3
 )
 
 type Terminator byte
@@ -66,7 +67,7 @@ type Tokenizer struct {
 }
 
 type command struct {
-	params        [MaxParams]uint16
+	params        [MaxSGRParams]uint16
 	intermediates [MaxIntermediates]byte
 	value         uint32
 	colonAfter    uint32
@@ -159,6 +160,7 @@ func (p *Tokenizer) enterStream(c byte, sink TokenSink) {
 		p.stream = controlString{remaining: MaxDCSBytes}
 		p.hook(c, sink)
 	case oscString:
+		p.osc.releaseOversized()
 		p.osc = oscCommand{bytes: p.osc.bytes[:0]}
 	case sosPmApc:
 		kind := StringKind(c)
@@ -220,11 +222,11 @@ func (cmd *command) collect(c byte) {
 }
 
 func (cmd *command) parameter(c, digits byte) {
-	if cmd.nparams == MaxParams {
+	if cmd.nparams == MaxSGRParams {
 		return
 	}
 	if c >= '0' && c <= '9' {
-		cmd.value = min(MaxParamValue, 10*cmd.value + uint32(c-'0'))
+		cmd.value = min(MaxParamValue, 10*cmd.value+uint32(c-'0'))
 		cmd.digits = digits
 		return
 	}
@@ -249,14 +251,22 @@ func (cmd *command) borrow(final byte) BorrowedSequence {
 	}
 }
 
+func (cmd *command) plainSGR(final byte) bool {
+	return final == 'm' && cmd.private == 0 && cmd.ninter == 0
+}
+
 func (cmd *command) dispatchCSI(final byte, sink TokenSink) {
-	if cmd.nparams != MaxParams && (final == 'm' || cmd.colonAfter == 0) {
+	limit := uint8(MaxParams)
+	if cmd.plainSGR(final) {
+		limit = MaxSGRParams
+	}
+	if cmd.nparams < limit && (final == 'm' || cmd.colonAfter == 0) {
 		sink.CSI(cmd.borrow(final))
 	}
 }
 
 func (p *Tokenizer) hook(final byte, sink TokenSink) {
-	if p.sequence.nparams == MaxParams {
+	if p.sequence.nparams >= MaxParams {
 		return
 	}
 	seq := p.sequence.borrow(final)

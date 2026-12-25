@@ -24,7 +24,9 @@ const reexecHangReady = "R"
 const reexecFellThrough = 97
 
 func reexecReject(reason string) {
-	if _, err := io.WriteString(os.Stderr, "reexec guard: "+reason+"\n"); err != nil { os.Exit(2) }
+	if _, err := io.WriteString(os.Stderr, "reexec guard: "+reason+"\n"); err != nil {
+		os.Exit(2)
+	}
 	os.Exit(2)
 }
 
@@ -90,13 +92,16 @@ type reexecSpec struct {
 
 func reexecEnv(spec reexecSpec) []string {
 	env := os.Environ()
-	filtered := make([]string, 0, len(env)+2)
+	filtered := make([]string, 0, len(env)+3)
 	for _, kv := range env {
-		if strings.HasPrefix(kv, reexecDepthEnv+"=") || strings.HasPrefix(kv, reexecModeEnv+"=") {
+		if strings.HasPrefix(kv, reexecDepthEnv+"=") ||
+			strings.HasPrefix(kv, reexecModeEnv+"=") ||
+			strings.HasPrefix(kv, "DRHER_RUNTIME_DIR=") {
 			continue
 		}
 		filtered = append(filtered, kv)
 	}
+	filtered = append(filtered, "DRHER_RUNTIME_DIR=/nonexistent/drher-pipe-test")
 	if spec.setDepth {
 		filtered = append(filtered, reexecDepthEnv+"="+spec.depth)
 	}

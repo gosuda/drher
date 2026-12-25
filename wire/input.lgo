@@ -32,6 +32,44 @@ type Input struct {
 	Event Event
 }
 
+func CloneInput(in Input) Input {
+	out := in
+	switch in.Event.Tag {
+	case 0:
+		nKey := len(in.Event.Key.Key)
+		nText := len(in.Event.Key.Text)
+		if nKey+nText == 0 {
+			out.Event.Key.Key = nil
+			out.Event.Key.Text = nil
+			return out
+		}
+		buf := make([]byte, nKey+nText)
+		copy(buf[:nKey], in.Event.Key.Key)
+		copy(buf[nKey:], in.Event.Key.Text)
+		out.Event.Key.Key = buf[:nKey:nKey]
+		out.Event.Key.Text = buf[nKey : nKey+nText : nKey+nText]
+	case 2:
+		n := len(in.Event.Paste)
+		if n == 0 {
+			out.Event.Paste = nil
+			return out
+		}
+		buf := make([]byte, n)
+		copy(buf, in.Event.Paste)
+		out.Event.Paste = buf[:n:n]
+	case 3:
+		n := len(in.Event.Commit)
+		if n == 0 {
+			out.Event.Commit = nil
+			return out
+		}
+		buf := make([]byte, n)
+		copy(buf, in.Event.Commit)
+		out.Event.Commit = buf[:n:n]
+	}
+	return out
+}
+
 func checkKeyMods(mods, consumed uint16) error {
 	if mods &^ 0x03ff != 0 || consumed &^ 0x03ff != 0 {
 		return Invalid

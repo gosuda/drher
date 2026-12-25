@@ -1,16 +1,25 @@
 package main
 
 import (
+	"errors"
 	"io"
+	"os"
 	"strconv"
 	"strings"
+
+	"github.com/gosuda/drher/runtime"
+	"github.com/gosuda/drher/tailnet"
+	"github.com/gosuda/drher/wire"
 )
 
 type ExitCode int
 
 const (
 	ExitOK        ExitCode = 0
+	ExitFailed    ExitCode = 1
 	ExitUsage     ExitCode = 2
+	ExitDenied    ExitCode = 3
+	ExitNotReady  ExitCode = 4
 	ExitUnreached ExitCode = 5
 )
 
@@ -42,10 +51,55 @@ func (o output) fail(d diagnostic) ExitCode {
 	} else {
 		text = "drher: " + d.message + "\n"
 	}
-	if _, err := io.WriteString(o.stderr, text); err != nil {
-		return d.exit
-	}
+	_, _ = io.WriteString(o.stderr, text)
 	return d.exit
+}
+
+func (o output) write(s string) ExitCode {
+	_, _ = io.WriteString(o.stdout, s)
+	return ExitOK
+}
+
+func mapWireError(err error, fallbackMsg string) diagnostic {
+	if code, ok := errors.AsType[wire.Code](err); ok && code != 0 {
+		return mapWireCode(code)
+	}
+	if errors.Is(err, runtime.ErrSocketDenied) || errors.Is(err, os.ErrPermission) {
+		return diagnostic{ExitDenied, "Denied", "permission denied"}
+	}
+	return diagnostic{ExitUnreached, "Unreached", fallbackMsg}
+}
+
+func mapWireCode(code wire.Code) diagnostic {
+	msg := code.Message()
+	if msg == "" {
+		msg = "command failed"
+	}
+	switch code {
+	case wire.Denied:
+		return diagnostic{ExitDenied, "Denied", msg}
+	case wire.Limit, wire.Conflict, wire.Busy, wire.NotReady, wire.StaleRange, wire.NoLease, wire.StaleReply:
+		return diagnostic{ExitNotReady, "NotReady", msg}
+	default:
+		return diagnostic{ExitFailed, "Failed", msg}
+	}
+}
+
+func mapTailnetError(err error) diagnostic {
+	te, ok := errors.AsType[*tailnet.Error](err)
+	if !ok {
+		return diagnostic{ExitUnreached, "Unreached", "tailnet daemon is not running"}
+	}
+	switch te.Kind {
+	case tailnet.Absent, tailnet.NotListening, tailnet.TimedOut, tailnet.IO:
+		return diagnostic{ExitUnreached, "Unreached", "tailnet daemon is not running"}
+	case tailnet.SocketForbidden, tailnet.Denied:
+		return diagnostic{ExitDenied, "Denied", te.Error()}
+	case tailnet.Loading, tailnet.Stopped, tailnet.SignedOut, tailnet.AwaitingApproval:
+		return diagnostic{ExitNotReady, "NotReady", te.Error()}
+	default:
+		return diagnostic{ExitFailed, "Failed", te.Error()}
+	}
 }
 
 func isBiDi(r rune) bool {
@@ -181,10 +235,16 @@ func FormatHandle(h Handle) string {
 	return string(AppendHandle(nil, h))
 }
 
-// jsonQuote renders s as one JSON string: double quotes, backslashes
-// and the C0 controls take their short escapes, other bytes below 0x20
-// take \u00XX, and malformed bytes become U+FFFD. Everything else passes
-// through raw.
+func makeHandle(kind HandleKind, id uint64, inst wire.Token, dest Destination) Handle {
+	return Handle{
+		Kind:      kind,
+		ID:        id,
+		Instance:  [16]byte(inst),
+		Dest:      dest,
+		HasTarget: dest.Present(),
+	}
+}
+
 func jsonQuote(s string) string {
 	var b strings.Builder
 	b.WriteByte('"')
@@ -195,8 +255,6 @@ func jsonQuote(s string) string {
 	return b.String()
 }
 
-// appendJSONChar appends the first scalar of s in JSON string form and
-// returns its byte width.
 func appendJSONChar(b *strings.Builder, s string) int {
 	c := s[0]
 	switch {

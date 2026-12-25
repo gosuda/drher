@@ -1,0 +1,296 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/runtime"
+)
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func startCLITestDaemon(t *testing.T) *runtime.Host {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "drh-cli-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("DRHER_RUNTIME_DIR", dir)
+
+	host, err := runtime.NewHost(runtime.Config{
+		RuntimeDir:   dir,
+		DefaultShell: "/bin/sh",
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := host.Start(t.Context()); err != nil {
+		t.Fatalf("host.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		host.Stop()
+		<-host.Done()
+	})
+	return host
+}
+
+func runLiveCLI(t *testing.T, stdin string, argv ...string) (int, string, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := runWithStdin(argv, strings.NewReader(stdin), &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func TestCLIExecutionEndToEndLocalAndRemoteBridge(t *testing.T) {
+	host := startCLITestDaemon(t)
+	workDir := filepath.Join(t.TempDir(), "proj-alpha")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errOut := runLiveCLI(t, "", "open", workDir)
+	if code != 0 || errOut != "" {
+		t.Fatalf("open: code=%d out=%q err=%q", code, out, errOut)
+	}
+	projHandle := strings.TrimSpace(out)
+	if !strings.HasPrefix(projHandle, "project-") {
+		t.Fatalf("unexpected project handle %q", projHandle)
+	}
+
+	code, out, errOut = runLiveCLI(t, "", "list", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("list --json: code=%d out=%q err=%q", code, out, errOut)
+	}
+	var listed struct {
+		Instance string `json:"instance"`
+		Projects []struct {
+			Handle string `json:"handle"`
+			Panes  []struct {
+				Handle string `json:"handle"`
+				Status string `json:"status"`
+				Agent  string `json:"agent"`
+			} `json:"panes"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal([]byte(out), &listed); err != nil {
+		t.Fatalf("unmarshal list --json: %v (raw=%q)", err, out)
+	}
+	if len(listed.Projects) != 1 || len(listed.Projects[0].Panes) != 1 {
+		t.Fatalf("unexpected listed projects: %+v", listed)
+	}
+	if listed.Projects[0].Panes[0].Agent != "unknown" {
+		t.Fatalf("initial pane agent = %q, want unknown", listed.Projects[0].Panes[0].Agent)
+	}
+	pane1 := listed.Projects[0].Panes[0].Handle
+
+	code, out, errOut = runLiveCLI(t, "", "view", projHandle)
+	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "view-") {
+		t.Fatalf("view: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = runLiveCLI(t, "", "split", pane1, "--down")
+	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "pane-") {
+		t.Fatalf("split: code=%d out=%q err=%q", code, out, errOut)
+	}
+	pane2 := strings.TrimSpace(out)
+
+	verifySendParkRestoreAndBridge(t, host, workDir, pane1, pane2)
+}
+
+func verifySendParkRestoreAndBridge(t *testing.T, host *runtime.Host, workDir, pane1, pane2 string) {
+	t.Helper()
+	markerFile := filepath.Join(workDir, "cli-marker.txt")
+	code, out, errOut := runLiveCLI(t, "PASTE-OK",
+		"send", pane1, "--json",
+		"printf '%s' ", "--paste", " > "+markerFile, "--key", "Enter",
+	)
+	if code != 0 || errOut != "" || !strings.Contains(out, `"events":4`) {
+		t.Fatalf("send --json: code=%d out=%q err=%q", code, out, errOut)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		data, rerr := os.ReadFile(markerFile)
+		if rerr == nil && string(data) == "PASTE-OK" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("marker file not written by pane command (err=%v data=%q)", rerr, string(data))
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	code, out, errOut = runLiveCLI(t, "", "close", pane2)
+	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "park-") {
+		t.Fatalf("close: code=%d out=%q err=%q", code, out, errOut)
+	}
+	parkHandle := strings.TrimSpace(out)
+
+	code, out, errOut = runLiveCLI(t, "", "restore", parkHandle)
+	if code != 0 || strings.TrimSpace(out) != pane2 {
+		t.Fatalf("restore: code=%d out=%q (want %q) err=%q", code, strings.TrimSpace(out), pane2, errOut)
+	}
+
+	code, _, errOut = runLiveCLI(t, "", "close", testPane1)
+	if code != int(ExitNotReady) {
+		t.Fatalf("wrong-instance close: code=%d err=%q, want 4", code, errOut)
+	}
+
+	testRemoteBridgeViaConnect(t, host)
+
+	code, out, errOut = runLiveCLI(t, "", "stop")
+	if code != 0 || out != "" || errOut != "" {
+		t.Fatalf("stop: code=%d out=%q err=%q", code, out, errOut)
+	}
+	select {
+	case <-host.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not exit after drher stop")
+	}
+}
+
+func testRemoteBridgeViaConnect(t *testing.T, _ *runtime.Host) {
+	t.Helper()
+	origDial := dialRemoteBridge
+	defer func() { dialRemoteBridge = origDial }()
+
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	dialRemoteBridge = func(_ context.Context, _ Destination) (io.ReadWriteCloser, error) {
+		clientEnd, bridgeEnd := net.Pipe()
+		wg.Add(1)
+		time.AfterFunc(0, func() {
+			defer wg.Done()
+			defer bridgeEnd.Close()
+			_ = runWithStdin([]string{"connect"}, bridgeEnd, bridgeEnd, io.Discard)
+		})
+		return clientEnd, nil
+	}
+
+	code, out, errOut := runLiveCLI(t, "", "list", "-m", "box.example")
+	if code != 0 || errOut != "" || !strings.Contains(out, "@box.example\t") {
+		t.Fatalf("remote list via connect bridge: code=%d out=%q err=%q", code, out, errOut)
+	}
+	_ = client.ModeCommand
+}
+
+func TestCLIAttachStreamsScreenAndForwardsInputUntilDetach(t *testing.T) {
+	_ = startCLITestDaemon(t)
+	workDir := filepath.Join(t.TempDir(), "attach-proj")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	var out, errOut safeBuffer
+	done := make(chan int, 1)
+	time.AfterFunc(0, func() {
+		done <- runWithStdin([]string{"attach", workDir}, pr, &out, &errOut)
+	})
+
+	_, _ = io.WriteString(pw, "printf 'ATTACH-STREAM-OK\\n'\r")
+	deadline := time.Now().Add(4 * time.Second)
+	for !strings.Contains(out.String(), "ATTACH-STREAM-OK") {
+		if time.Now().After(deadline) {
+			_ = pw.Close()
+			t.Fatalf("attach did not stream live pane output: out=%q err=%q", out.String(), errOut.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_, _ = pw.Write([]byte{0x1d})
+	select {
+	case code := <-done:
+		if code != 0 || errOut.String() != "" {
+			t.Fatalf("attach exit code=%d err=%q", code, errOut.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("attach did not exit after Ctrl+] detach")
+	}
+}
+
+func TestCLIMachinesEscapesDisplayTextInPlainAndJSON(t *testing.T) {
+	dir, err := os.MkdirTemp("", "drh-ts-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "tailscaled.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: sockPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	t.Setenv("DRHER_TAILNET_SOCKET", sockPath)
+
+	body := `{"BackendState":"Running","Self":{"HostName":"dev\u001bbox","DNSName":"dev.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.1"],"Online":true,"InNetworkMap":true},"Peer":{"nodekey:1":{"HostName":"peer-1","DNSName":"peer1.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.2"],"Online":true}}}`
+	resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+		strconv.Itoa(len(body)) + "\r\n\r\n" + body
+
+	var srvWg sync.WaitGroup
+	srvWg.Add(1)
+	time.AfterFunc(0, func() {
+		defer srvWg.Done()
+		for range 2 {
+			conn, aerr := ln.AcceptUnix()
+			if aerr != nil {
+				return
+			}
+			var reqBuf [256]byte
+			_, _ = conn.Read(reqBuf[:])
+			_, _ = io.WriteString(conn, resp)
+			_ = conn.Close()
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		srvWg.Wait()
+	})
+
+	code, plainOut, errOut := runLiveCLI(t, "", "machines")
+	if code != 0 || errOut != "" {
+		t.Fatalf("machines plain: code=%d out=%q err=%q", code, plainOut, errOut)
+	}
+	if outputCarriesRaw(plainOut) || !strings.Contains(plainOut, `dev\x1bbox`) {
+		t.Fatalf("machines plain did not escape hostile HostName: %q", plainOut)
+	}
+
+	code, jsonOut, errOut := runLiveCLI(t, "", "machines", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("machines --json: code=%d out=%q err=%q", code, jsonOut, errOut)
+	}
+	if !strings.Contains(jsonOut, `"dns_name":"peer1.ts.net."`) {
+		t.Fatalf("machines --json output missing peer: %q", jsonOut)
+	}
+}

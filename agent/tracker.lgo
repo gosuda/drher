@@ -271,7 +271,8 @@ func (t *Tracker) ObserveMark(now time.Duration) bool {
 		return false
 	}
 	if t.slot.Label == Working || t.slot.Label == NeedsYou {
-		t.slot.Label = Unknown
+		t.owner = ownerNone
+		t.slot = View{}
 	}
 	return t.settleDisplay(now)
 }

@@ -23,6 +23,12 @@ func oscLimit(command []byte) int {
 	return 0
 }
 
+func (osc *oscCommand) releaseOversized() {
+	if cap(osc.bytes) > MaxOSCBytes+maxOSCHeader {
+		osc.bytes = nil
+	}
+}
+
 func (osc *oscCommand) consume(input []byte) int {
 	if osc.limit == 0 {
 		osc.header(input[0])
@@ -34,6 +40,7 @@ func (osc *oscCommand) consume(input []byte) int {
 	}
 	if n > osc.limit-len(osc.bytes) {
 		osc.limit = -1
+		osc.releaseOversized()
 		return n
 	}
 	if len(osc.bytes)+n > cap(osc.bytes) {
@@ -65,6 +72,7 @@ func (osc *oscCommand) header(c byte) {
 }
 
 func (osc *oscCommand) end(c byte, sink TokenSink) {
+	defer osc.releaseOversized()
 	if c != 0x1b && c != '\a' {
 		return
 	}

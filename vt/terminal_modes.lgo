@@ -22,7 +22,7 @@ func (e *emulator) changeModes(s BorrowedSequence) {
 			}
 			continue
 		}
-		if n >= len(knownDEC) || knownDEC[n] == false {
+		if n >= len(knownDEC) || knownDEC[n] == false || (n == 1016 && e.ignorePixelMouse) {
 			continue
 		}
 		e.changeDEC(n, s.Final)
@@ -206,7 +206,7 @@ func (stack *KittyStack) pop(n int) {
 	}
 	for range n {
 		stack.Flags[stack.Index] = 0
-		stack.Index = (stack.Index+7)%8
+		stack.Index = (stack.Index + 7) % 8
 	}
 }
 

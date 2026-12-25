@@ -1,0 +1,289 @@
+package client
+
+import (
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+func materializeTree(tv wire.TreeView) (TreeState, error) {
+	scopes := make([]ScopeState, 0, tv.Count)
+	for sv := range tv.AllScopes() {
+		sc, err := materializeScope(sv)
+		if err != nil {
+			return TreeState{}, err
+		}
+		scopes = append(scopes, sc)
+	}
+	return TreeState{Scopes: scopes}, nil
+}
+
+func materializeScope(sv wire.ScopeView) (ScopeState, error) {
+	projects := make([]ProjectState, 0, sv.ProjectCount)
+	for pv := range sv.AllProjects() {
+		pr, err := materializeProject(pv)
+		if err != nil {
+			return ScopeState{}, err
+		}
+		projects = append(projects, pr)
+	}
+	parks := make([]ParkState, 0, sv.ParkCount)
+	for pk := range sv.AllParks() {
+		parks = append(parks, ParkState{
+			ID:          pk.ID,
+			Project:     pk.Project,
+			Kind:        pk.Kind,
+			Target:      pk.Target,
+			RemainingMs: pk.RemainingMs,
+			Charge:      pk.Charge,
+		})
+	}
+	return ScopeState{
+		Layout:   sv.Layout,
+		Limits:   sv.Limits,
+		Projects: projects,
+		Parks:    parks,
+	}, nil
+}
+
+func materializeProject(pv wire.ProjectView) (ProjectState, error) {
+	views := make([]ViewState, 0, pv.ViewCount)
+	for vv := range pv.AllViews() {
+		root, err := materializeNode(vv.Root, 0)
+		if err != nil {
+			return ProjectState{}, err
+		}
+		views = append(views, ViewState{
+			ID:   vv.ID,
+			Name: string(vv.Name),
+			Root: root,
+		})
+	}
+	panes := make([]PaneState, 0, pv.PaneCount)
+	for pn := range pv.AllPanes() {
+		panes = append(panes, materializePane(pn))
+	}
+	return ProjectState{
+		ID:    pv.ID,
+		Name:  string(pv.Name),
+		Views: views,
+		Panes: panes,
+	}, nil
+}
+
+func materializePane(pn wire.PaneEnc) PaneState {
+	return PaneState{
+		ID:      pn.ID,
+		Status:  pn.Status,
+		Watch:   pn.Watch,
+		Fits:    pn.Fits,
+		Dropped: pn.Dropped,
+		Agent: AgentState{
+			Run:        pn.Agent.Run,
+			Name:       string(pn.Agent.Name),
+			Label:      pn.Agent.Label,
+			Completion: pn.Agent.Completion,
+			Prompt: PromptState{
+				Serial:   pn.Agent.Prompt.Serial,
+				Kind:     pn.Agent.Prompt.Kind,
+				Actions:  pn.Agent.Prompt.Actions,
+				Question: string(pn.Agent.Prompt.Question),
+			},
+			Authenticated: pn.Agent.Authenticated,
+		},
+	}
+}
+
+func materializeNode(nv wire.NodeView, depth int) (NodeState, error) {
+	if depth > 32 {
+		return NodeState{}, wire.Invalid
+	}
+	if nv.Tag == 0 {
+		return NodeState{Pane: nv.Pane}, nil
+	}
+	firstView, secondView, err := nv.Children()
+	if err != nil {
+		return NodeState{}, err
+	}
+	first, err := materializeNode(firstView, depth+1)
+	if err != nil {
+		return NodeState{}, err
+	}
+	second, err := materializeNode(secondView, depth+1)
+	if err != nil {
+		return NodeState{}, err
+	}
+	return NodeState{
+		Split:  true,
+		Axis:   nv.Axis,
+		Ratio:  nv.Ratio,
+		First:  &first,
+		Second: &second,
+	}, nil
+}
+
+// Active returns a filtered TreeState omitting parked projects, views, and panes
+// (collapsing split nodes around parked leaves) while retaining Parks for undo UIs.
+func (ts TreeState) Active() TreeState {
+	if len(ts.Scopes) == 0 {
+		return ts
+	}
+	scopes := make([]ScopeState, 0, len(ts.Scopes))
+	for _, sc := range ts.Scopes {
+		if len(sc.Parks) == 0 {
+			scopes = append(scopes, sc)
+			continue
+		}
+		parkedProj := make(map[uint64]bool)
+		parkedView := make(map[uint64]bool)
+		parkedPane := make(map[uint64]bool)
+		for _, pk := range sc.Parks {
+			switch session.Kind(pk.Kind) {
+			case session.ProjectKind:
+				parkedProj[pk.Target] = true
+			case session.ViewKind:
+				parkedView[pk.Target] = true
+			case session.PaneKind:
+				parkedPane[pk.Target] = true
+			}
+		}
+		projs := make([]ProjectState, 0, len(sc.Projects))
+		for _, pr := range sc.Projects {
+			if parkedProj[pr.ID] ?? false {
+				continue
+			}
+			activePanes := make(map[uint64]bool, len(pr.Panes))
+			panes := make([]PaneState, 0, len(pr.Panes))
+			for _, pn := range pr.Panes {
+				if parkedPane[pn.ID] ?? false {
+					continue
+				}
+				activePanes[pn.ID] = true
+				panes = append(panes, pn)
+			}
+			views := make([]ViewState, 0, len(pr.Views))
+			for _, vw := range pr.Views {
+				if parkedView[vw.ID] ?? false {
+					continue
+				}
+				root, ok := filterActiveNode(vw.Root, activePanes)
+				if !ok {
+					continue
+				}
+				views = append(views, ViewState{
+					ID:   vw.ID,
+					Name: vw.Name,
+					Root: root,
+				})
+			}
+			projs = append(projs, ProjectState{
+				ID:    pr.ID,
+				Name:  pr.Name,
+				Views: views,
+				Panes: panes,
+			})
+		}
+		scopes = append(scopes, ScopeState{
+			Layout:   sc.Layout,
+			Limits:   sc.Limits,
+			Projects: projs,
+			Parks:    sc.Parks,
+		})
+	}
+	return TreeState{Scopes: scopes}
+}
+
+func filterActiveNode(n NodeState, activePanes map[uint64]bool) (NodeState, bool) {
+	if !n.Split {
+		if n.Pane != 0 && (activePanes[n.Pane] ?? false) {
+			return n, true
+		}
+		return NodeState{}, false
+	}
+	var f NodeState
+	var okF bool
+	if first := n.First; first != nil {
+		f, okF = filterActiveNode(*first, activePanes)
+	}
+	var s NodeState
+	var okS bool
+	if second := n.Second; second != nil {
+		s, okS = filterActiveNode(*second, activePanes)
+	}
+	if okF && okS {
+		return NodeState{
+			Split:  true,
+			Axis:   n.Axis,
+			Ratio:  n.Ratio,
+			First:  &f,
+			Second: &s,
+		}, true
+	}
+	if okF {
+		return f, true
+	}
+	if okS {
+		return s, true
+	}
+	return NodeState{}, false
+}
+
+// ScopeLayout returns the current Layout serial for scopeIndex in ts, or 0.\nfunc (ts TreeState) ScopeLayout(scopeIndex int) uint64 {
+	for _, sc := range ts.Scopes {
+		if int(sc.Layout>>58) == scopeIndex {
+			return sc.Layout
+		}
+	}
+	return 0
+}
+
+// FindPane looks up a PaneState and its owning ProjectState and ScopeLayout.
+func (ts TreeState) FindPane(paneID uint64) (PaneState, ProjectState, uint64, bool) {
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			for _, pn := range pr.Panes {
+				if pn.ID == paneID {
+					return pn, pr, sc.Layout, true
+				}
+			}
+		}
+	}
+	return PaneState{}, ProjectState{}, 0, false
+}
+
+// FindProject looks up a ProjectState and its owning ScopeLayout.
+func (ts TreeState) FindProject(projectID uint64) (ProjectState, uint64, bool) {
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			if pr.ID == projectID {
+				return pr, sc.Layout, true
+			}
+		}
+	}
+	return ProjectState{}, 0, false
+}
+
+// FindView looks up a ViewState, its owning ProjectState, and ScopeLayout.
+func (ts TreeState) FindView(viewID uint64) (ViewState, ProjectState, uint64, bool) {
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			for _, vw := range pr.Views {
+				if vw.ID == viewID {
+					return vw, pr, sc.Layout, true
+				}
+			}
+		}
+	}
+	return ViewState{}, ProjectState{}, 0, false
+}
+
+// FindPark looks up a ParkState and its owning ScopeLayout.
+func (ts TreeState) FindPark(parkID uint64) (ParkState, uint64, bool) {
+	for _, sc := range ts.Scopes {
+		for _, pk := range sc.Parks {
+			if pk.ID == parkID {
+				return pk, sc.Layout, true
+			}
+		}
+	}
+	return ParkState{}, 0, false
+}

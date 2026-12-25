@@ -1,0 +1,452 @@
+package ui
+
+import (
+	"encoding/binary"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+type keyBinding struct {
+	w3c       string
+	normal    string
+	shifted   string
+	unshifted rune
+}
+
+// KeymapState tracks the Wayland compositor's XKB keymap and live modifier state.
+type KeymapState struct {
+	entries    map[uint32]keyBinding
+	shiftBit   uint32
+	capsBit    uint32
+	ctrlBit    uint32
+	altBit     uint32
+	superBit   uint32
+	wlMods     uint32
+	wlLocked   uint32
+	heldShift  uint8
+	heldCtrl   uint8
+	heldAlt    uint8
+	heldSuper  uint8
+	toggledCap bool
+}
+
+func NewKeymapState() KeymapState {
+	ks := KeymapState{
+		entries:  defaultUSKeyTable(),
+		shiftBit: 1 << 0,
+		capsBit:  1 << 1,
+		ctrlBit:  1 << 2,
+		altBit:   1 << 3,
+		superBit: 1 << 6,
+	}
+	return ks
+}
+
+// LoadXKBKeymap parses xkb_keycodes and xkb_symbols sections from a compositor
+// XKB v1 keymap string, overlaying layout-specific character bindings onto the base table.
+func (k *KeymapState) LoadXKBKeymap(raw string) {
+	if k.entries == nil {
+		k.entries = defaultUSKeyTable()
+	}
+	nameToEvdev := parseXKBKeycodes(raw)
+	if len(nameToEvdev) == 0 {
+		return
+	}
+	applyXKBSymbols(k.entries, nameToEvdev, raw)
+}
+
+func parseXKBKeycodes(raw string) map[string]uint32 {
+	out := make(map[string]uint32, 128)
+	for line := range strings.SplitSeq(raw, "\n") {
+		s := strings.TrimSpace(line)
+		if !strings.HasPrefix(s, "<") {
+			continue
+		}
+		closeIdx := strings.IndexByte(s, '>')
+		eqIdx := strings.IndexByte(s, '=')
+		semiIdx := strings.IndexByte(s, ';')
+		if closeIdx <= 1 || eqIdx <= closeIdx || semiIdx <= eqIdx {
+			continue
+		}
+		keyName := s[:closeIdx+1]
+		numText := strings.TrimSpace(s[eqIdx+1 : semiIdx])
+		code, err := strconv.ParseUint(numText, 10, 32)
+		if err != nil || code < 8 {
+			continue
+		}
+		out[keyName] = uint32(code - 8)
+	}
+	return out
+}
+
+func applyXKBSymbols(dst map[uint32]keyBinding, nameToEvdev map[string]uint32, raw string) {
+	for line := range strings.SplitSeq(raw, "\n") {
+		s := strings.TrimSpace(line)
+		if !strings.HasPrefix(s, "key <") {
+			continue
+		}
+		openKey := strings.IndexByte(s, '<')
+		closeKey := strings.IndexByte(s, '>')
+		openBr := strings.IndexByte(s, '[')
+		closeBr := strings.IndexByte(s, ']')
+		if openKey < 0 || closeKey <= openKey || openBr <= closeKey || closeBr <= openBr {
+			continue
+		}
+		evdev, ok := nameToEvdev[s[openKey:closeKey+1]]
+		if !ok {
+			continue
+		}
+		syms := strings.Split(s[openBr+1:closeBr], ",")
+		if len(syms) == 0 {
+			continue
+		}
+		norm, ok0 := keysymToText(strings.TrimSpace(syms[0]))
+		if !ok0 || norm == "" {
+			continue
+		}
+		sh := norm
+		if len(syms) >= 2 {
+			if s1, ok1 := keysymToText(strings.TrimSpace(syms[1])); ok1 && s1 != "" {
+				sh = s1
+			}
+		} else if len(norm) == 1 {
+			sh = strings.ToUpper(norm)
+		}
+		prev, hasPrev := dst[evdev]
+		w3c := prev.w3c
+		if !hasPrev || w3c == "" {
+			w3c = inferW3CFromText(norm)
+		}
+		var unshifted rune
+		for _, r := range norm {
+			unshifted = unicode.ToLower(r)
+			break
+		}
+		dst[evdev] = keyBinding{
+			w3c:       w3c,
+			normal:    norm,
+			shifted:   sh,
+			unshifted: unshifted,
+		}
+	}
+}
+
+func inferW3CFromText(norm string) string {
+	if len(norm) == 1 {
+		c := norm[0]
+		if c >= 'a' && c <= 'z' {
+			return "Key" + string(c-'a'+'A')
+		}
+		if c >= 'A' && c <= 'Z' {
+			return "Key" + string(c)
+		}
+		if c >= '0' && c <= '9' {
+			return "Digit" + string(c)
+		}
+	}
+	return "Unidentified"
+}
+
+var namedCharKeysyms = map[string]string{
+	"space":        " ",
+	"exclam":       "!",
+	"quotedbl":     "\"",
+	"numbersign":   "#",
+	"dollar":       "$",
+	"percent":      "%",
+	"ampersand":    "&",
+	"apostrophe":   "'",
+	"quoteright":   "'",
+	"parenleft":    "(",
+	"parenright":   ")",
+	"asterisk":     "*",
+	"plus":         "+",
+	"comma":        ",",
+	"minus":        "-",
+	"period":       ".",
+	"slash":        "/",
+	"colon":        ":",
+	"semicolon":    ";",
+	"less":         "<",
+	"equal":        "=",
+	"greater":      ">",
+	"question":     "?",
+	"at":           "@",
+	"bracketleft":  "[",
+	"backslash":    "\\",
+	"bracketright": "]",
+	"asciicircum":  "^",
+	"underscore":   "_",
+	"grave":        "`",
+	"quoteleft":    "`",
+	"braceleft":    "{",
+	"bar":          "|",
+	"braceright":   "}",
+	"asciitilde":   "~",
+}
+
+func keysymToText(sym string) (string, bool) {
+	if sym == "" || sym == "NoSymbol" || sym == "VoidSymbol" {
+		return "", false
+	}
+	if len(sym) == 1 && sym[0] >= 0x21 && sym[0] <= 0x7e {
+		return sym, true
+	}
+	if mapped, ok := namedCharKeysyms[sym]; ok {
+		return mapped, true
+	}
+	if strings.HasPrefix(sym, "U") && len(sym) >= 5 {
+		if cp, err := strconv.ParseUint(sym[1:], 16, 32); err == nil && cp >= 0x20 && cp <= 0x10ffff {
+			return string(rune(cp)), true
+		}
+	}
+	return "", false
+}
+
+// ResetFocus clears saved physical modifier state when keyboard focus leaves the window.
+func (k *KeymapState) ResetFocus() {
+	k.wlMods = 0
+	k.wlLocked = 0
+	k.heldShift = 0
+	k.heldCtrl = 0
+	k.heldAlt = 0
+	k.heldSuper = 0
+	k.toggledCap = false
+}
+
+// SyncEnteredKeys clears saved physical modifiers and rebuilds them from wl_keyboard.enter's
+// pressed-key array before subsequent wl_keyboard.modifiers events arrive.
+func (k *KeymapState) SyncEnteredKeys(keys []byte) {
+	k.ResetFocus()
+	for i := 0; i+4 <= len(keys); i += 4 {
+		code := binary.NativeEndian.Uint32(keys[i : i+4])
+		if code != 58 {
+			_ = k.UpdateEvdevModifier(code, 1)
+		}
+	}
+}
+
+// UpdateWaylandModifiers updates depressed/latched/locked modifier masks from
+// wl_keyboard.modifiers and reconciles physical modifier latches against the compositor's state.
+func (k *KeymapState) UpdateWaylandModifiers(depressed, latched, locked uint32) {
+	k.wlMods = depressed | latched
+	k.wlLocked = locked
+	if k.wlMods&k.shiftBit == 0 {
+		k.heldShift = 0
+	}
+	if k.wlMods&k.ctrlBit == 0 {
+		k.heldCtrl = 0
+	}
+	if k.wlMods&k.altBit == 0 {
+		k.heldAlt = 0
+	}
+	if k.wlMods&k.superBit == 0 {
+		k.heldSuper = 0
+	}
+	k.toggledCap = locked&k.capsBit != 0
+}
+
+// UpdateEvdevModifier updates physical modifier press/release tracking and returns
+// true when evdev is itself a pure modifier key.
+func (k *KeymapState) UpdateEvdevModifier(evdev, state uint32) bool {
+	pressed := state != 0
+	switch evdev {
+	case 42:
+		k.setHeldBit(&k.heldShift, 1, pressed)
+		return true
+	case 54:
+		k.setHeldBit(&k.heldShift, 2, pressed)
+		return true
+	case 29:
+		k.setHeldBit(&k.heldCtrl, 1, pressed)
+		return true
+	case 97:
+		k.setHeldBit(&k.heldCtrl, 2, pressed)
+		return true
+	case 56:
+		k.setHeldBit(&k.heldAlt, 1, pressed)
+		return true
+	case 100:
+		k.setHeldBit(&k.heldAlt, 2, pressed)
+		return true
+	case 125:
+		k.setHeldBit(&k.heldSuper, 1, pressed)
+		return true
+	case 126:
+		k.setHeldBit(&k.heldSuper, 2, pressed)
+		return true
+	case 58:
+		if state == 1 {
+			k.toggledCap = !k.toggledCap
+		}
+		return true
+	}
+	return false
+}
+
+func (k *KeymapState) setHeldBit(dst *uint8, bit uint8, on bool) {
+	if on {
+		*dst |= bit
+	} else {
+		*dst &^= bit
+	}
+}
+
+func (k *KeymapState) activeMods() (vt.Mods, bool) {
+	var mods vt.Mods
+	if k.wlMods&k.shiftBit != 0 || k.heldShift != 0 {
+		mods |= vt.Shift
+	}
+	if k.wlMods&k.ctrlBit != 0 || k.heldCtrl != 0 {
+		mods |= vt.Ctrl
+	}
+	if k.wlMods&k.altBit != 0 || k.heldAlt != 0 {
+		mods |= vt.Alt
+	}
+	if k.wlMods&k.superBit != 0 || k.heldSuper != 0 {
+		mods |= vt.Super
+	}
+	caps := (k.wlLocked&k.capsBit != 0) || (k.wlMods&k.capsBit != 0) || k.toggledCap
+	return mods, caps
+}
+
+// TranslateKey converts a Wayland evdev key press (state=1) or repeat (state=2)
+// into a protocol wire.Event honoring current modifiers and keymap symbols.
+func (k *KeymapState) TranslateKey(evdev, state uint32) (wire.Event, bool) {
+	if k.entries == nil {
+		*k = NewKeymapState()
+	}
+	if k.UpdateEvdevModifier(evdev, state) {
+		return wire.Event{}, false
+	}
+	if state == 0 {
+		return wire.Event{}, false
+	}
+	action := vt.KeyPress
+	if state == 2 {
+		action = vt.KeyRepeat
+	}
+	bind, ok := k.entries[evdev]
+	if !ok {
+		return wire.Event{}, false
+	}
+	mods, caps := k.activeMods()
+	if bind.normal == "" {
+		return wire.Event{
+			Tag: 0,
+			Key: wire.Key{
+				Action: uint8(action),
+				Key:    const []byte(bind.w3c),
+				Mods:   uint16(mods),
+			},
+		}, true
+	}
+
+	txt := bind.normal
+	shifted := mods&vt.Shift != 0
+	isAlpha := len(bind.normal) == 1 && ((bind.normal[0] >= 'a' && bind.normal[0] <= 'z') || (bind.normal[0] >= 'A' && bind.normal[0] <= 'Z'))
+	if isAlpha {
+		if shifted != caps {
+			txt = bind.shifted
+		}
+	} else if shifted {
+		txt = bind.shifted
+	}
+
+	if mods&(vt.Ctrl|vt.Alt|vt.Super) != 0 {
+		w3c := bind.w3c
+		if w3c == "" {
+			w3c = "Unidentified"
+		}
+		return wire.Event{
+			Tag: 0,
+			Key: wire.Key{
+				Action:    uint8(action),
+				Key:       const []byte(w3c),
+				Mods:      uint16(mods),
+				Text:      const []byte(txt),
+				Unshifted: uint32(bind.unshifted),
+			},
+		}, true
+	}
+	return wire.Event{Tag: 3, Commit: const []byte(txt)}, true
+}
+
+func defaultUSKeyTable() map[uint32]keyBinding {
+	m := map[uint32]keyBinding{
+		1:   {w3c: "Escape"},
+		14:  {w3c: "Backspace"},
+		15:  {w3c: "Tab"},
+		28:  {w3c: "Enter"},
+		96:  {w3c: "NumpadEnter"},
+		102: {w3c: "Home"},
+		103: {w3c: "ArrowUp"},
+		104: {w3c: "PageUp"},
+		105: {w3c: "ArrowLeft"},
+		106: {w3c: "ArrowRight"},
+		107: {w3c: "End"},
+		108: {w3c: "ArrowDown"},
+		109: {w3c: "PageDown"},
+		110: {w3c: "Insert"},
+		111: {w3c: "Delete"},
+		59:  {w3c: "F1"},
+		60:  {w3c: "F2"},
+		61:  {w3c: "F3"},
+		62:  {w3c: "F4"},
+		63:  {w3c: "F5"},
+		64:  {w3c: "F6"},
+		65:  {w3c: "F7"},
+		66:  {w3c: "F8"},
+		67:  {w3c: "F9"},
+		68:  {w3c: "F10"},
+		87:  {w3c: "F11"},
+		88:  {w3c: "F12"},
+		57:  {w3c: "Space", normal: " ", shifted: " ", unshifted: ' '},
+		41:  {w3c: "Backquote", normal: "`", shifted: "~", unshifted: '`'},
+		2:   {w3c: "Digit1", normal: "1", shifted: "!", unshifted: '1'},
+		3:   {w3c: "Digit2", normal: "2", shifted: "@", unshifted: '2'},
+		4:   {w3c: "Digit3", normal: "3", shifted: "#", unshifted: '3'},
+		5:   {w3c: "Digit4", normal: "4", shifted: "$", unshifted: '4'},
+		6:   {w3c: "Digit5", normal: "5", shifted: "%", unshifted: '5'},
+		7:   {w3c: "Digit6", normal: "6", shifted: "^", unshifted: '6'},
+		8:   {w3c: "Digit7", normal: "7", shifted: "&", unshifted: '7'},
+		9:   {w3c: "Digit8", normal: "8", shifted: "*", unshifted: '8'},
+		10:  {w3c: "Digit9", normal: "9", shifted: "(", unshifted: '9'},
+		11:  {w3c: "Digit0", normal: "0", shifted: ")", unshifted: '0'},
+		12:  {w3c: "Minus", normal: "-", shifted: "_", unshifted: '-'},
+		13:  {w3c: "Equal", normal: "=", shifted: "+", unshifted: '='},
+		26:  {w3c: "BracketLeft", normal: "[", shifted: "{", unshifted: '['},
+		27:  {w3c: "BracketRight", normal: "]", shifted: "}", unshifted: ']'},
+		43:  {w3c: "Backslash", normal: "\\", shifted: "|", unshifted: '\\'},
+		39:  {w3c: "Semicolon", normal: ";", shifted: ":", unshifted: ';'},
+		40:  {w3c: "Quote", normal: "'", shifted: "\"", unshifted: '\''},
+		51:  {w3c: "Comma", normal: ",", shifted: "<", unshifted: ','},
+		52:  {w3c: "Period", normal: ".", shifted: ">", unshifted: '.'},
+		53:  {w3c: "Slash", normal: "/", shifted: "?", unshifted: '/'},
+	}
+	letters := [...]struct {
+		code uint32
+		ch   byte
+	}{
+		{16, 'q'}, {17, 'w'}, {18, 'e'}, {19, 'r'}, {20, 't'},
+		{21, 'y'}, {22, 'u'}, {23, 'i'}, {24, 'o'}, {25, 'p'},
+		{30, 'a'}, {31, 's'}, {32, 'd'}, {33, 'f'}, {34, 'g'},
+		{35, 'h'}, {36, 'j'}, {37, 'k'}, {38, 'l'},
+		{44, 'z'}, {45, 'x'}, {46, 'c'}, {47, 'v'}, {48, 'b'},
+		{49, 'n'}, {50, 'm'},
+	}
+	for _, it := range letters {
+		up := it.ch - 'a' + 'A'
+		m[it.code] = keyBinding{
+			w3c:       "Key" + string(up),
+			normal:    string(it.ch),
+			shifted:   string(up),
+			unshifted: rune(it.ch),
+		}
+	}
+	return m
+}

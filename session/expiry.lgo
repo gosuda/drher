@@ -46,7 +46,10 @@ func scheduling(t trie[deadlineGroup], park Park, m meter) trie[deadlineGroup] {
 }
 
 func unscheduling(t trie[deadlineGroup], park Park, m meter) trie[deadlineGroup] {
-	return t.update(deadlineKey(park.Deadline), m, func(group deadlineGroup) (deadlineGroup, bool) { group.entries = group.entries.without(ID(park.order), m); return group, group.entries.count() != 0 })
+	return t.update(deadlineKey(park.Deadline), m, func(group deadlineGroup) (deadlineGroup, bool) {
+		group.entries = group.entries.without(ID(park.order), m)
+		return group, group.entries.count() != 0
+	})
 }
 
 func (a *authority) reschedule() {
@@ -54,6 +57,14 @@ func (a *authority) reschedule() {
 	if group := a.schedule.head(a.meter); group != nil {
 		a.earliest = deadlineOf(group.at)
 	}
+}
+
+func (i Instance) NextExpiry() time.Duration? {
+	a := i.owner
+	if a == nil || a.schedule.count() == 0 {
+		return nil
+	}
+	return a.earliest
 }
 
 func (i Instance) Expire(now time.Duration) Effects {

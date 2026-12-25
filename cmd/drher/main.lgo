@@ -1,15 +1,5 @@
-// Command drher parses a typed request, prints help or reports unavailable.
-// C1 is a development build only. Do not release or install it before C2.
-//
-// # Review scope
-//
-// C1 has no result type and no runner. A finding about a result that a
-// runner, `client` or `wire` might return is out of scope. Classify it
-// against CR1-CR10, W1-W3 or C2R1-C2R9.
-//
-// The client owns reply matching, result states and send progress (CR).
-// Wire owns frame validity, including scope, serial and Park rules (W).
-// C2 owns verb execution, stdin, result rendering and exit mapping (C2R).
+// Command drher parses a typed request and executes multiplexer verbs against
+// the local Linux Host daemon or a remote SSH machine target.
 package main
 
 import (
@@ -20,6 +10,10 @@ import (
 )
 
 func run(argv []string, stdout, stderr io.Writer) int {
+	return runWithStdin(argv, os.Stdin, stdout, stderr)
+}
+
+func runWithStdin(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	inv, ue := ParseArgv(argv)
 	o := output{stdout, stderr, inv.Mode}
 	if ue != nil {
@@ -30,12 +24,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		if o.mode == OutputJSON {
 			text = `{"topic":` + jsonQuote(h.Topic) + `,"help":` + jsonQuote(text) + "}\n"
 		}
-		if _, err := io.WriteString(o.stdout, text); err != nil {
-			return int(ExitOK)
-		}
+		_, _ = io.WriteString(o.stdout, text)
 		return int(ExitOK)
 	}
-	return int(execute(inv, o))
+	return int(execute(inv, stdin, o))
 }
 
 // main owns SIGPIPE: a closed stdout or stderr pipe then reaches run as a

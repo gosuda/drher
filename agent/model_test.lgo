@@ -244,6 +244,9 @@ func (m *refModel) checkViewFor(t *testing.T, tr *agent.Tracker, p uint8) {
 	if !got.Authenticated && (got.Prompt.Serial != 0 || got.Completion != 0) {
 		t.Fatalf("unauthenticated view carries authority: %+v", got)
 	}
+	if (got.Label == agent.Unknown || got.Label == agent.Exited) && (got.Run != 0 || got.Name != "") {
+		t.Fatalf("inactive view carries run metadata: %+v", got)
+	}
 	if m.exited && got != (agent.View{Label: agent.Exited}) {
 		t.Fatalf("exited invariant violated: %+v", got)
 	}
@@ -420,6 +423,9 @@ func (h *harness) stepMark(now time.Duration) {
 	want := false
 	if !h.m.exited && h.m.owner == refTerm {
 		if h.m.label == agent.Working || h.m.label == agent.NeedsYou {
+			h.m.owner = refNone
+			h.m.run = 0
+			h.m.name = ""
 			h.m.label = agent.Unknown
 		}
 		want = h.m.settleDisplay(h.t, now)
@@ -789,10 +795,10 @@ func mustParse(t *testing.T, body string) agent.Report {
 }
 
 type displayCase struct {
-	next agent.Report
-	want agent.Label
+	next     agent.Report
+	want     agent.Label
 	included bool
-	name string
+	name     string
 }
 
 func checkDisplayCase(t *testing.T, work agent.Report, tc displayCase) {
@@ -832,6 +838,41 @@ func TestDisplayChangeSurvivesTreeStart(t *testing.T) {
 	checkDisplayCase(t, work, displayCase{next: done, want: agent.Done, included: false, name: "omitted_done_at_dwell"})
 	checkDisplayCase(t, work, displayCase{next: blocked, want: agent.NeedsYou, included: false, name: "omitted_blocked_at_dwell"})
 	checkDisplayCase(t, work, displayCase{next: blocked, want: agent.NeedsYou, included: true, name: "included_blocked_at_dwell"})
+}
+
+func TestObserveMarkEndsActiveDisplayRun(t *testing.T) {
+	work := mustParse(t, "state=working:app=omp")
+	blocked := mustParse(t, "state=blocked:app=omp")
+	idle := mustParse(t, "state=idle:app=omp")
+
+	tr := agent.NewTracker(agent.LaunchApproved)
+	if !tr.ObserveTerminal(work, 7, 0) {
+		t.Fatal("initial working report did not publish")
+	}
+	if tr.ObserveMark(10 * time.Millisecond) {
+		t.Fatal("ObserveMark inside Dwell settled immediately")
+	}
+	if tr.WatchedGroup() != nil {
+		t.Fatalf("WatchedGroup after ObserveMark = %v, want nil", tr.WatchedGroup())
+	}
+	if !tr.Tick(agent.Dwell) {
+		t.Fatal("Tick at Dwell did not settle ObserveMark")
+	}
+	if got := tr.View(0); got != (agent.View{Label: agent.Unknown}) {
+		t.Fatalf("View after settled ObserveMark = %+v, want clean Unknown", got)
+	}
+	if !tr.ObserveTerminal(blocked, 7, 2*agent.Dwell) || tr.View(0).Run != 2 {
+		t.Fatalf("new report after ObserveMark = %+v, want fresh Run 2", tr.View(0))
+	}
+	if !tr.ObserveMark(3 * agent.Dwell) || tr.View(0) != (agent.View{Label: agent.Unknown}) {
+		t.Fatalf("ObserveMark after NeedsYou = %+v, want clean Unknown", tr.View(0))
+	}
+	if !tr.ObserveTerminal(idle, 7, 4*agent.Dwell) {
+		t.Fatal("Quiet report did not publish")
+	}
+	if tr.ObserveMark(5*agent.Dwell) || tr.View(0).Label != agent.Quiet || tr.View(0).Run != 3 {
+		t.Fatalf("ObserveMark cleared Quiet run: %+v", tr.View(0))
+	}
 }
 
 func mustStartPrompt(t *testing.T, tr *agent.Tracker, q string, at time.Duration) uint64 {
@@ -943,7 +984,9 @@ func TestMalformedReportLeavesSlotUnchanged(t *testing.T) {
 	if !tr.Open() || tr.View(0).Prompt.Serial != 1 {
 		t.Fatalf("valid prompt lost after malformed reports: %+v", tr.View(0))
 	}
-	if changed, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.Done}, 25*time.Millisecond); err != nil { t.Fatalf("bare Done err: %v", err) } else if !changed {
+	if changed, err := tr.ChannelUpdate(agent.ChannelReport{Run: 1, Label: agent.Done}, 25*time.Millisecond); err != nil {
+		t.Fatalf("bare Done err: %v", err)
+	} else if !changed {
 		t.Fatalf("bare Done rejected: %v %v", changed, err)
 	}
 }
@@ -1073,7 +1116,13 @@ func TestDwellElapsedAtMinInt64(t *testing.T) {
 	}
 }
 
-type limitCase struct { name string; publish time.Duration; at time.Duration; wantPub bool; wantDue time.Duration? }
+type limitCase struct {
+	name    string
+	publish time.Duration
+	at      time.Duration
+	wantPub bool
+	wantDue time.Duration?
+}
 
 func checkPromptLimitCase(t *testing.T, tc limitCase) {
 	t.Helper()
@@ -1100,9 +1149,9 @@ func checkPromptLimitCase(t *testing.T, tc limitCase) {
 
 func TestDeadlineArithmeticNearMaxInt64(t *testing.T) {
 	limit := time.Duration(math.MaxInt64)
-	checkPromptLimitCase(t, limitCase{name: "prompt_1ns_after_max_minus_1", publish: limit-1, at: limit, wantPub: false, wantDue: nil})
-	checkPromptLimitCase(t, limitCase{name: "prompt_1ns_short_of_dwell", publish: limit-agent.Dwell+1, at: limit, wantPub: false, wantDue: nil})
-	checkPromptLimitCase(t, limitCase{name: "prompt_exact_boundary", publish: limit-agent.Dwell, at: limit, wantPub: true, wantDue: limit})
+	checkPromptLimitCase(t, limitCase{name: "prompt_1ns_after_max_minus_1", publish: limit - 1, at: limit, wantPub: false, wantDue: nil})
+	checkPromptLimitCase(t, limitCase{name: "prompt_1ns_short_of_dwell", publish: limit - agent.Dwell + 1, at: limit, wantPub: false, wantDue: nil})
+	checkPromptLimitCase(t, limitCase{name: "prompt_exact_boundary", publish: limit - agent.Dwell, at: limit, wantPub: true, wantDue: limit})
 
 	work := mustParse(t, "state=working:app=omp")
 	done := mustParse(t, "state=done:app=omp")

@@ -1,0 +1,84 @@
+package ui
+
+// ColorARGB packs an 8-bit per channel ARGB8888 color word (Wayland WL_SHM_FORMAT_ARGB8888).
+type ColorARGB uint32
+
+func ARGB(a, r, g, b uint8) ColorARGB {
+	return ColorARGB(uint32(a)<<24 | uint32(r)<<16 | uint32(g)<<8 | uint32(b))
+}
+
+func RGBColor(r, g, b uint8) ColorARGB {
+	return ARGB(0xff, r, g, b)
+}
+
+type GUITheme struct {
+	Name       string
+	Ground     ColorARGB
+	Sidebar    ColorARGB
+	Header     ColorARGB
+	Card       ColorARGB
+	CardHover  ColorARGB
+	Border     ColorARGB
+	Focus      ColorARGB
+	Ink        ColorARGB
+	Muted      ColorARGB
+	Working    ColorARGB
+	NeedsYou   ColorARGB
+	Done       ColorARGB
+	Alert      ColorARGB
+	ParkAccent ColorARGB
+}
+
+var GUIThemes = [...]GUITheme{
+	{
+		Name:       "Obsidian Geist",
+		Ground:     RGBColor(11, 13, 17),
+		Sidebar:    RGBColor(16, 19, 26),
+		Header:     RGBColor(21, 25, 34),
+		Card:       RGBColor(26, 31, 42),
+		CardHover:  RGBColor(34, 41, 56),
+		Border:     RGBColor(48, 56, 74),
+		Focus:      RGBColor(88, 166, 255),
+		Ink:        RGBColor(236, 241, 250),
+		Muted:      RGBColor(136, 146, 168),
+		Working:    RGBColor(88, 166, 255),
+		NeedsYou:   RGBColor(245, 178, 66),
+		Done:       RGBColor(64, 208, 132),
+		Alert:      RGBColor(248, 92, 88),
+		ParkAccent: RGBColor(186, 136, 255),
+	},
+	{
+		Name:       "Tokyo Night",
+		Ground:     RGBColor(22, 22, 30),
+		Sidebar:    RGBColor(26, 27, 38),
+		Header:     RGBColor(31, 35, 53),
+		Card:       RGBColor(36, 40, 59),
+		CardHover:  RGBColor(45, 51, 74),
+		Border:     RGBColor(65, 72, 104),
+		Focus:      RGBColor(122, 162, 247),
+		Ink:        RGBColor(192, 202, 245),
+		Muted:      RGBColor(115, 122, 162),
+		Working:    RGBColor(125, 207, 255),
+		NeedsYou:   RGBColor(224, 175, 104),
+		Done:       RGBColor(158, 206, 106),
+		Alert:      RGBColor(247, 118, 142),
+		ParkAccent: RGBColor(187, 154, 247),
+	},
+	{
+		Name:       "Solar Daylight",
+		Ground:     RGBColor(248, 247, 243),
+		Sidebar:    RGBColor(239, 237, 230),
+		Header:     RGBColor(231, 228, 219),
+		Card:       RGBColor(255, 255, 255),
+		CardHover:  RGBColor(224, 234, 248),
+		Border:     RGBColor(192, 188, 176),
+		Focus:      RGBColor(24, 112, 216),
+		Ink:        RGBColor(22, 26, 34),
+		Muted:      RGBColor(102, 108, 120),
+		Working:    RGBColor(18, 116, 218),
+		NeedsYou:   RGBColor(198, 118, 14),
+		Done:       RGBColor(24, 138, 76),
+		Alert:      RGBColor(204, 42, 42),
+		ParkAccent: RGBColor(118, 66, 196),
+	},
+}

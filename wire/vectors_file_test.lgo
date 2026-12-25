@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -58,39 +60,83 @@ func loadVectors(t testing.TB) map[string]vector {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := map[string]vector{}
-	cur := vector{}
-	inBlock := false
-	var toks []string
-	flush := func() {
-		if cur.name == "" || len(toks) == 0 {
-			return
-		}
-		raw, err := hex.DecodeString(strings.Join(toks, ""))
-		if err != nil {
-			t.Fatalf("vector %s: %v", cur.name, err)
-		}
-		out[cur.name] = vector{name: cur.name, note: cur.note, raw: raw}
+	out, err := parseVectorsData(data)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	if len(out) < 66 {
+		t.Fatalf("parsed %d vectors, want at least 66", len(out))
+	}
+	return out
+}
+
+func parseVectorsData(data []byte) (map[string]vector, error) {
+	out := map[string]vector{}
+	pending := vector{}
+	pendingLine := 0
+	inBlock := false
+	blockLine := 0
+	var toks []string
+
+	for idx, line := range strings.Split(string(data), "\n") {
+		lineno := idx + 1
 		if item, note, ok := vectorItem(line); ok {
-			flush()
-			cur = vector{name: item, note: note}
-			inBlock = false
+			if inBlock {
+				return nil, fmt.Errorf("vector %s line %d: unterminated block before %s", pending.name, blockLine, item)
+			}
+			if pending.name != "" {
+				return nil, fmt.Errorf("vector %s line %d: missing block before %s at line %d", pending.name, pendingLine, item, lineno)
+			}
+			if _, exists := out[item]; exists {
+				return nil, fmt.Errorf("vector %s line %d: duplicate label", item, lineno)
+			}
+			pending = vector{name: item, note: note}
+			pendingLine = lineno
 			toks = nil
-		} else if line == "```text" {
+			continue
+		}
+		if line == "```text" {
+			if inBlock {
+				return nil, fmt.Errorf("vector %s line %d: nested fence", pending.name, lineno)
+			}
+			if pending.name == "" {
+				return nil, fmt.Errorf("line %d: extra block without caption", lineno)
+			}
 			inBlock = true
-		} else if line == "```" {
-			flush()
+			blockLine = lineno
+			continue
+		}
+		if line == "```" {
+			if !inBlock {
+				return nil, fmt.Errorf("line %d: extra closing fence", lineno)
+			}
+			if len(toks) == 0 {
+				return nil, fmt.Errorf("vector %s line %d: empty block", pending.name, blockLine)
+			}
+			raw, err := hex.DecodeString(strings.Join(toks, ""))
+			if err != nil {
+				return nil, fmt.Errorf("vector %s line %d: %w", pending.name, blockLine, err)
+			}
+			pending.raw = raw
+			out[pending.name] = pending
+			pending = vector{}
+			pendingLine = 0
 			inBlock = false
-		} else if inBlock {
+			blockLine = 0
+			toks = nil
+			continue
+		}
+		if inBlock {
 			toks = append(toks, strings.Fields(line)...)
 		}
 	}
-	if len(out) < 52 {
-		t.Fatalf("parsed %d vectors, want at least 52", len(out))
+	if inBlock {
+		return nil, fmt.Errorf("vector %s line %d: unterminated block", pending.name, blockLine)
 	}
-	return out
+	if pending.name != "" {
+		return nil, fmt.Errorf("vector %s line %d: missing block", pending.name, pendingLine)
+	}
+	return out, nil
 }
 
 func vectorItem(line string) (string, string, bool) {
@@ -105,16 +151,25 @@ func vectorItem(line string) (string, string, bool) {
 	return rest[:i], strings.TrimSpace(rest[i+1:]), true
 }
 
-func vectorName(s string) bool {
-	digit := false
-	for _, c := range s {
-		if c >= '0' && c <= '9' {
-			digit = true
-		} else if c < 'A' || c > 'Z' {
-			return false
+func splitVectorLabel(s string) (string, string, bool) {
+	cut := 0
+	for cut < len(s) && s[cut] >= 'A' && s[cut] <= 'Z' {
+		cut++
+	}
+	if cut == 0 || cut == len(s) {
+		return "", "", false
+	}
+	for i := cut; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", "", false
 		}
 	}
-	return digit
+	return s[:cut], s[cut:], true
+}
+
+func vectorName(s string) bool {
+	_, _, ok := splitVectorLabel(s)
+	return ok
 }
 
 func sessionSel() Selected {
@@ -156,6 +211,10 @@ func TestVectorsFileEveryVector(t *testing.T) {
 
 func checkVector(t *testing.T, name string, raw []byte) {
 	t.Helper()
+	family, _, ok := splitVectorLabel(name)
+	if !ok {
+		t.Fatalf("cannot classify vector %s", name)
+	}
 	want := outcomes[name] ?? verdict{}
 	if want.kind == prefixOnly {
 		if _, err := DecodeHelloPrefix(raw, hostOffer()); err != Version {
@@ -163,21 +222,18 @@ func checkVector(t *testing.T, name string, raw []byte) {
 		}
 		return
 	}
-	if strings.HasPrefix(name, "N") {
+	if family == "N" {
 		checkNewVector(t, name, raw, want)
 		return
 	}
-	for _, group := range []string{"H", "W", "F", "S"} {
-		if strings.HasPrefix(name, group) {
-			checkNegotiationVector(t, name, raw, want)
-			return
-		}
+	switch family {
+	case "H", "W", "F", "S":
+		checkNegotiationVector(t, name, raw, want)
+		return
 	}
-	for _, group := range groups {
-		if strings.HasPrefix(name, group) {
-			checkRecordVector(t, name, raw, want)
-			return
-		}
+	if slices.Contains(groups, family) {
+		checkRecordVector(t, name, raw, want)
+		return
 	}
 	t.Fatalf("cannot classify vector %s", name)
 }

@@ -1,0 +1,423 @@
+//go:build linux
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+const (
+	MaxHostWindow         = 64
+	MaxPersistentPeers    = 16
+	MaxActiveCommandPeers = 8
+	LeaseDuration         = 30 * time.Second
+	CommandIdleTimeout    = 10 * time.Second
+	CommandMaxLifetime    = 120 * time.Second
+	WriteProgressTimeout  = 5 * time.Second
+)
+
+// Config configures a Host instance.
+type Config struct {
+	RuntimeDir   string
+	DefaultShell string
+	Env          []string
+	Limits       wire.Limits
+}
+
+type persistentSlot struct {
+	token     wire.Token
+	peerID    uint64
+	lastEpoch uint64
+	active    *connEpoch?
+	watches   map[session.ID]bool
+}
+
+// Host runs the local Linux drher multiplexer daemon.
+type Host struct {
+	dir          string
+	instanceTok  wire.Token
+	hostOffer    wire.Offer
+	defaultShell string
+	baseEnv      []string
+	startMono    time.Time
+
+	lockFile    *os.File?
+	listener    *net.UnixListener?
+	ctlListener *net.UnixListener?
+
+	mu           sync.Mutex
+	inst         session.Instance
+	panes        map[session.ID]*livePane
+	persistent   map[wire.Token]*persistentSlot
+	conns        map[*connEpoch]struct{}
+	nextCmdPeer  uint64
+	activeCmdCnt int
+	stopping     bool
+
+	connWg   sync.WaitGroup
+	bgWg     sync.WaitGroup
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+// NewHost initializes a fresh Host instance ready to bind and serve.
+func NewHost(cfg Config) (*Host, error) {
+	dir := cfg.RuntimeDir
+	if dir == "" {
+		var err error
+		dir, err = DefaultRuntimeDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := EnsureRuntimeDir(dir); err != nil {
+		return nil, err
+	}
+	tok, err := RandomToken()
+	if err != nil {
+		return nil, err
+	}
+	lim := cfg.Limits
+	if lim == (wire.Limits{}) {
+		lim = wire.MaxLimits
+	}
+	var shares [session.Scopes]session.Counts
+	shares[0] = session.Counts{Projects: 64, Views: 128, Panes: 512, Parks: 512}
+	inst, err := session.New(shares, func(folder string) (int, bool) {
+		if len(folder) > 0 && folder[0] == '/' {
+			return 0, true
+		}
+		return 0, false
+	})
+	if err != nil {
+		return nil, err
+	}
+	shell := cfg.DefaultShell
+	if shell == "" {
+		shell = detectDefaultShell()
+	}
+	env := cfg.Env
+	if len(env) == 0 {
+		env = defaultChildEnv()
+	}
+	return &Host{
+		dir:          dir,
+		instanceTok:  tok,
+		hostOffer:    wire.Offer{Low: 1, High: 1, Limits: lim},
+		defaultShell: shell,
+		baseEnv:      env,
+		startMono:    time.Now(),
+		inst:         inst,
+		panes:        make(map[session.ID]*livePane),
+		persistent:   make(map[wire.Token]*persistentSlot),
+		conns:        make(map[*connEpoch]struct{}),
+		nextCmdPeer:  17,
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
+	}, nil
+}
+
+func defaultChildEnv() []string {
+	base := os.Environ()
+	hasTerm := false
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if len(kv) >= 5 && kv[:5] == "TERM=" {
+			hasTerm = true
+		}
+		out = append(out, kv)
+	}
+	if !hasTerm {
+		out = append(out, "TERM=xterm-256color")
+	}
+	return out
+}
+
+func (h *Host) RuntimeDir() string    { return h.dir }
+func (h *Host) Socket() string        { return SocketPath(h.dir) }
+func (h *Host) ControlSocket() string { return ControlSocketPath(h.dir) }
+func (h *Host) Instance() wire.Token  { return h.instanceTok }
+func (h *Host) Done() <-chan struct{} { return h.doneCh }
+
+func (h *Host) nowDur() time.Duration {
+	return time.Since(h.startMono)
+}
+
+func (h *Host) spawnBg(fn func()) {
+	h.bgWg.Add(1)
+	time.AfterFunc(0, func() {
+		defer h.bgWg.Done()
+		fn()
+	})
+}
+
+func (h *Host) spawnConn(fn func()) {
+	h.connWg.Add(1)
+	time.AfterFunc(0, func() {
+		defer h.connWg.Done()
+		fn()
+	})
+}
+
+func acquireRuntimeLock(dir string) (*os.File, error) {
+	lf, err := os.OpenFile(LockFilePath(dir), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, ErrAlreadyRunning
+		}
+		return nil, err
+	}
+	return lf, nil
+}
+
+// Start acquires the single-instance lock, binds the Unix peer and control
+// sockets, and starts background supervision loops.
+func (h *Host) Start(ctx context.Context) error {
+	lf, err := acquireRuntimeLock(h.dir)
+	if err != nil {
+		return err
+	}
+	sockPath := h.Socket()
+	ctlPath := h.ControlSocket()
+	_ = os.Remove(sockPath)
+	_ = os.Remove(ctlPath)
+
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: sockPath})
+	if err != nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		return err
+	}
+	_ = os.Chmod(sockPath, 0o600)
+	ctlLn, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: ctlPath})
+	if err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		return err
+	}
+	_ = os.Chmod(ctlPath, 0o600)
+
+	h.mu.Lock()
+	h.lockFile = lf
+	h.listener = ln
+	h.ctlListener = ctlLn
+	h.mu.Unlock()
+
+	time.AfterFunc(0, func() {
+		_ = h.runLifecycle(ctx, ln, ctlLn, lf)
+	})
+	return nil
+}
+
+// Serve binds and runs the Host until ctx is canceled or Stop is called.
+func (h *Host) Serve(ctx context.Context) error {
+	if err := h.Start(ctx); err != nil {
+		return err
+	}
+	<-h.doneCh
+	return nil
+}
+
+func (h *Host) runLifecycle(ctx context.Context, ln, ctlLn *net.UnixListener, lf *os.File) error {
+	defer close(h.doneCh)
+	stopCtx := context.AfterFunc(ctx, func() {
+		h.Stop()
+	})
+	defer stopCtx()
+
+	go group (context.Background()) {
+		go {
+			h.acceptPeers(ln)
+		}
+		go {
+			h.acceptControl(ctlLn)
+		}
+		go {
+			h.runTimers()
+		}
+		<-h.stopCh
+		_ = ln.Close()
+		_ = ctlLn.Close()
+		h.shutdownAll()
+	}
+
+	h.connWg.Wait()
+	h.bgWg.Wait()
+	_ = os.Remove(h.Socket())
+	_ = os.Remove(h.ControlSocket())
+	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	_ = lf.Close()
+	return nil
+}
+
+// Stop initiates graceful Host shutdown and closes all connections and PTYs.
+func (h *Host) Stop() {
+	h.stopOnce.Do(func() {
+		h.mu.Lock()
+		h.stopping = true
+		ln := h.listener
+		ctlLn := h.ctlListener
+		h.mu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
+		}
+		if ctlLn != nil {
+			_ = ctlLn.Close()
+		}
+		close(h.stopCh)
+	})
+}
+
+func (h *Host) shutdownAll() {
+	h.mu.Lock()
+	conns := make([]*connEpoch, 0, len(h.conns))
+	for c := range h.conns {
+		conns = append(conns, c)
+	}
+	panes := make([]*livePane, 0, len(h.panes))
+	for _, lp := range h.panes {
+		panes = append(panes, lp)
+	}
+	h.panes = make(map[session.ID]*livePane)
+	h.mu.Unlock()
+
+	for _, c := range conns {
+		c.abort()
+	}
+	for _, lp := range panes {
+		lp.closePTY()
+	}
+}
+
+func (h *Host) acceptPeers(ln *net.UnixListener) {
+	for {
+		uconn, err := ln.AcceptUnix()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		if err := verifySameUID(uconn); err != nil {
+			_ = uconn.Close()
+			continue
+		}
+		conn := uconn
+		h.spawnConn(func() {
+			h.serveConn(conn)
+		})
+	}
+}
+
+func (h *Host) acceptControl(ctlLn *net.UnixListener) {
+	for {
+		uconn, err := ctlLn.AcceptUnix()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		if err := verifySameUID(uconn); err != nil {
+			_ = uconn.Close()
+			continue
+		}
+		conn := uconn
+		h.spawnConn(func() {
+			h.handleControlConn(conn)
+		})
+	}
+}
+
+func (h *Host) handleControlConn(uconn *net.UnixConn) {
+	defer uconn.Close()
+	_ = uconn.SetDeadline(time.Now().Add(2 * time.Second))
+	var buf [32]byte
+	n, _ := uconn.Read(buf[:])
+	cmd := string(buf[:n])
+	if cmd == "STOP\n" || cmd == "STOP" {
+		_, _ = io.WriteString(uconn, "OK\n")
+		h.Stop()
+	}
+}
+
+// RequestStop dials the control socket in runtimeDir and requests daemon exit.
+func RequestStop(ctx context.Context, runtimeDir string) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", ControlSocketPath(runtimeDir))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "STOP\n"); err != nil {
+		return err
+	}
+	var reply [16]byte
+	n, err := conn.Read(reply[:])
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if string(reply[:n]) != "OK\n" {
+		return errors.New("runtime: daemon did not confirm stop")
+	}
+	return nil
+}
+
+func (h *Host) runTimers() {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case <-ticker.C:
+			h.tickLocked()
+		}
+	}
+}
+
+func (h *Host) tickLocked() {
+	h.mu.Lock()
+	if h.stopping {
+		h.mu.Unlock()
+		return
+	}
+	now := h.nowDur()
+	treeDirty := false
+
+	if exp := h.inst.NextExpiry(); exp != nil {
+		if exp <= now {
+			fx := h.inst.Expire(now)
+			h.applyEffectsLocked(fx, now)
+			treeDirty = true
+		}
+	}
+	for _, lp := range h.panes {
+		if lp.tracker.Tick(now) {
+			treeDirty = true
+		}
+		_ = lp.expireLeaseLocked(now)
+	}
+	if treeDirty {
+		h.broadcastTreeLocked(now)
+	}
+	h.mu.Unlock()
+}

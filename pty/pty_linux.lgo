@@ -4,6 +4,7 @@ package pty
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -16,7 +17,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const hangupGrace = 100 * time.Millisecond
+const (
+	MaxCols uint16 = 1024
+	MaxRows uint16 = 512
+
+	hangupGrace = 100 * time.Millisecond
+)
+
+type Config struct {
+	Name string
+	Args []string
+	Dir  string
+	Env  []string
+	Cols uint16
+	Rows uint16
+}
 
 type OpError struct {
 	Op   string
@@ -89,7 +104,7 @@ const (
 	numericRoute
 )
 
-type Session struct { *sessionState }
+type Session struct{ *sessionState }
 
 type sessionState struct {
 	master     *os.File
@@ -109,6 +124,19 @@ type sessionState struct {
 	waitCode   int
 	waitErr    error
 }
+
+type launchSpec struct {
+	name   string
+	args   []string
+	dir    string
+	env    []string
+	hasEnv bool
+	cols   uint16
+	rows   uint16
+	sized  bool
+}
+
+var waitChild = (*exec.Cmd).Wait
 
 func wrapOp(op string, path string, err error) error {
 	if err == nil {
@@ -160,6 +188,22 @@ func Start(name string, args []string, env []string) (*Session, error) {
 	return start(name, args, env, unix.PIDFD_SIGNAL_PROCESS_GROUP)
 }
 
+func StartConfig(cfg Config) (*Session, error) {
+	if cfg.Cols == 0 || cfg.Rows == 0 || cfg.Cols > MaxCols || cfg.Rows > MaxRows {
+		return nil, &InvalidSizeError{Cols: cfg.Cols, Rows: cfg.Rows}
+	}
+	return startSpec(launchSpec{
+		name:   cfg.Name,
+		args:   cfg.Args,
+		dir:    cfg.Dir,
+		env:    cfg.Env,
+		hasEnv: cfg.Env != nil,
+		cols:   cfg.Cols,
+		rows:   cfg.Rows,
+		sized:  true,
+	}, unix.PIDFD_SIGNAL_PROCESS_GROUP)
+}
+
 func probeGroup(flag int) (groupRoute, error) {
 	const requirement = "drher needs pidfd signalling (Linux 5.3 or later)"
 	fd, openErr := unix.PidfdOpen(os.Getpid(), 0)
@@ -176,8 +220,17 @@ func probeGroup(flag int) (groupRoute, error) {
 }
 
 func start(name string, args []string, env []string, flag int) (*Session, error) {
+	return startSpec(launchSpec{
+		name:   name,
+		args:   args,
+		env:    env,
+		hasEnv: len(env) > 0,
+	}, flag)
+}
+
+func startSpec(spec launchSpec, flag int) (*Session, error) {
 	route := probeGroup(flag)?
-	sess, slave := launch(name, args, env)?
+	sess, slave := launch(spec)?
 	sess.route = route
 	sess.groupFlag = flag
 	errdefer sess.Close()?
@@ -186,18 +239,24 @@ func start(name string, args []string, env []string, flag int) (*Session, error)
 	return sess, nil
 }
 
-func launch(name string, args []string, env []string) (*Session, *os.File, error) {
+func launch(spec launchSpec) (*Session, *os.File, error) {
 	master := openPTY("/dev/ptmx")?
 	errdefer master.Close()?
 	wrapOp("set-read-deadline", master.Name(), master.SetReadDeadline(time.Time{}))?
-
+	if spec.sized {
+		ws := &unix.Winsize{Row: spec.rows, Col: spec.cols}
+		controlFD(master, "resize", func(fd int) error {
+			return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, ws)
+		})?
+	}
 	slavePath := unlockAndName(master)?
 	slave := openPTY(slavePath)?
 	errdefer slave.Close()?
 
-	cmd := exec.Command(name, args...)
-	if len(env) > 0 {
-		cmd.Env = env
+	cmd := exec.Command(spec.name, spec.args...)
+	cmd.Dir = spec.dir
+	if spec.hasEnv {
+		cmd.Env = spec.env
 	}
 	cmd.Stdin = slave
 	cmd.Stdout = slave
@@ -209,8 +268,7 @@ func launch(name string, args []string, env []string) (*Session, *os.File, error
 		Ctty:    0,
 		PidFD:   &sess.pidfd,
 	}
-	wrapOp("start", name, cmd.Start())?
-
+	wrapOp("start", spec.name, cmd.Start())?
 	sess.pid = cmd.Process.Pid
 	return sess, slave, nil
 }
@@ -279,6 +337,114 @@ func (s *Session) Write(p []byte) (int, error) {
 	return n, &OpError{Op: "write", Path: "/dev/ptmx", Err: err}
 }
 
+func (s *Session) WriteOnce(p []byte) (int, bool, error) {
+	if s.closed.Load() {
+		return 0, false, &ClosedError{Op: "write", Err: os.ErrClosed}
+	}
+	if len(p) == 0 {
+		return 0, false, nil
+	}
+	raw, err := s.master.SyscallConn()
+	if err != nil {
+		if errors.Is(err, os.ErrClosed) {
+			return 0, false, &ClosedError{Op: "write", Err: err}
+		}
+		return 0, false, &OpError{Op: "write", Path: "/dev/ptmx", Err: err}
+	}
+	var total int
+	var blocked bool
+	var writeErr error
+	ctrlErr := raw.Control(func(fd uintptr) {
+		total, blocked, writeErr = writeNonblockFD(int(fd), p)
+	})
+	if ctrlErr != nil {
+		if errors.Is(ctrlErr, os.ErrClosed) {
+			return total, false, &ClosedError{Op: "write", Err: ctrlErr}
+		}
+		return total, false, &OpError{Op: "write", Path: "/dev/ptmx", Err: ctrlErr}
+	}
+	if writeErr != nil {
+		return total, false, &OpError{Op: "write", Path: "/dev/ptmx", Err: writeErr}
+	}
+	return total, blocked, nil
+}
+
+func writeNonblockFD(fd int, p []byte) (int, bool, error) {
+	total := 0
+	for total < len(p) {
+		n, err := unix.Write(fd, p[total:])
+		if n > 0 {
+			total += n
+		}
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			return total, true, nil
+		}
+		return total, false, err
+	}
+	return total, false, nil
+}
+
+func (s *Session) WaitWritable(ctx context.Context) error {
+	if s.closed.Load() {
+		return &ClosedError{Op: "wait-writable", Err: os.ErrClosed}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	raw, err := s.master.SyscallConn()
+	if err != nil {
+		if errors.Is(err, os.ErrClosed) {
+			return &ClosedError{Op: "wait-writable", Err: err}
+		}
+		return wrapOp("wait-writable", "/dev/ptmx", err)
+	}
+	fired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(fired)
+		_ = s.master.SetWriteDeadline(time.Unix(0, 1))
+	})
+	var pollErr error
+	werr := raw.Write(func(fd uintptr) bool {
+		if ctx.Err() != nil || s.closed.Load() {
+			return true
+		}
+		return pollWritable(int(fd), &pollErr)
+	})
+	if !stop() {
+		<-fired
+		_ = s.master.SetWriteDeadline(time.Time{})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed.Load() || errors.Is(werr, os.ErrClosed) {
+		return &ClosedError{Op: "wait-writable", Err: os.ErrClosed}
+	}
+	if pollErr != nil {
+		return wrapOp("wait-writable", "/dev/ptmx", pollErr)
+	}
+	return wrapOp("wait-writable", "/dev/ptmx", werr)
+}
+
+func pollWritable(fd int, pollErr *error) bool {
+	pfd := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+	n, err := unix.Poll(pfd[:], 0)
+	if errors.Is(err, unix.EINTR) {
+		return false
+	}
+	if err != nil {
+		*pollErr = err
+		return true
+	}
+	return n > 0 && pfd[0].Revents&(unix.POLLOUT|unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0
+}
+
 func (s *Session) killLeader() error {
 	err := unix.PidfdSendSignal(s.pidfd, unix.SIGKILL, nil, 0)
 	if errors.Is(err, unix.ESRCH) {
@@ -336,10 +502,24 @@ func (s *Session) observeExitWith(options int, waitid func(int, int, int) error)
 	}
 }
 
+func reapPinnedPID(pid int) error {
+	var status unix.WaitStatus
+	for {
+		_, err := unix.Wait4(pid, &status, 0, nil)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
 func (s *Session) reap(observation error) {
 	err := observation
 	if !errors.Is(observation, unix.ECHILD) {
-		err = s.cmd.Wait()
+		err = waitChild(s.cmd)
+		if err != nil && !errors.Is(err, unix.ECHILD) && s.cmd.ProcessState == nil {
+			s.reapFailedWait(observation, err)
+			return
+		}
 	}
 	if errors.Is(err, unix.ECHILD) {
 		s.waitCode = -1
@@ -364,6 +544,22 @@ func (s *Session) reap(observation error) {
 	}
 	s.waitCode = -1
 	s.waitErr = &OpError{Op: "wait", Path: s.cmd.Path, Err: err}
+}
+
+func (s *Session) reapFailedWait(observation, waitErr error) {
+	reapErr := reapPinnedPID(s.pid)
+	relErr := s.cmd.Process.Release()
+	s.waitCode = -1
+	op := "wait"
+	if cmp.Or(s.observeErr, observation) != nil {
+		op = "waitid"
+	}
+	cause := errors.Join(cmp.Or(s.observeErr, observation), waitErr, relErr)
+	if errors.Is(reapErr, unix.ECHILD) {
+		s.waitErr = &OpError{Op: op, Path: s.cmd.Path, Err: errors.Join(cause, &ReapedError{Pid: s.pid})}
+		return
+	}
+	s.waitErr = &OpError{Op: op, Path: s.cmd.Path, Err: errors.Join(cause, reapErr)}
 }
 
 func (s *Session) Wait() (int, error) {

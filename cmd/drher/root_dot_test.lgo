@@ -1,0 +1,40 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestParseDestinationPreservesRootDotAt253DomainLimit(t *testing.T) {
+	domain253 := strings.Join([]string{
+		strings.Repeat("a", 63),
+		strings.Repeat("b", 63),
+		strings.Repeat("c", 63),
+		strings.Repeat("d", 61),
+	}, ".")
+	fqdn := domain253 + "."
+	d, err := ParseDestination("alice@" + strings.ToUpper(fqdn) + ":2222")
+	if err != nil {
+		t.Fatalf("ParseDestination(253+root dot): %v", err)
+	}
+	if d.Host != fqdn || d.User != "alice" || d.Port != 2222 || !d.HasPort {
+		t.Fatalf("got %+v", d)
+	}
+	h, err := ParseHandle(testPane1 + "@alice@" + fqdn + ":2222")
+	if err != nil {
+		t.Fatalf("ParseHandle(253+root dot): %v", err)
+	}
+	if err := CheckTargetBinding(h, d); err != nil {
+		t.Fatalf("CheckTargetBinding: %v", err)
+	}
+
+	if _, err := ParseDestination("alice@" + domain253 + "e:2222"); err == nil {
+		t.Fatal("accepted 254-byte domain without root dot")
+	}
+	if _, err := ParseDestination("alice@" + domain253 + "e.:2222"); err == nil {
+		t.Fatal("accepted 255-byte domain with root dot")
+	}
+	if _, err := ParseDestination(strings.Repeat("u", 253) + ".@example.com:22"); err == nil {
+		t.Fatal("accepted 254-byte user with trailing dot")
+	}
+}

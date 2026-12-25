@@ -1,0 +1,316 @@
+package wire
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+type stabilizeFdLog struct {
+	closed []int
+	counts map[int]int
+}
+
+func newStabilizeFdLog() *stabilizeFdLog {
+	return &stabilizeFdLog{counts: map[int]int{}}
+}
+
+func (l *stabilizeFdLog) closer() FdCloser {
+	return func(fd int) {
+		l.closed = append(l.closed, fd)
+		prev, _ := l.counts[fd]
+		l.counts[fd] = prev + 1
+	}
+}
+
+func (l *stabilizeFdLog) requireClosedOnce(t *testing.T, want []int) {
+	t.Helper()
+	for _, fd := range want {
+		got, _ := l.counts[fd]
+		if got != 1 {
+			t.Fatalf("fd %d closed %d times, want 1 (all=%v)", fd, got, l.closed)
+		}
+	}
+	if len(l.closed) != len(want) {
+		t.Fatalf("closed fds = %v, want %d total (%v)", l.closed, len(want), want)
+	}
+}
+
+func TestOutQueueRejectsEmptyFrameWithDescriptorsWhenEmpty(t *testing.T) {
+	log := newStabilizeFdLog()
+	q := NewOutQueue(0, 0, log.closer())
+	err := q.Push(nil, []int{81, 82})
+	sizeErr, ok := errors.AsType[*SizeError](err)
+	if !ok || sizeErr.Size != 0 {
+		t.Fatalf("Push(nil, fds) = %v, want *SizeError{Size: 0}", err)
+	}
+	if !q.Empty() || q.PendingFds() != 0 {
+		t.Fatalf("queue not cleared after empty-frame fd push: empty=%t fds=%d", q.Empty(), q.PendingFds())
+	}
+	log.requireClosedOnce(t, []int{81, 82})
+	if got := q.Fail(errors.New("later")); got != err {
+		t.Fatalf("repeat Fail = %v, want latched %v", got, err)
+	}
+	if got := q.Push(makeRawFrame(DisplayID, 0, nil), []int{83}); got != err {
+		t.Fatalf("Push after latch = %v, want latched %v", got, err)
+	}
+	log.requireClosedOnce(t, []int{81, 82, 83})
+}
+
+func TestOutQueueRejectsEmptyFrameWithDescriptorsBehindQueuedFrame(t *testing.T) {
+	log := newStabilizeFdLog()
+	q := NewOutQueue(0, 0, log.closer())
+	queued := makeRawFrame(DisplayID, 0, nil)
+	if err := q.Push(queued, []int{91}); err != nil {
+		t.Fatalf("initial Push: %v", err)
+	}
+	err := q.Push([]byte{}, []int{92, 93})
+	sizeErr, ok := errors.AsType[*SizeError](err)
+	if !ok || sizeErr.Size != 0 {
+		t.Fatalf("second Push(empty, fds) = %v, want *SizeError{Size: 0}", err)
+	}
+	if !q.Empty() || q.PendingFds() != 0 {
+		t.Fatalf("queue retained data after failure: empty=%t fds=%d", q.Empty(), q.PendingFds())
+	}
+	log.requireClosedOnce(t, []int{92, 93, 91})
+	if got := q.Fail(errors.New("repeat")); got != err {
+		t.Fatalf("idempotent Fail = %v, want %v", got, err)
+	}
+	log.requireClosedOnce(t, []int{92, 93, 91})
+}
+
+func setupKeyboardConn(t *testing.T, log *stabilizeFdLog) (*Conn, uint32, uint32) {
+	t.Helper()
+	c := NewConn(0, 0, 0, 0, log.closer())
+	reg, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(DisplayID, 1, []Value{{Kind: proto.TNewID, Num: uint64(reg)}}); err != nil {
+		t.Fatal(err)
+	}
+	seat, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindArgs := []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TNewID, Bytes: []byte("wl_seat"), Ver: 7, Num: uint64(seat)},
+	}
+	if err := c.Request(reg, 0, bindArgs); err != nil {
+		t.Fatal(err)
+	}
+	kb, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(seat, 1, []Value{{Kind: proto.TNewID, Num: uint64(kb)}}); err != nil {
+		t.Fatal(err)
+	}
+	return c, seat, kb
+}
+
+func encodeTestEvent(t *testing.T, ifaceName string, opcode uint16, obj uint32, args []Value) ([]byte, []int) {
+	t.Helper()
+	iface, err := proto.Find(ifaceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := iface.Event(opcode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, fds, err := Encode(msg, obj, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return frame, fds
+}
+
+func TestConnDrainBlocksLaterEventsBehindPendingDescriptorFrame(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, seat, kb := setupKeyboardConn(t, log)
+	keymapFrame, _ := encodeTestEvent(t, "wl_keyboard", 0, kb, []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TFd, Num: 501},
+		{Kind: proto.TUint, Num: 64},
+	})
+	capsFrame, _ := encodeTestEvent(t, "wl_seat", 0, seat, []Value{
+		{Kind: proto.TUint, Num: 3},
+	})
+	combined := slices.Concat(keymapFrame, capsFrame)
+	if err := c.PushIn(combined, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	var gotKeymapFd int
+	handler := func(ev ReceivedEvent) error {
+		order = append(order, ev.Interface+"."+ev.Name)
+		if ev.Name == "keymap" {
+			gotKeymapFd = ev.Args[1].Fd()
+		}
+		return nil
+	}
+	if err := c.Drain(handler); err != nil {
+		t.Fatalf("first Drain without fd: %v", err)
+	}
+	if err := c.Drain(handler); err != nil {
+		t.Fatalf("repeat Drain while waiting for fd: %v", err)
+	}
+	if len(order) != 0 {
+		t.Fatalf("events delivered ahead of pending descriptor frame: %v", order)
+	}
+	if err := c.PushIn(nil, []int{501}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Drain(handler); err != nil {
+		t.Fatalf("Drain after fd arrival: %v", err)
+	}
+	wantOrder := []string{"wl_keyboard.keymap", "wl_seat.capabilities"}
+	if !slices.Equal(order, wantOrder) || gotKeymapFd != 501 {
+		t.Fatalf("delivered = %v (fd=%d), want %v (fd=501)", order, gotKeymapFd, wantOrder)
+	}
+	if err := c.Finish(handler); err != nil {
+		t.Fatalf("clean Finish: %v", err)
+	}
+}
+
+func TestConnDrainNilHandlerClosesDeliveredEventDescriptors(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, _, kb := setupKeyboardConn(t, log)
+	keymapFrame, fds := encodeTestEvent(t, "wl_keyboard", 0, kb, []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TFd, Num: 707},
+		{Kind: proto.TUint, Num: 64},
+	})
+	if err := c.PushIn(keymapFrame, fds, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Finish(nil); err != nil {
+		t.Fatalf("Finish(nil): %v", err)
+	}
+	log.requireClosedOnce(t, []int{707})
+}
+
+func TestConnFlushPartialSendWithErrorDoesNotDoubleCloseTransferredDescriptors(t *testing.T) {
+	log := newStabilizeFdLog()
+	c := NewConn(0, 0, 0, 0, log.closer())
+	reg, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(DisplayID, 1, []Value{{Kind: proto.TNewID, Num: uint64(reg)}}); err != nil {
+		t.Fatal(err)
+	}
+	shm, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(reg, 0, []Value{
+		{Kind: proto.TUint, Num: 2},
+		{Kind: proto.TNewID, Bytes: []byte("wl_shm"), Ver: 1, Num: uint64(shm)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(shm, 0, []Value{
+		{Kind: proto.TNewID, Num: uint64(pool)},
+		{Kind: proto.TFd, Num: 808},
+		{Kind: proto.TInt, Num: 4096},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("short send error")
+	var senderOwned []int
+	err = c.Flush(func(data []byte, fds []int) (int, bool, error) {
+		senderOwned = append(senderOwned, fds...)
+		for _, fd := range fds {
+			log.closer()(fd)
+		}
+		return 4, false, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("Flush = %v, want %v", err, boom)
+	}
+	if !slices.Equal(senderOwned, []int{808}) {
+		t.Fatalf("senderOwned = %v, want [808]", senderOwned)
+	}
+	log.requireClosedOnce(t, []int{808})
+}
+
+func TestConnFinishReportsPendingDescriptorFrameAsTruncated(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, _, kb := setupKeyboardConn(t, log)
+	keymapFrame, _ := encodeTestEvent(t, "wl_keyboard", 0, kb, []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TFd, Num: 601},
+		{Kind: proto.TUint, Num: 32},
+	})
+	trailingPartial := keymapFrame[:4]
+	if err := c.PushIn(slices.Concat(keymapFrame, trailingPartial), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Drain(nil); err != nil {
+		t.Fatalf("Drain before EOF: %v", err)
+	}
+	err := c.Finish(nil)
+	truncErr, ok := errors.AsType[*TruncatedError](err)
+	if !ok {
+		t.Fatalf("Finish at EOF missing fd = %v, want *TruncatedError", err)
+	}
+	wantBytes := len(keymapFrame) + len(trailingPartial)
+	if truncErr.Bytes != wantBytes {
+		t.Fatalf("TruncatedError.Bytes = %d, want %d", truncErr.Bytes, wantBytes)
+	}
+	if !c.Retired() {
+		t.Fatal("Conn should be retired after truncated Finish")
+	}
+}
+
+func TestConnRetiresObjectMapOnSendFailureAndRecoversViaFreshConn(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, seat, _ := setupKeyboardConn(t, log)
+	attempts := 0
+	boom := errors.New("broken pipe")
+	err := c.Flush(func(data []byte, fds []int) (int, bool, error) {
+		attempts++
+		if attempts == 1 {
+			return 0, true, nil
+		}
+		return 0, false, boom
+	})
+	if err != nil {
+		t.Fatalf("retry Flush should not fail: %v", err)
+	}
+	if c.Retired() {
+		t.Fatal("temporary retry should not retire Conn")
+	}
+	err = c.Flush(func(data []byte, fds []int) (int, bool, error) {
+		return 0, false, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("permanent Flush failure = %v, want %v", err, boom)
+	}
+	if !c.Retired() {
+		t.Fatal("Conn not retired after permanent send error")
+	}
+	if _, ok := c.Lookup(seat); ok {
+		t.Fatal("retired Conn still exposes mutated ObjectMap entries")
+	}
+	if _, err := c.NextClientID(); !errors.Is(err, boom) {
+		t.Fatalf("NextClientID on retired Conn = %v, want %v", err, boom)
+	}
+	if err := c.Request(DisplayID, 1, []Value{{Kind: proto.TNewID, Num: 99}}); !errors.Is(err, boom) {
+		t.Fatalf("Request on retired Conn = %v, want %v", err, boom)
+	}
+	fresh := NewConn(0, 0, 0, 0, log.closer())
+	firstID, err := fresh.NextClientID()
+	if err != nil || firstID != ClientIDMin {
+		t.Fatalf("fresh Conn first client ID = (%d, %v), want (%d, nil)", firstID, err, ClientIDMin)
+	}
+}

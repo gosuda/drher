@@ -71,8 +71,8 @@ func randPicture(r *rand.Rand, sel Selected, sized bool) PictureEnc {
 	to := randGrid(r, int(sel.Limits.Columns), int(sel.Limits.Rows))
 	enc := PictureEnc{Head: PictureHead{Pane: randHandle(r, 0), Watch: randID(r), Target: randID(r), To: to,
 		Cursor: Cursor{Column: uint16(r.IntN(int(to.Columns))), Row: uint16(r.IntN(int(to.Rows))), Shape: uint8(r.IntN(4)), Visible: r.IntN(2) == 1},
-		Modes: Modes{Flags: byte(r.IntN(32)), Reporting: uint8(r.IntN(5)), Encoding: uint8(r.IntN(4))},
-		Title: randText(r, r.IntN(9))}}
+		Modes:  Modes{Flags: byte(r.IntN(32)), Reporting: uint8(r.IntN(5)), Encoding: uint8(r.IntN(4))},
+		Title:  randText(r, r.IntN(9))}}
 	if sized {
 		for row := range to.Rows {
 			enc.Spans = append(enc.Spans, SpanEnc{Row: row, Wrapped: r.IntN(2) == 1, Cells: randCells(r, int(to.Columns))})
@@ -465,9 +465,9 @@ func TestRoundTripGeneratedTrees(t *testing.T) {
 
 // decoders names the record decoder of each session operation.
 var decoders = map[Op]func([]byte, Selected) error{
-	3: func(b []byte, s Selected) error { _, _, err := DecodeFailure(b, s, Host); return err },
-	4: func(b []byte, s Selected) error { _, _, err := DecodeOK(b, s); return err },
-	5: func(b []byte, s Selected) error { _, err := DecodeTree(b, s); return err },
+	3:  func(b []byte, s Selected) error { _, _, err := DecodeFailure(b, s, Host); return err },
+	4:  func(b []byte, s Selected) error { _, _, err := DecodeOK(b, s); return err },
+	5:  func(b []byte, s Selected) error { _, err := DecodeTree(b, s); return err },
 	10: func(b []byte, s Selected) error { _, _, err := DecodeOpen(b, s); return err },
 	11: func(b []byte, s Selected) error { _, _, err := DecodeNewView(b, s); return err },
 	12: func(b []byte, s Selected) error { _, _, err := DecodeDivide(b, s); return err },
@@ -643,7 +643,9 @@ func decodeAny(b []byte, sel Selected) error {
 // FuzzDecode is I4 over arbitrary bytes, and I1 again for whatever decodes.
 func FuzzDecode(f *testing.F) {
 	for _, vec := range loadVectors(f) {
-		for cut := 0; cut <= len(vec.raw); cut += len(vec.raw)/7 + 1 {
+		f.Add(vec.raw)
+		step := max(len(vec.raw)/7, 1)
+		for cut := 0; cut < len(vec.raw); cut += step {
 			f.Add(vec.raw[:cut])
 		}
 	}

@@ -120,7 +120,7 @@ func destinationAddress(address string) (string, string, bool) {
 	if addr, err := netip.ParseAddr(name); err == nil {
 		return addr.String(), port, explicit
 	}
-	if !validDestName(name) || looksLegacyIPv4(name) {
+	if !validDestHost(name) || looksLegacyIPv4(name) {
 		return "", "", false
 	}
 	return strings.ToLower(name), port, explicit
@@ -130,6 +130,21 @@ func validDestName(s string) bool {
 	if len(s) == 0 || len(s) > 253 || s[0] == '-' {
 		return false
 	}
+	return validDestChars(s)
+}
+
+func validDestHost(s string) bool {
+	domain := strings.TrimSuffix(s, ".")
+	if len(domain) == 0 || len(domain) > 253 || s[0] == '-' {
+		return false
+	}
+	if len(s) > 253 && strings.HasSuffix(domain, ".") {
+		return false
+	}
+	return validDestChars(s)
+}
+
+func validDestChars(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||

@@ -1,0 +1,237 @@
+package tui
+
+import "github.com/gosuda/drher/client"
+
+// Rect represents a 0-indexed terminal character rectangle.
+type Rect struct {
+	X, Y, W, H int
+}
+
+func (r Rect) Contains(x, y int) bool {
+	return x >= r.X && y >= r.Y && x < r.X+r.W && y < r.Y+r.H
+}
+
+func (r Rect) Inner() Rect {
+	if r.W <= 2 || r.H <= 2 {
+		return Rect{X: r.X, Y: r.Y, W: max(r.W, 0), H: max(r.H, 0)}
+	}
+	return Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H - 2}
+}
+
+// PaneBox pairs a resolved Pane ID with its outer and inner terminal coordinates.
+type PaneBox struct {
+	Pane  uint64
+	Outer Rect
+	Inner Rect
+}
+
+// SplitDivider describes an interactive split seam between two layout subtrees.
+type SplitDivider struct {
+	FirstPane  uint64
+	SecondPane uint64
+	Axis       uint8
+	Ratio      uint16
+	Hit        Rect
+	SpanStart  int
+	SpanSize   int
+}
+
+// WorkspaceLayout holds computed coordinates for one rendered TUI frame.
+type WorkspaceLayout struct {
+	TopBar    Rect
+	Rail      Rect
+	Canvas    Rect
+	BottomBar Rect
+	Panes     []PaneBox
+	Dividers  []SplitDivider
+}
+
+// ComputeLayout partitions cols x rows according to mode and activeView.
+func ComputeLayout(cols, rows int, mode LayoutMode, activeView client.ViewState, hasView bool, focusedPane uint64) WorkspaceLayout {
+	return ComputeLayoutWithOverrides(cols, rows, mode, activeView, hasView, focusedPane, nil)
+}
+
+// ComputeLayoutWithOverrides partitions cols x rows while applying live split-drag ratio overrides.
+func ComputeLayoutWithOverrides(
+	cols, rows int,
+	mode LayoutMode,
+	activeView client.ViewState,
+	hasView bool,
+	focusedPane uint64,
+	overrides map[[2]uint64]uint16,
+) WorkspaceLayout {
+	w := max(cols, 20)
+	h := max(rows, 6)
+	out := WorkspaceLayout{
+		TopBar:    Rect{X: 0, Y: 0, W: w, H: 1},
+		BottomBar: Rect{X: 0, Y: h - 1, W: w, H: 1},
+	}
+	bodyY := 1
+	bodyH := max(h-2, 1)
+
+	railW := 0
+	switch mode {
+	case LayoutRail:
+		if w >= 72 {
+			railW = min(26, w/4)
+		}
+	case LayoutStudio:
+		if w >= 84 {
+			railW = min(30, w/3)
+		}
+	}
+	if railW > 0 {
+		out.Rail = Rect{X: 0, Y: bodyY, W: railW, H: bodyH}
+	}
+	out.Canvas = Rect{X: railW, Y: bodyY, W: max(w-railW, 1), H: bodyH}
+	if !hasView {
+		return out
+	}
+	if mode == LayoutFocus && focusedPane != 0 {
+		out.Panes = []PaneBox{{Pane: focusedPane, Outer: out.Canvas, Inner: out.Canvas.Inner()}}
+		return out
+	}
+	out.Panes, out.Dividers = solveNodeLayout(activeView.Root, out.Canvas, overrides, nil, nil)
+	return out
+}
+
+func solveNodeLayout(
+	n client.NodeState,
+	box Rect,
+	overrides map[[2]uint64]uint16,
+	panes []PaneBox,
+	divs []SplitDivider,
+) ([]PaneBox, []SplitDivider) {
+	if !n.Split {
+		if n.Pane == 0 || box.W <= 0 || box.H <= 0 {
+			return panes, divs
+		}
+		return append(panes, PaneBox{Pane: n.Pane, Outer: box, Inner: box.Inner()}), divs
+	}
+	first := n.First
+	second := n.Second
+	if first == nil || second == nil {
+		return panes, divs
+	}
+	firstLeaf := FirstLeafPane(*first)
+	secondLeaf := FirstLeafPane(*second)
+	ratio := int(n.Ratio)
+	if overrides != nil && firstLeaf != 0 && secondLeaf != 0 {
+		if ov, ok := overrides[[2]uint64{firstLeaf, secondLeaf}]; ok && ov >= 1 && ov <= 9999 {
+			ratio = int(ov)
+		}
+	}
+	if ratio <= 0 || ratio >= 10000 {
+		ratio = 5000
+	}
+	if n.Axis == 0 {
+		w1 := max((box.W*ratio)/10000, 1)
+		if w1 >= box.W && box.W > 1 {
+			w1 = box.W - 1
+		}
+		w2 := max(box.W-w1, 0)
+		if firstLeaf != 0 && secondLeaf != 0 && box.W >= 4 && box.H >= 1 {
+			seamX := max(box.X+w1-1, box.X)
+			hitW := min(2, box.X+box.W-seamX)
+			divs = append(divs, SplitDivider{
+				FirstPane:  firstLeaf,
+				SecondPane: secondLeaf,
+				Axis:       0,
+				Ratio:      uint16(ratio),
+				Hit:        Rect{X: seamX, Y: box.Y, W: hitW, H: box.H},
+				SpanStart:  box.X,
+				SpanSize:   box.W,
+			})
+		}
+		panes, divs = solveNodeLayout(*first, Rect{X: box.X, Y: box.Y, W: w1, H: box.H}, overrides, panes, divs)
+		return solveNodeLayout(*second, Rect{X: box.X + w1, Y: box.Y, W: w2, H: box.H}, overrides, panes, divs)
+	}
+	h1 := max((box.H*ratio)/10000, 1)
+	if h1 >= box.H && box.H > 1 {
+		h1 = box.H - 1
+	}
+	h2 := max(box.H-h1, 0)
+	if firstLeaf != 0 && secondLeaf != 0 && box.H >= 4 && box.W >= 1 {
+		seamY := max(box.Y+h1-1, box.Y)
+		hitH := min(2, box.Y+box.H-seamY)
+		divs = append(divs, SplitDivider{
+			FirstPane:  firstLeaf,
+			SecondPane: secondLeaf,
+			Axis:       1,
+			Ratio:      uint16(ratio),
+			Hit:        Rect{X: box.X, Y: seamY, W: box.W, H: hitH},
+			SpanStart:  box.Y,
+			SpanSize:   box.H,
+		})
+	}
+	panes, divs = solveNodeLayout(*first, Rect{X: box.X, Y: box.Y, W: box.W, H: h1}, overrides, panes, divs)
+	return solveNodeLayout(*second, Rect{X: box.X, Y: box.Y + h1, W: box.W, H: h2}, overrides, panes, divs)
+}
+
+// FirstLeafPane returns the first non-zero leaf Pane ID inside n.
+func FirstLeafPane(n client.NodeState) uint64 {
+	if !n.Split {
+		return n.Pane
+	}
+	if first := n.First; first != nil {
+		if id := FirstLeafPane(*first); id != 0 {
+			return id
+		}
+	}
+	if second := n.Second; second != nil {
+		return FirstLeafPane(*second)
+	}
+	return 0
+}
+
+// HitTestDivider finds the most specific SplitDivider containing 0-indexed cell (x, y).
+func HitTestDivider(divs []SplitDivider, x, y int) (SplitDivider, bool) {
+	for i := len(divs) - 1; i >= 0; i-- {
+		if divs[i].Hit.Contains(x, y) {
+			return divs[i], true
+		}
+	}
+	return SplitDivider{}, false
+}
+
+// HitTestPane finds the Pane ID whose outer box contains 0-indexed cell (x, y).
+func HitTestPane(panes []PaneBox, x, y int) (uint64, bool) {
+	for i := len(panes) - 1; i >= 0; i-- {
+		if panes[i].Outer.Contains(x, y) {
+			return panes[i].Pane, true
+		}
+	}
+	return 0, false
+}
+
+// RatioForCoordinate maps a 0-indexed terminal cell position (x, y) to a clamped
+// session Proportion ratio in [1000, 9000].
+func RatioForCoordinate(div SplitDivider, x, y int) uint16 {
+	pos := x
+	if div.Axis != 0 {
+		pos = y
+	}
+	span := max(div.SpanSize, 1)
+	rel := pos - div.SpanStart
+	raw := (rel * 10000) / span
+	clamped := min(max(raw, 1000), 9000)
+	return uint16(clamped)
+}
+
+func CollectViewPanes(n client.NodeState, dst []uint64) []uint64 {
+	if !n.Split {
+		if n.Pane != 0 {
+			dst = append(dst, n.Pane)
+		}
+		return dst
+	}
+	first := n.First
+	second := n.Second
+	if first != nil {
+		dst = CollectViewPanes(*first, dst)
+	}
+	if second != nil {
+		dst = CollectViewPanes(*second, dst)
+	}
+	return dst
+}

@@ -1,0 +1,514 @@
+package vt
+
+import (
+	"errors"
+	"math"
+	"slices"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+)
+
+const (
+	// PaneHistoryBytes is the version-1 protocol scrollback byte cap (16 MiB).
+	PaneHistoryBytes = 16 << 20
+	// MaxPaneReplyBytes is the version-1 unwritten terminal reply budget (64 KiB).
+	MaxPaneReplyBytes = 65536
+)
+
+var ErrPaneWriterClosed = errors.New("vt: pane writer closed")
+
+const w3cKeyNames = [KeyPaste + 1]string{
+	KeyUnidentified:         "Unidentified",
+	KeyBackquote:            "Backquote",
+	KeyBackslash:            "Backslash",
+	KeyBracketLeft:          "BracketLeft",
+	KeyBracketRight:         "BracketRight",
+	KeyComma:                "Comma",
+	KeyDigit0:               "Digit0",
+	KeyDigit1:               "Digit1",
+	KeyDigit2:               "Digit2",
+	KeyDigit3:               "Digit3",
+	KeyDigit4:               "Digit4",
+	KeyDigit5:               "Digit5",
+	KeyDigit6:               "Digit6",
+	KeyDigit7:               "Digit7",
+	KeyDigit8:               "Digit8",
+	KeyDigit9:               "Digit9",
+	KeyEqual:                "Equal",
+	KeyIntlBackslash:        "IntlBackslash",
+	KeyIntlRo:               "IntlRo",
+	KeyIntlYen:              "IntlYen",
+	KeyA:                    "KeyA",
+	KeyB:                    "KeyB",
+	KeyC:                    "KeyC",
+	KeyD:                    "KeyD",
+	KeyE:                    "KeyE",
+	KeyF:                    "KeyF",
+	KeyG:                    "KeyG",
+	KeyH:                    "KeyH",
+	KeyI:                    "KeyI",
+	KeyJ:                    "KeyJ",
+	KeyK:                    "KeyK",
+	KeyL:                    "KeyL",
+	KeyM:                    "KeyM",
+	KeyN:                    "KeyN",
+	KeyO:                    "KeyO",
+	KeyP:                    "KeyP",
+	KeyQ:                    "KeyQ",
+	KeyR:                    "KeyR",
+	KeyS:                    "KeyS",
+	KeyT:                    "KeyT",
+	KeyU:                    "KeyU",
+	KeyV:                    "KeyV",
+	KeyW:                    "KeyW",
+	KeyX:                    "KeyX",
+	KeyY:                    "KeyY",
+	KeyZ:                    "KeyZ",
+	KeyMinus:                "Minus",
+	KeyPeriod:               "Period",
+	KeyQuote:                "Quote",
+	KeySemicolon:            "Semicolon",
+	KeySlash:                "Slash",
+	KeyAltLeft:              "AltLeft",
+	KeyAltRight:             "AltRight",
+	KeyBackspace:            "Backspace",
+	KeyCapsLock:             "CapsLock",
+	KeyContextMenu:          "ContextMenu",
+	KeyControlLeft:          "ControlLeft",
+	KeyControlRight:         "ControlRight",
+	KeyEnter:                "Enter",
+	KeyMetaLeft:             "MetaLeft",
+	KeyMetaRight:            "MetaRight",
+	KeyShiftLeft:            "ShiftLeft",
+	KeyShiftRight:           "ShiftRight",
+	KeySpace:                "Space",
+	KeyTab:                  "Tab",
+	KeyConvert:              "Convert",
+	KeyKanaMode:             "KanaMode",
+	KeyNonConvert:           "NonConvert",
+	KeyDelete:               "Delete",
+	KeyEnd:                  "End",
+	KeyHelp:                 "Help",
+	KeyHome:                 "Home",
+	KeyInsert:               "Insert",
+	KeyPageDown:             "PageDown",
+	KeyPageUp:               "PageUp",
+	KeyArrowDown:            "ArrowDown",
+	KeyArrowLeft:            "ArrowLeft",
+	KeyArrowRight:           "ArrowRight",
+	KeyArrowUp:              "ArrowUp",
+	KeyNumLock:              "NumLock",
+	KeyNumpad0:              "Numpad0",
+	KeyNumpad1:              "Numpad1",
+	KeyNumpad2:              "Numpad2",
+	KeyNumpad3:              "Numpad3",
+	KeyNumpad4:              "Numpad4",
+	KeyNumpad5:              "Numpad5",
+	KeyNumpad6:              "Numpad6",
+	KeyNumpad7:              "Numpad7",
+	KeyNumpad8:              "Numpad8",
+	KeyNumpad9:              "Numpad9",
+	KeyNumpadAdd:            "NumpadAdd",
+	KeyNumpadBackspace:      "NumpadBackspace",
+	KeyNumpadClear:          "NumpadClear",
+	KeyNumpadClearEntry:     "NumpadClearEntry",
+	KeyNumpadComma:          "NumpadComma",
+	KeyNumpadDecimal:        "NumpadDecimal",
+	KeyNumpadDivide:         "NumpadDivide",
+	KeyNumpadEnter:          "NumpadEnter",
+	KeyNumpadEqual:          "NumpadEqual",
+	KeyNumpadMemoryAdd:      "NumpadMemoryAdd",
+	KeyNumpadMemoryClear:    "NumpadMemoryClear",
+	KeyNumpadMemoryRecall:   "NumpadMemoryRecall",
+	KeyNumpadMemoryStore:    "NumpadMemoryStore",
+	KeyNumpadMemorySubtract: "NumpadMemorySubtract",
+	KeyNumpadMultiply:       "NumpadMultiply",
+	KeyNumpadParenLeft:      "NumpadParenLeft",
+	KeyNumpadParenRight:     "NumpadParenRight",
+	KeyNumpadSubtract:       "NumpadSubtract",
+	KeyNumpadSeparator:      "NumpadSeparator",
+	KeyNumpadUp:             "NumpadUp",
+	KeyNumpadDown:           "NumpadDown",
+	KeyNumpadRight:          "NumpadRight",
+	KeyNumpadLeft:           "NumpadLeft",
+	KeyNumpadBegin:          "NumpadBegin",
+	KeyNumpadHome:           "NumpadHome",
+	KeyNumpadEnd:            "NumpadEnd",
+	KeyNumpadInsert:         "NumpadInsert",
+	KeyNumpadDelete:         "NumpadDelete",
+	KeyNumpadPageUp:         "NumpadPageUp",
+	KeyNumpadPageDown:       "NumpadPageDown",
+	KeyEscape:               "Escape",
+	KeyF1:                   "F1",
+	KeyF2:                   "F2",
+	KeyF3:                   "F3",
+	KeyF4:                   "F4",
+	KeyF5:                   "F5",
+	KeyF6:                   "F6",
+	KeyF7:                   "F7",
+	KeyF8:                   "F8",
+	KeyF9:                   "F9",
+	KeyF10:                  "F10",
+	KeyF11:                  "F11",
+	KeyF12:                  "F12",
+	KeyF13:                  "F13",
+	KeyF14:                  "F14",
+	KeyF15:                  "F15",
+	KeyF16:                  "F16",
+	KeyF17:                  "F17",
+	KeyF18:                  "F18",
+	KeyF19:                  "F19",
+	KeyF20:                  "F20",
+	KeyF21:                  "F21",
+	KeyF22:                  "F22",
+	KeyF23:                  "F23",
+	KeyF24:                  "F24",
+	KeyF25:                  "F25",
+	KeyFn:                   "Fn",
+	KeyFnLock:               "FnLock",
+	KeyPrintScreen:          "PrintScreen",
+	KeyScrollLock:           "ScrollLock",
+	KeyPause:                "Pause",
+	KeyBrowserBack:          "BrowserBack",
+	KeyBrowserFavorites:     "BrowserFavorites",
+	KeyBrowserForward:       "BrowserForward",
+	KeyBrowserHome:          "BrowserHome",
+	KeyBrowserRefresh:       "BrowserRefresh",
+	KeyBrowserSearch:        "BrowserSearch",
+	KeyBrowserStop:          "BrowserStop",
+	KeyEject:                "Eject",
+	KeyLaunchApp1:           "LaunchApp1",
+	KeyLaunchApp2:           "LaunchApp2",
+	KeyLaunchMail:           "LaunchMail",
+	KeyMediaPlayPause:       "MediaPlayPause",
+	KeyMediaSelect:          "MediaSelect",
+	KeyMediaStop:            "MediaStop",
+	KeyMediaTrackNext:       "MediaTrackNext",
+	KeyMediaTrackPrevious:   "MediaTrackPrevious",
+	KeyPower:                "Power",
+	KeySleep:                "Sleep",
+	KeyAudioVolumeDown:      "AudioVolumeDown",
+	KeyAudioVolumeMute:      "AudioVolumeMute",
+	KeyAudioVolumeUp:        "AudioVolumeUp",
+	KeyWakeUp:               "WakeUp",
+	KeyCopy:                 "Copy",
+	KeyCut:                  "Cut",
+	KeyPaste:                "Paste",
+}
+
+var w3cKeyIndex = buildW3CKeyIndex()
+
+func buildW3CKeyIndex() map[string]Key {
+	m := make(map[string]Key, len(w3cKeyNames))
+	for i, name := range w3cKeyNames {
+		m[name] = Key(i)
+	}
+	return m
+}
+
+// W3C returns the canonical case-sensitive W3C physical key name for k.
+func (k Key) W3C() string {
+	if int(k) >= len(w3cKeyNames) {
+		return ""
+	}
+	return w3cKeyNames[k]
+}
+
+// LookupW3CKey resolves an exact, case-sensitive W3C physical key name without
+// CLI aliases.
+func LookupW3CKey(name string) (Key, bool) {
+	k, ok := w3cKeyIndex[name]
+	return k, ok
+}
+
+// CanonicalTitle strips at most one trailing incomplete UTF-8 scalar produced
+// by a 1,024-byte raw OSC 0/2 prefix cut.
+func CanonicalTitle(raw string) string {
+	if utf8.ValidString(raw) {
+		return raw
+	}
+	for trim := 1; trim <= min(3, len(raw)); trim++ {
+		prefix := raw[:len(raw)-trim]
+		if utf8.ValidString(prefix) {
+			return prefix
+		}
+	}
+	return ""
+}
+
+// PaneWriteFunc attempts one non-blocking write to the child PTY. Returning
+// blocked == true with n == 0 indicates temporary EAGAIN backpressure.
+type PaneWriteFunc func(data []byte) (n int, blocked bool, err error)
+
+type paneChunk struct {
+	seq   uint64
+	data  []byte
+	reply bool
+}
+
+// PaneAdapter enforces the version-1 Host policies around a Terminal:
+//   - 10,000-row and 16 MiB scrollback caps from creation (T3)
+//   - DEC 1016 pixel-mouse suppression and unknown DECRQM reporting (S7)
+//   - canonical valid-UTF-8 title publication (S6)
+//   - local-only focus (zero focus report bytes emitted to the child) (T6)
+//   - exact 176-name W3C key resolution (T5)
+//   - atomic per-peer held-button and last-cell pointer commitment (T4)
+//   - ordered reply + committed-input queue with a 65,536-byte reply cap (T8)
+type PaneAdapter struct {
+	term           *Terminal
+	pointer        PointerState
+	peerHeld       map[uint64]MouseButtonMask
+	nextSeq        uint64
+	queue          []paneChunk
+	replyPending   int
+	droppedReplies uint64
+	writerClosed   bool
+}
+
+func NewPaneAdapter(size screen.Size, osc7501 func([]byte)) (*PaneAdapter, error) {
+	term := NewTerminal(
+		size,
+		WithHistory(MaxHistoryRows, MaxHistoryCells),
+		WithHistoryBytes(PaneHistoryBytes),
+		WithIgnorePixelMouse(),
+		WithOSC7501(osc7501),
+	)?
+	return &PaneAdapter{
+		term:     term,
+		peerHeld: make(map[uint64]MouseButtonMask),
+	}, nil
+}
+
+func (a *PaneAdapter) Terminal() *Terminal {
+	return a.term
+}
+
+func (a *PaneAdapter) DroppedReplies() uint64 {
+	return a.droppedReplies
+}
+
+func (a *PaneAdapter) SetDroppedRepliesForTest(v uint64) {
+	a.droppedReplies = v
+}
+
+func (a *PaneAdapter) PendingReplyBytes() int {
+	return a.replyPending
+}
+
+func (a *PaneAdapter) HasPendingWrites() bool {
+	return len(a.queue) > 0
+}
+
+// ReserveSeq allocates the next monotonic stream sequence slot for ordering
+// queued user input relative to terminal and OSC 7501 replies.
+func (a *PaneAdapter) ReserveSeq() uint64 {
+	a.nextSeq++
+	return a.nextSeq
+}
+
+// HasWriteBefore reports whether any queued chunk precedes maxSeq.
+func (a *PaneAdapter) HasWriteBefore(maxSeq uint64) bool {
+	return len(a.queue) > 0 && a.queue[0].seq < maxSeq
+}
+
+func (a *PaneAdapter) PointerState() PointerState {
+	return a.pointer
+}
+
+func (a *PaneAdapter) HeldButtons(peerID uint64) MouseButtonMask {
+	return a.peerHeld[peerID] ?? 0
+}
+
+func (a *PaneAdapter) UnionHeldButtons() MouseButtonMask {
+	var union MouseButtonMask
+	for _, mask := range a.peerHeld {
+		union |= mask
+	}
+	return union
+}
+
+// EndWatch removes a peer's held pointer buttons without emitting synthetic
+// release events or disturbing other peers' held buttons.
+func (a *PaneAdapter) EndWatch(peerID uint64) {
+	delete(a.peerHeld, peerID)
+}
+
+// CloseWriter discards queued unwritten bytes on pane or PTY closure without
+// incrementing DroppedReplies. Output feeding remains active for final state.
+func (a *PaneAdapter) CloseWriter() {
+	a.writerClosed = true
+	a.queue = nil
+	a.replyPending = 0
+	clear(a.peerHeld)
+}
+
+// EnqueueReply admits one complete reply frame into the 65,536-byte unwritten
+// reply budget at the current stream sequence position, dropping it and
+// incrementing DroppedReplies if admitting it would exceed the budget.
+func (a *PaneAdapter) EnqueueReply(answer []byte) {
+	if len(answer) == 0 || a.writerClosed {
+		return
+	}
+	if len(answer) > MaxPaneReplyBytes-a.replyPending {
+		if a.droppedReplies < math.MaxUint64 {
+			a.droppedReplies++
+		}
+		return
+	}
+	seq := a.ReserveSeq()
+	a.replyPending += len(answer)
+	a.queue = append(a.queue, paneChunk{
+		seq:   seq,
+		data:  slices.Clone(answer),
+		reply: true,
+	})
+}
+
+// FeedOutput feeds child PTY output into the terminal while admitting complete
+// terminal replies that fit inside the remaining 65,536-byte unwritten budget.
+func (a *PaneAdapter) FeedOutput(data []byte) {
+	a.term.FeedReplies(data, func(answer []byte) {
+		a.EnqueueReply(answer)
+	})
+}
+
+// FlushWrites drains all queued replies and committed input suffixes in FIFO order.
+func (a *PaneAdapter) FlushWrites(writeOnce PaneWriteFunc) error {
+	return a.FlushWritesBefore(math.MaxUint64, writeOnce)
+}
+
+// FlushWritesBefore drains queued chunks whose stream sequence is strictly less
+// than maxSeq so newer replies never overtake earlier queued user inputs.
+func (a *PaneAdapter) FlushWritesBefore(maxSeq uint64, writeOnce PaneWriteFunc) error {
+	if a.writerClosed {
+		return ErrPaneWriterClosed
+	}
+	for len(a.queue) > 0 && a.queue[0].seq < maxSeq {
+		head := &a.queue[0]
+		n, blocked, err := writeOnce(head.data)
+		if n > 0 {
+			if n > len(head.data) {
+				n = len(head.data)
+			}
+			if head.reply {
+				a.replyPending -= n
+			}
+			head.data = head.data[n:]
+			if len(head.data) == 0 {
+				a.queue[0] = paneChunk{}
+				a.queue = a.queue[1:]
+				if len(a.queue) == 0 {
+					a.queue = nil
+				}
+			}
+		}
+		if err != nil {
+			a.CloseWriter()
+			return err
+		}
+		if blocked {
+			return nil
+		}
+		if n == 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
+// TryInput attempts to encode and commit one peer input event after all
+// currently queued chunks.
+func (a *PaneAdapter) TryInput(peerID uint64, ev InputEvent, writeOnce PaneWriteFunc) (bool, error) {
+	return a.TryInputAtSeq(peerID, math.MaxUint64, ev, writeOnce)
+}
+
+// TryInputAtSeq flushes queued chunks older than seq and attempts to encode and
+// commit ev at stream position seq under current pane modes.
+func (a *PaneAdapter) TryInputAtSeq(peerID, seq uint64, ev InputEvent, writeOnce PaneWriteFunc) (bool, error) {
+	if _, isFocus := ev.(Focus); isFocus {
+		return false, ErrInputEvent
+	}
+	if a.writerClosed {
+		return false, ErrPaneWriterClosed
+	}
+	if a.HasWriteBefore(seq) {
+		if err := a.FlushWritesBefore(seq, writeOnce); err != nil {
+			return false, err
+		}
+		if a.HasWriteBefore(seq) {
+			return false, nil
+		}
+	}
+	modes := a.term.InputModes()
+	nextPeer := a.peerHeld[peerID] ?? 0
+	if ptr, ok := ev.(Pointer); ok {
+		nextPeer = nextPeer.Apply(ptr.Action, ptr.Button)
+	}
+	union := nextPeer
+	for id, mask := range a.peerHeld {
+		if id != peerID {
+			union |= mask
+		}
+	}
+	modes.HeldButtons = union
+	encoded, nextPtr, err := Encode(nil, modes, a.pointer, ev)
+	if err != nil {
+		return false, err
+	}
+	if len(encoded) == 0 {
+		a.commitPointer(peerID, nextPeer, nextPtr)
+		return true, nil
+	}
+	n, blocked, werr := writeOnce(encoded)
+	if n == 0 {
+		if werr != nil {
+			a.CloseWriter()
+			return false, werr
+		}
+		if blocked {
+			return false, nil
+		}
+		return false, nil
+	}
+	if n > len(encoded) {
+		n = len(encoded)
+	}
+	a.commitPointer(peerID, nextPeer, nextPtr)
+	if werr != nil {
+		a.CloseWriter()
+		return true, nil
+	}
+	if n < len(encoded) {
+		rem := paneChunk{
+			seq:   seq,
+			data:  slices.Clone(encoded[n:]),
+			reply: false,
+		}
+		a.queue = slices.Insert(a.queue, 0, rem)
+	}
+	return true, nil
+}
+
+func (a *PaneAdapter) commitPointer(peerID uint64, mask MouseButtonMask, nextPtr PointerState) {
+	a.pointer = nextPtr
+	if mask == 0 {
+		delete(a.peerHeld, peerID)
+	} else {
+		a.peerHeld[peerID] = mask
+	}
+}
+
+// Snapshot returns the current screen state with its canonical valid-UTF-8
+// title applied, ready for multi-peer publication.
+func (a *PaneAdapter) Snapshot() (screen.State, error) {
+	st := a.term.Snapshot()?
+	meta := st.Metadata()
+	canon := CanonicalTitle(meta.Title)
+	if canon == meta.Title {
+		return st, nil
+	}
+	patch := st.Edit()
+	patch.Metadata.Title = canon
+	return screen.Apply(st, patch)
+}
