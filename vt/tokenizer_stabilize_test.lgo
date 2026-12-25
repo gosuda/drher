@@ -1,0 +1,145 @@
+package vt_test
+
+import (
+	"bytes"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func feedEverySplit(t *testing.T, input []byte, check func(got meter)) {
+	t.Helper()
+	for split := 0; split <= len(input); split++ {
+		var scanner vt.Tokenizer
+		var got meter
+		scanner.Feed(input[:split], &got)
+		scanner.Feed(input[split:], &got)
+		scanner.Finish(&got)
+		check(got)
+	}
+}
+
+func TestOrdinaryCSIAndDCSLimitsAt24SeparatorsWhilePlainSGRExtendsTo29(t *testing.T) {
+	for _, seps := range []int{23, 24, 29, 30} {
+		ordinaryCSI := []byte("\x1b[?" + strings.Repeat("1;", seps) + "2004h")
+		wantOrdinary := 0
+		if seps < 24 {
+			wantOrdinary = 1
+		}
+		feedEverySplit(t, ordinaryCSI, func(got meter) {
+			if got.csi != wantOrdinary {
+				t.Fatalf("ordinary CSI seps=%d: csi=%d, want %d", seps, got.csi, wantOrdinary)
+			}
+		})
+
+		dcs := []byte("\x1bP" + strings.Repeat("1;", seps) + "pA\x1b\\Z")
+		feedEverySplit(t, dcs, func(got meter) {
+			if got.hooks != wantOrdinary || got.puts != 1 || got.printed != 1 {
+				t.Fatalf("DCS seps=%d: hooks=%d puts=%d printed=%d, want %d/1/1", seps, got.hooks, got.puts, got.printed, wantOrdinary)
+			}
+		})
+
+		plainSGR := []byte("\x1b[" + strings.Repeat("1;", seps) + "31m")
+		wantSGR := 0
+		if seps < 30 {
+			wantSGR = 1
+		}
+		feedEverySplit(t, plainSGR, func(got meter) {
+			if got.csi != wantSGR {
+				t.Fatalf("plain SGR seps=%d: csi=%d, want %d", seps, got.csi, wantSGR)
+			}
+		})
+
+		privateSGR := []byte("\x1b[?" + strings.Repeat("1;", seps) + "1m")
+		feedEverySplit(t, privateSGR, func(got meter) {
+			if got.csi != wantOrdinary {
+				t.Fatalf("private ?..m seps=%d: csi=%d, want %d", seps, got.csi, wantOrdinary)
+			}
+		})
+	}
+}
+
+func TestTerminalIgnoresMode2004Behind24SeparatorsAndKeepsPlainPaste(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 20, Rows: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("\x1b[?" + strings.Repeat("1;", 24) + "2004h"))
+	modes := term.InputModes()
+	if modes.Modes.BracketedPaste {
+		t.Fatal("mode 2004 after 24 separators unexpectedly enabled bracketed paste")
+	}
+	var last vt.PointerCell
+	encoded, err := vt.Encode(nil, vt.InputEvent{Kind: vt.PasteInput, Paste: "hi"}, modes, 0, &last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != "hi" {
+		t.Fatalf("paste after rejected 24-separator mode list = %q, want plain %q", encoded, "hi")
+	}
+}
+
+func TestOversizedOSCReleasesBufferAcrossAllExitPaths(t *testing.T) {
+	block := bytes.Repeat([]byte{'x'}, 1<<16)
+	const count = 8
+	for _, mode := range []string{"delivered", "cancelled", "unfinished", "overrun"} {
+		t.Run(mode, func(t *testing.T) {
+			runtime.GC()
+			runtime.GC()
+			var before runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			scanners := make([]vt.Tokenizer, count)
+			var got meter
+			for i := range scanners {
+				scanners[i].Feed([]byte("\x1b]52;c;"), &got)
+				fullBlocks := ((8 << 20) - 2) / len(block)
+				for range fullBlocks {
+					scanners[i].Feed(block, &got)
+				}
+				rem := ((8 << 20) - 2) % len(block)
+				switch mode {
+				case "delivered":
+					scanners[i].Feed(block[:rem], &got)
+					scanners[i].Feed([]byte("\a\x1b]2;ok\a"), &got)
+				case "cancelled":
+					scanners[i].Feed(block[:rem], &got)
+					scanners[i].Feed([]byte("\x18\x1b]2;ok\a"), &got)
+				case "unfinished":
+					scanners[i].Feed(block[:rem], &got)
+					scanners[i].Finish(&got)
+					scanners[i].Feed([]byte("\x1b]2;ok\a"), &got)
+				case "overrun":
+					scanners[i].Feed(block[:rem+1], &got)
+					scanners[i].Feed([]byte("\a\x1b]2;ok\a"), &got)
+				}
+				scanners[i].Finish(&got)
+			}
+
+			runtime.GC()
+			runtime.GC()
+			var after runtime.MemStats
+			runtime.ReadMemStats(&after)
+			var retained int64
+			if after.HeapAlloc > before.HeapAlloc {
+				retained = int64(after.HeapAlloc - before.HeapAlloc)
+			}
+			// Retaining 8 MiB across 8 reachable tokenizers would hold >= 64 MiB.
+			if retained >= 16<<20 {
+				t.Fatalf("%s retained %d bytes across %d reachable tokenizers", mode, retained, count)
+			}
+			// Steady short OSC traffic on the same tokenizers must allocate 0 bytes.
+			short := []byte("\x1b]2;steady-title\a")
+			allocs := testing.AllocsPerRun(10, func() {
+				scanners[0].Feed(short, &got)
+			})
+			if allocs != 0 {
+				t.Fatalf("%s steady short OSC allocated %.2f times", mode, allocs)
+			}
+			runtime.KeepAlive(scanners)
+		})
+	}
+}

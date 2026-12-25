@@ -15,7 +15,7 @@ type dispatch struct {
 var csiTable = [256]dispatch{
 	'c': {MaxParams, (*emulator).deviceAttributes}, 'n': {1, (*emulator).deviceStatus},
 	'h': {MaxParams, (*emulator).changeModes}, 'l': {MaxParams, (*emulator).changeModes},
-	'm': {MaxParams, (*emulator).sgr}, 'A': {1, (*emulator).move}, 'B': {1, (*emulator).move}, 'C': {1, (*emulator).move},
+	'm': {MaxSGRParams, (*emulator).sgr}, 'A': {1, (*emulator).move}, 'B': {1, (*emulator).move}, 'C': {1, (*emulator).move},
 	'D': {1, (*emulator).move}, 'E': {1, (*emulator).move}, 'F': {1, (*emulator).move},
 	'k': {1, (*emulator).move}, 'j': {1, (*emulator).move}, 'G': {1, (*emulator).address},
 	'`': {1, (*emulator).address}, 'd': {1, (*emulator).address}, 'e': {1, (*emulator).address},
@@ -80,7 +80,7 @@ func (e *emulator) CSI(s BorrowedSequence) {
 	e.act()
 	entry := csiTable[s.Final]
 	if s.Private != 0 || len(s.Intermediates) != 0 {
-		var key [MaxIntermediates+2]byte
+		var key [MaxIntermediates + 2]byte
 		n := 0
 		if s.Private != 0 {
 			key[0], n = s.Private, 1
@@ -104,7 +104,7 @@ func (e *emulator) CSI(s BorrowedSequence) {
 
 func (e *emulator) EscapeBorrowed(intermediates const []byte, final byte) {
 	e.act()
-	var key [MaxIntermediates+1]byte
+	var key [MaxIntermediates + 1]byte
 	n := copy(key[:], intermediates)
 	key[n] = final
 	if run, ok := escapeTable[string(key[:n+1])]; ok {
@@ -131,7 +131,7 @@ func (e *emulator) Execute(c byte) {
 	case '\r':
 		e.carriageReturn()
 	case 14, 15:
-		e.gl = 15-c
+		e.gl = 15 - c
 	}
 }
 
