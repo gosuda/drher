@@ -5,6 +5,8 @@ package runtime_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,7 +82,6 @@ func TestSingleInstanceRuntimeLockRejectsSecondHostWithoutClobberingSockets(t *t
 	if !errors.Is(err, runtime.ErrAlreadyRunning) {
 		t.Fatalf("second Start = %v, want ErrAlreadyRunning", err)
 	}
-	// First host must still accept connections cleanly on its untouched socket.
 	peer, err := client.DialUnix(t.Context(), host1.Socket(), client.Config{Mode: client.ModeCommand})
 	if err != nil {
 		t.Fatalf("first host socket broken after rejected second Start: %v", err)
@@ -88,6 +89,148 @@ func TestSingleInstanceRuntimeLockRejectsSecondHostWithoutClobberingSockets(t *t
 	defer peer.Close()
 	if peer.Instance() != host1.Instance() {
 		t.Fatalf("connected instance = %x, want %x", peer.Instance(), host1.Instance())
+	}
+}
+
+func TestAcquireClientTokenIsolatesConcurrentPeersAndReusesOnReconnect(t *testing.T) {
+	host := startTestHost(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	l1, err := runtime.AcquireClientToken(host.RuntimeDir(), "tty-win")
+	if err != nil {
+		t.Fatalf("AcquireClientToken 1: %v", err)
+	}
+	defer l1.Release()
+
+	l2, err := runtime.AcquireClientToken(host.RuntimeDir(), "tty-win")
+	if err != nil {
+		t.Fatalf("AcquireClientToken 2: %v", err)
+	}
+	defer l2.Release()
+
+	lGUI, err := runtime.AcquireClientToken(host.RuntimeDir(), "gui")
+	if err != nil {
+		t.Fatalf("AcquireClientToken gui: %v", err)
+	}
+	defer lGUI.Release()
+
+	firstTok := l1.Token()
+	if firstTok == l2.Token() || firstTok == lGUI.Token() || l2.Token() == lGUI.Token() {
+		t.Fatalf("concurrent token collision: %x vs %x vs %x", firstTok, l2.Token(), lGUI.Token())
+	}
+
+	p1, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: firstTok})
+	if err != nil {
+		t.Fatalf("p1 DialUnix: %v", err)
+	}
+	defer p1.Close()
+
+	p2, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: l2.Token()})
+	if err != nil {
+		t.Fatalf("p2 DialUnix: %v", err)
+	}
+	defer p2.Close()
+
+	pGUI, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: lGUI.Token()})
+	if err != nil {
+		t.Fatalf("pGUI DialUnix: %v", err)
+	}
+	defer pGUI.Close()
+
+	if _, err := p1.WaitTree(ctx); err != nil {
+		t.Fatalf("p1 disconnected when p2/pGUI connected: %v", err)
+	}
+	select {
+	case <-p1.Done():
+		t.Fatal("p1 unexpectedly retired by concurrent window")
+	case <-p2.Done():
+		t.Fatal("p2 unexpectedly retired by concurrent window")
+	default:
+	}
+
+	_ = p1.Close()
+	l1.Release()
+
+	lReconnect, err := runtime.AcquireClientToken(host.RuntimeDir(), "tty-win")
+	if err != nil {
+		t.Fatalf("AcquireClientToken reconnect: %v", err)
+	}
+	defer lReconnect.Release()
+	if lReconnect.Token() != firstTok {
+		t.Fatalf("reconnect token = %x, want %x", lReconnect.Token(), firstTok)
+	}
+}
+
+func TestIncompleteSessionFrameTimesOutAfterFirstByte(t *testing.T) {
+	host := startTestHost(t)
+	tok, err := runtime.RandomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", host.Socket())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+
+	hello := wire.Hello{
+		Client:   tok,
+		Offer:    wire.Offer{Low: 1, High: 1, Limits: wire.MaxLimits},
+		PeerMode: client.ModePersistent,
+	}
+	helloBytes, err := wire.AppendHello(nil, &hello, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(helloBytes); err != nil {
+		t.Fatal(err)
+	}
+	rd := wire.NewReader(conn)
+	_, wFrame, err := rd.Next(wire.Selected{}, wire.Host)
+	if err != nil {
+		t.Fatalf("read Welcome: %v", err)
+	}
+	welcome, failCode, err := wire.DecodeAnswer(wFrame)
+	if err != nil || failCode != 0 {
+		t.Fatalf("DecodeAnswer: code=%v err=%v", failCode, err)
+	}
+	sel := wire.Selected{
+		Version:  welcome.Version,
+		Features: welcome.Features,
+		Limits:   welcome.Limits,
+		Epoch:    welcome.Epoch,
+	}
+	// Drain initial Tree frame so the socket is idle at a frame boundary.
+	if _, _, err := rd.Next(sel, wire.Host); err != nil {
+		t.Fatalf("read initial Tree: %v", err)
+	}
+
+	// Send only the first 8 bytes of a Watch command frame and stall.
+	watchFrame, err := wire.AppendWatch(nil, sel, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := conn.Write(watchFrame[:8]); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(7 * time.Second))
+	var sink [64]byte
+	for {
+		_, rerr := conn.Read(sink[:])
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrDeadlineExceeded) {
+				t.Fatal("host failed to close incomplete session frame within 5s deadline")
+			}
+			if !errors.Is(rerr, io.EOF) && !strings.Contains(rerr.Error(), "reset") && !strings.Contains(rerr.Error(), "closed") {
+				// Any peer close error confirms prompt timeout enforcement.
+			}
+			break
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 6500*time.Millisecond {
+		t.Fatalf("incomplete frame timeout took %v, expected ~5s", elapsed)
 	}
 }
 

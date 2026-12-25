@@ -34,11 +34,13 @@ type pendingCall struct {
 
 // Peer manages one version-1 client connection epoch with a drher Host.
 type Peer struct {
-	conn     io.ReadWriteCloser
-	welcome  wire.Welcome
-	selected wire.Selected
-	clock    func() time.Time
-	onUpdate func()
+	conn      io.ReadWriteCloser
+	welcome   wire.Welcome
+	selected  wire.Selected
+	clock     func() time.Time
+	onUpdate  func()
+	onClose   func()
+	closeOnce sync.Once
 
 	slots chan struct{}
 
@@ -121,7 +123,7 @@ func Dial(ctx context.Context, conn io.ReadWriteCloser, cfg Config) (*Peer, erro
 		}
 		return nil, err
 	}
-	return startPeer(conn, rd, welcome, clock, cfg.OnUpdate), nil
+	return startPeer(conn, rd, welcome, clock, cfg.OnUpdate, cfg.OnClose), nil
 }
 
 func negotiateClient(conn io.ReadWriter, clock func() time.Time, hello *wire.Hello, helloBytes []byte) (*wire.Reader, wire.Welcome, error) {
@@ -147,7 +149,7 @@ func negotiateClient(conn io.ReadWriter, clock func() time.Time, hello *wire.Hel
 	return rd, welcome, nil
 }
 
-func startPeer(conn io.ReadWriteCloser, rd *wire.Reader, w wire.Welcome, clock func() time.Time, onUpdate func()) *Peer {
+func startPeer(conn io.ReadWriteCloser, rd *wire.Reader, w wire.Welcome, clock func() time.Time, onUpdate, onClose func()) *Peer {
 	sel := wire.Selected{
 		Version:  w.Version,
 		Features: w.Features,
@@ -160,6 +162,7 @@ func startPeer(conn io.ReadWriteCloser, rd *wire.Reader, w wire.Welcome, clock f
 		selected:   sel,
 		clock:      clock,
 		onUpdate:   onUpdate,
+		onClose:    onClose,
 		slots:      make(chan struct{}, MaxWindow),
 		pending:    make(map[uint64]*pendingCall),
 		watches:    make(map[uint64]*WatchedPane),
@@ -200,6 +203,14 @@ func (p *Peer) Close() error {
 	return err
 }
 
+func (p *Peer) fireClose() {
+	p.closeOnce.Do(func() {
+		if p.onClose != nil {
+			p.onClose()
+		}
+	})
+}
+
 func (p *Peer) failWith(cause error) {
 	if cause == nil {
 		cause = ErrClosed
@@ -218,6 +229,7 @@ func (p *Peer) failWith(cause error) {
 
 	p.stopWriter(true)
 	_ = p.conn.Close()
+	p.fireClose()
 	for _, call := range waiters {
 		call.done <- callOutcome{err: cause}
 	}
@@ -318,7 +330,7 @@ func (p *Peer) Screen(paneID uint64) (WatchedPane, bool) {
 	return *wp, true
 }
 
-// History returns a snapshot of cached scrollback bounds and lines for paneID.
+// History returns an independent snapshot of cached scrollback bounds and lines for paneID.
 func (p *Peer) History(paneID uint64) (wire.HistoryCache, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -326,7 +338,7 @@ func (p *Peer) History(paneID uint64) (wire.HistoryCache, bool) {
 	if !ok || !hc.Valid {
 		return wire.HistoryCache{}, false
 	}
-	return *hc, true
+	return hc.Clone(), true
 }
 
 // Lease returns the active size lease held for paneID, if any.

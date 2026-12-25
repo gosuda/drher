@@ -103,6 +103,29 @@ func (c *HistoryCache) Line(index uint64) (CachedLine, bool) {
 	return ln, ok
 }
 
+func (c *HistoryCache) Clone() HistoryCache {
+	if !c.Valid {
+		return HistoryCache{}
+	}
+	var cp map[uint64]CachedLine
+	if len(c.lines) > 0 {
+		cp = make(map[uint64]CachedLine, len(c.lines))
+		for idx, ln := range c.lines {
+			cells := make([]CellEnc, len(ln.Cells))
+			copy(cells, ln.Cells)
+			cp[idx] = CachedLine{Wrapped: ln.Wrapped, Cells: cells}
+		}
+	}
+	return HistoryCache{
+		Pane:       c.Pane,
+		Generation: c.Generation,
+		First:      c.First,
+		End:        c.End,
+		Valid:      c.Valid,
+		lines:      cp,
+	}
+}
+
 func cloneCachedLine(lv LineView) CachedLine {
 	cells := make([]CellEnc, 0, lv.Count)
 	totalBytes := 0

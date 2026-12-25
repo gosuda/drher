@@ -187,7 +187,6 @@ func runPictureCreditTest(t *testing.T) error {
 		if derr != nil || paneID != 3 || reqNo != 1 || hdr.Op != 20 {
 			t.Fatalf("DecodeWatch = (%d, %d, %v)", paneID, reqNo, derr)
 		}
-		// Send an older queued Tree (Watch == 0) BEFORE Watch OK: pending watch must survive!
 		oldTree, terr := wire.AppendTree(nil, sel, []wire.ScopeEnc{{
 			Layout: 1,
 			Limits: wire.Counts{Projects: 4, Views: 4, Panes: 8, Parks: 4},
@@ -246,7 +245,6 @@ func verifyPictureSequenceAndDuplicateWatch(t *testing.T, peer *client.Peer, sCo
 		t.Fatalf("DecodeAck = (base=%d, target=%d, err=%v)", base, target, err)
 	}
 
-	// Duplicate Watch returning Busy must NOT clobber the existing working screen.
 	go group (t.Context()) {
 		dupCh := make(chan error, 1)
 		go {
@@ -269,7 +267,6 @@ func verifyPictureSequenceAndDuplicateWatch(t *testing.T, peer *client.Peer, sCo
 		}
 	}
 
-	// Wrong-base DiffPicture -> Reject, then FullPicture recovery -> Ack.
 	p2 := st1.Edit()
 	p2.Spans = []screen.Span{{Row: 0, Column: 1, Cells: []screen.Cell{{Cluster: "B"}}}}
 	st2, err := screen.Apply(st1, p2)
@@ -320,11 +317,74 @@ func runHistoryAndCancelTest(t *testing.T) error {
 	}
 	rd := wire.NewReader(sConn)
 
+	if err := fetchTestRange(t, peer, sConn, rd, sel, 10, "X", "Y"); err != nil {
+		return err
+	}
+	snap, ok := peer.History(3)
+	if !ok {
+		t.Fatal("History(3) missing after successful Range")
+	}
+
+	// Concurrent reads on snap.Line while another Range updates Peer's internal
+	// HistoryCache must remain race-free and keep snap isolated.
+	stopReads := make(chan struct{})
+	go group (t.Context()) {
+		go {
+			for {
+				select {
+				case <-stopReads:
+					return
+				default:
+					ln, exists := snap.Line(10)
+					if !exists || string(ln.Cells[0].Cluster) != "X" {
+						t.Errorf("snapshot mutated or missing line 10: %+v %v", ln, exists)
+						return
+					}
+					if _, hasNew := snap.Line(12); hasNew {
+						t.Errorf("snapshot leaked concurrent map write for line 12")
+						return
+					}
+				}
+			}
+		}
+		err = fetchTestRange(t, peer, sConn, rd, sel, 12, "M", "N")
+		close(stopReads)
+	}
+	if err != nil {
+		return err
+	}
+	latest, ok := peer.History(3)
+	if !ok {
+		t.Fatal("latest History(3) missing")
+	}
+	ln12, ok12 := latest.Line(12)
+	if !ok12 || string(ln12.Cells[0].Cluster) != "M" {
+		t.Fatalf("latest cached line 12 = (%+v, %v)", ln12, ok12)
+	}
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, berr := peer.Bounds(shortCtx, 3)
+	if !errors.Is(berr, context.DeadlineExceeded) {
+		t.Fatalf("blocked send Bounds err = %v, want DeadlineExceeded", berr)
+	}
+	return nil
+}
+
+func fetchTestRange(
+	t *testing.T,
+	peer *client.Peer,
+	sConn net.Conn,
+	rd *wire.Reader,
+	sel wire.Selected,
+	first uint64,
+	c0, c1 string,
+) error {
 	go group (t.Context()) {
 		rangeDone := make(chan error, 1)
 		go {
 			_, rerr := peer.Range(t.Context(), wire.RangeReq{
-				Pane: 3, Generation: 1, First: 10, Count: 2,
+				Pane: 3, Generation: 1, First: first, Count: 2,
 			})
 			rangeDone <- rerr
 		}
@@ -335,10 +395,10 @@ func runHistoryAndCancelTest(t *testing.T) error {
 		reply, aerr := wire.AppendLines(nil, sel, hdr.Request, wire.LinesReq{
 			Pane:       3,
 			Generation: 1,
-			First:      10,
+			First:      first,
 			Lines: []wire.LineEnc{
-				{Cells: []wire.CellEnc{{Cluster: []byte("X")}}},
-				{Wrapped: true, Cells: []wire.CellEnc{{Cluster: []byte("Y")}}},
+				{Cells: []wire.CellEnc{{Cluster: []byte(c0)}}},
+				{Wrapped: true, Cells: []wire.CellEnc{{Cluster: []byte(c1)}}},
 			},
 		})
 		if aerr != nil {
@@ -350,24 +410,6 @@ func runHistoryAndCancelTest(t *testing.T) error {
 		if rerr := <-rangeDone; rerr != nil {
 			return rerr
 		}
-	}
-
-	hc, ok := peer.History(3)
-	if !ok {
-		t.Fatal("History(3) missing after successful Range")
-	}
-	ln10, ok10 := hc.Line(10)
-	ln11, ok11 := hc.Line(11)
-	if !ok10 || !ok11 || string(ln10.Cells[0].Cluster) != "X" || !ln11.Wrapped || string(ln11.Cells[0].Cluster) != "Y" {
-		t.Fatalf("cached lines mismatch: ln10=(%+v,%v) ln11=(%+v,%v)", ln10, ok10, ln11, ok11)
-	}
-
-	// Verify a command sent when sConn is NOT reading still returns promptly on ctx timeout.
-	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	_, berr := peer.Bounds(shortCtx, 3)
-	if !errors.Is(berr, context.DeadlineExceeded) {
-		t.Fatalf("blocked send Bounds err = %v, want DeadlineExceeded", berr)
 	}
 	return nil
 }

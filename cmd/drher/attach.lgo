@@ -21,16 +21,13 @@ import (
 var attachRunner = defaultAttachRunner
 
 func execAttach(r ReqAttach, stdin io.Reader, o output) ExitCode {
-	folder := ""
-	if r.Folder != "" {
-		resolved, ok := resolveOpenFolder(r.Folder, r.Target.Present())
-		if !ok {
-			return o.fail(diagnostic{ExitFailed, "Failed", "cannot resolve folder"})
-		}
-		folder = resolved
+	folder, ok := resolveOpenFolder(r.Folder, r.Target.Present())
+	if !ok {
+		return o.fail(diagnostic{ExitFailed, "Failed", "cannot resolve folder"})
 	}
+	affinity := persistentAffinityPrefix(r.Target, stdin, o.stdout)
 	ctx, cancel := context.WithTimeout(context.Background(), cliCommandTimeout)
-	peer, diag := dialTargetPeer(ctx, r.Target, client.ModePersistent, nil)
+	peer, diag := dialTargetPeerWithAffinity(ctx, r.Target, client.ModePersistent, affinity, nil)
 	cancel()
 	if diag.name != "" {
 		return o.fail(diag)
@@ -80,6 +77,9 @@ func defaultAttachRunner(peer *client.Peer, folder string, dest Destination, std
 }
 
 func asTerminalFile(rw any) (*os.File?, bool) {
+	if rw == nil {
+		return nil, false
+	}
 	f, ok := rw.(*os.File)
 	if !ok {
 		return nil, false

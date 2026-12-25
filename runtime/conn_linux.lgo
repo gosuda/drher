@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -17,7 +18,36 @@ type outItem struct {
 	data       []byte
 	build      func() ([]byte, bool)
 	onStart    func()
+	isTree     bool
 	closeAfter bool
+}
+
+type timedConnReader struct {
+	conn              *net.UnixConn
+	handshake         bool
+	handshakeDeadline time.Time
+	rd                *wire.Reader?
+}
+
+func (r *timedConnReader) Read(p []byte) (int, error) {
+	if r.handshake {
+		_ = r.conn.SetReadDeadline(r.handshakeDeadline)
+	} else if rd := r.rd; rd != nil {
+		if start, active := rd.FrameStart(); active {
+			deadline := start.Add(wire.FrameTimeout)
+			if !time.Now().Before(deadline) {
+				return 0, wire.ErrFrameTimeout
+			}
+			_ = r.conn.SetReadDeadline(deadline)
+		} else {
+			_ = r.conn.SetReadDeadline(time.Time{})
+		}
+	}
+	n, err := r.conn.Read(p)
+	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+		return n, wire.ErrFrameTimeout
+	}
+	return n, err
 }
 
 type connEpoch struct {
@@ -37,10 +67,12 @@ type connEpoch struct {
 	welcomeAt     time.Time
 	idleSince     time.Time
 
-	outMu   sync.Mutex
-	outCond *sync.Cond
-	outQ    []outItem
-	outStop bool
+	outMu       sync.Mutex
+	outCond     *sync.Cond
+	outQ        []outItem
+	treeDirty   bool
+	treeInQueue bool
+	outStop     bool
 }
 
 func (h *Host) serveConn(uconn *net.UnixConn) {
@@ -88,8 +120,13 @@ func (c *connEpoch) runConnSession(rd *wire.Reader) error {
 }
 
 func (h *Host) handshakeConn(c *connEpoch) (*wire.Reader?, bool) {
-	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	rd := wire.NewTimedReader(c.conn, time.Now)
+	tcr := &timedConnReader{
+		conn:              c.conn,
+		handshake:         true,
+		handshakeDeadline: time.Now().Add(wire.FrameTimeout),
+	}
+	rd := wire.NewTimedReader(tcr, time.Now)
+	tcr.rd = rd
 	rawHello, err := rd.NextHello(h.hostOffer)
 	if err != nil {
 		if reply, ok := wire.AppendFatalReply(nil, wire.Selected{}, wire.Host, err); ok {
@@ -106,6 +143,7 @@ func (h *Host) handshakeConn(c *connEpoch) (*wire.Reader?, bool) {
 		}
 		return nil, false
 	}
+	tcr.handshake = false
 	_ = c.conn.SetReadDeadline(time.Time{})
 
 	sel, code := wire.Select(&hello, h.hostOffer)
@@ -286,9 +324,24 @@ func (c *connEpoch) stopWriter(discard bool) {
 	c.outMu.Lock()
 	if discard {
 		c.outQ = nil
+		c.treeDirty = false
+		c.treeInQueue = false
 	}
 	c.outStop = true
 	c.outCond.Broadcast()
+	c.outMu.Unlock()
+}
+
+func (c *connEpoch) markTreeDirty() {
+	c.outMu.Lock()
+	if !c.outStop {
+		c.treeDirty = true
+		if !c.treeInQueue {
+			c.treeInQueue = true
+			c.outQ = append(c.outQ, outItem{isTree: true})
+			c.outCond.Signal()
+		}
+	}
 	c.outMu.Unlock()
 }
 
@@ -365,34 +418,81 @@ func (c *connEpoch) unsetLeaseObligationWithLock(pane session.ID) {
 	c.host.mu.Unlock()
 }
 
+func (c *connEpoch) popOutItem() (outItem, bool) {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	for len(c.outQ) == 0 && !c.outStop {
+		c.outCond.Wait()
+	}
+	if len(c.outQ) == 0 {
+		return outItem{}, false
+	}
+	item := c.outQ[0]
+	c.outQ[0] = outItem{}
+	c.outQ = c.outQ[1:]
+	if item.isTree {
+		c.treeInQueue = false
+	}
+	return item, true
+}
+
+func (c *connEpoch) buildLatestTreeFrame() ([]byte, bool) {
+	h := c.host
+	h.mu.Lock()
+	if c.closed || h.stopping {
+		h.mu.Unlock()
+		return nil, false
+	}
+	c.outMu.Lock()
+	if !c.treeDirty {
+		c.outMu.Unlock()
+		h.mu.Unlock()
+		return nil, false
+	}
+	c.treeDirty = false
+	c.outMu.Unlock()
+
+	scopes := h.buildScopesForConnLocked(c, h.nowDur())
+	sel := c.selected
+	h.mu.Unlock()
+
+	frame, err := wire.AppendTree(nil, sel, scopes)
+	if err != nil {
+		return nil, false
+	}
+	return frame, true
+}
+
+func (c *connEpoch) materializeOutItem(item outItem) ([]byte, bool) {
+	if item.isTree {
+		return c.buildLatestTreeFrame()
+	}
+	data := item.data
+	if item.build != nil {
+		built, ok := item.build()
+		if !ok {
+			if item.onStart != nil {
+				item.onStart()
+			}
+			return nil, false
+		}
+		data = built
+	}
+	if item.onStart != nil {
+		item.onStart()
+	}
+	return data, true
+}
+
 func (c *connEpoch) runWriter() {
 	for {
-		c.outMu.Lock()
-		for len(c.outQ) == 0 && !c.outStop {
-			c.outCond.Wait()
-		}
-		if len(c.outQ) == 0 && c.outStop {
-			c.outMu.Unlock()
+		item, ok := c.popOutItem()
+		if !ok {
 			return
 		}
-		item := c.outQ[0]
-		c.outQ[0] = outItem{}
-		c.outQ = c.outQ[1:]
-		c.outMu.Unlock()
-
-		data := item.data
-		if item.build != nil {
-			built, ok := item.build()
-			if !ok {
-				if item.onStart != nil {
-					item.onStart()
-				}
-				continue
-			}
-			data = built
-		}
-		if item.onStart != nil {
-			item.onStart()
+		data, send := c.materializeOutItem(item)
+		if !send {
+			continue
 		}
 		_ = c.conn.SetWriteDeadline(time.Now().Add(WriteProgressTimeout))
 		_, err := c.conn.Write(data)

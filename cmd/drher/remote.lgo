@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/gosuda/drher/client"
@@ -48,43 +51,98 @@ func defaultReadTailnet(ctx context.Context) (tailnet.Status, error) {
 	return tailnet.Read(ctx, os.Getenv("DRHER_TAILNET_SOCKET"))
 }
 
+func persistentAffinityPrefix(dest Destination, stdin io.Reader, stdout io.Writer) string {
+	surface := "cli"
+	if tag, ok := fileDeviceTag(stdin); ok {
+		surface = tag
+	} else if tag, ok := fileDeviceTag(stdout); ok {
+		surface = tag
+	} else if tag, ok := fileDeviceTag(os.Stdin); ok {
+		surface = tag
+	}
+	if !dest.Present() {
+		return surface + "-local"
+	}
+	h := fnv.New32a()
+	_, _ = io.WriteString(h, dest.String())
+	return fmt.Sprintf("%s-m%08x", surface, h.Sum32())
+}
+
+func fileDeviceTag(rw any) (string, bool) {
+	if rw == nil {
+		return "", false
+	}
+	f, ok := rw.(*os.File)
+	if !ok {
+		return "", false
+	}
+	info, err := f.Stat()
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return "", false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("tty-%x-%x", uint64(st.Rdev), uint64(st.Ino)), true
+}
+
 func dialTargetPeer(ctx context.Context, dest Destination, mode uint8, onUpdate func()) (*client.Peer, diagnostic) {
+	return dialTargetPeerWithAffinity(ctx, dest, mode, "", onUpdate)
+}
+
+func dialTargetPeerWithAffinity(ctx context.Context, dest Destination, mode uint8, affinity string, onUpdate func()) (*client.Peer, diagnostic) {
 	var tok wire.Token
+	var lease *runtime.TokenLease?
 	if mode == client.ModePersistent {
 		dir, err := runtime.DefaultRuntimeDir()
 		if err != nil {
 			return nil, diagnostic{ExitFailed, "Failed", "cannot resolve runtime directory"}
 		}
-		t, err := runtime.LoadOrCreateToken(runtime.TokenFilePath(dir))
+		if affinity == "" {
+			affinity = persistentAffinityPrefix(dest, nil, nil)
+		}
+		acquired, err := runtime.AcquireClientToken(dir, affinity)
 		if err != nil {
 			return nil, diagnostic{ExitFailed, "Failed", "cannot load client token"}
 		}
-		tok = t
+		tok = acquired.Token()
+		lease = acquired
+	}
+	releaseLease := func() {
+		if l := lease; l != nil {
+			l.Release()
+		}
 	}
 	cfg := client.Config{
 		Mode:     mode,
 		Token:    tok,
 		Limits:   wire.MaxLimits,
 		OnUpdate: onUpdate,
+		OnClose:  releaseLease,
 	}
 	if dest.Present() {
 		stream, err := dialRemoteBridge(ctx, dest)
 		if err != nil {
+			releaseLease()
 			return nil, diagnostic{ExitUnreached, "Unreached", "cannot reach machine target"}
 		}
 		peer, err := client.Dial(ctx, stream, cfg)
 		if err != nil {
 			_ = stream.Close()
+			releaseLease()
 			return nil, mapWireError(err, "cannot reach machine target")
 		}
 		return peer, diagnostic{}
 	}
 	dir, err := runtime.DefaultRuntimeDir()
 	if err != nil {
+		releaseLease()
 		return nil, diagnostic{ExitUnreached, "Unreached", "daemon is not running"}
 	}
 	peer, err := client.DialUnix(ctx, runtime.SocketPath(dir), cfg)
 	if err != nil {
+		releaseLease()
 		return nil, mapWireError(err, "daemon is not running")
 	}
 	return peer, diagnostic{}
