@@ -3,23 +3,87 @@ set -euo pipefail
 shopt -s globstar nullglob dotglob
 
 scratch=""
+active_pid=""
+
+stop_active_job() {
+    local sig="$1"
+    if [ -n "$active_pid" ]; then
+        local pgid="$active_pid"
+        kill -s "$sig" -- "-$pgid" 2>/dev/null || kill -s "$sig" "$pgid" 2>/dev/null || true
+        if [ "$sig" != TERM ]; then
+            kill -s TERM -- "-$pgid" 2>/dev/null || kill -s TERM "$pgid" 2>/dev/null || true
+        fi
+        local step=0
+        while kill -0 -- "-$pgid" 2>/dev/null || kill -0 "$pgid" 2>/dev/null; do
+            if ((step >= 20)); then
+                kill -s KILL -- "-$pgid" 2>/dev/null || kill -s KILL "$pgid" 2>/dev/null || true
+                break
+            fi
+            sleep 0.05
+            step=$((step + 1))
+        done
+        wait "$pgid" 2>/dev/null || true
+        active_pid=""
+    fi
+}
+
 cleanup() {
+    stop_active_job TERM
     if [ -n "$scratch" ]; then
         chmod -R u+rwX -- "$scratch" || true
         rm -rf -- "${scratch:?}"
     fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
-readonly WITNESS_TIMEOUT=600s
+on_signal() {
+    local sig="$1"
+    local code="$2"
+    trap '' INT TERM
+    stop_active_job "$sig"
+    exit "$code"
+}
+
+trap cleanup EXIT
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+
+readonly WITNESS_TIMEOUT="${DRHER_WITNESS_TIMEOUT:-600s}"
 readonly INVARIANT_EXIT=12
 readonly ACTION_PROPERTY_EXIT=13
 
 die() {
     printf 'model error: %s\n' "$*" >&2
     exit 1
+}
+
+run_job() {
+    set -m
+    (
+        cd "$scratch"
+        exec "$@" </dev/null
+    ) &
+    active_pid=$!
+    set +m
+    local status=0
+    wait "$active_pid" || status=$?
+    active_pid=""
+    return "$status"
+}
+
+run_logged_job() {
+    local log_file="$1"
+    shift
+    set -m
+    (
+        cd "$scratch"
+        exec "$@" </dev/null >"$log_file" 2>&1
+    ) &
+    active_pid=$!
+    set +m
+    local status=0
+    wait "$active_pid" || status=$?
+    active_pid=""
+    return "$status"
 }
 
 [ -d model ] || die "model/ not found; run this from the repository root"
@@ -138,10 +202,10 @@ EOF
             close_constants
             in_constants=1
             const_count=0
-        elif [[ $line =~ ^CONSTANT[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[^[:space:]] ]] ||
+        elif [[ $line =~ ^CONSTANT[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*(TRUE|FALSE|[0-9]+)[[:space:]]*$ ]] ||
             [[ $line =~ ^VIEW[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*$ ]]; then
             close_constants
-        elif ((in_constants)) && [[ $line =~ ^[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[^[:space:]] ]]; then
+        elif ((in_constants)) && [[ $line =~ ^[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*(TRUE|FALSE|[0-9]+)[[:space:]]*$ ]]; then
             const_count=$((const_count + 1))
         else
             die "$witness_file:$lineno: unsupported declaration in witness prelude: $line"
@@ -162,13 +226,13 @@ index=0
 for cfg in "${selected_configs[@]}"; do
     spec="${cfg%.cfg}.tla"
     mkdir "$scratch/meta-$index"
-    if ! (cd "$scratch" && tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$scratch/meta-$index" -config "$scratch/$cfg" "$scratch/$spec"); then
+    if ! run_job tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$scratch/meta-$index" -config "$scratch/$cfg" "$scratch/$spec"; then
         die "positive model failed: $cfg"
     fi
     index=$((index + 1))
 done
 
-declare -a seen=()
+declare -a error_lines=()
 run_count=0
 while IFS=$'\t' read -r cfg_index kind cname gen_rel; do
     run_count=$((run_count + 1))
@@ -182,12 +246,16 @@ while IFS=$'\t' read -r cfg_index kind cname gen_rel; do
     meta="$scratch/wmeta-$run_count"
     log="$scratch/witness-$run_count.log"
     mkdir "$meta"
-    if (cd "$scratch" && timeout "$WITNESS_TIMEOUT" tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$meta" -config "$scratch/$gen_rel" "$scratch/$module" </dev/null) >"$log" 2>&1; then
+    if run_logged_job "$log" timeout -k 5s --foreground "$WITNESS_TIMEOUT" tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$meta" -config "$scratch/$gen_rel" "$scratch/$module"; then
         rc=0
     else
         rc=$?
     fi
-    mapfile -t seen < <(grep -E '^Error: (Invariant|Action property|Temporal property) [A-Za-z_][A-Za-z0-9_]* is violated(\.| by the initial state:)$' -- "$log" || true)
+    mapfile -t error_lines < <(grep -E '^Error:' -- "$log" || true)
+    has_parse_diag=0
+    if grep -Eq '^(\*\*\*Parse Error\*\*\*|Semantic errors:|Lexical error )' -- "$log"; then
+        has_parse_diag=1
+    fi
     if [ "$kind" = INVARIANT ]; then
         want_rc=$INVARIANT_EXIT
         expected="Error: Invariant $cname is violated. or Error: Invariant $cname is violated by the initial state:"
@@ -196,13 +264,21 @@ while IFS=$'\t' read -r cfg_index kind cname gen_rel; do
         expected="Error: Action property $cname is violated."
     fi
     accepted=0
-    if [ "$rc" = "$want_rc" ] && [ "${#seen[@]}" -eq 1 ]; then
+    if [ "$rc" = "$want_rc" ] && ((has_parse_diag == 0)); then
         if [ "$kind" = INVARIANT ]; then
-            if [ "${seen[0]}" = "Error: Invariant $cname is violated." ] || [ "${seen[0]}" = "Error: Invariant $cname is violated by the initial state:" ]; then
+            if [ "${#error_lines[@]}" -eq 1 ] && [ "${error_lines[0]}" = "Error: Invariant $cname is violated by the initial state:" ]; then
+                accepted=1
+            elif [ "${#error_lines[@]}" -eq 1 ] && [ "${error_lines[0]}" = "Error: Invariant $cname is violated." ]; then
+                accepted=1
+            elif [ "${#error_lines[@]}" -eq 2 ] && [ "${error_lines[0]}" = "Error: Invariant $cname is violated." ] && [ "${error_lines[1]}" = "Error: The behavior up to this point is:" ]; then
                 accepted=1
             fi
-        elif [ "${seen[0]}" = "$expected" ]; then
-            accepted=1
+        else
+            if [ "${#error_lines[@]}" -eq 1 ] && [ "${error_lines[0]}" = "$expected" ]; then
+                accepted=1
+            elif [ "${#error_lines[@]}" -eq 2 ] && [ "${error_lines[0]}" = "$expected" ] && [ "${error_lines[1]}" = "Error: The behavior up to this point is:" ]; then
+                accepted=1
+            fi
         fi
     fi
     if ((accepted == 0)); then

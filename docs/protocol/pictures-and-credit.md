@@ -83,12 +83,16 @@ Transport acceptance and write completion MUST NOT change the result.
 A matching `Ack` is the statement of the Client that it applied the frame. The Host does not check receipt.
 The Host MUST accept a matching `Ack` or positive-base `Reject` also if the Client has not received all of the frame.
 The effects of that answer stay within the grants of that Peer.
-A nonmatching answer MUST NOT change the flight, acknowledged state, or readiness.
-On a matching `Ack`, the Host MUST adopt the stored target as the acknowledged state and release credit atomically.
-On a matching `Reject` with a positive base, the Host MUST release credit. It MUST replace the failed patch with a full state at the newest revision.
-A matching `Reject` with base zero is a fatal frame error. It is not accepted as a credit answer. The Host MUST apply case 4 of [Connection end](framing.md#connection-end) with `Invalid`. A matching `Reject` with a positive base invalidates the patch base: the next picture for that subscription MUST be a full state.
-It MUST NOT change the flight, acknowledged state, or readiness for that answer.
-On a matching `Ack` that adopts a new acknowledged state, if a newer state exists, the Host MUST send a patch from the acknowledged state to the newest state. If that patch exceeds the frame limit, it MUST send the full state instead. This newer-state rule applies only after a successful `Ack`; a positive-base `Reject` never authorizes a patch from the old acknowledged state.
+
+The Host MUST apply one of four distinct answer transitions:
+
+| Answer class | Flight and credit | Acknowledged patch base | Follow-up transition |
+| --- | --- | --- | --- |
+| Matching `Ack` | Releases credit and clears the live flight atomically | Adopts the stored target state as the acknowledged state | If a newer revision exists, sends a patch from the new acknowledged state (or full state if the patch exceeds the frame limit) |
+| Matching `Reject` (`base > 0`) | Releases credit and clears the live flight | Clears and invalidates the acknowledged patch base | Schedules a full state (`base == 0`) at the newest revision; never authorizes a patch from the old acknowledged state |
+| Matching `Reject` (`base == 0`) | Leaves the live flight, credit, and readiness unchanged (not accepted as a credit answer) | Leaves the acknowledged state unchanged | Latches a fatal frame error and closes the connection under case 4 of [Connection end](framing.md#connection-end) with `Invalid` |
+| Nonmatching `Ack` or `Reject` | Leaves the live flight, credit, and readiness unchanged | Leaves the acknowledged state unchanged | No credit release, base update, or replacement frame |
+
 On subscription end, both ends MUST discard the credit and base for that subscription.
 After complete record validation passes, the Client MUST ignore `Picture` and the Host MUST ignore `Ack` and `Reject` for obsolete subscriptions. A malformed `Ack` or `Reject` for an obsolete watch, such as target zero, fails validation with fatal `Invalid`.
 For an obsolete `watch` in `Input`, `Reply`, or `Unwatch`, the Host MUST return a command failure without any effect.
