@@ -1,0 +1,271 @@
+//go:build linux
+
+package ui
+
+import (
+	"context"
+	"encoding/binary"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/client"
+	wlwire "github.com/gosuda/drher/internal/wayland/wire"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+func TestPaintWorkspaceRendersARGB8888PaletteColorsSplitDividersAndHitZones(t *testing.T) {
+	sb, err := AllocateShmBuffer(960, 600)
+	if err != nil {
+		t.Fatalf("AllocateShmBuffer: %v", err)
+	}
+	defer sb.Close()
+
+	st, err := screen.New(screen.Size{Columns: 32, Rows: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := st.Edit()
+	p.Spans = []screen.Span{{
+		Row:    0,
+		Column: 0,
+		Cells: []screen.Cell{
+			{
+				Cluster: "O",
+				Width:   screen.Narrow,
+				Style:   screen.Style{Foreground: screen.Color{Kind: screen.Palette, RedOrIndex: 2}},
+			},
+			{
+				Cluster: "K",
+				Width:   screen.Narrow,
+				Style:   screen.Style{Background: screen.Color{Kind: screen.Palette, RedOrIndex: 196}},
+			},
+		},
+	}}
+	st, err = screen.Apply(st, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaf3 := client.NodeState{Pane: 3}
+	leaf4 := client.NodeState{Pane: 4}
+	ts := client.TreeState{
+		Scopes: []client.ScopeState{{
+			Layout: 1,
+			Projects: []client.ProjectState{{
+				ID:   1,
+				Name: "/work/drher",
+				Views: []client.ViewState{{
+					ID:   2,
+					Name: "main",
+					Root: client.NodeState{
+						Split:  true,
+						Axis:   0,
+						Ratio:  5000,
+						First:  &leaf3,
+						Second: &leaf4,
+					},
+				}},
+				Panes: []client.PaneState{
+					{
+						ID: 3,
+						Agent: client.AgentState{
+							Run:           1,
+							Name:          "codex",
+							Label:         uint8(agent.NeedsYou),
+							Authenticated: true,
+							Prompt:        client.PromptState{Serial: 1, Kind: 2, Actions: 3, Question: "Run tests?"},
+						},
+					},
+					{ID: 4},
+				},
+			}},
+			Parks: []client.ParkState{{
+				ID: 9, Project: 1, Kind: 0, Target: 5, RemainingMs: 6500,
+				Charge: wire.Counts{Panes: 1, Parks: 1},
+			}},
+		}},
+	}
+
+	cv := sb.Canvas()
+	hits, slots, divs := PaintWorkspace(&cv, GUIState{
+		Width:         960,
+		Height:        600,
+		TargetLabel:   "local",
+		ThemeIndex:    0,
+		LayoutIndex:   0,
+		Tree:          ts,
+		Screens:       map[uint64]client.WatchedPane{3: {Pane: 3, Watch: 1, Revision: 1, Screen: st, Ready: true}},
+		ActiveProject: 1,
+		ActiveView:    2,
+		FocusedPane:   3,
+	})
+	if len(slots) != 2 || slots[0].Pane != 3 || slots[0].TermCols <= 0 || len(divs) != 1 {
+		t.Fatalf("expected 2 pane slots + 1 split divider, got slots=%+v divs=%+v", slots, divs)
+	}
+	div := divs[0]
+	if div.FirstPane != 3 || div.SecondPane != 4 || !div.Contains(div.X+2, div.Y+10) {
+		t.Fatalf("unexpected PixelSplitDivider: %+v", div)
+	}
+	draggedRatio := PixelDividerRatio(div, div.SpanStart+(div.SpanSize*65)/100+4, div.Y+10)
+	if draggedRatio < 6300 || draggedRatio > 6700 {
+		t.Fatalf("PixelDividerRatio(65%%) = %d, want ~6500", draggedRatio)
+	}
+
+	_, draggedSlots, _ := PaintWorkspace(&cv, GUIState{
+		Width:         960,
+		Height:        600,
+		Tree:          ts,
+		ActiveProject: 1,
+		ActiveView:    2,
+		FocusedPane:   3,
+		DragOverrides: map[[2]uint64]uint16{{3, 4}: draggedRatio},
+	})
+	if draggedSlots[0].W <= slots[0].W {
+		t.Fatalf("DragOverrides did not widen slot 0: before=%d after=%d", slots[0].W, draggedSlots[0].W)
+	}
+
+	hasApprove := false
+	hasRestore := false
+	for _, hz := range hits {
+		if hz.Kind == HitApprovePrompt {
+			hasApprove = true
+		}
+		if hz.Kind == HitRestorePark {
+			hasRestore = true
+		}
+	}
+	if !hasApprove || !hasRestore {
+		t.Fatalf("missing interactive hit zones: approve=%v restore=%v (total=%d)", hasApprove, hasRestore, len(hits))
+	}
+	if mapScreenColor(screen.Color{Kind: screen.Palette, RedOrIndex: 196}, GUIThemes[0].Ground, GUIThemes[0]) == GUIThemes[0].Ground {
+		t.Fatal("mapScreenColor dropped screen.Palette index 196")
+	}
+}
+
+func TestKeymapAndModifierTranslationShiftCtrlAndCustomXKB(t *testing.T) {
+	km := NewKeymapState()
+
+	// Shift + C (evdev 42 press, evdev 46 press) -> Commit "C"
+	if _, mapped := km.TranslateKey(42, 1); mapped {
+		t.Fatal("bare Shift press should not emit key event")
+	}
+	evShiftC, ok := km.TranslateKey(46, 1)
+	if !ok || evShiftC.Tag != 3 || string(evShiftC.Commit) != "C" {
+		t.Fatalf("Shift+C = (%+v, %v), want Commit \"C\"", evShiftC, ok)
+	}
+	_, _ = km.TranslateKey(42, 0)
+
+	// Ctrl + C (wl_keyboard.modifiers depressed=4, evdev 46 press) -> KeyC with vt.Ctrl
+	km.UpdateWaylandModifiers(4, 0, 0)
+	evCtrlC, ok := km.TranslateKey(46, 1)
+	if !ok || evCtrlC.Tag != 0 || string(evCtrlC.Key.Key) != "KeyC" || vt.Mods(evCtrlC.Key.Mods)&vt.Ctrl == 0 {
+		t.Fatalf("Ctrl+C = (%+v, %v), want KeyC with vt.Ctrl", evCtrlC, ok)
+	}
+	km.UpdateWaylandModifiers(0, 0, 0)
+
+	// Custom XKB keymap remapping <AD01> (XKB 24 -> evdev 16, normally 'q') to [ a, A ] (AZERTY)
+	km.LoadXKBKeymap("xkb_keycodes {\n <AD01> = 24;\n};\nxkb_symbols {\n key <AD01> { [ a, A ] };\n};\n")
+	evRemap, ok := km.TranslateKey(16, 1)
+	if !ok || evRemap.Tag != 3 || string(evRemap.Commit) != "a" {
+		t.Fatalf("AZERTY remapped evdev 16 = (%+v, %v), want Commit \"a\"", evRemap, ok)
+	}
+}
+
+func TestKeymapFocusChangesAndCompositorAuthorityClearStuckModifiers(t *testing.T) {
+	km := NewKeymapState()
+
+	// Hold physical Ctrl (evdev 29), switch windows (ResetFocus), return with no modifiers.
+	_, _ = km.TranslateKey(29, 1)
+	km.ResetFocus()
+	km.UpdateWaylandModifiers(0, 0, 0)
+	evPlain, ok := km.TranslateKey(46, 1)
+	if !ok || evPlain.Tag != 3 || string(evPlain.Commit) != "c" {
+		t.Fatalf("after focus leave + release elsewhere, 'c' = (%+v, %v), want plain Commit \"c\"", evPlain, ok)
+	}
+
+	// Hold physical Ctrl again, then receive authoritative compositor modifiers=0 directly.
+	_, _ = km.TranslateKey(29, 1)
+	km.UpdateWaylandModifiers(0, 0, 0)
+	evPlain2, ok := km.TranslateKey(46, 1)
+	if !ok || evPlain2.Tag != 3 || string(evPlain2.Commit) != "c" {
+		t.Fatalf("after compositor modifiers=0, 'c' = (%+v, %v), want plain Commit \"c\"", evPlain2, ok)
+	}
+
+	// Enter window with Shift (evdev 42) already held in wl_keyboard.enter keys array.
+	var enterKeys [4]byte
+	binary.NativeEndian.PutUint32(enterKeys[:], 42)
+	km.SyncEnteredKeys(enterKeys[:])
+	evUpper, ok := km.TranslateKey(46, 1)
+	if !ok || evUpper.Tag != 3 || string(evUpper.Commit) != "C" {
+		t.Fatalf("after enter with Shift held, 'c' = (%+v, %v), want Commit \"C\"", evUpper, ok)
+	}
+}
+
+func TestWindowClientSideKeyRepeatRateDelayReleaseAndFocusLoss(t *testing.T) {
+	w := newWindow(nil, WindowConfig{}, -1)
+	defer w.cleanup()
+
+	ctx := context.Background()
+	t0 := time.Now()
+
+	// Configure compositor repeat_info: 20 keys/sec (50ms step), 300ms delay.
+	_ = w.onKeyboardEvent(ctx, wlwire.ReceivedEvent{
+		Interface: "wl_keyboard",
+		Name:      "repeat_info",
+		Args:      []wlwire.Value{{Num: 20}, {Num: 300}},
+	})
+	if w.repeatRate != 20 || w.repeatDelayMs != 300 {
+		t.Fatalf("repeat_info = (%d, %d), want (20, 300)", w.repeatRate, w.repeatDelayMs)
+	}
+
+	// Bare modifier press (Ctrl = 29) must not arm key repeat.
+	w.handleRawKeyEvent(ctx, 29, 1, t0)
+	if w.repeatActive {
+		t.Fatal("modifier key press must not arm key repeat")
+	}
+	w.handleRawKeyEvent(ctx, 29, 0, t0)
+
+	// Press Backspace (evdev 14): arms repeat at t0 + 300ms.
+	w.handleRawKeyEvent(ctx, 14, 1, t0)
+	if !w.repeatActive || w.repeatEvdev != 14 {
+		t.Fatalf("expected Backspace repeat armed, got active=%v evdev=%d", w.repeatActive, w.repeatEvdev)
+	}
+	if got := w.nextPollTimeoutMs(t0.Add(290*time.Millisecond), 25); got != 10 {
+		t.Fatalf("nextPollTimeoutMs(10ms remaining) = %d, want 10", got)
+	}
+	w.fireDueKeyRepeats(ctx, t0.Add(305*time.Millisecond))
+	if !w.repeatNext.Equal(t0.Add(350 * time.Millisecond)) {
+		t.Fatalf("repeatNext after first repeat = %v, want %v", w.repeatNext, t0.Add(350*time.Millisecond))
+	}
+
+	// Releasing Backspace stops repeat.
+	w.handleRawKeyEvent(ctx, 14, 0, t0.Add(360*time.Millisecond))
+	if w.repeatActive {
+		t.Fatal("releasing held key must stop repeat")
+	}
+
+	// Press ArrowLeft (evdev 105), then lose keyboard focus ("leave"): stops repeat and clears held Ctrl.
+	w.handleRawKeyEvent(ctx, 29, 1, t0)
+	w.handleRawKeyEvent(ctx, 105, 1, t0)
+	if !w.repeatActive {
+		t.Fatal("expected ArrowLeft repeat armed")
+	}
+	_ = w.onKeyboardEvent(ctx, wlwire.ReceivedEvent{Interface: "wl_keyboard", Name: "leave"})
+	if w.repeatActive {
+		t.Fatal("wl_keyboard.leave must stop key repeat")
+	}
+	evAfterLeave, ok := w.keymap.TranslateKey(46, 1)
+	if !ok || evAfterLeave.Tag != 3 || string(evAfterLeave.Commit) != "c" {
+		t.Fatalf("wl_keyboard.leave did not clear held Ctrl: (%+v, %v)", evAfterLeave, ok)
+	}
+
+	// Rate = 0 disables client-side key repeat per Wayland protocol.
+	w.setRepeatInfo(0, 300)
+	w.handleRawKeyEvent(ctx, 14, 1, t0)
+	if w.repeatActive {
+		t.Fatal("rate=0 must disable client-side key repeat")
+	}
+}

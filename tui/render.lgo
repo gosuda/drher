@@ -1,0 +1,794 @@
+package tui
+
+import (
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+)
+
+// ParkReceipt records when a ParkState snapshot arrived so local countdowns tick smoothly.
+type ParkReceipt struct {
+	InitialMs  uint16
+	ReceivedAt time.Time
+}
+
+// ParkRemainingMs computes the remaining reservation milliseconds locally from receipt time.
+func ParkRemainingMs(pk client.ParkState, receipts map[uint64]ParkReceipt, now time.Time) int {
+	if receipts == nil || now.IsZero() {
+		return int(pk.RemainingMs)
+	}
+	rec, ok := receipts[pk.ID]
+	if !ok || rec.ReceivedAt.IsZero() {
+		return int(pk.RemainingMs)
+	}
+	elapsed := now.Sub(rec.ReceivedAt).Milliseconds()
+	if elapsed <= 0 {
+		return int(rec.InitialMs)
+	}
+	return int(max(int64(rec.InitialMs)-elapsed, 0))
+}
+
+// ViewModel captures the immutable state needed to compose one TUI frame.
+type ViewModel struct {
+	Cols          int
+	Rows          int
+	TargetLabel   string
+	ThemeIndex    int
+	LayoutMode    LayoutMode
+	Tree          client.TreeState
+	Screens       map[uint64]client.WatchedPane
+	ActiveProject uint64
+	ActiveView    uint64
+	FocusedPane   uint64
+	PrefixArmed   bool
+	PaletteOpen   bool
+	PaletteQuery  string
+	ScrollMode    bool
+	ScrollLines   []string
+	StatusToast   string
+	Now           time.Time
+	ParkReceipts  map[uint64]ParkReceipt
+	DragOverrides map[[2]uint64]uint16
+	ActiveDrag    [2]uint64
+}
+
+type PaletteItem struct {
+	Key   string
+	Title string
+	Hint  string
+}
+
+var PaletteCatalog = [...]PaletteItem{
+	{"split-right", "Split Active Pane Right", "Ctrl+B %"},
+	{"split-down", "Split Active Pane Down", "Ctrl+B \""},
+	{"new-view", "New Workspace View", "Ctrl+B c"},
+	{"park-pane", "Park Active Pane (8s Undo)", "Ctrl+B x"},
+	{"restore-park", "Restore Latest Parked Subtree", "Ctrl+B u"},
+	{"approve-agent", "Approve / Reply to Agent Prompt", "Ctrl+B y"},
+	{"reject-agent", "Reject Agent Prompt", "Ctrl+B N"},
+	{"mark-seen", "Acknowledge Agent Completion", "Ctrl+B m"},
+	{"scrollback", "Inspect Scrollback History", "Ctrl+B ["},
+	{"cycle-layout", "Cycle Layout (Rail/Tiles/Studio/Focus)", "Ctrl+B l"},
+	{"cycle-theme", "Cycle Studio Color Theme", "Ctrl+B t"},
+	{"detach", "Detach Client Cleanly", "Ctrl+B d"},
+}
+
+// PaneTerminalRect returns the available terminal cell area inside pb after
+// reserving one bottom row when an active NeedsYou prompt banner is displayed.
+func PaneTerminalRect(pb PaneBox, ps client.PaneState) Rect {
+	promptRows := 0
+	needsYou := agent.Label(ps.Agent.Label) == agent.NeedsYou && ps.Agent.Run != 0
+	if needsYou && ps.Agent.Prompt.Serial != 0 && pb.Inner.H >= 3 {
+		promptRows = 1
+	}
+	return Rect{
+		X: pb.Inner.X,
+		Y: pb.Inner.Y,
+		W: pb.Inner.W,
+		H: max(pb.Inner.H-promptRows, 0),
+	}
+}
+
+// RenderFrame produces a flicker-free synchronized-output ANSI frame.
+func RenderFrame(vm ViewModel) []byte {
+	th := Themes[vm.ThemeIndex%len(Themes)]
+	pr, vw, hasView := activeProjectAndView(vm.Tree, vm.ActiveProject, vm.ActiveView)
+	ly := ComputeLayoutWithOverrides(vm.Cols, vm.Rows, vm.LayoutMode, vw, hasView, vm.FocusedPane, vm.DragOverrides)
+
+	buf := make([]byte, 0, vm.Cols*vm.Rows*12)
+	buf = append(buf, "\x1b[?2026h\x1b[?25l"...)
+	buf = renderTopChrome(buf, vm, th, pr)
+	if ly.Rail.W > 0 {
+		buf = renderRail(buf, vm, th, ly.Rail)
+	}
+	buf = renderCanvas(buf, vm, th, ly, pr, hasView)
+	buf = renderBottomBar(buf, vm, th, ly.BottomBar, pr)
+	if vm.PaletteOpen {
+		buf = renderPaletteModal(buf, vm, th)
+	}
+	buf = appendCursorOverlay(buf, vm, ly)
+	buf = append(buf, "\x1b[0m\x1b[?2026l"...)
+	return buf
+}
+
+func activeProjectAndView(ts client.TreeState, projID, viewID uint64) (client.ProjectState, client.ViewState, bool) {
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			if projID == 0 || pr.ID == projID {
+				for _, vw := range pr.Views {
+					if viewID == 0 || vw.ID == viewID {
+						return pr, vw, true
+					}
+				}
+				if len(pr.Views) > 0 {
+					return pr, pr.Views[0], true
+				}
+				return pr, client.ViewState{}, false
+			}
+		}
+	}
+	for _, sc := range ts.Scopes {
+		if len(sc.Projects) > 0 {
+			pr := sc.Projects[0]
+			if len(pr.Views) > 0 {
+				return pr, pr.Views[0], true
+			}
+			return pr, client.ViewState{}, false
+		}
+	}
+	return client.ProjectState{}, client.ViewState{}, false
+}
+
+func renderTopChrome(dst []byte, vm ViewModel, th Theme, activeProj client.ProjectState) []byte {
+	dst = appendCup(dst, 1, 1)
+	dst = appendBG(dst, th.Elevated)
+	dst = appendFG(dst, th.Focus)
+	hostTag := vm.TargetLabel
+	if hostTag == "" {
+		hostTag = "local"
+	}
+	left := " ◆ drher @" + hostTag + " │ "
+	if activeProj.ID != 0 {
+		left += sanitizeChrome(filepath.Base(activeProj.Name))
+		for _, vw := range activeProj.Views {
+			if vw.ID == vm.ActiveView || (vm.ActiveView == 0 && len(activeProj.Views) > 0 && vw.ID == activeProj.Views[0].ID) {
+				left += " [" + viewDisplayName(vw) + "]"
+			} else {
+				left += "  " + viewDisplayName(vw) + " "
+			}
+		}
+	} else {
+		left += "no open projects"
+	}
+	needsYou, parks := countAttention(vm.Tree)
+	right := " "
+	if needsYou > 0 {
+		right += "▲ " + strconv.Itoa(needsYou) + " NeedsYou │ "
+	}
+	if parks > 0 {
+		right += "⟲ " + strconv.Itoa(parks) + " Parked │ "
+	}
+	right += vm.LayoutMode.String() + " · " + th.Name + " "
+	return appendPaddedBar(dst, left, right, vm.Cols, th.Ink, th.Focus, th.Elevated)
+}
+
+func countAttention(ts client.TreeState) (needsYou int, parks int) {
+	for _, sc := range ts.Scopes {
+		parks += len(sc.Parks)
+		for _, pr := range sc.Projects {
+			for _, pn := range pr.Panes {
+				if agent.Label(pn.Agent.Label) == agent.NeedsYou && pn.Agent.Run != 0 {
+					needsYou++
+				}
+			}
+		}
+	}
+	return needsYou, parks
+}
+
+func renderRail(dst []byte, vm ViewModel, th Theme, box Rect) []byte {
+	lines := buildRailLines(vm, box.W-1)
+	for row := range box.H {
+		dst = appendCup(dst, box.Y+row+1, box.X+1)
+		dst = appendBG(dst, th.Surface)
+		text := ""
+		fg := th.Muted
+		if row < len(lines) {
+			text = lines[row].text
+			fg = lines[row].color(th)
+		}
+		dst = appendFG(dst, fg)
+		dst = appendFixedCells(dst, text, box.W-1)
+		dst = appendFG(dst, th.Border)
+		dst = append(dst, "│"...)
+	}
+	return dst
+}
+
+type railLine struct {
+	text string
+	role uint8
+}
+
+func (l railLine) color(th Theme) RGB {
+	switch l.role {
+	case 1:
+		return th.Focus
+	case 2:
+		return th.Ink
+	case 3:
+		return th.NeedsYou
+	case 4:
+		return th.ParkAccent
+	default:
+		return th.Muted
+	}
+}
+
+func buildRailLines(vm ViewModel, width int) []railLine {
+	var out []railLine
+	out = append(out, railLine{text: " WORKTREES & THREADS", role: 1})
+	for _, sc := range vm.Tree.Scopes {
+		for _, pr := range sc.Projects {
+			prefix := " ▸ "
+			role := uint8(2)
+			if pr.ID == vm.ActiveProject {
+				prefix = " ▾ "
+				role = 1
+			}
+			name := sanitizeChrome(filepath.Base(pr.Name))
+			if name == "" || name == "." {
+				name = sanitizeChrome(pr.Name)
+			}
+			out = append(out, railLine{text: truncateRunes(prefix+name, width), role: role})
+			for _, pn := range pr.Panes {
+				out = append(out, formatRailPaneLine(pn, vm.FocusedPane, width))
+			}
+		}
+		if len(sc.Parks) > 0 {
+			out = append(out, railLine{text: "", role: 0})
+			out = append(out, railLine{text: " PARKED (8s UNDO)", role: 4})
+			for _, pk := range sc.Parks {
+				remMs := ParkRemainingMs(pk, vm.ParkReceipts, vm.Now)
+				secs := strconv.Itoa(remMs/1000) + "." + strconv.Itoa((remMs%1000)/100) + "s"
+				line := "   ⟲ park-" + strconv.FormatUint(pk.ID&((1<<20)-1), 10) + " (" + secs + ")"
+				out = append(out, railLine{text: truncateRunes(line, width), role: 4})
+			}
+		}
+	}
+	return out
+}
+
+func formatRailPaneLine(pn client.PaneState, focused uint64, width int) railLine {
+	mark := "   · "
+	role := uint8(0)
+	if pn.ID == focused {
+		mark = "   ● "
+		role = 2
+	}
+	badge := agentShortBadge(pn.Agent)
+	if agent.Label(pn.Agent.Label) == agent.NeedsYou && pn.Agent.Run != 0 {
+		role = 3
+	}
+	label := mark + "pane-" + strconv.FormatUint(pn.ID&((1<<20)-1), 10)
+	if badge != "" {
+		label += " " + badge
+	}
+	return railLine{text: truncateRunes(label, width), role: role}
+}
+
+func renderCanvas(dst []byte, vm ViewModel, th Theme, ly WorkspaceLayout, pr client.ProjectState, hasView bool) []byte {
+	if !hasView || len(ly.Panes) == 0 {
+		for row := range ly.Canvas.H {
+			dst = appendCup(dst, ly.Canvas.Y+row+1, ly.Canvas.X+1)
+			dst = appendBG(dst, th.Ground)
+			dst = appendFG(dst, th.Muted)
+			msg := ""
+			if row == ly.Canvas.H/2 {
+				msg = "  No active view — press Ctrl+B c or run `drher open <folder>`"
+			}
+			dst = appendFixedCells(dst, msg, ly.Canvas.W)
+		}
+		return dst
+	}
+	paneMap := make(map[uint64]client.PaneState, len(pr.Panes))
+	for _, p := range pr.Panes {
+		paneMap[p.ID] = p
+	}
+	for _, pb := range ly.Panes {
+		pState, _ := paneMap[pb.Pane]
+		dst = renderPaneBox(dst, vm, th, pb, pState)
+	}
+	return renderSplitDividers(dst, vm, th, ly.Dividers)
+}
+
+func renderSplitDividers(dst []byte, vm ViewModel, th Theme, divs []SplitDivider) []byte {
+	for _, div := range divs {
+		active := vm.ActiveDrag == [2]uint64{div.FirstPane, div.SecondPane}
+		col := th.Muted
+		if active {
+			col = th.Focus
+		}
+		if div.Axis == 0 {
+			midY := div.Hit.Y + div.Hit.H/2
+			if active {
+				for y := div.Hit.Y; y < div.Hit.Y+div.Hit.H; y++ {
+					dst = appendCup(dst, y+1, div.Hit.X+1)
+					dst = appendBG(dst, th.Ground)
+					dst = appendFG(dst, col)
+					dst = append(dst, "┃"...)
+				}
+			} else if div.Hit.H >= 3 {
+				dst = appendCup(dst, midY+1, div.Hit.X+1)
+				dst = appendBG(dst, th.Ground)
+				dst = appendFG(dst, col)
+				dst = append(dst, "║"...)
+			}
+		} else {
+			midX := div.Hit.X + div.Hit.W/2
+			if active {
+				dst = appendCup(dst, div.Hit.Y+1, div.Hit.X+1)
+				dst = appendBG(dst, th.Ground)
+				dst = appendFG(dst, col)
+				for range div.Hit.W {
+					dst = append(dst, "━"...)
+				}
+			} else if div.Hit.W >= 6 {
+				dst = appendCup(dst, div.Hit.Y+1, midX)
+				dst = appendBG(dst, th.Ground)
+				dst = appendFG(dst, col)
+				dst = append(dst, "═══"...)
+			}
+		}
+	}
+	return dst
+}
+
+func renderPaneBox(dst []byte, vm ViewModel, th Theme, pb PaneBox, ps client.PaneState) []byte {
+	focused := pb.Pane == vm.FocusedPane
+	needsYou := agent.Label(ps.Agent.Label) == agent.NeedsYou && ps.Agent.Run != 0
+	borderColor := th.Border
+	if needsYou {
+		borderColor = th.NeedsYou
+	} else if focused {
+		borderColor = th.Focus
+	}
+	dst = renderPaneFrame(dst, pb.Outer, th, borderColor, focused, ps)
+	if pb.Inner.W <= 0 || pb.Inner.H <= 0 {
+		return dst
+	}
+	if focused && vm.ScrollMode && len(vm.ScrollLines) > 0 {
+		return renderScrollbackBody(dst, pb.Inner, th, vm.ScrollLines)
+	}
+	wp, ok := vm.Screens[pb.Pane]
+	termRect := PaneTerminalRect(pb, ps)
+	if !ok || !wp.Ready {
+		dst = renderBlankTerminal(dst, termRect, th, "  synchronizing picture...")
+	} else {
+		dst = renderScreenCells(dst, termRect, th, wp.Screen)
+	}
+	if termRect.H < pb.Inner.H {
+		dst = renderInlinePromptBanner(dst, pb.Inner.X, pb.Inner.Y+pb.Inner.H-1, pb.Inner.W, th, ps.Agent)
+	}
+	return dst
+}
+
+func renderPaneFrame(dst []byte, box Rect, th Theme, border RGB, focused bool, ps client.PaneState) []byte {
+	if box.W < 2 || box.H < 2 {
+		return dst
+	}
+	tl, tr, bl, br, hz, vtBar := "╭", "╮", "╰", "╯", "─", "│"
+	if focused {
+		tl, tr, bl, br, hz, vtBar = "┏", "┓", "┗", "┛", "━", "┃"
+	}
+	title := " pane-" + strconv.FormatUint(ps.ID&((1<<20)-1), 10) + " "
+	if badge := agentHeaderPill(ps.Agent); badge != "" {
+		title += "· " + badge + " "
+	}
+	if ps.Status == 1 {
+		title += "[EXITED] "
+	}
+	dst = appendCup(dst, box.Y+1, box.X+1)
+	dst = appendBG(dst, th.Ground)
+	dst = appendFG(dst, border)
+	dst = append(dst, tl...)
+	titleRunes := []rune(truncateRunes(title, max(box.W-2, 0)))
+	dst = appendFG(dst, th.Ink)
+	dst = append(dst, string(titleRunes)...)
+	dst = appendFG(dst, border)
+	for range max(box.W-2-len(titleRunes), 0) {
+		dst = append(dst, hz...)
+	}
+	dst = append(dst, tr...)
+
+	for r := 1; r < box.H-1; r++ {
+		dst = appendCup(dst, box.Y+r+1, box.X+1)
+		dst = appendBG(dst, th.Ground)
+		dst = appendFG(dst, border)
+		dst = append(dst, vtBar...)
+		dst = appendCup(dst, box.Y+r+1, box.X+box.W)
+		dst = append(dst, vtBar...)
+	}
+	dst = appendCup(dst, box.Y+box.H, box.X+1)
+	dst = appendBG(dst, th.Ground)
+	dst = appendFG(dst, border)
+	dst = append(dst, bl...)
+	for range box.W - 2 {
+		dst = append(dst, hz...)
+	}
+	return append(dst, br...)
+}
+
+func renderScreenCells(dst []byte, rect Rect, th Theme, st screen.State) []byte {
+	sz := st.Size()
+	for r := range rect.H {
+		dst = appendCup(dst, rect.Y+r+1, rect.X+1)
+		if r >= sz.Rows {
+			dst = appendBG(dst, th.Ground)
+			dst = appendFG(dst, th.Ink)
+			dst = appendFixedCells(dst, "", rect.W)
+			continue
+		}
+		rowCells := st.Row(r)
+		col := 0
+		for col < rect.W {
+			if col >= len(rowCells) {
+				dst = append(dst, "\x1b[0m"...)
+				dst = appendBG(dst, th.Ground)
+				dst = appendFG(dst, th.Ink)
+				dst = append(dst, ' ')
+				col++
+				continue
+			}
+			cell := rowCells[col]
+			if cell.Width == screen.WideTail {
+				dst = appendCellSGR(dst, cell.Style, th)
+				dst = append(dst, ' ')
+				col++
+				continue
+			}
+			dst = appendCellSGR(dst, cell.Style, th)
+			if cell.Width == screen.WideHead {
+				if col+1 >= rect.W {
+					dst = append(dst, ' ')
+					col++
+					continue
+				}
+				if cell.Cluster == "" {
+					dst = append(dst, "  "...)
+				} else {
+					dst = append(dst, sanitizeCluster(cell.Cluster)...)
+				}
+				col += 2
+				continue
+			}
+			if cell.Cluster == "" {
+				dst = append(dst, ' ')
+			} else {
+				dst = append(dst, sanitizeCluster(cell.Cluster)...)
+			}
+			col++
+		}
+	}
+	return dst
+}
+
+func appendCellSGR(dst []byte, st screen.Style, th Theme) []byte {
+	dst = append(dst, "\x1b[0m"...)
+	if st.Attributes&screen.Bold != 0 {
+		dst = append(dst, "\x1b[1m"...)
+	}
+	if st.Attributes&screen.Faint != 0 {
+		dst = append(dst, "\x1b[2m"...)
+	}
+	if st.Attributes&screen.Italic != 0 {
+		dst = append(dst, "\x1b[3m"...)
+	}
+	if st.Underline != screen.NoUnderline {
+		dst = append(dst, "\x1b[4m"...)
+	}
+	if st.Attributes&screen.Inverse != 0 {
+		dst = append(dst, "\x1b[7m"...)
+	}
+	dst = appendScreenColor(dst, st.Foreground, true, th.Ink)
+	return appendScreenColor(dst, st.Background, false, th.Ground)
+}
+
+func appendScreenColor(dst []byte, c screen.Color, fg bool, fallback RGB) []byte {
+	switch c.Kind {
+	case screen.Palette:
+		if fg {
+			dst = append(dst, "\x1b[38;5;"...)
+		} else {
+			dst = append(dst, "\x1b[48;5;"...)
+		}
+		dst = strconv.AppendUint(dst, uint64(c.RedOrIndex), 10)
+		return append(dst, 'm')
+	case screen.RGB:
+		rgb := RGB{c.RedOrIndex, c.Green, c.Blue}
+		if fg {
+			return appendFG(dst, rgb)
+		}
+		return appendBG(dst, rgb)
+	default:
+		if fg {
+			return appendFG(dst, fallback)
+		}
+		return appendBG(dst, fallback)
+	}
+}
+
+func renderInlinePromptBanner(dst []byte, x, y, w int, th Theme, ag client.AgentState) []byte {
+	dst = appendCup(dst, y+1, x+1)
+	dst = appendBG(dst, th.NeedsYou)
+	dst = appendFG(dst, RGB{16, 18, 22})
+	auth := ""
+	if ag.Authenticated {
+		auth = "[AUTH] "
+	}
+	q := sanitizeChrome(ag.Prompt.Question)
+	if q == "" {
+		q = "Agent awaits confirmation"
+	}
+	text := " ▲ " + auth + q + "  │ [Ctrl+B y] Approve  [Ctrl+B N] Reject "
+	return appendFixedCells(dst, text, w)
+}
+
+func renderScrollbackBody(dst []byte, rect Rect, th Theme, lines []string) []byte {
+	start := max(len(lines)-rect.H, 0)
+	for r := range rect.H {
+		dst = appendCup(dst, rect.Y+r+1, rect.X+1)
+		dst = appendBG(dst, th.Surface)
+		dst = appendFG(dst, th.Ink)
+		line := ""
+		if start+r < len(lines) {
+			line = lines[start+r]
+		}
+		dst = appendFixedCells(dst, line, rect.W)
+	}
+	return dst
+}
+
+func renderBlankTerminal(dst []byte, rect Rect, th Theme, msg string) []byte {
+	for r := range rect.H {
+		dst = appendCup(dst, rect.Y+r+1, rect.X+1)
+		dst = appendBG(dst, th.Ground)
+		dst = appendFG(dst, th.Muted)
+		txt := ""
+		if r == rect.H/2 {
+			txt = msg
+		}
+		dst = appendFixedCells(dst, txt, rect.W)
+	}
+	return dst
+}
+
+func renderBottomBar(dst []byte, vm ViewModel, th Theme, bar Rect, _ client.ProjectState) []byte {
+	dst = appendCup(dst, bar.Y+1, bar.X+1)
+	dst = appendBG(dst, th.Elevated)
+	left := " ^B p Palette │ ^B %/\" Split │ Drag Borders Resize │ ^B x Park │ ^B l Layout │ ^B d Detach"
+	if vm.PrefixArmed {
+		left = " [PREFIX ^B]  p:Palette  %:Right  \":Down  c:View  x:Park  u:Undo  y:Approve  [:History  d:Detach"
+	} else if vm.ScrollMode {
+		left = " [SCROLLBACK]  Esc/q:Exit History"
+	} else if vm.StatusToast != "" {
+		left = " ◆ " + sanitizeChrome(vm.StatusToast)
+	}
+	right := latestParkSummary(vm)
+	return appendPaddedBar(dst, left, right, bar.W, th.Muted, th.ParkAccent, th.Elevated)
+}
+
+func latestParkSummary(vm ViewModel) string {
+	for _, sc := range vm.Tree.Scopes {
+		if len(sc.Parks) > 0 {
+			pk := sc.Parks[len(sc.Parks)-1]
+			remMs := ParkRemainingMs(pk, vm.ParkReceipts, vm.Now)
+			secs := strconv.Itoa(remMs/1000) + "." + strconv.Itoa((remMs%1000)/100) + "s"
+			return " ⟲ Parked (" + secs + " left) — ^B u Restore "
+		}
+	}
+	return " v1 wire · 64-window "
+}
+
+func renderPaletteModal(dst []byte, vm ViewModel, th Theme) []byte {
+	modalW := min(max(vm.Cols-8, 32), 68)
+	matches := filterPalette(vm.PaletteQuery)
+	modalH := min(len(matches)+4, max(vm.Rows-2, 5))
+	startX := max((vm.Cols-modalW)/2, 0)
+	startY := max((vm.Rows-modalH)/2, 1)
+
+	for r := range modalH {
+		dst = appendCup(dst, startY+r+1, startX+1)
+		dst = appendBG(dst, th.Elevated)
+		if r == 0 {
+			dst = appendFG(dst, th.Focus)
+			dst = appendFixedCells(dst, " ⌘ Command Palette — > "+sanitizeChrome(vm.PaletteQuery), modalW)
+			continue
+		}
+		if r == modalH-1 {
+			dst = appendFG(dst, th.Muted)
+			dst = appendFixedCells(dst, " Enter:Run top match · Esc:Close", modalW)
+			continue
+		}
+		idx := r - 1
+		if idx < len(matches) {
+			it := matches[idx]
+			fg := th.Ink
+			prefix := "   "
+			if idx == 0 {
+				fg = th.Focus
+				prefix = " ▸ "
+			}
+			dst = appendFG(dst, fg)
+			dst = appendFixedCells(dst, prefix+it.Title+"  ("+it.Hint+")", modalW)
+		} else {
+			dst = appendFixedCells(dst, "", modalW)
+		}
+	}
+	return dst
+}
+
+func filterPalette(query string) []PaletteItem {
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]PaletteItem, 0, len(PaletteCatalog))
+	for _, it := range PaletteCatalog {
+		if q == "" || strings.Contains(strings.ToLower(it.Title), q) || strings.Contains(it.Key, q) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func appendCursorOverlay(dst []byte, vm ViewModel, ly WorkspaceLayout) []byte {
+	if vm.PaletteOpen || vm.ScrollMode {
+		return dst
+	}
+	for _, pb := range ly.Panes {
+		if pb.Pane != vm.FocusedPane {
+			continue
+		}
+		wp, ok := vm.Screens[pb.Pane]
+		if !ok || !wp.Ready {
+			return dst
+		}
+		ps, _, _, _ := vm.Tree.FindPane(pb.Pane)
+		termRect := PaneTerminalRect(pb, ps)
+		cur := wp.Screen.Metadata().Cursor
+		if !cur.Visible || cur.Column >= termRect.W || cur.Row >= termRect.H {
+			return dst
+		}
+		dst = appendCup(dst, termRect.Y+cur.Row+1, termRect.X+cur.Column+1)
+		return append(dst, "\x1b[?25h"...)
+	}
+	return dst
+}
+
+func agentShortBadge(ag client.AgentState) string {
+	switch agent.Label(ag.Label) {
+	case agent.NeedsYou:
+		if ag.Run == 0 {
+			return ""
+		}
+		return "▲WAIT"
+	case agent.Working:
+		return "◆work"
+	case agent.Done:
+		return "✓done"
+	case agent.Quiet:
+		if ag.Run == 0 {
+			return ""
+		}
+		return "·quiet"
+	case agent.Exited:
+		return "✕exit"
+	default:
+		return ""
+	}
+}
+
+func agentHeaderPill(ag client.AgentState) string {
+	name := sanitizeChrome(ag.Name)
+	if name == "" {
+		name = "agent"
+	}
+	auth := ""
+	if ag.Authenticated {
+		auth = "✓"
+	}
+	switch agent.Label(ag.Label) {
+	case agent.NeedsYou:
+		if ag.Run == 0 {
+			return ""
+		}
+		return name + auth + ":NEEDS-YOU"
+	case agent.Working:
+		return name + auth + ":WORKING"
+	case agent.Done:
+		return name + auth + ":DONE"
+	case agent.Quiet:
+		if ag.Run == 0 {
+			return ""
+		}
+		return name + auth + ":QUIET"
+	case agent.Exited:
+		return name + auth + ":EXITED"
+	default:
+		return ""
+	}
+}
+
+func viewDisplayName(vw client.ViewState) string {
+	n := sanitizeChrome(vw.Name)
+	if n == "" {
+		return "view-" + strconv.FormatUint(vw.ID&((1<<16)-1), 10)
+	}
+	return n
+}
+
+func sanitizeChrome(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0x20 && r != 0x7f && !(r >= 0x80 && r <= 0x9f) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func sanitizeCluster(s string) string {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return " "
+		}
+	}
+	return s
+}
+
+func truncateRunes(s string, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxCols {
+		return s
+	}
+	if maxCols == 1 {
+		return "…"
+	}
+	return string(runes[:maxCols-1]) + "…"
+}
+
+func appendFixedCells(dst []byte, s string, width int) []byte {
+	if width <= 0 {
+		return dst
+	}
+	clipped := []rune(truncateRunes(s, width))
+	dst = append(dst, string(clipped)...)
+	for range max(width-len(clipped), 0) {
+		dst = append(dst, ' ')
+	}
+	return dst
+}
+
+func appendPaddedBar(dst []byte, left, right string, width int, leftFG, rightFG, bg RGB) []byte {
+	if width <= 0 {
+		return dst
+	}
+	rRunes := []rune(right)
+	if len(rRunes) >= width {
+		dst = appendBG(dst, bg)
+		dst = appendFG(dst, rightFG)
+		return appendFixedCells(dst, right, width)
+	}
+	availLeft := width - len(rRunes)
+	dst = appendBG(dst, bg)
+	dst = appendFG(dst, leftFG)
+	dst = appendFixedCells(dst, left, availLeft)
+	dst = appendFG(dst, rightFG)
+	return append(dst, string(rRunes)...)
+}

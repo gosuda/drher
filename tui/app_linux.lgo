@@ -1,0 +1,1047 @@
+//go:build linux
+
+package tui
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+const escapeIdleTimeout = 35 * time.Millisecond
+
+type pendingProportion struct {
+	first  uint64
+	second uint64
+	ratio  uint16
+	valid  bool
+}
+
+// Options configures an interactive TUI attachment session.
+type Options struct {
+	TargetLabel   string
+	InitialFolder string
+	Stdin         *os.File?
+	Stdout        *os.File?
+}
+
+// IsTerminal reports whether f refers to a live character terminal device.
+func IsTerminal(f *os.File?) bool {
+	if f == nil {
+		return false
+	}
+	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+	return err == nil
+}
+
+type App struct {
+	peer   *client.Peer
+	opts   Options
+	inFD   int
+	outFD  int
+	redraw chan struct{}
+	bgWg   sync.WaitGroup
+
+	mu             sync.Mutex
+	decoder        InputDecoder
+	cols           int
+	rows           int
+	themeIdx       int
+	layoutMode     LayoutMode
+	activeProj     uint64
+	activeView     uint64
+	focusedPane    uint64
+	prefixArmed    bool
+	paletteOpen    bool
+	paletteText    string
+	scrollMode     bool
+	scrollLines    []string
+	toast          string
+	watches        map[uint64]uint64
+	watchInFlight  map[uint64]bool
+	resizeInFlight map[uint64]bool
+	desiredSizes   map[uint64]wire.Size
+	lastTreeSeq    uint64
+	parkReceipts   map[uint64]ParkReceipt
+
+	dragActive    bool
+	dragDiv       SplitDivider
+	dragOverrides map[[2]uint64]uint16
+	propInFlight  bool
+	propPending   pendingProportion
+}
+
+// Run enters raw alternate-screen mode with SGR mouse tracking on opts.Stdin/Stdout
+// and drives peer until the user detaches or the connection ends.
+func Run(ctx context.Context, peer *client.Peer, opts Options) error {
+	inFile := os.Stdin
+	if customIn := opts.Stdin; customIn != nil {
+		inFile = customIn
+	}
+	outFile := os.Stdout
+	if customOut := opts.Stdout; customOut != nil {
+		outFile = customOut
+	}
+	inFD := int(inFile.Fd())
+	outFD := int(outFile.Fd())
+	origTermios, err := enterRawMode(inFD)
+	if err != nil {
+		return err
+	}
+	defer restoreRawMode(inFD, origTermios)
+
+	_, _ = io.WriteString(outFile, "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J")
+	defer func() {
+		_, _ = io.WriteString(outFile, "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l")
+	}()
+
+	cols, rows := queryWinSize(outFD)
+	app := &App{
+		peer:           peer,
+		opts:           opts,
+		inFD:           inFD,
+		outFD:          outFD,
+		redraw:         make(chan struct{}, 1),
+		cols:           cols,
+		rows:           rows,
+		layoutMode:     LayoutRail,
+		watches:        make(map[uint64]uint64),
+		watchInFlight:  make(map[uint64]bool),
+		resizeInFlight: make(map[uint64]bool),
+		desiredSizes:   make(map[uint64]wire.Size),
+		parkReceipts:   make(map[uint64]ParkReceipt),
+		dragOverrides:  make(map[[2]uint64]uint16),
+	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer func() {
+		runCancel()
+		app.bgWg.Wait()
+	}()
+
+	if err := app.bootstrap(runCtx); err != nil {
+		return err
+	}
+	return app.eventLoop(runCtx, outFile)
+}
+
+func enterRawMode(fd int) (*unix.Termios, error) {
+	orig, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
+		return nil, err
+	}
+	raw := *orig
+	raw.Iflag &^= unix.BRKINT | unix.ICRNL | unix.INPCK | unix.ISTRIP | unix.IXON
+	raw.Oflag &^= unix.OPOST
+	raw.Cflag |= unix.CS8
+	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.IEXTEN | unix.ISIG
+	raw.Cc[unix.VMIN] = 1
+	raw.Cc[unix.VTIME] = 0
+	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
+		return nil, err
+	}
+	return orig, nil
+}
+
+func restoreRawMode(fd int, orig *unix.Termios?) {
+	if orig != nil {
+		_ = unix.IoctlSetTermios(fd, unix.TCSETS, orig)
+	}
+}
+
+func queryWinSize(fd int) (int, int) {
+	ws, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
+	if err != nil || ws.Col == 0 || ws.Row == 0 {
+		return 100, 30
+	}
+	return int(ws.Col), int(ws.Row)
+}
+
+func (a *App) spawnAsync(fn func()) {
+	a.bgWg.Add(1)
+	time.AfterFunc(0, func() {
+		defer a.bgWg.Done()
+		fn()
+	})
+}
+
+func (a *App) triggerRedraw() {
+	select {
+	case a.redraw <- struct{}{}:
+	default:
+	}
+}
+
+func (a *App) bootstrap(ctx context.Context) error {
+	ts, err := a.peer.WaitTree(ctx)
+	if err != nil {
+		return err
+	}
+	if a.opts.InitialFolder != "" {
+		sz := wire.Size{Columns: uint16(max(a.cols-28, 40)), Rows: uint16(max(a.rows-4, 12))}
+		projID, oerr := a.peer.Open(ctx, ts.ScopeLayout(0), a.opts.InitialFolder, "", sz)
+		if oerr != nil {
+			return oerr
+		}
+		a.activeProj = projID
+	}
+	a.syncSelectionAndWatches(ctx)
+	return nil
+}
+
+func (a *App) eventLoop(ctx context.Context, out io.Writer) error {
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	defer loopCancel()
+
+	winch := make(chan os.Signal, 1)
+	signal.Notify(winch, syscall.SIGWINCH)
+	defer signal.Stop(winch)
+
+	inCh := make(chan []byte, 16)
+	var loopErr error
+	go group (loopCtx) {
+		go {
+			a.pollStdin(loopCtx, inCh)
+		}
+		loopErr = a.driveEvents(loopCtx, loopCancel, winch, inCh, out)
+	}
+	return loopErr
+}
+
+func (a *App) driveEvents(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	winch <-chan os.Signal,
+	inCh <-chan []byte,
+	out io.Writer,
+) error {
+	defer cancel()
+	ticker := time.NewTicker(80 * time.Millisecond)
+	defer ticker.Stop()
+
+	escTimer := time.NewTimer(time.Hour)
+	escTimer.Stop()
+	defer escTimer.Stop()
+
+	a.triggerRedraw()
+
+	for {
+		updates := a.peer.Updates()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-a.peer.Done():
+			return nil
+		case <-updates:
+			a.syncSelectionAndWatches(ctx)
+			a.triggerRedraw()
+		case <-winch:
+			c, r := queryWinSize(a.outFD)
+			a.mu.Lock()
+			a.cols, a.rows = c, r
+			a.mu.Unlock()
+			a.syncSelectionAndWatches(ctx)
+			a.triggerRedraw()
+		case chunk, ok := <-inCh:
+			if !ok {
+				return nil
+			}
+			if !escTimer.Stop() {
+				select {
+				case <-escTimer.C:
+				default:
+				}
+			}
+			if a.handleInputChunk(ctx, chunk) {
+				a.detachGracefully()
+				return nil
+			}
+			if a.hasPendingEscape() {
+				escTimer.Reset(escapeIdleTimeout)
+			}
+			a.triggerRedraw()
+		case <-escTimer.C:
+			if a.flushPendingEscape(ctx) {
+				a.detachGracefully()
+				return nil
+			}
+			a.triggerRedraw()
+		case <-ticker.C:
+			a.syncSelectionAndWatches(ctx)
+			a.paint(out)
+		case <-a.redraw:
+			a.paint(out)
+		}
+	}
+}
+
+func (a *App) detachGracefully() {
+	dCtx, dCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = a.peer.Detach(dCtx)
+	dCancel()
+}
+
+func (a *App) hasPendingEscape() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.decoder.HasPendingEscape()
+}
+
+func (a *App) flushPendingEscape(ctx context.Context) bool {
+	for {
+		a.mu.Lock()
+		if !a.decoder.HasPendingEscape() {
+			a.mu.Unlock()
+			return false
+		}
+		a.decoder.PrefixArmed = a.prefixArmed
+		a.decoder.PaletteOpen = a.paletteOpen
+		a.decoder.ScrollMode = a.scrollMode
+		act, ok := a.decoder.FlushEscape()
+		a.prefixArmed = a.decoder.PrefixArmed
+		a.mu.Unlock()
+		if !ok {
+			return false
+		}
+		if a.executeAction(ctx, act) {
+			return true
+		}
+	}
+}
+
+func (a *App) pollStdin(ctx context.Context, out chan<- []byte) {
+	defer close(out)
+	var buf [256]byte
+	for ctx.Err() == nil {
+		pfd := []unix.PollFd{{Fd: int32(a.inFD), Events: unix.POLLIN}}
+		n, err := unix.Poll(pfd, 60)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return
+		}
+		if n == 0 || pfd[0].Revents&unix.POLLIN == 0 {
+			continue
+		}
+		nr, rerr := unix.Read(a.inFD, buf[:])
+		if nr > 0 {
+			cp := make([]byte, nr)
+			copy(cp, buf[:nr])
+			select {
+			case out <- cp:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+type paneSizeTarget struct {
+	pane uint64
+	rect Rect
+}
+
+func (a *App) syncSelectionAndWatches(ctx context.Context) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	seq := a.peer.TreeSeq()
+	now := time.Now()
+
+	a.mu.Lock()
+	a.reconcileWatchesAndParksLocked(ts, seq, now)
+	pr, vw, hasView := activeProjectAndView(ts, a.activeProj, a.activeView)
+	if pr.ID != 0 {
+		a.activeProj = pr.ID
+	}
+	if hasView {
+		a.activeView = vw.ID
+		panes := CollectViewPanes(vw.Root, nil)
+		if len(panes) > 0 && !containsU64(panes, a.focusedPane) {
+			a.focusedPane = panes[0]
+		} else if len(panes) == 0 {
+			a.focusedPane = 0
+		}
+	} else {
+		a.focusedPane = 0
+	}
+	ly := ComputeLayoutWithOverrides(a.cols, a.rows, a.layoutMode, vw, hasView, a.focusedPane, a.dragOverrides)
+	targets := make([]paneSizeTarget, 0, len(ly.Panes))
+	for _, pb := range ly.Panes {
+		ps, _, _, _ := ts.FindPane(pb.Pane)
+		targets = append(targets, paneSizeTarget{
+			pane: pb.Pane,
+			rect: PaneTerminalRect(pb, ps),
+		})
+	}
+	a.mu.Unlock()
+
+	for _, tgt := range targets {
+		a.ensurePaneWatchedAndSizedAsync(ctx, tgt.pane, tgt.rect)
+	}
+}
+
+func (a *App) reconcileWatchesAndParksLocked(ts client.TreeState, seq uint64, now time.Time) {
+	treeWatches := make(map[uint64]uint64)
+	activeParks := make(map[uint64]client.ParkState)
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			for _, pn := range pr.Panes {
+				if pn.Watch != 0 {
+					treeWatches[pn.ID] = pn.Watch
+				}
+			}
+		}
+		for _, pk := range sc.Parks {
+			activeParks[pk.ID] = pk
+		}
+	}
+	for paneID, saved := range a.watches {
+		wp, hasLocal := a.peer.Screen(paneID)
+		if !hasLocal || wp.Watch != saved {
+			delete(a.watches, paneID)
+		}
+	}
+	for paneID, wID := range treeWatches {
+		if _, exists := a.watches[paneID]; !exists {
+			a.watches[paneID] = wID
+		}
+	}
+	if seq != a.lastTreeSeq {
+		a.lastTreeSeq = seq
+		for id, pk := range activeParks {
+			a.parkReceipts[id] = ParkReceipt{InitialMs: pk.RemainingMs, ReceivedAt: now}
+		}
+		for id := range a.parkReceipts {
+			if _, still := activeParks[id]; !still {
+				delete(a.parkReceipts, id)
+			}
+		}
+		if !a.dragActive {
+			clear(a.dragOverrides)
+		}
+	}
+}
+
+func (a *App) ensurePaneWatchedAndSizedAsync(ctx context.Context, paneID uint64, termRect Rect) {
+	wantCols := uint16(max(termRect.W, 1))
+	wantRows := uint16(max(termRect.H, 1))
+
+	a.mu.Lock()
+	_, watched := a.watches[paneID]
+	wBusy, _ := a.watchInFlight[paneID]
+	if !watched && !wBusy {
+		a.watchInFlight[paneID] = true
+		a.mu.Unlock()
+		a.spawnAsync(func() {
+			a.runAsyncWatch(ctx, paneID, wantCols, wantRows)
+		})
+		return
+	}
+	a.mu.Unlock()
+
+	if !watched {
+		return
+	}
+	if wp, ok := a.peer.Screen(paneID); ok && wp.Ready {
+		sz := wp.Screen.Size()
+		if sz.Columns == int(wantCols) && sz.Rows == int(wantRows) {
+			return
+		}
+	}
+	a.scheduleAsyncResize(ctx, paneID, wantCols, wantRows)
+}
+
+func (a *App) runAsyncWatch(ctx context.Context, paneID uint64, wantCols, wantRows uint16) {
+	wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	wID, err := a.peer.Watch(wCtx, paneID)
+	cancel()
+
+	a.mu.Lock()
+	delete(a.watchInFlight, paneID)
+	if err == nil && wID != 0 {
+		a.watches[paneID] = wID
+	}
+	a.mu.Unlock()
+	if err == nil {
+		a.triggerRedraw()
+		a.scheduleAsyncResize(ctx, paneID, wantCols, wantRows)
+	}
+}
+
+func (a *App) scheduleAsyncResize(ctx context.Context, paneID uint64, cols, rows uint16) {
+	a.mu.Lock()
+	a.desiredSizes[paneID] = wire.Size{Columns: cols, Rows: rows}
+	rBusy, _ := a.resizeInFlight[paneID]
+	if rBusy {
+		a.mu.Unlock()
+		return
+	}
+	a.resizeInFlight[paneID] = true
+	a.mu.Unlock()
+
+	a.spawnAsync(func() {
+		defer func() {
+			a.mu.Lock()
+			delete(a.resizeInFlight, paneID)
+			a.mu.Unlock()
+		}()
+		a.applyOwnedSizeLease(ctx, paneID)
+	})
+}
+
+func (a *App) applyOwnedSizeLease(ctx context.Context, paneID uint64) {
+	var leaseID uint64
+	if ls, ok := a.peer.Lease(paneID); ok && ls.Lease != 0 {
+		leaseID = ls.Lease
+	} else {
+		grant, err := a.peer.Acquire(ctx, paneID)
+		if err != nil {
+			if ls2, ok2 := a.peer.Lease(paneID); ok2 && ls2.Lease != 0 {
+				leaseID = ls2.Lease
+			} else {
+				return
+			}
+		} else {
+			leaseID = grant.Lease
+		}
+	}
+
+	for {
+		a.mu.Lock()
+		want, hasWant := a.desiredSizes[paneID]
+		a.mu.Unlock()
+		if !hasWant {
+			break
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = a.peer.Resize(rCtx, paneID, leaseID, want)
+		rCancel()
+
+		a.mu.Lock()
+		latest, _ := a.desiredSizes[paneID]
+		same := latest == want
+		a.mu.Unlock()
+		if same {
+			break
+		}
+	}
+
+	relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = a.peer.Release(relCtx, paneID, leaseID)
+	relCancel()
+	a.triggerRedraw()
+}
+
+func (a *App) handleInputChunk(ctx context.Context, chunk []byte) bool {
+	a.mu.Lock()
+	a.decoder.PrefixArmed = a.prefixArmed
+	a.decoder.PaletteOpen = a.paletteOpen
+	a.decoder.ScrollMode = a.scrollMode
+	a.decoder.Feed(chunk)
+	a.mu.Unlock()
+
+	for {
+		a.mu.Lock()
+		a.decoder.PrefixArmed = a.prefixArmed
+		a.decoder.PaletteOpen = a.paletteOpen
+		a.decoder.ScrollMode = a.scrollMode
+		act, ok := a.decoder.Next()
+		a.prefixArmed = a.decoder.PrefixArmed
+		a.mu.Unlock()
+		if !ok {
+			return false
+		}
+		if a.executeAction(ctx, act) {
+			return true
+		}
+	}
+}
+
+func (a *App) executeAction(ctx context.Context, act DecodedAction) bool {
+	switch act.Kind {
+	case ActionDetach:
+		return true
+	case ActionPrefixArm:
+		return false
+	case ActionPaletteToggle:
+		a.mu.Lock()
+		a.paletteOpen = !a.paletteOpen
+		a.paletteText = ""
+		a.mu.Unlock()
+	case ActionPaletteCancel:
+		a.mu.Lock()
+		a.paletteOpen = false
+		a.paletteText = ""
+		a.mu.Unlock()
+	case ActionPaletteBackspace:
+		a.mu.Lock()
+		runes := []rune(a.paletteText)
+		if len(runes) > 0 {
+			a.paletteText = string(runes[:len(runes)-1])
+		}
+		a.mu.Unlock()
+	case ActionPaletteType:
+		a.mu.Lock()
+		a.paletteText += act.Text
+		a.mu.Unlock()
+	case ActionPaletteRun:
+		a.mu.Lock()
+		matches := filterPalette(a.paletteText)
+		a.paletteOpen = false
+		a.paletteText = ""
+		a.mu.Unlock()
+		if len(matches) > 0 {
+			return a.executeAction(ctx, DecodedAction{Kind: MapPaletteCommand(matches[0].Key)})
+		}
+	case ActionCycleLayout:
+		a.mu.Lock()
+		a.layoutMode = a.layoutMode.Next()
+		a.toast = "Layout: " + a.layoutMode.String()
+		a.mu.Unlock()
+	case ActionCycleTheme:
+		a.mu.Lock()
+		a.themeIdx = (a.themeIdx + 1) % len(Themes)
+		a.toast = "Theme: " + Themes[a.themeIdx].Name
+		a.mu.Unlock()
+	case ActionFocusNext, ActionNextProject, ActionNextView:
+		a.cycleNavigation(act.Kind)
+	case ActionSplitRight, ActionSplitDown, ActionNewView, ActionParkPane, ActionRestorePark:
+		a.runTreeMutation(ctx, act.Kind)
+	case ActionApprovePrompt, ActionRejectPrompt, ActionMarkSeen:
+		a.runAgentInteraction(ctx, act.Kind)
+	case ActionToggleScrollback:
+		a.toggleScrollback(ctx)
+	case ActionForwardKey:
+		a.forwardKeyToPane(ctx, act.Event)
+	case ActionMouse:
+		a.handleMouseEvent(ctx, act.Mouse)
+	}
+	return false
+}
+
+func (a *App) handleMouseEvent(ctx context.Context, ev MouseEvent) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	if a.paletteOpen {
+		a.mu.Unlock()
+		return
+	}
+	_, vw, hasView := activeProjectAndView(ts, a.activeProj, a.activeView)
+	ly := ComputeLayoutWithOverrides(a.cols, a.rows, a.layoutMode, vw, hasView, a.focusedPane, a.dragOverrides)
+
+	switch ev.Kind {
+	case MousePress:
+		if ev.Button != 0 {
+			a.mu.Unlock()
+			return
+		}
+		if div, hit := HitTestDivider(ly.Dividers, ev.X, ev.Y); hit {
+			a.dragActive = true
+			a.dragDiv = div
+			ratio := RatioForCoordinate(div, ev.X, ev.Y)
+			a.dragOverrides[[2]uint64{div.FirstPane, div.SecondPane}] = ratio
+			a.toast = formatRatioToast(ratio)
+			a.mu.Unlock()
+			return
+		}
+		if paneID, hitPane := HitTestPane(ly.Panes, ev.X, ev.Y); hitPane {
+			a.focusedPane = paneID
+		}
+		a.mu.Unlock()
+	case MouseDrag:
+		if !a.dragActive {
+			a.mu.Unlock()
+			return
+		}
+		div := a.dragDiv
+		ratio := RatioForCoordinate(div, ev.X, ev.Y)
+		a.dragOverrides[[2]uint64{div.FirstPane, div.SecondPane}] = ratio
+		a.toast = formatRatioToast(ratio)
+		a.mu.Unlock()
+		a.enqueueProportionAsync(ctx, div.FirstPane, div.SecondPane, ratio)
+	case MouseRelease:
+		if !a.dragActive {
+			a.mu.Unlock()
+			return
+		}
+		div := a.dragDiv
+		ratio := RatioForCoordinate(div, ev.X, ev.Y)
+		a.dragActive = false
+		a.dragOverrides[[2]uint64{div.FirstPane, div.SecondPane}] = ratio
+		a.toast = formatRatioToast(ratio)
+		a.mu.Unlock()
+		a.enqueueProportionAsync(ctx, div.FirstPane, div.SecondPane, ratio)
+	default:
+		a.mu.Unlock()
+	}
+}
+
+func formatRatioToast(ratio uint16) string {
+	pct := int(ratio+50) / 100
+	return "Split ratio: " + strconv.Itoa(pct) + "% / " + strconv.Itoa(100-pct) + "%"
+}
+
+func (a *App) enqueueProportionAsync(ctx context.Context, first, second uint64, ratio uint16) {
+	a.mu.Lock()
+	a.propPending = pendingProportion{first: first, second: second, ratio: ratio, valid: true}
+	if a.propInFlight {
+		a.mu.Unlock()
+		return
+	}
+	a.propInFlight = true
+	a.mu.Unlock()
+
+	a.spawnAsync(func() {
+		for {
+			a.mu.Lock()
+			req := a.propPending
+			if !req.valid {
+				a.propInFlight = false
+				a.mu.Unlock()
+				a.syncSelectionAndWatches(ctx)
+				a.triggerRedraw()
+				return
+			}
+			a.propPending.valid = false
+			a.mu.Unlock()
+
+			a.sendProportionWithFreshSerial(ctx, req)
+			a.triggerRedraw()
+		}
+	})
+}
+
+func (a *App) sendProportionWithFreshSerial(ctx context.Context, req pendingProportion) {
+	scopeIdx := int(req.first >> 58)
+	for attempt := range 2 {
+		prevSeq := a.peer.TreeSeq()
+		ts, ok := a.peer.Tree()
+		if !ok {
+			return
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := a.peer.Proportion(pCtx, ts.ScopeLayout(scopeIdx), req.first, req.second, req.ratio)
+		cancel()
+		if err == nil {
+			wCtx, wCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			_, _ = a.peer.WaitTreeAfter(wCtx, prevSeq)
+			wCancel()
+			return
+		}
+		if attempt == 0 && errors.Is(err, wire.Conflict) {
+			if a.peer.TreeSeq() == prevSeq {
+				wCtx, wCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+				_, _ = a.peer.WaitTreeAfter(wCtx, prevSeq)
+				wCancel()
+			}
+			continue
+		}
+		return
+	}
+}
+
+func (a *App) cycleNavigation(kind ActionKind) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	pr, vw, hasView := activeProjectAndView(ts, a.activeProj, a.activeView)
+	switch kind {
+	case ActionFocusNext:
+		if hasView {
+			panes := CollectViewPanes(vw.Root, nil)
+			a.focusedPane = nextInRing(panes, a.focusedPane)
+		}
+	case ActionNextView:
+		if len(pr.Views) > 0 {
+			ids := make([]uint64, len(pr.Views))
+			for i, v := range pr.Views {
+				ids[i] = v.ID
+			}
+			a.activeView = nextInRing(ids, a.activeView)
+		}
+	case ActionNextProject:
+		var ids []uint64
+		for _, sc := range ts.Scopes {
+			for _, p := range sc.Projects {
+				ids = append(ids, p.ID)
+			}
+		}
+		a.activeProj = nextInRing(ids, a.activeProj)
+		a.activeView = 0
+	}
+	_, nextVw, nextHasView := activeProjectAndView(ts, a.activeProj, a.activeView)
+	if nextHasView {
+		panes := CollectViewPanes(nextVw.Root, nil)
+		if len(panes) > 0 && !containsU64(panes, a.focusedPane) {
+			a.focusedPane = panes[0]
+		} else if len(panes) == 0 {
+			a.focusedPane = 0
+		}
+	} else {
+		a.focusedPane = 0
+	}
+}
+
+func (a *App) runTreeMutation(ctx context.Context, kind ActionKind) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	paneID := a.focusedPane
+	projID := a.activeProj
+	a.mu.Unlock()
+	layout := ts.ScopeLayout(0)
+	sz := wire.Size{Columns: 80, Rows: 24}
+
+	mCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	switch kind {
+	case ActionSplitRight:
+		if id, err := a.peer.Divide(mCtx, layout, paneID, session.LeftRight, "", sz); err == nil {
+			a.setFocusAndToast(id, "Split pane right")
+		}
+	case ActionSplitDown:
+		if id, err := a.peer.Divide(mCtx, layout, paneID, session.TopBottom, "", sz); err == nil {
+			a.setFocusAndToast(id, "Split pane down")
+		}
+	case ActionNewView:
+		if id, err := a.peer.NewView(mCtx, layout, projID, "", sz); err == nil {
+			a.mu.Lock()
+			a.activeView = id
+			a.focusedPane = 0
+			a.toast = "Created new view"
+			a.mu.Unlock()
+		}
+	case ActionParkPane:
+		if _, err := a.peer.CloseTarget(mCtx, layout, session.PaneKind, paneID); err == nil {
+			a.setFocusAndToast(0, "Parked pane for 8s (^B u to undo)")
+		}
+	case ActionRestorePark:
+		for _, sc := range ts.Scopes {
+			if len(sc.Parks) > 0 {
+				pk := sc.Parks[len(sc.Parks)-1]
+				if id, err := a.peer.Restore(mCtx, sc.Layout, pk.ID); err == nil {
+					a.setFocusAndToast(id, "Restored parked subtree")
+				}
+				return
+			}
+		}
+	}
+}
+
+func (a *App) runAgentInteraction(ctx context.Context, kind ActionKind) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	paneID := a.focusedPane
+	watchID, _ := a.watches[paneID]
+	a.mu.Unlock()
+	pn, _, _, found := ts.FindPane(paneID)
+	if !found {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	if kind == ActionMarkSeen {
+		if pn.Agent.Completion != 0 {
+			_ = a.peer.Seen(rCtx, paneID, pn.Agent.Run, pn.Agent.Completion)
+		}
+		return
+	}
+	if agent.Label(pn.Agent.Label) != agent.NeedsYou || pn.Agent.Prompt.Serial == 0 || watchID == 0 {
+		return
+	}
+	action := uint8(0)
+	if kind == ActionRejectPrompt {
+		action = 1
+	}
+	_ = a.peer.Reply(rCtx, wire.ReplyReq{
+		Pane:   paneID,
+		Watch:  watchID,
+		Run:    pn.Agent.Run,
+		Prompt: pn.Agent.Prompt.Serial,
+		Action: action,
+		Kind:   pn.Agent.Prompt.Kind,
+	})
+}
+
+func (a *App) toggleScrollback(ctx context.Context) {
+	a.mu.Lock()
+	if a.scrollMode {
+		a.scrollMode = false
+		a.scrollLines = nil
+		a.mu.Unlock()
+		return
+	}
+	paneID := a.focusedPane
+	rows := max(a.rows-4, 10)
+	a.mu.Unlock()
+
+	sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	bounds, err := a.peer.Bounds(sCtx, paneID)
+	if err != nil || bounds.End <= bounds.First {
+		a.setToast("No scrollback lines yet")
+		return
+	}
+	count := uint16(min(bounds.End-bounds.First, uint64(min(rows*2, 128))))
+	first := bounds.End - uint64(count)
+	cached, err := a.peer.Range(sCtx, wire.RangeReq{
+		Pane:       paneID,
+		Generation: bounds.Generation,
+		First:      first,
+		Count:      count,
+	})
+	if err != nil {
+		return
+	}
+	lines := make([]string, 0, len(cached))
+	for _, cl := range cached {
+		var sb strings.Builder
+		for _, c := range cl.Cells {
+			if screen.Width(c.Width) == screen.WideTail {
+				continue
+			}
+			if len(c.Cluster) == 0 {
+				sb.WriteByte(' ')
+			} else {
+				sb.Write(c.Cluster)
+			}
+		}
+		lines = append(lines, sb.String())
+	}
+	a.mu.Lock()
+	a.scrollMode = true
+	a.scrollLines = lines
+	a.mu.Unlock()
+}
+
+func (a *App) forwardKeyToPane(ctx context.Context, ev wire.Event) {
+	a.mu.Lock()
+	paneID := a.focusedPane
+	watchID, ok := a.watches[paneID]
+	a.mu.Unlock()
+	if !ok || paneID == 0 {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_ = a.peer.SendInput(sCtx, wire.Input{Pane: paneID, Watch: watchID, Event: ev})
+	cancel()
+}
+
+func (a *App) setFocusAndToast(pane uint64, msg string) {
+	a.mu.Lock()
+	if pane != 0 {
+		a.focusedPane = pane
+	}
+	a.toast = msg
+	a.mu.Unlock()
+}
+
+func (a *App) setToast(msg string) {
+	a.mu.Lock()
+	a.toast = msg
+	a.mu.Unlock()
+}
+
+func (a *App) paint(out io.Writer) {
+	ts, _ := a.peer.Tree()
+	now := time.Now()
+	a.mu.Lock()
+	screens := make(map[uint64]client.WatchedPane, len(a.watches))
+	for paneID := range a.watches {
+		if wp, ok := a.peer.Screen(paneID); ok {
+			screens[paneID] = wp
+		}
+	}
+	receipts := make(map[uint64]ParkReceipt, len(a.parkReceipts))
+	for k, v := range a.parkReceipts {
+		receipts[k] = v
+	}
+	overrides := make(map[[2]uint64]uint16, len(a.dragOverrides))
+	for k, v := range a.dragOverrides {
+		overrides[k] = v
+	}
+	var activeDrag [2]uint64
+	if a.dragActive {
+		activeDrag = [2]uint64{a.dragDiv.FirstPane, a.dragDiv.SecondPane}
+	}
+	vm := ViewModel{
+		Cols:          a.cols,
+		Rows:          a.rows,
+		TargetLabel:   a.opts.TargetLabel,
+		ThemeIndex:    a.themeIdx,
+		LayoutMode:    a.layoutMode,
+		Tree:          ts,
+		Screens:       screens,
+		ActiveProject: a.activeProj,
+		ActiveView:    a.activeView,
+		FocusedPane:   a.focusedPane,
+		PrefixArmed:   a.prefixArmed,
+		PaletteOpen:   a.paletteOpen,
+		PaletteQuery:  a.paletteText,
+		ScrollMode:    a.scrollMode,
+		ScrollLines:   a.scrollLines,
+		StatusToast:   a.toast,
+		Now:           now,
+		ParkReceipts:  receipts,
+		DragOverrides: overrides,
+		ActiveDrag:    activeDrag,
+	}
+	a.mu.Unlock()
+
+	frame := RenderFrame(vm)
+	_, _ = out.Write(frame)
+}
+
+func containsU64(items []uint64, target uint64) bool {
+	for _, x := range items {
+		if x == target {
+			return true
+		}
+	}
+	return false
+}
+
+func nextInRing(items []uint64, cur uint64) uint64 {
+	if len(items) == 0 {
+		return 0
+	}
+	for i, x := range items {
+		if x == cur {
+			return items[(i+1)%len(items)]
+		}
+	}
+	return items[0]
+}
