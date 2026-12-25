@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -27,6 +28,13 @@ func mapRefusal(r session.Refusal) wire.Code {
 	default:
 		return wire.Failed
 	}
+}
+
+func codeOrDefault(err error, fallback wire.Code) wire.Code {
+	if code, ok := errors.AsType[wire.Code](err); ok && code != 0 {
+		return code
+	}
+	return fallback
 }
 
 func (c *connEpoch) dispatchClientFrame(h wire.Header, frame const []byte) error {
@@ -114,43 +122,21 @@ func (c *connEpoch) executeSessionCommand(req uint64, cmd session.Command) {
 		h.mu.Unlock()
 		return
 	}
-	var spawned []*livePane
-	if len(plan.Launches) > 0 {
+	spawned, launchCode := c.launchPlannedPanesLocked(plan)
+	if launchCode != 0 || c.closed || h.stopping {
+		_ = h.inst.Abandon(plan)
+		closeSpawnedAsync(spawned)
+		if !c.closed && launchCode != 0 {
+			c.sendFailureLocked(req, launchCode)
+		}
 		h.mu.Unlock()
-		var launchCode wire.Code
-		for _, ln := range plan.Launches {
-			lp, lerr := h.spawnLivePane(ln)
-			if lerr != nil {
-				if code, ok := lerr.(wire.Code); ok {
-					launchCode = code
-				} else {
-					launchCode = wire.Failed
-				}
-				break
-			}
-			spawned = append(spawned, lp)
-		}
-		h.mu.Lock()
-		now = h.nowDur()
-		if launchCode != 0 || c.closed || h.stopping {
-			_ = h.inst.Abandon(plan)
-			for _, lp := range spawned {
-				go lp.closePTY()
-			}
-			if !c.closed && launchCode != 0 {
-				c.sendFailureLocked(req, launchCode)
-			}
-			h.mu.Unlock()
-			return
-		}
+		return
 	}
-
+	now = h.nowDur()
 	step := h.inst.Commit(plan, now)
 	h.applyEffectsLocked(step.Effects, now)
 	if step.Refusal != 0 {
-		for _, lp := range spawned {
-			go lp.closePTY()
-		}
+		closeSpawnedAsync(spawned)
 		c.sendFailureLocked(req, mapRefusal(step.Refusal))
 		h.mu.Unlock()
 		return
@@ -162,6 +148,30 @@ func (c *connEpoch) executeSessionCommand(req uint64, cmd session.Command) {
 	c.sendOKLocked(req, uint64(step.Result))
 	h.broadcastTreeLocked(now)
 	h.mu.Unlock()
+}
+
+func (c *connEpoch) launchPlannedPanesLocked(plan session.Plan) ([]*livePane, wire.Code) {
+	if len(plan.Launches) == 0 {
+		return nil, 0
+	}
+	h := c.host
+	h.mu.Unlock()
+	defer h.mu.Lock()
+	var spawned []*livePane
+	for _, ln := range plan.Launches {
+		lp, lerr := h.spawnLivePane(ln)
+		if lerr != nil {
+			return spawned, codeOrDefault(lerr, wire.Failed)
+		}
+		spawned = append(spawned, lp)
+	}
+	return spawned, 0
+}
+
+func closeSpawnedAsync(spawned []*livePane) {
+	for _, lp := range spawned {
+		go lp.closePTY()
+	}
 }
 
 func resolveExistingFolder(raw string) string {
@@ -315,7 +325,10 @@ func (c *connEpoch) handleDetach(frame const []byte) error {
 func (c *connEpoch) readableUnparkedPaneLocked(paneID uint64) (*livePane, bool) {
 	id := session.ID(paneID)
 	pn := c.host.inst.Tree().Pane(id)
-	if pn == nil || pn.Park != 0 {
+	if pn == nil {
+		return nil, false
+	}
+	if pn.Park != 0 {
 		return nil, false
 	}
 	lp := c.host.panes[id]
@@ -347,8 +360,8 @@ func (c *connEpoch) handleWatch(frame const []byte) error {
 	}
 	sub := &watchSub{conn: c, watchID: req, forceFull: true}
 	lp.watches[c] = sub
-	if c.persistent != nil {
-		c.persistent.watches[lp.id] = true
+	if slot := c.persistent; slot != nil {
+		slot.watches[lp.id] = true
 	}
 	c.sendOKLocked(req, 0)
 	h.broadcastTreeLocked(now)
@@ -376,8 +389,8 @@ func (c *connEpoch) handleUnwatch(frame const []byte) error {
 	}
 	delete(lp.watches, c)
 	lp.adapter.EndWatch(c.peerID)
-	if c.persistent != nil {
-		delete(c.persistent.watches, lp.id)
+	if slot := c.persistent; slot != nil {
+		delete(slot.watches, lp.id)
 	}
 	c.sendOKLocked(req, 0)
 	h.broadcastTreeLocked(h.nowDur())
@@ -386,10 +399,7 @@ func (c *connEpoch) handleUnwatch(frame const []byte) error {
 
 func convertWireInputEvent(ev wire.Event, lim uint32) (vt.InputEvent, wire.Code) {
 	if err := wire.CheckEventArgs(ev, lim); err != nil {
-		if code, ok := err.(wire.Code); ok {
-			return nil, code
-		}
-		return nil, wire.Invalid
+		return nil, codeOrDefault(err, wire.Invalid)
 	}
 	switch ev.Tag {
 	case 0:
@@ -456,32 +466,38 @@ func (c *connEpoch) handleInput(frame const []byte) error {
 		c.sendFailureLocked(req, code)
 		return nil
 	}
+	if !c.commitPaneInputLocked(lp, vtEv, req) {
+		return nil
+	}
+	c.sendOKLocked(req, 0)
+	return nil
+}
+
+func (c *connEpoch) commitPaneInputLocked(lp *livePane, vtEv vt.InputEvent, req uint64) bool {
 	committed, ierr := lp.adapter.TryInput(c.peerID, vtEv, lp.pty.WriteOnce)
 	if ierr != nil {
 		c.sendFailureLocked(req, wire.Failed)
-		return nil
+		return false
 	}
 	if !committed {
-		// Fall back to blocking write so ordered confirmation completes deterministically.
 		modes := lp.adapter.Terminal().InputModes()
 		modes.HeldButtons = lp.adapter.UnionHeldButtons()
 		enc, _, encErr := vt.Encode(nil, modes, lp.adapter.PointerState(), vtEv)
 		if encErr != nil {
 			c.sendFailureLocked(req, wire.Invalid)
-			return nil
+			return false
 		}
 		if len(enc) > 0 {
 			if _, werr := lp.pty.Write(enc); werr != nil {
 				c.sendFailureLocked(req, wire.Failed)
-				return nil
+				return false
 			}
 		}
 	}
 	if lp.adapter.HasPendingWrites() {
 		lp.wakeFlush()
 	}
-	c.sendOKLocked(req, 0)
-	return nil
+	return true
 }
 
 func (c *connEpoch) handleBounds(frame const []byte) error {
@@ -517,39 +533,43 @@ func encodeHistoryLines(rows []screen.Row) []wire.LineEnc {
 	for i, row := range rows {
 		cells := make([]wire.CellEnc, len(row.Cells))
 		for j, cell := range row.Cells {
-			var cluster []byte
-			if len(cell.Cluster) > 0 {
-				cluster = []byte(cell.Cluster)
-			}
-			cells[j] = wire.CellEnc{
-				Width: uint8(cell.Width),
-				Link:  cell.Hyperlink,
-				Foreground: wire.Color{
-					Kind:       uint8(cell.Style.Foreground.Kind),
-					RedOrIndex: cell.Style.Foreground.RedOrIndex,
-					Green:      cell.Style.Foreground.Green,
-					Blue:       cell.Style.Foreground.Blue,
-				},
-				Background: wire.Color{
-					Kind:       uint8(cell.Style.Background.Kind),
-					RedOrIndex: cell.Style.Background.RedOrIndex,
-					Green:      cell.Style.Background.Green,
-					Blue:       cell.Style.Background.Blue,
-				},
-				LineColor: wire.Color{
-					Kind:       uint8(cell.Style.UnderlineColor.Kind),
-					RedOrIndex: cell.Style.UnderlineColor.RedOrIndex,
-					Green:      cell.Style.UnderlineColor.Green,
-					Blue:       cell.Style.UnderlineColor.Blue,
-				},
-				Attributes: uint8(cell.Style.Attributes),
-				Underline:  uint8(cell.Style.Underline),
-				Cluster:    cluster,
-			}
+			cells[j] = encodeHistoryCell(cell)
 		}
 		out[i] = wire.LineEnc{Wrapped: row.Wrapped, Cells: cells}
 	}
 	return out
+}
+
+func encodeHistoryCell(cell screen.Cell) wire.CellEnc {
+	var cluster []byte
+	if len(cell.Cluster) > 0 {
+		cluster = []byte(cell.Cluster)
+	}
+	return wire.CellEnc{
+		Width: uint8(cell.Width),
+		Link:  cell.Hyperlink,
+		Foreground: wire.Color{
+			Kind:       uint8(cell.Style.Foreground.Kind),
+			RedOrIndex: cell.Style.Foreground.RedOrIndex,
+			Green:      cell.Style.Foreground.Green,
+			Blue:       cell.Style.Foreground.Blue,
+		},
+		Background: wire.Color{
+			Kind:       uint8(cell.Style.Background.Kind),
+			RedOrIndex: cell.Style.Background.RedOrIndex,
+			Green:      cell.Style.Background.Green,
+			Blue:       cell.Style.Background.Blue,
+		},
+		LineColor: wire.Color{
+			Kind:       uint8(cell.Style.UnderlineColor.Kind),
+			RedOrIndex: cell.Style.UnderlineColor.RedOrIndex,
+			Green:      cell.Style.UnderlineColor.Green,
+			Blue:       cell.Style.UnderlineColor.Blue,
+		},
+		Attributes: uint8(cell.Style.Attributes),
+		Underline:  uint8(cell.Style.Underline),
+		Cluster:    cluster,
+	}
 }
 
 func (c *connEpoch) handleRange(frame const []byte) error {
@@ -566,11 +586,7 @@ func (c *connEpoch) handleRange(frame const []byte) error {
 		return nil
 	}
 	if aerr := wire.CheckRangeArgs(r, c.selected.Limits.Lines); aerr != nil {
-		if code, isCode := aerr.(wire.Code); isCode {
-			c.sendFailureLocked(req, code)
-		} else {
-			c.sendFailureLocked(req, wire.Invalid)
-		}
+		c.sendFailureLocked(req, codeOrDefault(aerr, wire.Invalid))
 		return nil
 	}
 	rows, ok := lp.adapter.Terminal().HistoryRange(r.Generation, r.First, int(r.Count))
@@ -585,11 +601,7 @@ func (c *connEpoch) handleRange(frame const []byte) error {
 		Lines:      encodeHistoryLines(rows),
 	})
 	if lerr != nil {
-		if code, isCode := lerr.(wire.Code); isCode {
-			c.sendFailureLocked(req, code)
-		} else {
-			c.sendFailureLocked(req, wire.Failed)
-		}
+		c.sendFailureLocked(req, codeOrDefault(lerr, wire.Failed))
 		return nil
 	}
 	c.enqueueResultLocked(linesFrame, nil)
@@ -653,34 +665,34 @@ func (c *connEpoch) handleResize(frame const []byte) error {
 		return nil
 	}
 	if aerr := wire.CheckResizeArgs(v, c.selected.Limits); aerr != nil {
-		if code, isCode := aerr.(wire.Code); isCode {
-			c.sendFailureLocked(req, code)
-		} else {
-			c.sendFailureLocked(req, wire.Invalid)
-		}
+		c.sendFailureLocked(req, codeOrDefault(aerr, wire.Invalid))
 		return nil
 	}
-	newSize := screen.Size{Columns: int(v.Size.Columns), Rows: int(v.Size.Rows)}
-	if lp.screen.Size() != newSize {
-		if rerr := lp.pty.Resize(v.Size.Columns, v.Size.Rows); rerr != nil {
-			c.sendFailureLocked(req, wire.Failed)
-			return nil
-		}
-		if terr := lp.adapter.Terminal().Resize(newSize); terr != nil {
-			c.sendFailureLocked(req, wire.Failed)
-			return nil
-		}
-		if snap, serr := lp.adapter.Snapshot(); serr == nil {
-			lp.screen = snap
-			lp.revision++
-		}
+	c.applyPaneResizeLocked(lp, v.Size, req, now)
+	return nil
+}
+
+func (c *connEpoch) applyPaneResizeLocked(lp *livePane, sz wire.Size, req uint64, now time.Duration) {
+	newSize := screen.Size{Columns: int(sz.Columns), Rows: int(sz.Rows)}
+	if lp.screen.Size() == newSize {
 		c.sendOKLocked(req, 0)
-		lp.pushPicturesLocked()
-		h.broadcastTreeLocked(now)
-		return nil
+		return
+	}
+	if rerr := lp.pty.Resize(sz.Columns, sz.Rows); rerr != nil {
+		c.sendFailureLocked(req, wire.Failed)
+		return
+	}
+	if terr := lp.adapter.Terminal().Resize(newSize); terr != nil {
+		c.sendFailureLocked(req, wire.Failed)
+		return
+	}
+	if snap, serr := lp.adapter.Snapshot(); serr == nil {
+		lp.screen = snap
+		lp.revision++
 	}
 	c.sendOKLocked(req, 0)
-	return nil
+	lp.pushPicturesLocked()
+	c.host.broadcastTreeLocked(now)
 }
 
 func (c *connEpoch) handleRelease(frame const []byte) error {
@@ -769,7 +781,6 @@ func (c *connEpoch) handleSeen(frame const []byte) error {
 	h := c.host
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	// Seen MAY target a readable parked Pane (docs/protocol.md step 1).
 	id := session.ID(v.Pane)
 	pn := h.inst.Tree().Pane(id)
 	lp := h.panes[id]
@@ -837,7 +848,6 @@ func (c *connEpoch) handleReject(frame const []byte) error {
 	if sub.flightBase != base || sub.flightTarget != target {
 		return nil
 	}
-	// Matching Reject with base zero is a fatal frame error (Invalid).
 	if base == 0 {
 		return wire.Invalid
 	}

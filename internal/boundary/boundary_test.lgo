@@ -31,17 +31,17 @@ var (
 type packageError struct{ Err string }
 
 type record struct {
-	ImportPath, Name, Dir, ForTest                    string
-	Module                                            struct{ Path string }
-	Standard, Incomplete                              bool
+	ImportPath, Name, Dir, ForTest                     string
+	Module                                             struct{ Path string }
+	Standard, Incomplete                               bool
 	GoFiles, IgnoredGoFiles, TestGoFiles, XTestGoFiles []string
 	CgoFiles, SFiles, SysoFiles                        []string
 	Imports, TestImports, XTestImports                 []string
-	Error                                             *packageError?
-	DepsErrors                                        []packageError
+	Error                                              *packageError?
+	DepsErrors                                         []packageError
 }
 
-type variant struct { path, parent, dir string }
+type variant struct{ path, parent, dir string }
 
 type graph struct {
 	standard map[string]bool
@@ -107,7 +107,7 @@ func (g *graph) check(roots []string) error {
 		return fmt.Errorf("%w: ordinary records for %v", errMissing, missing)
 	}
 	for _, root := range roots {
-		if _, ok := g.dirs[module + "/" + root]; !ok {
+		if _, ok := g.dirs[module+"/"+root]; !ok {
 			return fmt.Errorf("%w: %s", errMissing, root)
 		}
 	}
@@ -143,7 +143,9 @@ var grants = map[string][3][]string{
 		ordinary: {"pty", "internal/sigexec"}, internalTest: {"pty", "internal/sigexec"},
 	},
 	"syscall": {
-		ordinary: {"machine", "pty", "tailnet", "cmd/drher"}, internalTest: {"machine", "pty", "tailnet", "internal/sigexec", "cmd/drher"}, externalTest: {"tailnet"},
+		ordinary:     {"machine", "pty", "runtime", "tailnet", "cmd/drher"},
+		internalTest: {"machine", "pty", "runtime", "tailnet", "internal/sigexec", "cmd/drher"},
+		externalTest: {"tailnet"},
 	},
 	"unsafe": {ordinary: {"internal/sigexec"}, internalTest: {"machine"}},
 	"os/exec": {
@@ -155,7 +157,7 @@ var grants = map[string][3][]string{
 
 func (g *graph) allows(dir string, set int, target string) bool {
 	if dir == "agent" && !(g.standard[target] ?? false) {
-		return set == externalTest && target == module + "/agent"
+		return set == externalTest && target == module+"/agent"
 	}
 	if dir == "machine" && !(g.standard[target] ?? false) {
 		return set != externalTest && slices.Contains([]string{
@@ -172,7 +174,7 @@ func (g *graph) allows(dir string, set int, target string) bool {
 	if permitted, restricted := grants[target]; restricted {
 		return slices.Contains(permitted[set], dir)
 	}
-	dep, local := strings.CutPrefix(target, module + "/")
+	dep, local := strings.CutPrefix(target, module+"/")
 	if set != ordinary || !local && target != module {
 		return true
 	}
@@ -183,7 +185,7 @@ func (g *graph) allows(dir string, set int, target string) bool {
 }
 
 func (g *graph) checkPackage(p *record) error {
-	dir := strings.TrimPrefix(p.ImportPath, module + "/")
+	dir := strings.TrimPrefix(p.ImportPath, module+"/")
 	if _, known := layers[dir]; !known && !strings.HasPrefix(dir, "cmd/") && !strings.HasPrefix(dir, "internal/") {
 		return fmt.Errorf("%s: %w", dir, errUnlisted)
 	}
@@ -304,7 +306,7 @@ func checkMatrix(ctx context.Context, dir string, roots, extraEnv []string) erro
 }
 
 func TestModuleImports(t *testing.T) {
-	roots := []string{"agent", "machine", "pty", "tailnet", "vt", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"}
+	roots := []string{"agent", "client", "machine", "pty", "runtime", "tailnet", "vt", "internal/parity", "internal/boundary", "internal/sigexec", "cmd/drher"}
 	if err := checkMatrix(t.Context(), "../..", roots, nil); err != nil {
 		t.Fatal(err)
 	}

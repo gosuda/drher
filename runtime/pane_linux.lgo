@@ -279,8 +279,6 @@ func (lp *livePane) sendNextPictureLocked(conn *connEpoch, sub *watchSub) bool {
 		return true
 	}
 	sel := conn.selected
-	var enc wire.PictureEnc
-	var txBase uint64
 	if sub.hasAck && !sub.forceFull && lp.screen.Size() == sub.ackedState.Size() && lp.revision > sub.ackedRev {
 		diff := wire.DiffPicture(uint64(lp.id), sub.watchID, sub.ackedRev, lp.revision, sub.ackedState, lp.screen, sel.Limits)
 		if frame, err := wire.AppendPicture(nil, sel, diff); err == nil {
@@ -292,14 +290,13 @@ func (lp *livePane) sendNextPictureLocked(conn *connEpoch, sub *watchSub) bool {
 			return true
 		}
 	}
-	txBase = 0
-	enc = wire.FullPicture(uint64(lp.id), sub.watchID, lp.revision, lp.screen, sel.Limits)
+	enc := wire.FullPicture(uint64(lp.id), sub.watchID, lp.revision, lp.screen, sel.Limits)
 	frame, err := wire.AppendPicture(nil, sel, enc)
 	if err != nil {
 		return false
 	}
 	sub.inFlight = true
-	sub.flightBase = txBase
+	sub.flightBase = 0
 	sub.flightTarget = lp.revision
 	sub.flightState = lp.screen
 	sub.forceFull = false
@@ -349,7 +346,10 @@ func (lp *livePane) endActiveLeaseLocked(cur *activeLease, beforeStartCode wire.
 
 func (lp *livePane) expireLeaseLocked(now time.Duration) bool {
 	cur := lp.lease
-	if cur == nil || now < cur.expiresAt {
+	if cur == nil {
+		return false
+	}
+	if now < cur.expiresAt {
 		return false
 	}
 	lp.lease = nil
@@ -363,7 +363,10 @@ func (lp *livePane) grantNextWaiterLocked(now time.Duration) {
 		return
 	}
 	pn := lp.host.inst.Tree().Pane(lp.id)
-	if pn == nil || pn.Park != 0 || pn.Status == session.Exited {
+	if pn == nil {
+		return
+	}
+	if pn.Park != 0 || pn.Status == session.Exited {
 		return
 	}
 	for len(lp.waiters) > 0 {

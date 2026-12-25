@@ -16,13 +16,13 @@ import (
 )
 
 const (
-	MaxHostWindow          = 64
-	MaxPersistentPeers     = 16
-	MaxActiveCommandPeers  = 8
-	LeaseDuration          = 30 * time.Second
-	CommandIdleTimeout     = 10 * time.Second
-	CommandMaxLifetime     = 120 * time.Second
-	WriteProgressTimeout   = 5 * time.Second
+	MaxHostWindow         = 64
+	MaxPersistentPeers    = 16
+	MaxActiveCommandPeers = 8
+	LeaseDuration         = 30 * time.Second
+	CommandIdleTimeout    = 10 * time.Second
+	CommandMaxLifetime    = 120 * time.Second
+	WriteProgressTimeout  = 5 * time.Second
 )
 
 // Config configures a Host instance.
@@ -53,14 +53,14 @@ type Host struct {
 	listener    *net.UnixListener?
 	ctlListener *net.UnixListener?
 
-	mu            sync.Mutex
-	inst          session.Instance
-	panes         map[session.ID]*livePane
-	persistent    map[wire.Token]*persistentSlot
-	conns         map[*connEpoch]struct{}
-	nextCmdPeer   uint64
-	activeCmdCnt  int
-	stopping      bool
+	mu           sync.Mutex
+	inst         session.Instance
+	panes        map[session.ID]*livePane
+	persistent   map[wire.Token]*persistentSlot
+	conns        map[*connEpoch]struct{}
+	nextCmdPeer  uint64
+	activeCmdCnt int
+	stopping     bool
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -140,11 +140,11 @@ func defaultChildEnv() []string {
 	return out
 }
 
-func (h *Host) RuntimeDir() string     { return h.dir }
-func (h *Host) Socket() string         { return SocketPath(h.dir) }
-func (h *Host) ControlSocket() string  { return ControlSocketPath(h.dir) }
-func (h *Host) Instance() wire.Token   { return h.instanceTok }
-func (h *Host) Done() <-chan struct{}  { return h.doneCh }
+func (h *Host) RuntimeDir() string    { return h.dir }
+func (h *Host) Socket() string        { return SocketPath(h.dir) }
+func (h *Host) ControlSocket() string { return ControlSocketPath(h.dir) }
+func (h *Host) Instance() wire.Token  { return h.instanceTok }
+func (h *Host) Done() <-chan struct{} { return h.doneCh }
 
 func (h *Host) nowDur() time.Duration {
 	return time.Since(h.startMono)
@@ -170,8 +170,10 @@ func (h *Host) Start(ctx context.Context) error {
 	}
 	_ = os.Chmod(ctlPath, 0o600)
 
+	h.mu.Lock()
 	h.listener = ln
 	h.ctlListener = ctlLn
+	h.mu.Unlock()
 
 	go h.runLifecycle(ctx, ln, ctlLn)
 	return nil
@@ -221,13 +223,15 @@ func (h *Host) Stop() {
 	h.stopOnce.Do(func() {
 		h.mu.Lock()
 		h.stopping = true
-		if h.listener != nil {
-			_ = h.listener.Close()
-		}
-		if h.ctlListener != nil {
-			_ = h.ctlListener.Close()
-		}
+		ln := h.listener
+		ctlLn := h.ctlListener
 		h.mu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
+		}
+		if ctlLn != nil {
+			_ = ctlLn.Close()
+		}
 		close(h.stopCh)
 	})
 }
@@ -344,18 +348,18 @@ func (h *Host) tickLocked() {
 	now := h.nowDur()
 	treeDirty := false
 
-	if exp := h.inst.NextExpiry(); exp != nil && exp <= now {
-		fx := h.inst.Expire(now)
-		h.applyEffectsLocked(fx, now)
-		treeDirty = true
+	if exp := h.inst.NextExpiry(); exp != nil {
+		if exp <= now {
+			fx := h.inst.Expire(now)
+			h.applyEffectsLocked(fx, now)
+			treeDirty = true
+		}
 	}
 	for _, lp := range h.panes {
 		if lp.tracker.Tick(now) {
 			treeDirty = true
 		}
-		if lp.expireLeaseLocked(now) {
-			// Lease handoff or expiry queues frames directly on affected peers.
-		}
+		_ = lp.expireLeaseLocked(now)
 	}
 	if treeDirty {
 		h.broadcastTreeLocked(now)
