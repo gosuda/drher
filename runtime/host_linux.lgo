@@ -63,46 +63,45 @@ type Host struct {
 	nextCmdPeer  uint64
 	activeCmdCnt int
 	stopping     bool
+	diagErr      error
 
-	connWg   sync.WaitGroup
-	bgWg     sync.WaitGroup
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	connWg      sync.WaitGroup
+	bgWg        sync.WaitGroup
+	lifecycleWg sync.WaitGroup
+	stopOnce    sync.Once
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+}
+
+func (h *Host) recordDiag(err error) {
+	if err == nil {
+		return
+	}
+	h.mu.Lock()
+	h.diagErr = err
+	h.mu.Unlock()
 }
 
 // NewHost initializes a fresh Host instance ready to bind and serve.
 func NewHost(cfg Config) (*Host, error) {
 	dir := cfg.RuntimeDir
 	if dir == "" {
-		var err error
-		dir, err = DefaultRuntimeDir()
-		if err != nil {
-			return nil, err
-		}
+		dir = DefaultRuntimeDir()?
 	}
-	if err := EnsureRuntimeDir(dir); err != nil {
-		return nil, err
-	}
-	tok, err := RandomToken()
-	if err != nil {
-		return nil, err
-	}
+	EnsureRuntimeDir(dir)?
+	tok := RandomToken()?
 	lim := cfg.Limits
 	if lim == (wire.Limits{}) {
 		lim = wire.MaxLimits
 	}
 	var shares [session.Scopes]session.Counts
 	shares[0] = session.Counts{Projects: 64, Views: 128, Panes: 512, Parks: 512}
-	inst, err := session.New(shares, func(folder string) (int, bool) {
+	inst := session.New(shares, func(folder string) (int, bool) {
 		if len(folder) > 0 && folder[0] == '/' {
 			return 0, true
 		}
 		return 0, false
-	})
-	if err != nil {
-		return nil, err
-	}
+	})?
 	shell := cfg.DefaultShell
 	if shell == "" {
 		shell = detectDefaultShell()
@@ -170,49 +169,58 @@ func (h *Host) spawnConn(fn func()) {
 	})
 }
 
+func flockExclusiveNonblock(fd int) error {
+	err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		return ErrAlreadyRunning
+	}
+	return err
+}
+
 func acquireRuntimeLock(dir string) (*os.File, error) {
-	lf, err := os.OpenFile(LockFilePath(dir), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = lf.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, ErrAlreadyRunning
-		}
-		return nil, err
-	}
+	lf := os.OpenFile(LockFilePath(dir), os.O_CREATE|os.O_RDWR, 0o600)?
+	errdefer lf.Close()?
+	flockExclusiveNonblock(int(lf.Fd()))?
 	return lf, nil
+}
+
+func removeIfPresent(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func releaseRuntimeLock(lf *os.File) error {
+	uErr := syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	cErr := lf.Close()
+	return errors.Join(uErr, cErr)
 }
 
 // Start acquires the single-instance lock, binds the Unix peer and control
 // sockets, and starts background supervision loops.
 func (h *Host) Start(ctx context.Context) error {
-	lf, err := acquireRuntimeLock(h.dir)
-	if err != nil {
-		return err
-	}
+	lf := acquireRuntimeLock(h.dir)?
 	sockPath := h.Socket()
 	ctlPath := h.ControlSocket()
-	_ = os.Remove(sockPath)
-	_ = os.Remove(ctlPath)
-
+	if err := errors.Join(removeIfPresent(sockPath), removeIfPresent(ctlPath)); err != nil {
+		return errors.Join(err, releaseRuntimeLock(lf))
+	}
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: sockPath})
 	if err != nil {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-		_ = lf.Close()
-		return err
+		return errors.Join(err, releaseRuntimeLock(lf))
 	}
-	_ = os.Chmod(sockPath, 0o600)
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		return errors.Join(err, ln.Close(), removeIfPresent(sockPath), releaseRuntimeLock(lf))
+	}
 	ctlLn, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: ctlPath})
 	if err != nil {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-		_ = lf.Close()
-		return err
+		return errors.Join(err, ln.Close(), removeIfPresent(sockPath), releaseRuntimeLock(lf))
 	}
-	_ = os.Chmod(ctlPath, 0o600)
+	if err := os.Chmod(ctlPath, 0o600); err != nil {
+		return errors.Join(err, ctlLn.Close(), ln.Close(), removeIfPresent(ctlPath), removeIfPresent(sockPath), releaseRuntimeLock(lf))
+	}
 
 	h.mu.Lock()
 	h.lockFile = lf
@@ -220,18 +228,25 @@ func (h *Host) Start(ctx context.Context) error {
 	h.ctlListener = ctlLn
 	h.mu.Unlock()
 
+	h.lifecycleWg.Add(1)
 	time.AfterFunc(0, func() {
-		_ = h.runLifecycle(ctx, ln, ctlLn, lf)
+		defer h.lifecycleWg.Done()
+		if lerr := h.runLifecycle(ctx, ln, ctlLn, lf); lerr != nil {
+			h.recordDiag(lerr)
+		}
 	})
 	return nil
 }
 
 // Serve binds and runs the Host until ctx is canceled or Stop is called.
 func (h *Host) Serve(ctx context.Context) error {
-	if err := h.Start(ctx); err != nil {
-		return err
+	h.Start(ctx)?
+	select {
+	case <-h.doneCh:
+	case <-ctx.Done():
+		h.Stop()
 	}
-	<-h.doneCh
+	h.lifecycleWg.Wait()
 	return nil
 }
 
@@ -242,7 +257,10 @@ func (h *Host) runLifecycle(ctx context.Context, ln, ctlLn *net.UnixListener, lf
 	})
 	defer stopCtx()
 
-	go group (context.Background()) {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+
+	go group (bgCtx) {
 		go {
 			h.acceptPeers(ln)
 		}
@@ -252,19 +270,21 @@ func (h *Host) runLifecycle(ctx context.Context, ln, ctlLn *net.UnixListener, lf
 		go {
 			h.runTimers()
 		}
-		<-h.stopCh
-		_ = ln.Close()
-		_ = ctlLn.Close()
+		select {
+		case <-h.stopCh:
+		case <-bgCtx.Done():
+		}
+		h.recordDiag(errors.Join(ln.Close(), ctlLn.Close()))
 		h.shutdownAll()
 	}
 
 	h.connWg.Wait()
 	h.bgWg.Wait()
-	_ = os.Remove(h.Socket())
-	_ = os.Remove(h.ControlSocket())
-	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-	_ = lf.Close()
-	return nil
+	return errors.Join(
+		removeIfPresent(h.Socket()),
+		removeIfPresent(h.ControlSocket()),
+		releaseRuntimeLock(lf),
+	)
 }
 
 // Stop initiates graceful Host shutdown and closes all connections and PTYs.
@@ -275,11 +295,15 @@ func (h *Host) Stop() {
 		ln := h.listener
 		ctlLn := h.ctlListener
 		h.mu.Unlock()
+		var c1, c2 error
 		if ln != nil {
-			_ = ln.Close()
+			c1 = ln.Close()
 		}
 		if ctlLn != nil {
-			_ = ctlLn.Close()
+			c2 = ctlLn.Close()
+		}
+		if err := errors.Join(c1, c2); err != nil {
+			h.recordDiag(err)
 		}
 		close(h.stopCh)
 	})
@@ -316,7 +340,7 @@ func (h *Host) acceptPeers(ln *net.UnixListener) {
 			continue
 		}
 		if err := verifySameUID(uconn); err != nil {
-			_ = uconn.Close()
+			h.recordDiag(uconn.Close())
 			continue
 		}
 		conn := uconn
@@ -336,7 +360,7 @@ func (h *Host) acceptControl(ctlLn *net.UnixListener) {
 			continue
 		}
 		if err := verifySameUID(uconn); err != nil {
-			_ = uconn.Close()
+			h.recordDiag(uconn.Close())
 			continue
 		}
 		conn := uconn
@@ -347,13 +371,23 @@ func (h *Host) acceptControl(ctlLn *net.UnixListener) {
 }
 
 func (h *Host) handleControlConn(uconn *net.UnixConn) {
-	defer uconn.Close()
-	_ = uconn.SetDeadline(time.Now().Add(2 * time.Second))
+	defer func() {
+		h.recordDiag(uconn.Close())
+	}()
+	if err := uconn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		h.recordDiag(err)
+		return
+	}
 	var buf [32]byte
-	n, _ := uconn.Read(buf[:])
+	n, err := uconn.Read(buf[:])
+	if err != nil && !errors.Is(err, io.EOF) {
+		return
+	}
 	cmd := string(buf[:n])
 	if cmd == "STOP\n" || cmd == "STOP" {
-		_, _ = io.WriteString(uconn, "OK\n")
+		if _, werr := io.WriteString(uconn, "OK\n"); werr != nil {
+			h.recordDiag(werr)
+		}
 		h.Stop()
 	}
 }
@@ -361,15 +395,18 @@ func (h *Host) handleControlConn(uconn *net.UnixConn) {
 // RequestStop dials the control socket in runtimeDir and requests daemon exit.
 func RequestStop(ctx context.Context, runtimeDir string) error {
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", ControlSocketPath(runtimeDir))
+	conn := d.DialContext(ctx, "unix", ControlSocketPath(runtimeDir))?
+	err := exchangeStopControl(conn)
+	cErr := conn.Close()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := io.WriteString(conn, "STOP\n"); err != nil {
-		return err
-	}
+	return cErr
+}
+
+func exchangeStopControl(conn net.Conn) error {
+	conn.SetDeadline(time.Now().Add(3 * time.Second))?
+	_ = io.WriteString(conn, "STOP\n")?
 	var reply [16]byte
 	n, err := conn.Read(reply[:])
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -414,7 +451,7 @@ func (h *Host) tickLocked() {
 		if lp.tracker.Tick(now) {
 			treeDirty = true
 		}
-		_ = lp.expireLeaseLocked(now)
+		lp.expireLeaseLocked(now)
 	}
 	if treeDirty {
 		h.broadcastTreeLocked(now)

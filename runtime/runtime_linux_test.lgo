@@ -19,6 +19,13 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
+func closeTestCloser(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Logf("cleanup close: %v", err)
+	}
+}
+
 func startTestHost(t *testing.T) *runtime.Host {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "drh-")
@@ -29,7 +36,9 @@ func startTestHost(t *testing.T) *runtime.Host {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = os.RemoveAll(dir)
+		if rerr := os.RemoveAll(dir); rerr != nil {
+			t.Logf("RemoveAll(%s): %v", dir, rerr)
+		}
 	})
 	host, err := runtime.NewHost(runtime.Config{
 		RuntimeDir:   dir,
@@ -43,9 +52,24 @@ func startTestHost(t *testing.T) *runtime.Host {
 	}
 	t.Cleanup(func() {
 		host.Stop()
-		<-host.Done()
+		select {
+		case <-host.Done():
+		case <-time.After(3 * time.Second):
+		}
 	})
 	return host
+}
+
+func rowText(wp client.WatchedPane, r int) string {
+	var line strings.Builder
+	for _, c := range wp.Screen.Row(r) {
+		if c.Cluster == "" {
+			line.WriteByte(' ')
+		} else {
+			line.WriteString(c.Cluster)
+		}
+	}
+	return line.String()
 }
 
 func screenContainsText(wp client.WatchedPane, sub string) bool {
@@ -54,15 +78,7 @@ func screenContainsText(wp client.WatchedPane, sub string) bool {
 	}
 	sz := wp.Screen.Size()
 	for r := range sz.Rows {
-		var line strings.Builder
-		for _, c := range wp.Screen.Row(r) {
-			if c.Cluster == "" {
-				line.WriteByte(' ')
-			} else {
-				line.WriteString(c.Cluster)
-			}
-		}
-		if strings.Contains(line.String(), sub) {
+		if strings.Contains(rowText(wp, r), sub) {
 			return true
 		}
 	}
@@ -86,7 +102,7 @@ func TestSingleInstanceRuntimeLockRejectsSecondHostWithoutClobberingSockets(t *t
 	if err != nil {
 		t.Fatalf("first host socket broken after rejected second Start: %v", err)
 	}
-	defer peer.Close()
+	defer closeTestCloser(t, peer)
 	if peer.Instance() != host1.Instance() {
 		t.Fatalf("connected instance = %x, want %x", peer.Instance(), host1.Instance())
 	}
@@ -97,22 +113,26 @@ func TestAcquireClientTokenIsolatesConcurrentPeersAndReusesBoundedPoolAcross20At
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 
-	l1, err := runtime.AcquireClientToken(host.RuntimeDir(), "pool-local")
+	firstTok := verifyConcurrentTokenLeases(t, ctx, host)
+	verifySequentialTokenPoolReuse(t, ctx, host, firstTok)
+}
+
+func acquirePoolLease(t *testing.T, dir string) *runtime.TokenLease {
+	t.Helper()
+	lease, err := runtime.AcquireClientToken(dir, "pool-local")
 	if err != nil {
-		t.Fatalf("AcquireClientToken 1: %v", err)
+		t.Fatalf("AcquireClientToken: %v", err)
 	}
+	return lease
+}
+
+func verifyConcurrentTokenLeases(t *testing.T, ctx context.Context, host *runtime.Host) wire.Token {
+	t.Helper()
+	l1 := acquirePoolLease(t, host.RuntimeDir())
 	defer l1.Release()
-
-	l2, err := runtime.AcquireClientToken(host.RuntimeDir(), "pool-local")
-	if err != nil {
-		t.Fatalf("AcquireClientToken 2: %v", err)
-	}
+	l2 := acquirePoolLease(t, host.RuntimeDir())
 	defer l2.Release()
-
-	l3, err := runtime.AcquireClientToken(host.RuntimeDir(), "pool-local")
-	if err != nil {
-		t.Fatalf("AcquireClientToken 3: %v", err)
-	}
+	l3 := acquirePoolLease(t, host.RuntimeDir())
 	defer l3.Release()
 
 	firstTok := l1.Token()
@@ -120,18 +140,12 @@ func TestAcquireClientTokenIsolatesConcurrentPeersAndReusesBoundedPoolAcross20At
 		t.Fatalf("concurrent token collision: %x vs %x vs %x", firstTok, l2.Token(), l3.Token())
 	}
 
-	p1, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: firstTok})
-	if err != nil {
-		t.Fatalf("p1 DialUnix: %v", err)
-	}
-	p2, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: l2.Token()})
-	if err != nil {
-		t.Fatalf("p2 DialUnix: %v", err)
-	}
-	p3, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: l3.Token()})
-	if err != nil {
-		t.Fatalf("p3 DialUnix: %v", err)
-	}
+	p1 := dialPersistentUnix(t, ctx, host.Socket(), firstTok)
+	defer closeTestCloser(t, p1)
+	p2 := dialPersistentUnix(t, ctx, host.Socket(), l2.Token())
+	defer closeTestCloser(t, p2)
+	p3 := dialPersistentUnix(t, ctx, host.Socket(), l3.Token())
+	defer closeTestCloser(t, p3)
 
 	if _, err := p1.WaitTree(ctx); err != nil {
 		t.Fatalf("p1 disconnected when p2/p3 connected: %v", err)
@@ -144,15 +158,26 @@ func TestAcquireClientTokenIsolatesConcurrentPeersAndReusesBoundedPoolAcross20At
 	default:
 	}
 
-	_ = p1.Close()
+	closeTestCloser(t, p1)
 	l1.Release()
-	_ = p2.Close()
+	closeTestCloser(t, p2)
 	l2.Release()
-	_ = p3.Close()
+	closeTestCloser(t, p3)
 	l3.Release()
+	return firstTok
+}
 
-	// Sequential attachments from 20+ new terminals must reuse the bounded 16-slot pool
-	// without ever exhausting MaxPersistentPeers on the Host.
+func dialPersistentUnix(t *testing.T, ctx context.Context, sock string, tok wire.Token) *client.Peer {
+	t.Helper()
+	p, err := client.DialUnix(ctx, sock, client.Config{Mode: client.ModePersistent, Token: tok})
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	return p
+}
+
+func verifySequentialTokenPoolReuse(t *testing.T, ctx context.Context, host *runtime.Host, firstTok wire.Token) {
+	t.Helper()
 	for i := range 22 {
 		lease, lerr := runtime.AcquireClientToken(host.RuntimeDir(), "pool-local")
 		if lerr != nil {
@@ -168,24 +193,44 @@ func TestAcquireClientTokenIsolatesConcurrentPeersAndReusesBoundedPoolAcross20At
 		})
 		if derr != nil {
 			lease.Release()
-			t.Fatalf("sequential DialUnix #%d failed (exhausted slots?): %v", i, derr)
+			t.Fatalf("sequential DialUnix #%d failed: %v", i, derr)
 		}
-		_ = p.Close()
+		closeTestCloser(t, p)
 	}
 }
 
 func TestIncompleteSessionFrameTimesOutAfterFirstByte(t *testing.T) {
 	host := startTestHost(t)
+	conn, sel := openRawNegotiatedConn(t, host.Socket())
+	defer closeTestCloser(t, conn)
+
+	watchFrame, err := wire.AppendWatch(nil, sel, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := conn.Write(watchFrame[:8]); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(7 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	drainUntilSocketClosed(t, conn)
+	if elapsed := time.Since(start); elapsed > 6500*time.Millisecond {
+		t.Fatalf("incomplete frame timeout took %v, expected ~5s", elapsed)
+	}
+}
+
+func openRawNegotiatedConn(t *testing.T, sock string) (net.Conn, wire.Selected) {
+	t.Helper()
 	tok, err := runtime.RandomToken()
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := net.Dial("unix", host.Socket())
+	conn, err := net.Dial("unix", sock)
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
-	defer conn.Close()
-
 	hello := wire.Hello{
 		Client:   tok,
 		Offer:    wire.Offer{Low: 1, High: 1, Limits: wire.MaxLimits},
@@ -204,28 +249,21 @@ func TestIncompleteSessionFrameTimesOutAfterFirstByte(t *testing.T) {
 		t.Fatalf("read Welcome: %v", err)
 	}
 	welcome, failCode, err := wire.DecodeAnswer(wFrame)
-	if err != nil || failCode != 0 {
-		t.Fatalf("DecodeAnswer: code=%v err=%v", failCode, err)
+	if err != nil {
+		t.Fatalf("DecodeAnswer err=%v", err)
 	}
-	sel := wire.Selected{
-		Version:  welcome.Version,
-		Features: welcome.Features,
-		Limits:   welcome.Limits,
-		Epoch:    welcome.Epoch,
+	if failCode != 0 {
+		t.Fatalf("DecodeAnswer code=%v", failCode)
 	}
+	sel := welcome.Selected()
 	if _, _, err := rd.Next(sel, wire.Host); err != nil {
 		t.Fatalf("read initial Tree: %v", err)
 	}
+	return conn, sel
+}
 
-	watchFrame, err := wire.AppendWatch(nil, sel, 1, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	if _, err := conn.Write(watchFrame[:8]); err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(7 * time.Second))
+func drainUntilSocketClosed(t *testing.T, conn net.Conn) {
+	t.Helper()
 	var sink [64]byte
 	for {
 		_, rerr := conn.Read(sink[:])
@@ -233,14 +271,52 @@ func TestIncompleteSessionFrameTimesOutAfterFirstByte(t *testing.T) {
 			if errors.Is(rerr, os.ErrDeadlineExceeded) {
 				t.Fatal("host failed to close incomplete session frame within 5s deadline")
 			}
-			if !errors.Is(rerr, io.EOF) && !strings.Contains(rerr.Error(), "reset") && !strings.Contains(rerr.Error(), "closed") {
-				_ = rerr
-			}
-			break
+			return
 		}
 	}
-	if elapsed := time.Since(start); elapsed > 6500*time.Millisecond {
-		t.Fatalf("incomplete frame timeout took %v, expected ~5s", elapsed)
+}
+
+func waitTreeWithPane(t *testing.T, ctx context.Context, peer *client.Peer, paneID uint64) client.TreeState {
+	t.Helper()
+	for {
+		seq := peer.TreeSeq()
+		ts, ok := peer.Tree()
+		if ok {
+			if _, _, _, found := ts.FindPane(paneID); found {
+				return ts
+			}
+		}
+		if _, err := peer.WaitTreeAfter(ctx, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func waitTreeParksCount(t *testing.T, ctx context.Context, peer *client.Peer, want int) client.TreeState {
+	t.Helper()
+	for {
+		seq := peer.TreeSeq()
+		ts, ok := peer.Tree()
+		if ok && len(ts.Scopes) > 0 && len(ts.Scopes[0].Parks) == want {
+			return ts
+		}
+		if _, err := peer.WaitTreeAfter(ctx, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func waitFirstProjectPane(t *testing.T, ctx context.Context, peer *client.Peer, projID uint64) uint64 {
+	t.Helper()
+	for {
+		seq := peer.TreeSeq()
+		ts, _ := peer.Tree()
+		if pr, _, ok := ts.FindProject(projID); ok && len(pr.Panes) > 0 {
+			return pr.Panes[0].ID
+		}
+		if _, err := peer.WaitTreeAfter(ctx, seq); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -249,18 +325,18 @@ func TestTreeCoalescingPreservesWatchResultBeforeParkCancellation(t *testing.T) 
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 
-	tokA, _ := runtime.RandomToken()
-	tokB, _ := runtime.RandomToken()
-	peerA, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: tokA})
+	tokA, err := runtime.RandomToken()
 	if err != nil {
-		t.Fatalf("peerA DialUnix: %v", err)
+		t.Fatal(err)
 	}
-	defer peerA.Close()
-	peerB, err := client.DialUnix(ctx, host.Socket(), client.Config{Mode: client.ModePersistent, Token: tokB})
+	tokB, err := runtime.RandomToken()
 	if err != nil {
-		t.Fatalf("peerB DialUnix: %v", err)
+		t.Fatal(err)
 	}
-	defer peerB.Close()
+	peerA := dialPersistentUnix(t, ctx, host.Socket(), tokA)
+	defer closeTestCloser(t, peerA)
+	peerB := dialPersistentUnix(t, ctx, host.Socket(), tokB)
+	defer closeTestCloser(t, peerB)
 
 	ts, err := peerA.WaitTree(ctx)
 	if err != nil {
@@ -270,75 +346,81 @@ func TestTreeCoalescingPreservesWatchResultBeforeParkCancellation(t *testing.T) 
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	projID, err := peerA.Open(ctx, ts.ScopeLayout(0), workDir, "", wire.Size{Columns: 80, Rows: 24})
+	projID, err := peerA.Open(ctx, client.OpenParams{
+		Layout: ts.ScopeLayout(0),
+		Folder: workDir,
+		Size:   wire.Size{Columns: 80, Rows: 24},
+	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	var pane1 uint64
-	for pane1 == 0 {
-		seq := peerA.TreeSeq()
-		ts, _ = peerA.Tree()
-		if pr, _, ok := ts.FindProject(projID); ok && len(pr.Panes) > 0 {
-			pane1 = pr.Panes[0].ID
-			break
-		}
-		if _, err := peerA.WaitTreeAfter(ctx, seq); err != nil {
-			t.Fatal(err)
-		}
-	}
+	pane1 := waitFirstProjectPane(t, ctx, peerA, projID)
 	ts, _ = peerA.Tree()
-	pane2, err := peerA.Divide(ctx, ts.ScopeLayout(0), pane1, session.LeftRight, "", wire.Size{Columns: 40, Rows: 24})
+	pane2, err := peerA.Divide(ctx, client.DivideParams{
+		Layout: ts.ScopeLayout(0),
+		Pane:   pane1,
+		Axis:   session.LeftRight,
+		Size:   wire.Size{Columns: 40, Rows: 24},
+	})
 	if err != nil {
 		t.Fatalf("Divide: %v", err)
 	}
 	for range 12 {
-		tsB, err := peerB.WaitTree(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, _, found := tsB.FindPane(pane2); !found {
-			time.Sleep(10 * time.Millisecond)
-			continue
-		}
-		wID, werr := peerA.Watch(ctx, pane2)
-		if werr != nil {
-			continue
-		}
-		tsB, _ = peerB.Tree()
-		parkID, cerr := peerB.CloseTarget(ctx, tsB.ScopeLayout(0), session.PaneKind, pane2)
-		if cerr != nil {
-			t.Fatalf("CloseTarget(pane2): %v (watch=%d)", cerr, wID)
-		}
-		// Wait until peerA settles on the park state; peerA must never retain a ghost watch on parked pane2.
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			tsA, _ := peerA.Tree()
-			hasPark := len(tsA.Scopes) > 0 && len(tsA.Scopes[0].Parks) > 0
-			_, hasGhostScreen := peerA.Screen(pane2)
-			if hasPark && !hasGhostScreen {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("peerA retained ghost screen=%v (hasPark=%v) after park cancellation", hasGhostScreen, hasPark)
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		tsB, _ = peerB.Tree()
-		if _, rerr := peerB.Restore(ctx, tsB.ScopeLayout(0), parkID); rerr != nil {
-			t.Fatalf("Restore: %v", rerr)
-		}
-		deadline = time.Now().Add(2 * time.Second)
-		for {
-			tsB, _ = peerB.Tree()
-			if len(tsB.Scopes) > 0 && len(tsB.Scopes[0].Parks) == 0 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("timed out waiting for restore")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		runWatchParkRestoreRound(t, ctx, [2]*client.Peer{peerA, peerB}, pane2)
 	}
+}
+
+func runWatchParkRestoreRound(t *testing.T, ctx context.Context, peers [2]*client.Peer, pane2 uint64) {
+	t.Helper()
+	peerA, peerB := peers[0], peers[1]
+	tsB, err := peerB.WaitTree(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, found := tsB.FindPane(pane2); !found {
+		time.Sleep(10 * time.Millisecond)
+		return
+	}
+	wID, werr := peerA.Watch(ctx, pane2)
+	if werr != nil {
+		return
+	}
+	tsB, _ = peerB.Tree()
+	parkID, cerr := peerB.CloseTarget(ctx, tsB.ScopeLayout(0), session.PaneKind, pane2)
+	if cerr != nil {
+		t.Fatalf("CloseTarget(pane2): %v (watch=%d)", cerr, wID)
+	}
+	awaitNoGhostWatchOnParkedPane(t, peerA, pane2)
+	tsB = waitTreeParksCount(t, ctx, peerB, 1)
+	if _, rerr := peerB.Restore(ctx, tsB.ScopeLayout(0), parkID); rerr != nil {
+		t.Fatalf("Restore: %v", rerr)
+	}
+	_ = waitTreeParksCount(t, ctx, peerB, 0)
+}
+
+func awaitNoGhostWatchOnParkedPane(t *testing.T, peerA *client.Peer, pane2 uint64) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tsA, _ := peerA.Tree()
+		hasPark := len(tsA.Scopes) > 0 && len(tsA.Scopes[0].Parks) > 0
+		_, hasGhostScreen := peerA.Screen(pane2)
+		if hasPark && !hasGhostScreen {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("peerA retained ghost screen=%v (hasPark=%v) after park cancellation", hasGhostScreen, hasPark)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type e2eEnv struct {
+	ctx    context.Context
+	host   *runtime.Host
+	peer   *client.Peer
+	tok    wire.Token
+	paneID uint64
 }
 
 func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
@@ -350,14 +432,8 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrCreateToken: %v", err)
 	}
-	peer, err := client.DialUnix(ctx, host.Socket(), client.Config{
-		Mode:  client.ModePersistent,
-		Token: tok,
-	})
-	if err != nil {
-		t.Fatalf("DialUnix: %v", err)
-	}
-	defer peer.Close()
+	peer := dialPersistentUnix(t, ctx, host.Socket(), tok)
+	defer closeTestCloser(t, peer)
 
 	ts, err := peer.WaitTree(ctx)
 	if err != nil {
@@ -367,148 +443,165 @@ func TestHostClientEndToEndSessionWatchInputLeaseHistoryAndStop(t *testing.T) {
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-
-	projID, err := peer.Open(ctx, ts.ScopeLayout(0), workDir, "", wire.Size{Columns: 80, Rows: 24})
-	if err != nil || projID == 0 {
-		t.Fatalf("Open(%q) = (%d, %v)", workDir, projID, err)
+	projID, err := peer.Open(ctx, client.OpenParams{
+		Layout: ts.ScopeLayout(0),
+		Folder: workDir,
+		Size:   wire.Size{Columns: 80, Rows: 24},
+	})
+	if err != nil {
+		t.Fatalf("Open(%q) err=%v", workDir, err)
+	}
+	if projID == 0 {
+		t.Fatal("Open returned 0 projID")
 	}
 
-	var paneID uint64
-	for paneID == 0 {
-		seq := peer.TreeSeq()
-		ts, _ = peer.Tree()
-		if pr, _, ok := ts.FindProject(projID); ok && len(pr.Panes) > 0 {
-			paneID = pr.Panes[0].ID
-			break
-		}
-		ts, err = peer.WaitTreeAfter(ctx, seq)
-		if err != nil {
-			t.Fatalf("WaitTreeAfter(Open): %v", err)
-		}
-	}
+	paneID := waitFirstProjectPane(t, ctx, peer, projID)
+	env := e2eEnv{ctx: ctx, host: host, peer: peer, tok: tok, paneID: paneID}
+	verifyE2EWatchInputAndHistory(t, env)
+	verifyE2ELeaseResizeAndRelease(t, env)
+	verifyDivideParkRestoreAndReconnect(t, env)
+}
 
-	watchID, err := peer.Watch(ctx, paneID)
-	if err != nil || watchID == 0 {
-		t.Fatalf("Watch(%d) = (%d, %v)", paneID, watchID, err)
+func verifyE2EWatchInputAndHistory(t *testing.T, env e2eEnv) {
+	t.Helper()
+	watchID, err := env.peer.Watch(env.ctx, env.paneID)
+	if err != nil {
+		t.Fatalf("Watch(%d) err=%v", env.paneID, err)
 	}
-	wp, err := peer.WaitPicture(ctx, paneID)
-	if err != nil || !wp.Ready {
-		t.Fatalf("initial WaitPicture: (%+v, %v)", wp, err)
+	if watchID == 0 {
+		t.Fatal("Watch returned 0 watchID")
+	}
+	wp, err := env.peer.WaitPicture(env.ctx, env.paneID)
+	if err != nil {
+		t.Fatalf("initial WaitPicture err=%v", err)
+	}
+	if !wp.Ready {
+		t.Fatal("initial WaitPicture not ready")
 	}
 
 	cmdText := "i=1; while [ $i -le 30 ]; do printf 'LINE-%02d\\n' $i; i=$((i+1)); done; printf 'DRHER-READY\\n'\n"
-	err = peer.SendInput(ctx, wire.Input{
-		Pane:  paneID,
+	if err := env.peer.SendInput(env.ctx, wire.Input{
+		Pane:  env.paneID,
 		Watch: watchID,
 		Event: wire.Event{Tag: 2, Paste: const []byte(cmdText)},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("SendInput(paste): %v", err)
 	}
+	awaitScreenText(t, env.peer, env.paneID, "DRHER-READY")
+	verifyE2EHistoryRange(t, env)
+}
 
+func awaitScreenText(t *testing.T, peer *client.Peer, paneID uint64, sub string) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		cur, ok := peer.Screen(paneID)
-		if ok && screenContainsText(cur, "DRHER-READY") {
-			break
+		if ok && screenContainsText(cur, sub) {
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for DRHER-READY on watched picture")
+			t.Fatalf("timed out waiting for %q on watched picture", sub)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+}
 
-	bounds, err := peer.Bounds(ctx, paneID)
-	if err != nil || bounds.End <= bounds.First {
-		t.Fatalf("Bounds = (%+v, %v), want non-empty scrollback", bounds, err)
+func verifyE2EHistoryRange(t *testing.T, env e2eEnv) {
+	t.Helper()
+	bounds, err := env.peer.Bounds(env.ctx, env.paneID)
+	if err != nil {
+		t.Fatalf("Bounds err=%v", err)
+	}
+	if bounds.End <= bounds.First {
+		t.Fatalf("Bounds = %+v, want non-empty scrollback", bounds)
 	}
 	count := uint16(min(bounds.End-bounds.First, 8))
-	lines, err := peer.Range(ctx, wire.RangeReq{
-		Pane:       paneID,
+	lines, err := env.peer.Range(env.ctx, wire.RangeReq{
+		Pane:       env.paneID,
 		Generation: bounds.Generation,
 		First:      bounds.First,
 		Count:      count,
 	})
-	if err != nil || len(lines) != int(count) {
-		t.Fatalf("Range = (%d lines, %v), want %d", len(lines), err, count)
+	if err != nil {
+		t.Fatalf("Range err=%v", err)
 	}
-	hc, hasHist := peer.History(paneID)
+	if len(lines) != int(count) {
+		t.Fatalf("Range lines=%d, want %d", len(lines), count)
+	}
+	hc, hasHist := env.peer.History(env.paneID)
 	if !hasHist {
 		t.Fatal("expected History(paneID) to retain fetched Range lines")
 	}
 	if _, hasFirstLine := hc.Line(bounds.First); !hasFirstLine {
-		t.Fatalf("History(%d).Line(%d) missing after Range", paneID, bounds.First)
+		t.Fatalf("History(%d).Line(%d) missing after Range", env.paneID, bounds.First)
 	}
-
-	grant, err := peer.Acquire(ctx, paneID)
-	if err != nil || grant.Lease == 0 || grant.Duration == 0 || grant.Duration > 30000 {
-		t.Fatalf("Acquire = (%+v, %v)", grant, err)
-	}
-	if err := peer.Resize(ctx, paneID, grant.Lease, wire.Size{Columns: 100, Rows: 30}); err != nil {
-		t.Fatalf("Resize: %v", err)
-	}
-	if err := peer.Release(ctx, paneID, grant.Lease); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
-
-	verifyDivideParkRestoreAndReconnect(t, ctx, host, peer, tok, paneID)
 }
 
-func verifyDivideParkRestoreAndReconnect(
-	t *testing.T,
-	ctx context.Context,
-	host *runtime.Host,
-	peer *client.Peer,
-	tok wire.Token,
-	paneID uint64,
-) {
+func verifyE2ELeaseResizeAndRelease(t *testing.T, env e2eEnv) {
 	t.Helper()
-	ts, _ := peer.Tree()
-	pane2, err := peer.Divide(ctx, ts.ScopeLayout(0), paneID, session.LeftRight, "", wire.Size{Columns: 50, Rows: 30})
-	if err != nil || pane2 == 0 {
-		t.Fatalf("Divide = (%d, %v)", pane2, err)
-	}
-	seq := peer.TreeSeq()
-	ts, err = peer.WaitTreeAfter(ctx, seq)
+	grant, err := env.peer.Acquire(env.ctx, env.paneID)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Acquire err=%v", err)
 	}
-	parkID, err := peer.CloseTarget(ctx, ts.ScopeLayout(0), session.PaneKind, pane2)
-	if err != nil || parkID == 0 {
-		t.Fatalf("CloseTarget = (%d, %v)", parkID, err)
+	if grant.Lease == 0 || grant.Duration == 0 || grant.Duration > 30000 {
+		t.Fatalf("Acquire = %+v", grant)
 	}
-	seq = peer.TreeSeq()
-	ts, err = peer.WaitTreeAfter(ctx, seq)
-	if err != nil {
-		t.Fatal(err)
+	if err := env.peer.Resize(env.ctx, env.paneID, grant.Lease, wire.Size{Columns: 100, Rows: 30}); err != nil {
+		t.Fatalf("Resize: %v", err)
 	}
-	restoredID, err := peer.Restore(ctx, ts.ScopeLayout(0), parkID)
-	if err != nil || restoredID != pane2 {
-		t.Fatalf("Restore = (%d, %v), want %d", restoredID, err, pane2)
+	if err := env.peer.Release(env.ctx, env.paneID, grant.Lease); err != nil {
+		t.Fatalf("Release: %v", err)
 	}
+}
 
-	peer2, err := client.DialUnix(ctx, host.Socket(), client.Config{
-		Mode:  client.ModePersistent,
-		Token: tok,
+func verifyDivideParkRestoreAndReconnect(t *testing.T, env e2eEnv) {
+	t.Helper()
+	ts, _ := env.peer.Tree()
+	pane2, err := env.peer.Divide(env.ctx, client.DivideParams{
+		Layout: ts.ScopeLayout(0),
+		Pane:   env.paneID,
+		Axis:   session.LeftRight,
+		Size:   wire.Size{Columns: 50, Rows: 30},
 	})
 	if err != nil {
-		t.Fatalf("reconnect DialUnix: %v", err)
+		t.Fatalf("Divide err=%v", err)
 	}
-	defer peer2.Close()
-	if peer2.Welcome().Peer != peer.Welcome().Peer || peer2.Welcome().Epoch != 2 {
-		t.Fatalf("resumed Welcome = %+v, want Peer=%d Epoch=2", peer2.Welcome(), peer.Welcome().Peer)
+	if pane2 == 0 {
+		t.Fatal("Divide returned 0")
+	}
+	ts = waitTreeWithPane(t, env.ctx, env.peer, pane2)
+	parkID, err := env.peer.CloseTarget(env.ctx, ts.ScopeLayout(0), session.PaneKind, pane2)
+	if err != nil {
+		t.Fatalf("CloseTarget err=%v", err)
+	}
+	ts = waitTreeParksCount(t, env.ctx, env.peer, 1)
+	restoredID, err := env.peer.Restore(env.ctx, ts.ScopeLayout(0), parkID)
+	if err != nil {
+		t.Fatalf("Restore err=%v", err)
+	}
+	if restoredID != pane2 {
+		t.Fatalf("Restore = %d, want %d", restoredID, pane2)
+	}
+	verifyReconnectAndStop(t, env)
+}
+
+func verifyReconnectAndStop(t *testing.T, env e2eEnv) {
+	t.Helper()
+	peer2 := dialPersistentUnix(t, env.ctx, env.host.Socket(), env.tok)
+	defer closeTestCloser(t, peer2)
+	if peer2.Welcome().Peer != env.peer.Welcome().Peer || peer2.Welcome().Epoch != 2 {
+		t.Fatalf("resumed Welcome = %+v, want Peer=%d Epoch=2", peer2.Welcome(), env.peer.Welcome().Peer)
 	}
 	select {
-	case <-peer.Done():
+	case <-env.peer.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("retired epoch connection was not closed on resume")
 	}
-
-	if err := runtime.RequestStop(ctx, host.RuntimeDir()); err != nil && !errors.Is(err, context.Canceled) {
+	if err := runtime.RequestStop(env.ctx, env.host.RuntimeDir()); err != nil && !errors.Is(env.ctx.Err(), context.Canceled) {
 		t.Fatalf("RequestStop: %v", err)
 	}
 	select {
-	case <-host.Done():
+	case <-env.host.Done():
 	case <-time.After(3 * time.Second):
 		t.Fatal("Host did not finish after RequestStop")
 	}

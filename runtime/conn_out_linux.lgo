@@ -1,0 +1,318 @@
+//go:build linux
+
+package runtime
+
+import (
+	"errors"
+	"net"
+	"time"
+
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+func (c *connEpoch) closeTransport() {
+	if err := c.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		c.host.recordDiag(err)
+	}
+}
+
+func (c *connEpoch) abort() {
+	c.stopWriter(true)
+	c.closeTransport()
+}
+
+func (c *connEpoch) stopWriter(discard bool) {
+	c.outMu.Lock()
+	if discard {
+		c.outQ = nil
+		c.treeSentGen = c.treeDirtyGen
+		c.treeInQueue = false
+	}
+	c.outStop = true
+	c.outCond.Broadcast()
+	c.outMu.Unlock()
+}
+
+func stripQueuedTreeItems(q []outItem) []outItem {
+	kept := q[:0]
+	for _, it := range q {
+		if !it.isTree {
+			kept = append(kept, it)
+		}
+	}
+	for i := len(kept); i < len(q); i++ {
+		q[i] = outItem{}
+	}
+	return kept
+}
+
+// markTreeDirty coalesces pending Tree updates into a single marker placed at
+// the tail of outQ so command results queued earlier are never overtaken.
+func (c *connEpoch) markTreeDirty() {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	if c.outStop {
+		return
+	}
+	c.treeDirtyGen++
+	if c.treeInQueue {
+		c.outQ = stripQueuedTreeItems(c.outQ)
+	}
+	c.treeInQueue = true
+	c.outQ = append(c.outQ, outItem{isTree: true})
+	c.outCond.Signal()
+}
+
+func (c *connEpoch) enqueueFrame(data []byte, onStart func(), closeAfter bool) {
+	c.outMu.Lock()
+	if !c.outStop {
+		c.outQ = append(c.outQ, outItem{data: data, onStart: onStart, closeAfter: closeAfter})
+		c.outCond.Signal()
+	}
+	c.outMu.Unlock()
+}
+
+// enqueueFatalClose discards all unsent queued frames and schedules only the
+// terminal Failure frame followed by transport close.
+func (c *connEpoch) enqueueFatalClose(reply []byte) {
+	c.outMu.Lock()
+	if !c.outStop {
+		c.outQ = []outItem{{data: reply, closeAfter: true}}
+		c.treeInQueue = false
+		c.treeSentGen = c.treeDirtyGen
+		c.outStop = true
+		c.outCond.Broadcast()
+	}
+	c.outMu.Unlock()
+}
+
+func (c *connEpoch) enqueueResultLocked(data []byte, extraOnStart func()) {
+	c.enqueueFrame(data, func() {
+		c.releaseCommandSlot()
+		if extraOnStart != nil {
+			extraOnStart()
+		}
+	}, false)
+}
+
+func (c *connEpoch) enqueueDynamicResultLocked(build func() ([]byte, bool)) {
+	c.outMu.Lock()
+	if !c.outStop {
+		c.outQ = append(c.outQ, outItem{
+			build: build,
+			onStart: func() {
+				c.releaseCommandSlot()
+			},
+		})
+		c.outCond.Signal()
+	}
+	c.outMu.Unlock()
+}
+
+func (c *connEpoch) sendOKLocked(req, id uint64) {
+	frame, err := wire.AppendOK(nil, c.selected, req, id)
+	if err != nil {
+		return
+	}
+	c.enqueueResultLocked(frame, nil)
+}
+
+func (c *connEpoch) sendFailureLocked(req uint64, code wire.Code) {
+	c.sendFailureWithHookLocked(req, code, nil)
+}
+
+func (c *connEpoch) sendFailureWithHookLocked(req uint64, code wire.Code, hook func()) {
+	frame, err := wire.AppendFailure(nil, c.selected, req, code)
+	if err != nil {
+		return
+	}
+	c.enqueueResultLocked(frame, hook)
+}
+
+func (c *connEpoch) releaseCommandSlot() {
+	c.host.mu.Lock()
+	if c.occupiedSlots > 0 {
+		c.occupiedSlots--
+	}
+	if c.occupiedSlots == 0 {
+		c.idleSince = time.Now()
+	}
+	c.host.mu.Unlock()
+}
+
+func (c *connEpoch) unsetLeaseObligationLocked(pane session.ID) {
+	delete(c.leaseBusy, pane)
+}
+
+func (c *connEpoch) unsetLeaseObligationWithLock(pane session.ID) {
+	c.host.mu.Lock()
+	delete(c.leaseBusy, pane)
+	c.host.mu.Unlock()
+}
+
+func (c *connEpoch) popOutItem() (outItem, bool) {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	for len(c.outQ) == 0 && !c.outStop {
+		c.outCond.Wait()
+	}
+	if len(c.outQ) == 0 {
+		return outItem{}, false
+	}
+	item := c.outQ[0]
+	c.outQ[0] = outItem{}
+	c.outQ = c.outQ[1:]
+	if item.isTree {
+		c.treeInQueue = false
+	}
+	return item, true
+}
+
+func (c *connEpoch) claimPendingTreeGen() bool {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	if c.treeInQueue {
+		if len(c.outQ) != 1 || !c.outQ[0].isTree {
+			return false
+		}
+		c.outQ[0] = outItem{}
+		c.outQ = c.outQ[:0]
+		c.treeInQueue = false
+	}
+	if c.treeSentGen >= c.treeDirtyGen {
+		return false
+	}
+	c.treeSentGen = c.treeDirtyGen
+	return true
+}
+
+func (c *connEpoch) buildLatestTreeFrame() ([]byte, bool) {
+	h := c.host
+	h.mu.Lock()
+	if c.closed || h.stopping || !c.claimPendingTreeGen() {
+		h.mu.Unlock()
+		return nil, false
+	}
+	scopes := h.buildScopesForConnLocked(c, h.nowDur())
+	sel := c.selected
+	h.mu.Unlock()
+
+	frame, err := wire.AppendTree(nil, sel, scopes)
+	if err != nil {
+		return nil, false
+	}
+	return frame, true
+}
+
+func (c *connEpoch) materializeOutItem(item outItem) ([]byte, bool) {
+	if item.isTree {
+		return c.buildLatestTreeFrame()
+	}
+	data := item.data
+	if item.build != nil {
+		built, ok := item.build()
+		if !ok {
+			if item.onStart != nil {
+				item.onStart()
+			}
+			return nil, false
+		}
+		data = built
+	}
+	if item.onStart != nil {
+		item.onStart()
+	}
+	return data, true
+}
+
+func (c *connEpoch) runWriter() {
+	for {
+		item, ok := c.popOutItem()
+		if !ok {
+			return
+		}
+		data, send := c.materializeOutItem(item)
+		if !send {
+			continue
+		}
+		okWrite := c.writeDirectBytes(data)
+		if !okWrite || item.closeAfter {
+			c.closeTransport()
+			return
+		}
+	}
+}
+
+func (c *connEpoch) shouldExpireCommandConn(now time.Time) bool {
+	c.host.mu.Lock()
+	defer c.host.mu.Unlock()
+	if c.closed {
+		return true
+	}
+	busy := c.occupiedSlots > 0
+	idleElapsed := now.Sub(c.idleSince) >= CommandIdleTimeout
+	lifeElapsed := now.Sub(c.welcomeAt) >= CommandMaxLifetime
+	return lifeElapsed || (!busy && idleElapsed)
+}
+
+func (c *connEpoch) watchCommandTimers(timerStop <-chan struct{}) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.host.stopCh:
+			return
+		case <-timerStop:
+			return
+		case now := <-ticker.C:
+			if c.shouldExpireCommandConn(now) {
+				c.abort()
+				return
+			}
+		}
+	}
+}
+
+func (c *connEpoch) runSessionReader(rd *wire.Reader) {
+	for {
+		hdr, frame, err := rd.NextChecked(c.selected, wire.Client, c.checkSessionHeader)
+		if errors.Is(err, wire.ErrEpoch) {
+			continue
+		}
+		if err != nil {
+			c.finishFatalReadError(err)
+			return
+		}
+		if fatalErr := c.dispatchClientFrame(hdr, frame); fatalErr != nil {
+			c.finishFatalReadError(fatalErr)
+			return
+		}
+	}
+}
+
+func (c *connEpoch) finishFatalReadError(err error) {
+	if reply, ok := wire.AppendFatalReply(nil, c.selected, wire.Host, err); ok {
+		c.enqueueFatalClose(reply)
+		return
+	}
+	c.abort()
+}
+
+func (c *connEpoch) checkSessionHeader(h wire.Header) error {
+	c.host.mu.Lock()
+	defer c.host.mu.Unlock()
+	if c.closed {
+		return wire.Invalid
+	}
+	if h.Op == 31 || h.Op == 32 {
+		return nil
+	}
+	wire.CheckRequestOrder(c.lastReq, h.Request)?
+	if c.occupiedSlots >= MaxHostWindow {
+		return wire.Limit
+	}
+	c.lastReq = h.Request
+	c.occupiedSlots++
+	return nil
+}
