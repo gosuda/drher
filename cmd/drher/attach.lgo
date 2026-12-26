@@ -6,11 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/tui"
@@ -94,14 +90,15 @@ func runStreamedAttachSession(peer *client.Peer, spec attachSessionSpec, paneID,
 	sz := attachTermSize(outFile, isOutTTY)
 
 	if isInTTY && inFile != nil {
-		inFD := int(inFile.Fd())
-		orig, rerr := enterAttachRaw(inFD)
+		orig, rerr := enterAttachRaw(inFile)
 		if rerr != nil {
 			return diagnostic{ExitFailed, "Failed", "cannot configure terminal"}
 		}
-		defer restoreAttachRaw(inFD, orig)
+		defer restoreAttachRaw(inFile, orig)
 	}
 	if isOutTTY {
+		restoreOut := enterAttachOutput(outFile, isOutTTY)
+		defer restoreOut()
 		writeStringQuiet(spec.out.stdout, "\x1b[?1049h\x1b[?25l\x1b[2J")
 		defer writeStringQuiet(spec.out.stdout, "\x1b[0m\x1b[?25h\x1b[?1049l")
 	}
@@ -131,53 +128,6 @@ func detachPeerQuiet(peer *client.Peer) {
 	detachCtx, detachCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer detachCancel()
 	if err := peer.Detach(detachCtx); err != nil {
-		return
-	}
-}
-
-func asTerminalFile(rw any) (*os.File?, bool) {
-	if rw == nil {
-		return nil, false
-	}
-	f, ok := rw.(*os.File)
-	if !ok {
-		return nil, false
-	}
-	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
-	return f, err == nil
-}
-
-func attachTermSize(outFile *os.File?, isTTY bool) wire.Size {
-	if !isTTY || outFile == nil {
-		return defaultPaneSize()
-	}
-	ws, err := unix.IoctlGetWinsize(int(outFile.Fd()), unix.TIOCGWINSZ)
-	if err != nil || ws.Col == 0 || ws.Row == 0 {
-		return defaultPaneSize()
-	}
-	return wire.Size{Columns: ws.Col, Rows: ws.Row}
-}
-
-func enterAttachRaw(fd int) (unix.Termios, error) {
-	orig, err := unix.IoctlGetTermios(fd, unix.TCGETS)
-	if err != nil {
-		return unix.Termios{}, err
-	}
-	raw := *orig
-	raw.Iflag &^= unix.BRKINT | unix.ICRNL | unix.INPCK | unix.ISTRIP | unix.IXON
-	raw.Oflag &^= unix.OPOST
-	raw.Cflag |= unix.CS8
-	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.IEXTEN | unix.ISIG
-	raw.Cc[unix.VMIN] = 1
-	raw.Cc[unix.VTIME] = 0
-	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
-		return unix.Termios{}, err
-	}
-	return *orig, nil
-}
-
-func restoreAttachRaw(fd int, orig unix.Termios) {
-	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &orig); err != nil {
 		return
 	}
 }
@@ -314,43 +264,6 @@ func sendAttachChunk(ctx context.Context, out chan<- []byte, cp []byte) bool {
 	}
 }
 
-func readAttachFDOnce(fd int, buf []byte) ([]byte, bool, bool) {
-	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	n, err := unix.Poll(pfd, 20)
-	if err != nil {
-		return nil, false, !errors.Is(err, syscall.EINTR)
-	}
-	if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
-		return nil, false, false
-	}
-	nr, rerr := unix.Read(fd, buf)
-	if rerr != nil {
-		return nil, false, !errors.Is(rerr, syscall.EINTR)
-	}
-	if nr <= 0 {
-		return nil, false, true
-	}
-	cp := make([]byte, nr)
-	copy(cp, buf[:nr])
-	return cp, true, false
-}
-
-func pumpAttachFD(ctx context.Context, fd int, out chan<- []byte) {
-	var buf [256]byte
-	for ctx.Err() == nil {
-		cp, ready, done := readAttachFDOnce(fd, buf[:])
-		if done {
-			return
-		}
-		if !ready {
-			continue
-		}
-		if !sendAttachChunk(ctx, out, cp) || bytes.IndexByte(cp, 0x1d) >= 0 {
-			return
-		}
-	}
-}
-
 func pumpAttachDeadliner(ctx context.Context, stdin io.Reader, dl readDeadliner, out chan<- []byte) {
 	defer setReadDeadlineQuiet(dl, time.Time{})
 	var buf [256]byte
@@ -376,7 +289,7 @@ func pumpAttachInput(ctx context.Context, stdin io.Reader, inFile *os.File?, out
 		return
 	}
 	if inFile != nil {
-		pumpAttachFD(ctx, int(inFile.Fd()), out)
+		pumpAttachFileInput(ctx, stdin, inFile, out)
 		return
 	}
 	if dl, ok := stdin.(readDeadliner); ok {
@@ -500,10 +413,8 @@ func (s *attachedPaneSession) stepDriveLoop(ctx context.Context, winch <-chan os
 func (s *attachedPaneSession) driveLoop(ctx context.Context, cancel context.CancelFunc, inCh <-chan []byte) {
 	defer cancel()
 	winch := make(chan os.Signal, 1)
-	if s.isOutTTY {
-		signal.Notify(winch, syscall.SIGWINCH)
-		defer signal.Stop(winch)
-	}
+	stopWinch := notifyWinch(winch, s.isOutTTY)
+	defer stopWinch()
 	s.paintIfNewer()
 	for !s.stepDriveLoop(ctx, winch, inCh) {
 	}

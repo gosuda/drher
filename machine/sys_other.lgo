@@ -1,0 +1,134 @@
+//go:build !linux
+
+package machine
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type identityStat struct {
+	info os.FileInfo
+}
+
+func isAgentUnavailable(err error) bool {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "connection refused")
+}
+
+func localSSHAccount() (string, string, string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return "", "", "", &ResolutionError{Kind: SSHAccount, cause: cmp.Or(err, os.ErrNotExist)}
+	}
+	login := cmp.Or(os.Getenv("USER"), os.Getenv("LOGNAME"), os.Getenv("USERNAME"), "user")
+	if !validName(login) {
+		login = "user"
+	}
+	uid := "0"
+	if rawUID := os.Getuid(); rawUID >= 0 {
+		uid = strconv.Itoa(rawUID)
+	}
+	return uid, login, home, nil
+}
+
+func readIdentityFile(path string) ([]byte, identityStat, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, identityStat{}, &IdentityError{path, err}
+	}
+	defer file.Close()?
+	info, err := file.Stat()
+	if err != nil {
+		return nil, identityStat{}, &IdentityError{path, err}
+	}
+	st := identityStat{info: info}
+	if !info.Mode().IsRegular() || info.Size() > maxIdentity {
+		return nil, st, &IdentityError{path, errIdentity}
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxIdentity+1))
+	if err != nil {
+		clear(data)
+		return nil, st, &IdentityError{path, err}
+	}
+	if len(data) > maxIdentity {
+		clear(data)
+		return nil, st, &IdentityError{path, errIdentity}
+	}
+	return data, st, nil
+}
+
+func ownerOnly(path string, stat identityStat) error {
+	if stat.info == nil || !isPrivateOwnerOnlyFile(stat.info) {
+		return &IdentityError{path, os.ErrPermission}
+	}
+	return nil
+}
+
+func isExitCodeOne(err error) bool {
+	ee, ok := errors.AsType[*exec.ExitError](err)
+	return ok && ee.ExitCode() == 1
+}
+
+func checkedConfig(path string) (string, error) {
+	file := os.Open(path)?
+	defer file.Close()?
+	info := file.Stat()?
+	if !info.Mode().IsRegular() || !isRootOrSelfReadableFile(info) {
+		return "", os.ErrPermission
+	}
+	if info.Size() > configLimit {
+		return "", os.ErrInvalid
+	}
+	data := io.ReadAll(io.LimitReader(file, configLimit+1))?
+	if len(data) > configLimit {
+		return "", os.ErrInvalid
+	}
+	return privateSnapshot(data)
+}
+
+func (r Resolver) run(parent context.Context, args []string) (string, string, error) {
+	if err := parent.Err(); err != nil {
+		return "", "", &ResolutionError{Kind: SSHDeadline, cause: err}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stdout := cappedOutput{limit: outputLimit, cancel: cancel}
+	stderr := cappedOutput{limit: diagnosticLimit}
+	cmd := exec.CommandContext(ctx, r.Program, args...)
+	if r.Env != nil {
+		cmd.Env = r.Env
+	} else {
+		cmd.Env = []string{}
+	}
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 250 * time.Millisecond
+	err := cmd.Run()
+	outStr := stdout.data.String()
+	errStr := stderr.data.String()
+	if stdout.overflow {
+		return outStr, errStr, &ResolutionError{Kind: SSHOutputLimit, cause: os.ErrInvalid}
+	}
+	if parent.Err() != nil {
+		return outStr, errStr, &ResolutionError{Kind: SSHDeadline, cause: parent.Err()}
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
+			return outStr, errStr, startFailure(err)
+		}
+		return outStr, errStr, &ResolutionError{Kind: SSHExited, Detail: diagnostic(errStr), cause: err}
+	}
+	return outStr, errStr, nil
+}

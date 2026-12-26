@@ -1,5 +1,3 @@
-//go:build linux
-
 // Package tailnet lists the machines of this machine's tailnet. It asks the
 // local tailscaled over its LocalAPI socket.
 //

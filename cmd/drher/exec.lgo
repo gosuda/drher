@@ -5,9 +5,7 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -48,6 +46,8 @@ func execute(inv Invocation, stdin io.Reader, o output) ExitCode {
 		return execStop(r, o)
 	case ReqMachines:
 		return execMachines(o)
+	case ReqVersion:
+		return execVersion(o)
 	case ReqServe:
 		return execServe(o)
 	case ReqConnect:
@@ -56,6 +56,13 @@ func execute(inv Invocation, stdin io.Reader, o output) ExitCode {
 		return o.fail(diagnostic{ExitFailed, "Failed", "unknown request"})
 	}
 	return ExitFailed
+}
+
+func execVersion(o output) ExitCode {
+	if o.mode == OutputJSON {
+		return o.write(`{"version":` + jsonQuote(wire.ReleaseVersion) + "}\n")
+	}
+	return o.write("drher " + wire.ReleaseVersion + "\n")
 }
 
 func resolveOpenFolder(raw string, remote bool) (string, bool) {
@@ -431,7 +438,7 @@ func execServe(o output) ExitCode {
 	if err != nil {
 		return o.fail(mapWireError(err, "cannot initialize daemon"))
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := notifyDaemonSignals(context.Background())
 	defer stop()
 	if err := host.Serve(ctx); err != nil {
 		return o.fail(mapWireError(err, "daemon failed"))

@@ -284,23 +284,29 @@ func (g *graph) removeBuilt(files map[string]struct{}) {
 	}
 }
 
-func checkMatrix(ctx context.Context, dir string, roots, extraEnv []string) error {
+type matrixTarget struct {
+	goos  string
+	arch  string
+	flags []string
+	roots []string
+}
+
+func checkTargetList(ctx context.Context, dir string, targets []matrixTarget, extraEnv []string) error {
 	var failures []error
 	unbuilt := moduleSources(dir)?
-	for _, arch := range []string{"amd64", "arm64"} {
-		for _, flags := range [][]string{nil, {"-race"}, {"-tags", "parity"}} {
-			env := []string{"GOOS=linux", "GOARCH=" + arch, "CGO_ENABLED=0"}
-			if slices.Contains(flags, "-race") {
-				env[2] = "CGO_ENABLED=1"
-			}
-			g, err := load(ctx, dir, flags, append(env, extraEnv...))
-			if err == nil {
-				g.removeBuilt(unbuilt)
-				err = g.check(roots)
-			}
-			if err != nil {
-				failures = append(failures, fmt.Errorf("linux/%s %v: %w", arch, flags, err))
-			}
+	for _, t := range targets {
+		cgo := "CGO_ENABLED=0"
+		if slices.Contains(t.flags, "-race") {
+			cgo = "CGO_ENABLED=1"
+		}
+		env := append([]string{"GOOS=" + t.goos, "GOARCH=" + t.arch, cgo}, extraEnv...)
+		g, err := load(ctx, dir, t.flags, env)
+		if err == nil {
+			g.removeBuilt(unbuilt)
+			err = g.check(t.roots)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s/%s %v: %w", t.goos, t.arch, t.flags, err))
 		}
 	}
 	for _, file := range slices.Sorted(maps.Keys(unbuilt)) {
@@ -309,13 +315,46 @@ func checkMatrix(ctx context.Context, dir string, roots, extraEnv []string) erro
 	return errors.Join(failures...)
 }
 
+func linuxTargets(roots []string) []matrixTarget {
+	var list []matrixTarget
+	for _, arch := range []string{"amd64", "arm64"} {
+		for _, flags := range [][]string{nil, {"-race"}, {"-tags", "parity"}} {
+			list = append(list, matrixTarget{goos: "linux", arch: arch, flags: flags, roots: roots})
+		}
+	}
+	return list
+}
+
+func checkMatrix(ctx context.Context, dir string, roots, extraEnv []string) error {
+	return checkTargetList(ctx, dir, linuxTargets(roots), extraEnv)
+}
+
 func TestModuleImports(t *testing.T) {
-	roots := []string{
+	linuxRoots := []string{
 		"agent", "client", "machine", "pty", "runtime", "tailnet", "tui", "vt",
 		"internal/parity", "internal/boundary", "internal/sigexec", "internal/wayland/ui",
 		"cmd/drher", "cmd/drher-gui",
 	}
-	if err := checkMatrix(t.Context(), "../..", roots, nil); err != nil {
+	portableRoots := []string{
+		"agent", "client", "machine", "runtime", "tailnet", "tui", "vt",
+		"internal/boundary", "cmd/drher",
+	}
+	targets := linuxTargets(linuxRoots)
+	for _, pair := range [][2]string{
+		{"linux", "386"},
+		{"darwin", "arm64"},
+		{"windows", "amd64"},
+		{"freebsd", "amd64"},
+		{"openbsd", "amd64"},
+		{"netbsd", "amd64"},
+	} {
+		roots := portableRoots
+		if pair[0] == "linux" {
+			roots = linuxRoots
+		}
+		targets = append(targets, matrixTarget{goos: pair[0], arch: pair[1], roots: roots})
+	}
+	if err := checkTargetList(t.Context(), "../..", targets, nil); err != nil {
 		t.Fatal(err)
 	}
 }

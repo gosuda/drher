@@ -5,8 +5,6 @@ package main
 import (
 	"io"
 	"os"
-	"os/signal"
-	"syscall"
 )
 
 func run(argv []string, stdout, stderr io.Writer) int {
@@ -30,9 +28,9 @@ func runWithStdin(argv []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	return int(execute(inv, stdin, o))
 }
 
-// main owns SIGPIPE: a closed stdout or stderr pipe then reaches run as a
-// writer error, and the process still leaves through the exit table.
+// main owns SIGPIPE on POSIX hosts: a closed stdout or stderr pipe reaches run
+// as a writer error, and the process still leaves through the exit table.
 func main() {
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	ignoreBrokenPipe()
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }

@@ -1,0 +1,119 @@
+//go:build !linux
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/gosuda/drher/wire"
+)
+
+const maxClientLeases = MaxPersistentPeers
+
+var ErrUnsupportedOS = errors.New("runtime: local host daemon requires Linux; pass -m [user@]host[:port] to target a remote Linux host")
+
+// Host represents the local drher multiplexer daemon (Linux-only).
+type Host struct {
+	dir string
+}
+
+func NewHost(_ Config) (*Host, error) {
+	return &Host{}, ErrUnsupportedOS
+}
+
+func (h *Host) Serve(_ context.Context) error {
+	_ = h
+	return ErrUnsupportedOS
+}
+
+func RequestStop(_ context.Context, _ string) error {
+	return ErrUnsupportedOS
+}
+
+// DefaultRuntimeDir returns the per-user state directory for persistent remote
+// client tokens on non-Linux hosts.
+func DefaultRuntimeDir() (string, error) {
+	if custom := strings.TrimSpace(os.Getenv("DRHER_RUNTIME_DIR")); custom != "" {
+		return filepath.Abs(custom)
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "drher"), nil
+	}
+	return filepath.Join(os.TempDir(), "drher"), nil
+}
+
+func EnsureRuntimeDir(dir string) error {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return ErrBadRuntime
+	}
+	os.MkdirAll(dir, privateDirPerm)?
+	info := os.Lstat(dir)?
+	if !info.IsDir() {
+		return ErrBadRuntime
+	}
+	return verifyRuntimeDirOwner(info, dir)
+}
+
+// TokenLease holds an exclusive lock on a persistent client identity slot in
+// the bounded 16-slot pool so concurrent remote windows stay isolated while
+// inactive identities are reused across reconnects.
+type TokenLease struct {
+	token      wire.Token
+	file       *os.File?
+	once       sync.Once
+	releaseErr error
+}
+
+func (l *TokenLease) Token() wire.Token {
+	return l.token
+}
+
+func (l *TokenLease) Release() {
+	l.once.Do(func() {
+		f := l.file
+		l.file = nil
+		if f != nil {
+			uErr := unlockTokenFile(f)
+			cErr := f.Close()
+			l.releaseErr = errors.Join(uErr, cErr)
+		}
+	})
+}
+
+// AcquireClientToken leases the lowest unlocked persistent token slot under
+// dir/tokens/<prefix>-00..15.
+func AcquireClientToken(dir, prefix string) (*TokenLease, error) {
+	EnsureRuntimeDir(dir)?
+	tokensDir := filepath.Join(dir, "tokens")
+	os.MkdirAll(tokensDir, privateDirPerm)?
+	safe := sanitizeTokenPrefix(prefix)
+	for slot := range maxClientLeases {
+		base := filepath.Join(tokensDir, fmt.Sprintf("%s-%02d", safe, slot))
+		lease, ok := tryLockTokenSlot(base)?
+		if ok && lease != nil {
+			return lease, nil
+		}
+	}
+	tok := RandomToken()?
+	return &TokenLease{token: tok}, nil
+}
+
+func tryLockTokenSlot(base string) (*TokenLease?, bool, error) {
+	lf, locked := openLockedTokenSlot(base + ".lock")?
+	if !locked || lf == nil {
+		return nil, false, nil
+	}
+	tok, err := LoadOrCreateToken(base + ".token")
+	if err != nil {
+		uErr := unlockTokenFile(lf)
+		cErr := lf.Close()
+		return nil, false, errors.Join(err, uErr, cErr)
+	}
+	return &TokenLease{token: tok, file: lf}, true, nil
+}

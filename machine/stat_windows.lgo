@@ -1,0 +1,13 @@
+//go:build windows
+
+package machine
+
+import "os"
+
+func isPrivateOwnerOnlyFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular()
+}
+
+func isRootOrSelfReadableFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular()
+}

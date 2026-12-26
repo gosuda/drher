@@ -1,0 +1,46 @@
+//go:build windows
+
+package runtime
+
+import (
+	"errors"
+	"os"
+	"syscall"
+)
+
+const (
+	errSharingViolation = syscall.Errno(32)
+	errLockViolation    = syscall.Errno(33)
+)
+
+func verifyRuntimeDirOwner(_ os.FileInfo, _ string) error {
+	return nil
+}
+
+func openLockedTokenSlot(lockPath string) (*os.File?, bool, error) {
+	pathp := syscall.UTF16PtrFromString(lockPath)?
+	h, err := syscall.CreateFile(
+		pathp,
+		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
+		0,
+		nil,
+		syscall.OPEN_ALWAYS,
+		syscall.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, errSharingViolation) || errors.Is(err, errLockViolation) {
+			return nil, false, nil
+		}
+		return nil, false, &os.PathError{Op: "open", Path: lockPath, Err: err}
+	}
+	f := os.NewFile(uintptr(h), lockPath)
+	if f == nil {
+		return nil, false, errors.Join(ErrBadRuntime, syscall.CloseHandle(h))
+	}
+	return f, true, nil
+}
+
+func unlockTokenFile(_ *os.File) error {
+	return nil
+}

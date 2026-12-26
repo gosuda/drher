@@ -7,157 +7,19 @@ import (
 	"context"
 	"errors"
 	"io"
-	"iter"
 	"net"
-	"net/netip"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 const (
-	Socket      = "/var/run/tailscale/tailscaled.sock"
 	readCeiling = 5 * time.Second
 	invalidUID  = ^uint32(0)
 )
-
-// DisplayText holds untrusted text chosen by a remote machine for human
-// display only, such as a Machine's Name or OS. It is distinct from string so
-// callers cannot pass it directly where a dial target or command argument is
-// expected; pass only Addresses or a non-empty DNSName through package
-// machine's target parser.
-type DisplayText struct {
-	raw string
-}
-
-// Raw returns the exact bytes sent by tailscaled without stripping any
-// characters. Treat it as untrusted data: it may start with '-' or contain
-// control characters and Unicode bidirectional controls. Never display it
-// unescaped or pass it as a dial target or command argument.
-func (t DisplayText) Raw() string {
-	return t.raw
-}
-
-// String returns a display-safe representation of the remote text. Control
-// characters (C0, DEL, C1), Unicode bidirectional format controls, and
-// line/paragraph separators are escaped as \uXXXX rather than stripped; all
-// other runes, including a leading '-', are kept verbatim. Still display-only:
-// never pass the result as a dial target or command argument.
-func (t DisplayText) String() string {
-	if strings.IndexFunc(t.raw, isUnsafeDisplayRune) < 0 {
-		return t.raw
-	}
-	const hexDigits = "0123456789abcdef"
-	out := make([]byte, 0, len(t.raw)+8)
-	for _, r := range t.raw {
-		if !isUnsafeDisplayRune(r) {
-			out = utf8.AppendRune(out, r)
-			continue
-		}
-		out = append(out,
-			'\\', 'u',
-			hexDigits[(r>>12)&0xf],
-			hexDigits[(r>>8)&0xf],
-			hexDigits[(r>>4)&0xf],
-			hexDigits[r&0xf],
-		)
-	}
-	return string(out)
-}
-
-func isUnsafeDisplayRune(r rune) bool {
-	if unicode.IsControl(r) {
-		return true
-	}
-	switch r {
-	case 0x061c, 0x200e, 0x200f, 0x2028, 0x2029:
-		return true
-	}
-	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
-}
-
-type Machine struct {
-	name      DisplayText
-	dnsName   string
-	os        DisplayText
-	addresses []netip.Addr
-	online    bool
-	expired   bool
-}
-
-// Name returns the machine's untrusted display name. It is display-only, may
-// start with '-', and must never be used as a dial target or command argument;
-// dial only Addresses or a non-empty DNSName through package machine.
-func (m Machine) Name() DisplayText {
-	return m.name
-}
-
-// DNSName returns the DNS name tailscaled supplied for the machine, validated
-// and at most 253 bytes before its final dot, or "" when it supplied none.
-// This package does not expose TailnetStatus.MagicDNSEnabled from the LocalAPI
-// reply, so a non-empty DNSName alone does not establish that the name
-// resolves. When non-empty, pass it (or one of Addresses) through package
-// machine's target parser to build a dial destination.
-func (m Machine) DNSName() string {
-	return m.dnsName
-}
-
-// OS returns the remote-reported operating system label as untrusted display
-// text. It is display-only and must never be used as a dial target or command
-// argument.
-func (m Machine) OS() DisplayText {
-	return m.os
-}
-
-func (m Machine) Online() bool {
-	return m.online
-}
-
-// Expired reports that the machine's node key expired; tailscaled keeps such a
-// machine in the tailnet until someone renews or removes it.
-func (m Machine) Expired() bool {
-	return m.expired
-}
-
-// Addresses yields the machine's tailnet addresses in the order tailscaled sent
-// them, repeats included. A machine without an address yields none.
-func (m Machine) Addresses() iter.Seq[netip.Addr] {
-	for _, address := range m.addresses {
-		yield address
-	}
-}
-
-type Status struct {
-	self  Machine
-	peers []Machine
-}
-
-// Self returns the machine that tailscaled runs on. It is never a peer.
-func (s Status) Self() Machine {
-	return s.self
-}
-
-// Peers yields the entries of tailscaled's peer table in the order tailscaled
-// sent them; tailscaled sorts the table by node key, so sort for display.
-// It excludes ShareeNode records: these machines belong to a recipient of a
-// share and appear only because they can connect in. They are not targets.
-// Offline, expired and addressless peers remain. Equal records under different
-// keys remain separate. An empty list means there are no visible targets.
-//
-// See [PeerStatus.ShareeNode] and the [upstream status command].
-//
-// [PeerStatus.ShareeNode]: https://github.com/tailscale/tailscale/blob/v1.106.5/ipn/ipnstate/ipnstate.go#L340-L344
-// [upstream status command]: https://github.com/tailscale/tailscale/blob/v1.106.5/cmd/tailscale/cli/status.go#L243-L256
-func (s Status) Peers() iter.Seq[Machine] {
-	for _, peer := range s.peers {
-		yield peer
-	}
-}
 
 // Read asks the tailscaled behind socket, or behind Socket when socket is
 // empty, for the machine list. Every error is an *Error. Read returns no

@@ -64,6 +64,8 @@ type ReqStop struct {
 
 type ReqMachines struct{}
 
+type ReqVersion struct{}
+
 type ReqServe struct{}
 
 type ReqConnect struct{}
@@ -74,7 +76,7 @@ type ReqHelp struct {
 
 type Request interface {
 	ReqAttach | ReqOpen | ReqView | ReqSplit | ReqList | ReqSend |
-		ReqClose | ReqRestore | ReqStop | ReqMachines | ReqServe | ReqConnect | ReqHelp
+		ReqClose | ReqRestore | ReqStop | ReqMachines | ReqVersion | ReqServe | ReqConnect | ReqHelp
 }
 
 type OutputMode uint8
@@ -134,7 +136,7 @@ func destOf(req Request) Destination {
 		return r.Target
 	case ReqStop:
 		return r.Target
-	case ReqMachines, ReqServe, ReqConnect, ReqHelp:
+	case ReqMachines, ReqVersion, ReqServe, ReqConnect, ReqHelp:
 		return Destination{}
 	case nil:
 		return Destination{}

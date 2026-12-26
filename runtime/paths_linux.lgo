@@ -3,13 +3,11 @@
 package runtime
 
 import (
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,12 +18,6 @@ import (
 const (
 	invalidUID      = ^uint32(0)
 	maxClientLeases = MaxPersistentPeers
-)
-
-var (
-	ErrSocketDenied   = errors.New("runtime: peer credentials rejected")
-	ErrBadRuntime     = errors.New("runtime: invalid runtime directory")
-	ErrAlreadyRunning = errors.New("runtime: host daemon is already running")
 )
 
 // DefaultRuntimeDir returns the private runtime directory for the current UID,
@@ -46,7 +38,7 @@ func EnsureRuntimeDir(dir string) error {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return ErrBadRuntime
 	}
-	os.MkdirAll(dir, 0o700)?
+	os.MkdirAll(dir, privateDirPerm)?
 	info := os.Lstat(dir)?
 	if !info.IsDir() {
 		return ErrBadRuntime
@@ -56,25 +48,9 @@ func EnsureRuntimeDir(dir string) error {
 		return ErrSocketDenied
 	}
 	if info.Mode().Perm()&0o077 != 0 {
-		os.Chmod(dir, 0o600+0o100)?
+		os.Chmod(dir, privateDirPerm)?
 	}
 	return nil
-}
-
-func SocketPath(dir string) string {
-	return filepath.Join(dir, "host.sock")
-}
-
-func ControlSocketPath(dir string) string {
-	return filepath.Join(dir, "control.sock")
-}
-
-func LockFilePath(dir string) string {
-	return filepath.Join(dir, "host.lock")
-}
-
-func TokenFilePath(dir string) string {
-	return filepath.Join(dir, "client.token")
 }
 
 // TokenLease holds an exclusive lock on a persistent client identity slot in
@@ -104,13 +80,11 @@ func (l *TokenLease) Release() {
 }
 
 // AcquireClientToken leases the lowest unlocked persistent token slot under
-// dir/tokens/<prefix>-00..15. Concurrent attachments receive distinct tokens,
-// while sequential attachments from any number of terminals reuse released
-// saved identities without exhausting the Host's 16 persistent peer slots.
+// dir/tokens/<prefix>-00..15.
 func AcquireClientToken(dir, prefix string) (*TokenLease, error) {
 	EnsureRuntimeDir(dir)?
 	tokensDir := filepath.Join(dir, "tokens")
-	os.MkdirAll(tokensDir, 0o700)?
+	os.MkdirAll(tokensDir, privateDirPerm)?
 	safe := sanitizeTokenPrefix(prefix)
 	for slot := range maxClientLeases {
 		base := filepath.Join(tokensDir, fmt.Sprintf("%s-%02d", safe, slot))
@@ -124,7 +98,7 @@ func AcquireClientToken(dir, prefix string) (*TokenLease, error) {
 }
 
 func tryLockTokenSlot(base string) (*TokenLease?, bool, error) {
-	lf := os.OpenFile(base+".lock", os.O_CREATE|os.O_RDWR, 0o600)?
+	lf := os.OpenFile(base+".lock", os.O_CREATE|os.O_RDWR, privateFilePerm)?
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		cErr := lf.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
@@ -139,68 +113,6 @@ func tryLockTokenSlot(base string) (*TokenLease?, bool, error) {
 		return nil, false, errors.Join(err, uErr, cErr)
 	}
 	return &TokenLease{token: tok, file: lf}, true, nil
-}
-
-func sanitizeTokenPrefix(prefix string) string {
-	var sb strings.Builder
-	for i := 0; i < len(prefix) && sb.Len() < 48; i++ {
-		ch := prefix[i]
-		if isSafeTokenChar(ch) {
-			sb.WriteByte(ch)
-		}
-	}
-	if sb.Len() == 0 {
-		return "pool-local"
-	}
-	return sb.String()
-}
-
-func isSafeTokenChar(ch byte) bool {
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
-}
-
-// LoadOrCreateToken reads or atomically creates a 16-byte non-zero persistent
-// client token in path with 0600 permissions.
-func LoadOrCreateToken(path string) (wire.Token, error) {
-	raw, readErr := os.ReadFile(path)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		return wire.Token{}, readErr
-	}
-	if readErr == nil && len(raw) == 16 {
-		var tok wire.Token
-		copy(tok[:], raw)
-		if !isZeroToken(tok) {
-			return tok, nil
-		}
-	}
-	tok := RandomToken()?
-	os.MkdirAll(filepath.Dir(path), 0o700)?
-	tmp := path + ".tmp-" + strconv.Itoa(os.Getpid())
-	os.WriteFile(tmp, tok[:], 0o600)?
-	if err := os.Rename(tmp, path); err != nil {
-		return wire.Token{}, errors.Join(err, os.Remove(tmp))
-	}
-	return tok, nil
-}
-
-// RandomToken draws a fresh 16-byte non-zero wire.Token from crypto/rand.
-func RandomToken() (wire.Token, error) {
-	var tok wire.Token
-	for {
-		_ = rand.Read(tok[:])?
-		if !isZeroToken(tok) {
-			return tok, nil
-		}
-	}
-}
-
-func isZeroToken(t wire.Token) bool {
-	for _, b := range t {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func verifySameUID(conn *net.UnixConn) error {
@@ -259,11 +171,13 @@ func isExecutableFile(path string) bool {
 }
 
 func detectDefaultShell() string {
-	if sh := os.Getenv("SHELL"); filepath.IsAbs(sh) && isExecutableFile(sh) {
+	if sh := os.Getenv("SHELL"); sh != "" && filepath.IsAbs(sh) && isExecutableFile(sh) {
 		return sh
 	}
-	if isExecutableFile("/bin/bash") {
-		return "/bin/bash"
+	for _, cand := range []string{"/bin/bash", "/bin/sh"} {
+		if isExecutableFile(cand) {
+			return cand
+		}
 	}
 	return "/bin/sh"
 }

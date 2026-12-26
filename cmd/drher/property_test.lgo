@@ -105,7 +105,7 @@ func postcondition(inv Invocation) bool {
 		if h, ok := inv.Request.(ReqHelp); ok {
 			topic = h.Topic
 		}
-		if topic != "list" && topic != "send" && topic != "machines" {
+		if topic != "list" && topic != "send" && topic != "machines" && topic != "version" {
 			return false
 		}
 	}
@@ -128,7 +128,7 @@ func validRequest(req Request) bool {
 		return boundHandle(r.Handle, r.Target, KindPane, KindView, KindProject)
 	case ReqRestore:
 		return boundHandle(r.Park, r.Target, KindPark)
-	case ReqList, ReqStop, ReqMachines, ReqServe, ReqConnect:
+	case ReqList, ReqStop, ReqMachines, ReqVersion, ReqServe, ReqConnect:
 		return true
 	case ReqHelp:
 		return r.Topic == "" || knownTopic(r.Topic)
@@ -313,8 +313,17 @@ func generateRequest(rng *rand.Rand, i int) Request {
 		return ReqRestore{dest, Handle{Kind: KindPark, ..h}}
 	case "stop":
 		return ReqStop{dest}
+	default:
+		return generateLocalMetaRequest(rng, topics[i%len(topics)].argv[0])
+	}
+}
+
+func generateLocalMetaRequest(rng *rand.Rand, verb string) Request {
+	switch verb {
 	case "machines":
 		return ReqMachines{}
+	case "version":
+		return ReqVersion{}
 	case "serve":
 		return ReqServe{}
 	case "connect":
@@ -322,12 +331,12 @@ func generateRequest(rng *rand.Rand, i int) Request {
 	case "help":
 		return ReqHelp{topics[rng.IntN(len(topics))].argv[0]}
 	}
-	panic("missing generated request for " + topics[i%len(topics)].argv[0])
+	panic("missing generated request for " + verb)
 }
 
 func generateInvocation(rng *rand.Rand, i int) Invocation {
 	inv := Invocation{Request: generateRequest(rng, i)}
-	if name := verbOf(inv.Request); name == "list" || name == "send" || name == "machines" {
+	if name := verbOf(inv.Request); name == "list" || name == "send" || name == "machines" || name == "version" {
 		inv.Mode = OutputMode(rng.IntN(2))
 	}
 	return inv
@@ -371,7 +380,7 @@ func canonicalArgv(inv Invocation) []string {
 		dest = r.Target
 	case ReqHelp:
 		return append(argv, r.Topic)
-	case ReqServe, ReqConnect, ReqMachines, nil:
+	case ReqServe, ReqConnect, ReqMachines, ReqVersion, nil:
 	}
 	if program != "" {
 		argv = append(argv, "--program="+program)

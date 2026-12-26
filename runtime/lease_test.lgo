@@ -1,0 +1,37 @@
+package runtime
+
+import (
+	"testing"
+)
+
+func TestAcquireClientTokenLeasesDistinctSlotsAndReusesReleasedSlot(t *testing.T) {
+	dir := t.TempDir()
+	first, err := AcquireClientToken(dir, "remote-lab")
+	if err != nil {
+		t.Fatalf("first AcquireClientToken: %v", err)
+	}
+	defer first.Release()
+
+	second, err := AcquireClientToken(dir, "remote-lab")
+	if err != nil {
+		t.Fatalf("second AcquireClientToken: %v", err)
+	}
+	defer second.Release()
+
+	if first.Token() == second.Token() {
+		t.Fatalf("concurrent token leases returned identical token %x", first.Token())
+	}
+
+	firstTok := first.Token()
+	first.Release()
+
+	reused, err := AcquireClientToken(dir, "remote-lab")
+	if err != nil {
+		t.Fatalf("reused AcquireClientToken: %v", err)
+	}
+	defer reused.Release()
+
+	if reused.Token() != firstTok {
+		t.Fatalf("expected released slot 00 token %x to be reused, got %x", firstTok, reused.Token())
+	}
+}

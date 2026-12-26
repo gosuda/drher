@@ -1,0 +1,219 @@
+//go:build linux
+
+package machine
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+type identityStat = unix.Stat_t
+
+func isAgentUnavailable(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ECONNREFUSED)
+}
+
+func localSSHAccount() (string, string, string, error) {
+	file, err := os.Open("/etc/passwd")
+	if err != nil {
+		return "", "", "", &ResolutionError{Kind: SSHAccount, cause: err}
+	}
+	defer file.Close()?
+	uid := strconv.Itoa(os.Getuid())
+	login, home := accountByUID(file, uid)?
+	return uid, login, home, nil
+}
+
+func readIdentityFile(path string) ([]byte, identityStat, error) {
+	var stat unix.Stat_t
+	file, err := os.OpenFile(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, stat, &IdentityError{path, err}
+	}
+	defer file.Close()?
+	if err := unix.Fstat(int(file.Fd()), &stat); err != nil {
+		return nil, stat, &IdentityError{path, err}
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size > maxIdentity {
+		return nil, stat, &IdentityError{path, errIdentity}
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxIdentity+1))
+	if err != nil {
+		clear(data)
+		return nil, stat, &IdentityError{path, err}
+	}
+	if len(data) > maxIdentity {
+		clear(data)
+		return nil, stat, &IdentityError{path, errIdentity}
+	}
+	return data, stat, nil
+}
+
+func ownerOnly(path string, stat identityStat) error {
+	if int(stat.Uid) != os.Getuid() || stat.Mode&0o077 != 0 {
+		return &IdentityError{path, os.ErrPermission}
+	}
+	return nil
+}
+
+func isExitCodeOne(err error) bool {
+	exited, ok := errors.AsType[*exitStatusError](err)
+	return ok && exited.status.ExitStatus() == 1
+}
+
+func checkedConfig(path string) (string, error) {
+	file := os.OpenFile(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)?
+	defer file.Close()?
+	var stat unix.Stat_t
+	unix.Fstat(int(file.Fd()), &stat)?
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o022 != 0 || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) {
+		return "", os.ErrPermission
+	}
+	if stat.Size > configLimit {
+		return "", unix.EFBIG
+	}
+	data := io.ReadAll(io.LimitReader(file, configLimit+1))?
+	if len(data) > configLimit {
+		return "", unix.EFBIG
+	}
+	return privateSnapshot(data)
+}
+
+func (r Resolver) run(parent context.Context, args []string) (string, string, error) {
+	if err := parent.Err(); err != nil {
+		return "", "", &ResolutionError{Kind: SSHDeadline, cause: err}
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: err}
+	}
+	return r.settle(parent, args, fds)
+}
+
+type linkPipes struct {
+	peer   *os.File
+	stdout io.Writer
+	stderr io.Writer
+}
+
+var startSupervisor = (*exec.Cmd).Start
+
+var waitSupervisor = (*exec.Cmd).Wait
+
+var shutdownLink = unix.Shutdown
+
+func (r Resolver) settle(parent context.Context, args []string, fds [2]int) (string, string, error) {
+	link, peer := fds[0], os.NewFile(uintptr(fds[1]), linkName)
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stdout := cappedOutput{limit: outputLimit, cancel: cancel}
+	stderr := cappedOutput{limit: diagnosticLimit}
+	pipes := linkPipes{peer: peer, stdout: &stdout, stderr: &stderr}
+	cmd := supervisorCommand(r, args, pipes)
+	var shutdownWG sync.WaitGroup
+	var shutdownErr error
+	shutdownWG.Add(1)
+	stopShutdown := context.AfterFunc(ctx, func() {
+		shutdownErr = shutdownLink(link, unix.SHUT_WR)
+		shutdownWG.Done()
+	})
+	joinShutdown := func() {
+		if stopShutdown() {
+			shutdownWG.Done()
+		}
+		shutdownWG.Wait()
+	}
+	defer unix.Close(link)?
+	startErr := startSupervisor(cmd)
+	peerErr := peer.Close()
+	if startErr != nil {
+		joinShutdown()
+		return "", "", startFailure(errors.Join(startErr, peerErr, shutdownErr))
+	}
+	end := awaitSupervisor(ctx, cmd, shutdownWG.Wait)
+	joinShutdown()
+	if end.stopped || end.failure != nil || peerErr != nil {
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, end.failure, peerErr)}
+	}
+	rec, recordErr := readRecord(link)
+	if recordErr != nil {
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, recordErr)}
+	}
+	if shutdownErr != nil {
+		if rec.errno == 0 {
+			return "", "", &ResolutionError{Kind: SSHCleanup, cause: shutdownErr}
+		}
+		return "", "", &ResolutionError{Kind: SSHCleanup, cause: errors.Join(shutdownErr, failureCause(rec.errno))}
+	}
+	out := childOutput{stdout: stdout.data.String(), stderr: stderr.data.String(), overflow: stdout.overflow}
+	return settled(parent, rec, &out)
+}
+
+var supervisorEnvironment = func(env []string) []string {
+	if env == nil {
+		return []string{}
+	}
+	return env
+}
+
+func supervisorCommand(r Resolver, args []string, pipes linkPipes) *exec.Cmd {
+	cmd := exec.Command(supervisorProgram)
+	cmd.Args = append([]string{supervisorName, r.Program}, args...)
+	cmd.Env = supervisorEnvironment(r.Env)
+	cmd.Stdin = pipes.peer
+	cmd.Stdout = pipes.stdout
+	cmd.Stderr = pipes.stderr
+	cmd.WaitDelay = 250 * time.Millisecond
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
+func capability(refusal int32) string {
+	switch refusal {
+	case refuseSubreaper:
+		return "child subreaper"
+	case refuseDescriptorOpen:
+		return "process descriptor open"
+	case refuseTreeView:
+		return "the process list of this PID namespace"
+	case refuseWait:
+		return "waiting for ended children"
+	case refusePoll:
+		return "process descriptor polling"
+	}
+	return "SIGKILL through a descriptor"
+}
+
+func recordErrno(err error) int32 {
+	if err == nil {
+		return 0
+	}
+	if errno, ok := errors.AsType[unix.Errno](err); ok {
+		return int32(errno)
+	}
+	return int32(unix.EIO)
+}
+
+func awaitEnd() {
+	var buffer [1]byte
+	for {
+		_, err := unix.Read(0, buffer[:])
+		if !errors.Is(err, unix.EINTR) {
+			return
+		}
+	}
+}
+
+func isSocket(fd int) bool {
+	var stat unix.Stat_t
+	return unix.Fstat(fd, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFSOCK
+}

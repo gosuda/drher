@@ -1,0 +1,4 @@
+package wire
+
+// ReleaseVersion is the semantic release version of drher and its workspace tools.
+const ReleaseVersion = "0.1.0"

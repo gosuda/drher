@@ -1,0 +1,120 @@
+package runtime
+
+import (
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gosuda/drher/wire"
+)
+
+const (
+	MaxHostWindow         = 64
+	MaxPersistentPeers    = 16
+	MaxActiveCommandPeers = 8
+	LeaseDuration         = 30 * time.Second
+	CommandIdleTimeout    = 10 * time.Second
+	CommandMaxLifetime    = 120 * time.Second
+	WriteProgressTimeout  = 5 * time.Second
+
+	privateDirPerm  = 0o700
+	privateFilePerm = 0o600
+	tokenByteLen    = 16
+	maxPrefixLen    = 48
+)
+
+var (
+	ErrSocketDenied   = errors.New("runtime: peer credentials rejected")
+	ErrBadRuntime     = errors.New("runtime: invalid runtime directory")
+	ErrAlreadyRunning = errors.New("runtime: host daemon is already running")
+)
+
+// Config configures a Host instance.
+type Config struct {
+	RuntimeDir   string
+	DefaultShell string
+	Env          []string
+	Limits       wire.Limits
+}
+
+func SocketPath(dir string) string {
+	return filepath.Join(dir, "host.sock")
+}
+
+func ControlSocketPath(dir string) string {
+	return filepath.Join(dir, "control.sock")
+}
+
+func LockFilePath(dir string) string {
+	return filepath.Join(dir, "host.lock")
+}
+
+func TokenFilePath(dir string) string {
+	return filepath.Join(dir, "client.token")
+}
+
+func sanitizeTokenPrefix(prefix string) string {
+	var sb strings.Builder
+	for i := 0; i < len(prefix) && sb.Len() < maxPrefixLen; i++ {
+		ch := prefix[i]
+		if isSafeTokenChar(ch) {
+			sb.WriteByte(ch)
+		}
+	}
+	if sb.Len() == 0 {
+		return "pool-local"
+	}
+	return sb.String()
+}
+
+func isSafeTokenChar(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+}
+
+// LoadOrCreateToken reads or atomically creates a 16-byte non-zero persistent
+// client token in path with 0600 permissions.
+func LoadOrCreateToken(path string) (wire.Token, error) {
+	raw, readErr := os.ReadFile(path)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return wire.Token{}, readErr
+	}
+	if readErr == nil && len(raw) == tokenByteLen {
+		var tok wire.Token
+		copy(tok[:], raw)
+		if !isZeroToken(tok) {
+			return tok, nil
+		}
+	}
+	tok := RandomToken()?
+	os.MkdirAll(filepath.Dir(path), privateDirPerm)?
+	tmp := path + ".tmp-" + strconv.Itoa(os.Getpid())
+	os.WriteFile(tmp, tok[:], privateFilePerm)?
+	if err := os.Rename(tmp, path); err != nil {
+		return wire.Token{}, errors.Join(err, os.Remove(tmp))
+	}
+	return tok, nil
+}
+
+// RandomToken draws a fresh 16-byte non-zero wire.Token from crypto/rand.
+func RandomToken() (wire.Token, error) {
+	var tok wire.Token
+	for {
+		_ = rand.Read(tok[:])?
+		if !isZeroToken(tok) {
+			return tok, nil
+		}
+	}
+}
+
+func isZeroToken(t wire.Token) bool {
+	for _, b := range t {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}

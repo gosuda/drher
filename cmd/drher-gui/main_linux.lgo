@@ -49,20 +49,20 @@ func runGUI(argv []string, stdout, stderr io.Writer) int {
 	width := fs.Int("width", 1220, "initial window width in pixels")
 	height := fs.Int("height", 760, "initial window height in pixels")
 	headlessCheck := fs.Bool("check-render", false, "render one headless frame and exit 0")
+	showVersion := fs.Bool("version", false, "print drher-gui version and exit 0")
 	if err := fs.Parse(argv); err != nil {
 		return 2
+	}
+	if *showVersion {
+		writeBestEffortFmt(stdout, "drher-gui "+wire.ReleaseVersion+"\n")
+		return 0
 	}
 	if *headlessCheck {
 		return runHeadlessGUICheck(*width, *height, *target, stdout)
 	}
-	folder := ""
-	if fs.NArg() > 0 {
-		abs, err := filepath.Abs(fs.Arg(0))
-		if err != nil {
-			writeBestEffortFmt(stderr, fmt.Sprintf("drher-gui: bad folder: %v\n", err))
-			return 2
-		}
-		folder = abs
+	folder, ok := resolveGUIFolder(fs, stderr)
+	if !ok {
+		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -77,7 +77,7 @@ func runGUI(argv []string, stdout, stderr io.Writer) int {
 	if err := ui.RunWindow(ctx, peer, ui.WindowConfig{
 		Width:         *width,
 		Height:        *height,
-		Title:         "drher Studio",
+		Title:         "drher Studio v" + wire.ReleaseVersion,
 		TargetLabel:   *target,
 		InitialFolder: folder,
 	}); err != nil {
@@ -85,6 +85,18 @@ func runGUI(argv []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func resolveGUIFolder(fs *flag.FlagSet, stderr io.Writer) (string, bool) {
+	if fs.NArg() == 0 {
+		return "", true
+	}
+	abs, err := filepath.Abs(fs.Arg(0))
+	if err != nil {
+		writeBestEffortFmt(stderr, fmt.Sprintf("drher-gui: bad folder: %v\n", err))
+		return "", false
+	}
+	return abs, true
 }
 
 func guiAffinityPrefix(rawTarget string) string {

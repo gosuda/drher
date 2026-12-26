@@ -75,6 +75,7 @@ type vectorDocParser struct {
 	pending     vector
 	pendingLine int
 	inBlock     bool
+	inSkipBlock bool
 	blockLine   int
 	toks        []string
 }
@@ -125,21 +126,42 @@ func (vp *vectorDocParser) onCloseFence(lineno int) error {
 	return nil
 }
 
+func (vp *vectorDocParser) onOtherFence(lineno int) error {
+	if vp.inBlock || vp.inSkipBlock {
+		return fmt.Errorf("line %d: nested fence", lineno)
+	}
+	vp.inSkipBlock = true
+	vp.pending = vector{}
+	vp.pendingLine = 0
+	return nil
+}
+
+func (vp *vectorDocParser) handleCloseFence(lineno int) error {
+	if vp.inSkipBlock {
+		vp.inSkipBlock = false
+		return nil
+	}
+	if err := vp.onCloseFence(lineno); err != nil {
+		if vp.blockLine != 0 && vp.pending.name != "" {
+			return fmt.Errorf("vector %s line %d: %w", vp.pending.name, vp.blockLine, err)
+		}
+		return err
+	}
+	return nil
+}
+
 func (vp *vectorDocParser) feedLine(line string, lineno int) error {
-	if item, note, ok := vectorItem(line); ok {
+	if item, note, ok := vectorItem(line); ok && !vp.inSkipBlock {
 		return vp.onCaption(item, note, lineno)
 	}
 	if line == "```text" {
 		return vp.onOpenFence(lineno)
 	}
 	if line == "```" {
-		if err := vp.onCloseFence(lineno); err != nil {
-			if vp.blockLine != 0 && vp.pending.name != "" {
-				return fmt.Errorf("vector %s line %d: %w", vp.pending.name, vp.blockLine, err)
-			}
-			return err
-		}
-		return nil
+		return vp.handleCloseFence(lineno)
+	}
+	if strings.HasPrefix(line, "```") {
+		return vp.onOtherFence(lineno)
 	}
 	if vp.inBlock {
 		vp.toks = append(vp.toks, strings.Fields(line)...)

@@ -1,0 +1,165 @@
+//go:build windows
+
+package machine
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+const (
+	trustPlatformKind       = "windows"
+	windowsTrustDirPerm     = 0o700
+	windowsTrustFilePerm    = 0o600
+	winErrSharingViolation  = syscall.Errno(32)
+)
+
+func (t *Trust) Accept(offer const *UnknownHost) error {
+	target := Target{Name: offer.Target.Name, User: offer.Target.User, Host: offer.Target.Host, Port: offer.Target.Port}
+	if offer.origin != t.id || offer.address != target.Address() {
+		return &TrustError{errTrustOffer}
+	}
+	key := ssh.ParsePublicKey([]byte(offer.wireKey))?
+	if offer.Fingerprint != ssh.FingerprintSHA256(key) {
+		return &TrustError{errTrustOffer}
+	}
+	if err := os.MkdirAll(filepath.Dir(t.own), windowsTrustDirPerm); err != nil {
+		return &TrustError{err}
+	}
+	t.checkWindowsStoreAlias()?
+	lockFile := openExclusiveWindowsTrustLock(t.own + ".lock")?
+	defer lockFile.Close()?
+	return t.acceptWindowsUnderLock(target, key)
+}
+
+func openExclusiveWindowsTrustLock(lockPath string) (*os.File, error) {
+	if info, err := os.Lstat(lockPath); err == nil && !info.Mode().IsRegular() {
+		return nil, &TrustError{os.ErrPermission}
+	}
+	pathp, err := syscall.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return nil, &TrustError{err}
+	}
+	h, err := syscall.CreateFile(
+		pathp,
+		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
+		0,
+		nil,
+		syscall.OPEN_ALWAYS,
+		syscall.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, winErrSharingViolation) {
+			return nil, &TrustError{err}
+		}
+		return nil, &TrustError{&os.PathError{Op: "open", Path: lockPath, Err: err}}
+	}
+	f := os.NewFile(uintptr(h), lockPath)
+	if f == nil {
+		return nil, &TrustError{errors.Join(os.ErrInvalid, syscall.CloseHandle(h))}
+	}
+	return f, nil
+}
+
+func (t *Trust) checkWindowsStoreAlias() error {
+	ownClean := strings.ToLower(filepath.Clean(t.own))
+	lockClean := ownClean + ".lock"
+	for _, userPath := range t.user {
+		cleanUser := strings.ToLower(filepath.Clean(userPath))
+		if cleanUser == ownClean || cleanUser == lockClean {
+			return &TrustError{errTrustAlias}
+		}
+		if resolved, err := filepath.EvalSymlinks(userPath); err == nil {
+			cleanResolved := strings.ToLower(filepath.Clean(resolved))
+			if cleanResolved == ownClean || cleanResolved == lockClean {
+				return &TrustError{errTrustAlias}
+			}
+		}
+	}
+	return nil
+}
+
+func (t *Trust) acceptWindowsUnderLock(target Target, key ssh.PublicKey) error {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+	defer cancel()
+	address := target.Address()
+	prior, ownStat := t.readOwnWindows()?
+	records := t.readRecords(ctx, address, prior, ownStat)?
+	if err := records.verify(t, target, key); err != nil {
+		if _, unknown := errors.AsType[*UnknownHost](err); !unknown {
+			return err
+		}
+		line := knownhosts.Line([]string{strings.ToLower(address)}, key)
+		return writeWindowsTrust(t.own, prior, line)
+	}
+	return nil
+}
+
+func writeWindowsTrust(fullPath string, prior []byte, line string) error {
+	sep := trustSeparator(prior)
+	if len(prior)+len(sep)+len(line)+1 > maxKnownHosts {
+		return &TrustError{errTrustFile}
+	}
+	tmpPath := filepath.Join(filepath.Dir(fullPath), ".known_hosts-"+rand.Text())
+	file, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, windowsTrustFilePerm)
+	if err != nil {
+		return &TrustError{err}
+	}
+	writeErr := writeTrustSuffix(file, prior, sep+line+"\n")
+	if closeErr := errors.Join(writeErr, file.Close()); closeErr != nil {
+		return &TrustError{errors.Join(closeErr, os.Remove(tmpPath))}
+	}
+	if err := os.Rename(tmpPath, fullPath); err != nil {
+		return &TrustError{errors.Join(err, os.Remove(tmpPath))}
+	}
+	return nil
+}
+
+func (t *Trust) readOwnWindows() ([]byte, os.FileInfo, error) {
+	linfo, lerr := os.Lstat(t.own)
+	if errors.Is(lerr, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if lerr != nil {
+		return nil, nil, &TrustError{lerr}
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, &TrustError{os.ErrPermission}
+	}
+	file, err := os.Open(t.own)
+	if err != nil {
+		return nil, nil, &TrustError{err}
+	}
+	defer file.Close()?
+	return readKnownHosts(file)
+}
+
+func (t *Trust) hostRecords(ctx context.Context, address string) (hostRecords, error) {
+	prior, stat := t.readOwnWindows()?
+	return t.readRecords(ctx, address, prior, stat)
+}
+
+func readUserHosts(path string) ([]byte, os.FileInfo, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, &TrustFileError{path, err}
+	}
+	defer file.Close()?
+	data, info, err := readKnownHosts(file)
+	if err != nil {
+		return nil, nil, &TrustFileError{path, err}
+	}
+	return data, info, nil
+}
