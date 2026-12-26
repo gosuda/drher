@@ -39,16 +39,20 @@ func agentLabelName(label uint8) string {
 	}
 }
 
+func appendProjectPlain(b *strings.Builder, pr client.ProjectState, inst wire.Token, dest Destination) {
+	pHandle := FormatHandle(makeHandle(KindProject, pr.ID, inst, dest))
+	for _, pn := range pr.Panes {
+		h := FormatHandle(makeHandle(KindPane, pn.ID, inst, dest))
+		b.WriteString(h + "\t" + pHandle + "\t" + paneStatusLabel(pn.Status) + "\t" +
+			agentLabelName(pn.Agent.Label) + "\t" + escapeField(pr.Name) + "\n")
+	}
+}
+
 func renderListPlain(ts client.TreeState, inst wire.Token, dest Destination) string {
 	var b strings.Builder
 	for _, sc := range ts.Scopes {
 		for _, pr := range sc.Projects {
-			pHandle := FormatHandle(makeHandle(KindProject, pr.ID, inst, dest))
-			for _, pn := range pr.Panes {
-				h := FormatHandle(makeHandle(KindPane, pn.ID, inst, dest))
-				b.WriteString(h + "\t" + pHandle + "\t" + paneStatusLabel(pn.Status) + "\t" +
-					agentLabelName(pn.Agent.Label) + "\t" + escapeField(pr.Name) + "\n")
-			}
+			appendProjectPlain(&b, pr, inst, dest)
 		}
 		for _, pk := range sc.Parks {
 			h := FormatHandle(makeHandle(KindPark, pk.ID, inst, dest))
@@ -58,30 +62,38 @@ func renderListPlain(ts client.TreeState, inst wire.Token, dest Destination) str
 	return b.String()
 }
 
-func renderListJSON(ts client.TreeState, inst wire.Token, dest Destination) string {
-	var b strings.Builder
-	b.WriteString(`{"instance":` + jsonQuote(hex.EncodeToString(inst[:])) + `,"projects":[`)
+func appendScopesProjectsJSON(b *strings.Builder, scopes []client.ScopeState, inst wire.Token, dest Destination) {
 	firstProj := true
-	for _, sc := range ts.Scopes {
+	for _, sc := range scopes {
 		for _, pr := range sc.Projects {
 			if !firstProj {
 				b.WriteByte(',')
 			}
 			firstProj = false
-			appendProjectJSON(&b, pr, inst, dest)
+			appendProjectJSON(b, pr, inst, dest)
 		}
 	}
-	b.WriteString(`],"parks":[`)
+}
+
+func appendScopesParksJSON(b *strings.Builder, scopes []client.ScopeState, inst wire.Token, dest Destination) {
 	firstPark := true
-	for _, sc := range ts.Scopes {
+	for _, sc := range scopes {
 		for _, pk := range sc.Parks {
 			if !firstPark {
 				b.WriteByte(',')
 			}
 			firstPark = false
-			appendParkJSON(&b, pk, inst, dest)
+			appendParkJSON(b, pk, inst, dest)
 		}
 	}
+}
+
+func renderListJSON(ts client.TreeState, inst wire.Token, dest Destination) string {
+	var b strings.Builder
+	b.WriteString(`{"instance":` + jsonQuote(hex.EncodeToString(inst[:])) + `,"projects":[`)
+	appendScopesProjectsJSON(&b, ts.Scopes, inst, dest)
+	b.WriteString(`],"parks":[`)
+	appendScopesParksJSON(&b, ts.Scopes, inst, dest)
 	b.WriteString("]}\n")
 	return b.String()
 }
