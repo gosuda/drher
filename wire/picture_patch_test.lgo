@@ -15,7 +15,7 @@ func TestFullPictureRoundTripsBlankUnitInitialWatchAndPostRejectRecovery(t *test
 		t.Fatal(err)
 	}
 	// Initial watch full picture on a blank 1x1 grid.
-	enc := FullPicture(7, 1, 1, blank, sel.Limits)
+	enc := FullPicture(PictureRef{Pane: 7, Watch: 1, Target: 1}, blank, sel.Limits)
 	if enc.Head.Base != 0 || enc.Head.From != (SourceSize{}) || len(enc.Moves) != 0 || len(enc.Spans) != 1 {
 		t.Fatalf("initial FullPicture head/spans invalid: head=%+v spans=%d", enc.Head, len(enc.Spans))
 	}
@@ -35,16 +35,23 @@ func TestFullPictureRoundTripsBlankUnitInitialWatchAndPostRejectRecovery(t *test
 		t.Fatal("initial blank 1x1 picture state mismatch")
 	}
 
-	// Simulate positive-base Reject recovery: host must emit a fresh base-0 full picture
-	// at revision 3 even when the target screen is still a blank 1x1 grid.
+	checkPostRejectBlankRecovery(t, sel, blank)
+}
+
+func checkPostRejectBlankRecovery(t *testing.T, sel Selected, blank screen.State) {
+	t.Helper()
 	rejFrame, err := AppendReject(nil, sel, RejectReq{Pane: 7, Watch: 1, Base: 1, Target: 2})
 	if err != nil {
 		t.Fatalf("AppendReject: %v", err)
 	}
-	if _, _, base, _, err := DecodeReject(rejFrame, sel); err != nil || base != 1 {
-		t.Fatalf("DecodeReject = (base=%d, err=%v), want (1, nil)", base, err)
+	_, _, base, _, err := DecodeReject(rejFrame, sel)
+	if err != nil {
+		t.Fatalf("DecodeReject error = %v", err)
 	}
-	recovery := FullPicture(7, 1, 3, screen.State{}, sel.Limits)
+	if base != 1 {
+		t.Fatalf("DecodeReject base = %d, want 1", base)
+	}
+	recovery := FullPicture(PictureRef{Pane: 7, Watch: 1, Target: 3}, screen.State{}, sel.Limits)
 	recFrame, err := AppendPicture(nil, sel, recovery)
 	if err != nil {
 		t.Fatalf("AppendPicture(post-Reject blank 1x1): %v", err)
@@ -57,8 +64,11 @@ func TestFullPictureRoundTripsBlankUnitInitialWatchAndPostRejectRecovery(t *test
 		t.Fatalf("post-Reject head = %+v, want Base=0 From=(0,0) Spans=1", recHead)
 	}
 	recoveredState, err := ApplyPicture(nil, recHead)
-	if err != nil || !screen.Equal(recoveredState, blank) {
-		t.Fatalf("ApplyPicture(post-Reject) err=%v equal=%t", err, screen.Equal(recoveredState, blank))
+	if err != nil {
+		t.Fatalf("ApplyPicture(post-Reject): %v", err)
+	}
+	if !screen.Equal(recoveredState, blank) {
+		t.Fatal("ApplyPicture(post-Reject) did not match blank 1x1 state")
 	}
 }
 

@@ -70,73 +70,95 @@ func loadVectors(t testing.TB) map[string]vector {
 	return out
 }
 
-func parseVectorsData(data []byte) (map[string]vector, error) {
-	out := map[string]vector{}
-	pending := vector{}
-	pendingLine := 0
-	inBlock := false
-	blockLine := 0
-	var toks []string
+type vectorDocParser struct {
+	out         map[string]vector
+	pending     vector
+	pendingLine int
+	inBlock     bool
+	blockLine   int
+	toks        []string
+}
 
+func (vp *vectorDocParser) onCaption(item, note string, lineno int) error {
+	if vp.inBlock {
+		return fmt.Errorf("vector %s line %d: unterminated block before %s", vp.pending.name, vp.blockLine, item)
+	}
+	if vp.pending.name != "" {
+		return fmt.Errorf("vector %s line %d: missing block before %s at line %d", vp.pending.name, vp.pendingLine, item, lineno)
+	}
+	if _, exists := vp.out[item]; exists {
+		return fmt.Errorf("vector %s line %d: duplicate label", item, lineno)
+	}
+	vp.pending = vector{name: item, note: note}
+	vp.pendingLine = lineno
+	vp.toks = nil
+	return nil
+}
+
+func (vp *vectorDocParser) onOpenFence(lineno int) error {
+	if vp.inBlock {
+		return fmt.Errorf("vector %s line %d: nested fence", vp.pending.name, lineno)
+	}
+	if vp.pending.name == "" {
+		return fmt.Errorf("line %d: extra block without caption", lineno)
+	}
+	vp.inBlock = true
+	vp.blockLine = lineno
+	return nil
+}
+
+func (vp *vectorDocParser) onCloseFence(lineno int) error {
+	if !vp.inBlock {
+		return fmt.Errorf("line %d: extra closing fence", lineno)
+	}
+	if len(vp.toks) == 0 {
+		return fmt.Errorf("vector %s line %d: empty block", vp.pending.name, vp.blockLine)
+	}
+	raw := hex.DecodeString(strings.Join(vp.toks, ""))?
+	vp.pending.raw = raw
+	vp.out[vp.pending.name] = vp.pending
+	vp.pending = vector{}
+	vp.pendingLine = 0
+	vp.inBlock = false
+	vp.blockLine = 0
+	vp.toks = nil
+	return nil
+}
+
+func (vp *vectorDocParser) feedLine(line string, lineno int) error {
+	if item, note, ok := vectorItem(line); ok {
+		return vp.onCaption(item, note, lineno)
+	}
+	if line == "```text" {
+		return vp.onOpenFence(lineno)
+	}
+	if line == "```" {
+		if err := vp.onCloseFence(lineno); err != nil {
+			if vp.blockLine != 0 && vp.pending.name != "" {
+				return fmt.Errorf("vector %s line %d: %w", vp.pending.name, vp.blockLine, err)
+			}
+			return err
+		}
+		return nil
+	}
+	if vp.inBlock {
+		vp.toks = append(vp.toks, strings.Fields(line)...)
+	}
+	return nil
+}
+
+func parseVectorsData(data []byte) (map[string]vector, error) {
+	vp := vectorDocParser{out: map[string]vector{}}
 	for idx, line := range strings.Split(string(data), "\n") {
-		lineno := idx + 1
-		if item, note, ok := vectorItem(line); ok {
-			if inBlock {
-				return nil, fmt.Errorf("vector %s line %d: unterminated block before %s", pending.name, blockLine, item)
-			}
-			if pending.name != "" {
-				return nil, fmt.Errorf("vector %s line %d: missing block before %s at line %d", pending.name, pendingLine, item, lineno)
-			}
-			if _, exists := out[item]; exists {
-				return nil, fmt.Errorf("vector %s line %d: duplicate label", item, lineno)
-			}
-			pending = vector{name: item, note: note}
-			pendingLine = lineno
-			toks = nil
-			continue
-		}
-		if line == "```text" {
-			if inBlock {
-				return nil, fmt.Errorf("vector %s line %d: nested fence", pending.name, lineno)
-			}
-			if pending.name == "" {
-				return nil, fmt.Errorf("line %d: extra block without caption", lineno)
-			}
-			inBlock = true
-			blockLine = lineno
-			continue
-		}
-		if line == "```" {
-			if !inBlock {
-				return nil, fmt.Errorf("line %d: extra closing fence", lineno)
-			}
-			if len(toks) == 0 {
-				return nil, fmt.Errorf("vector %s line %d: empty block", pending.name, blockLine)
-			}
-			raw, err := hex.DecodeString(strings.Join(toks, ""))
-			if err != nil {
-				return nil, fmt.Errorf("vector %s line %d: %w", pending.name, blockLine, err)
-			}
-			pending.raw = raw
-			out[pending.name] = pending
-			pending = vector{}
-			pendingLine = 0
-			inBlock = false
-			blockLine = 0
-			toks = nil
-			continue
-		}
-		if inBlock {
-			toks = append(toks, strings.Fields(line)...)
-		}
+		vp.feedLine(line, idx+1)?
 	}
-	if inBlock {
-		return nil, fmt.Errorf("vector %s line %d: unterminated block", pending.name, blockLine)
+	if vp.inBlock {
+		return nil, fmt.Errorf("vector %s line %d: unterminated block", vp.pending.name, vp.blockLine)
 	}
-	if pending.name != "" {
-		return nil, fmt.Errorf("vector %s line %d: missing block", pending.name, pendingLine)
+	if vp.pending.name != "" {
+		return nil, fmt.Errorf("vector %s line %d: missing block", vp.pending.name, vp.pendingLine)
 	}
-	return out, nil
+	return vp.out, nil
 }
 
 func vectorItem(line string) (string, string, bool) {
@@ -798,7 +820,7 @@ func scopeEnc(sv ScopeView) (ScopeEnc, error) {
 	for pk := range sv.AllParks() {
 		sc.Parks = append(sc.Parks, pk)
 	}
-	return sc, nil
+	return sc
 }
 
 func projectEnc(pv ProjectView) (ProjectEnc, error) {

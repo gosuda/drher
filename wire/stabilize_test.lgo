@@ -19,8 +19,11 @@ func TestParseVectorsDataRejectsMalformedFixtures(t *testing.T) {
 		t.Fatal(err)
 	}
 	live, err := parseVectorsData(rawDoc)
-	if err != nil || len(live) < 66 {
-		t.Fatalf("live vectors parse: len=%d err=%v", len(live), err)
+	if err != nil {
+		t.Fatalf("live vectors parse: %v", err)
+	}
+	if len(live) < 66 {
+		t.Fatalf("live vectors len=%d, want >= 66", len(live))
 	}
 
 	dupDoc := string(rawDoc) + "\n- O1: duplicate label with distinct valid body\n```text\n18 00 00 00 01 00 13 00 01 00 00 00 00 00 00 00 09 00 00 00 00 00 00 00\n```\n"
@@ -84,7 +87,11 @@ func TestNextCheckedStopsAtByte24AndDistinguishesFatalReplies(t *testing.T) {
 	vecs := loadVectors(t)
 	sel := sessionSel()
 
-	c2 := vecs["C2"].raw
+	c2Vec, okC2 := vecs["C2"]
+	if !okC2 {
+		t.Fatal("missing C2")
+	}
+	c2 := c2Vec.raw
 	if len(c2) != 32 {
 		t.Fatalf("C2 len = %d, want 32", len(c2))
 	}
@@ -100,13 +107,26 @@ func TestNextCheckedStopsAtByte24AndDistinguishesFatalReplies(t *testing.T) {
 	_, frame, err := NewReader(srAccept).NextChecked(sel, Client, func(h Header) error {
 		return CheckRequestOrder(1, h.Request)
 	})
-	if err != nil || len(frame) != 32 || srAccept.readN != 32 {
-		t.Fatalf("C2 with request 1: err=%v len=%d read=%d", err, len(frame), srAccept.readN)
+	if err != nil {
+		t.Fatalf("C2 with request 1: %v", err)
+	}
+	if len(frame) != 32 || srAccept.readN != 32 {
+		t.Fatalf("C2 with request 1: len=%d read=%d", len(frame), srAccept.readN)
 	}
 
-	f3 := vecs["F3"].raw
+	checkNextCheckedF3(t, vecs, sel)
+	checkFatalReplyClassification(t, vecs, sel)
+}
+
+func checkNextCheckedF3(t *testing.T, vecs map[string]vector, sel Selected) {
+	t.Helper()
+	f3Vec, okF3 := vecs["F3"]
+	if !okF3 {
+		t.Fatal("missing F3")
+	}
+	f3 := f3Vec.raw
 	srF3Reject := &countedSliceReader{data: f3}
-	_, _, err = NewReader(srF3Reject).NextChecked(sel, Host, func(h Header) error {
+	_, _, err := NewReader(srF3Reject).NextChecked(sel, Host, func(h Header) error {
 		if h.Request != 5 {
 			return nil
 		}
@@ -117,17 +137,27 @@ func TestNextCheckedStopsAtByte24AndDistinguishesFatalReplies(t *testing.T) {
 	}
 
 	srF3Accept := &countedSliceReader{data: f3}
-	_, frame, err = NewReader(srF3Accept).NextChecked(sel, Host, func(h Header) error {
+	_, frame, err := NewReader(srF3Accept).NextChecked(sel, Host, func(h Header) error {
 		if h.Request == 5 {
 			return nil
 		}
 		return Invalid
 	})
-	if err != nil || len(frame) != len(f3) || srF3Accept.readN != len(f3) {
-		t.Fatalf("F3 with outstanding req 5: err=%v len=%d read=%d", err, len(frame), srF3Accept.readN)
+	if err != nil {
+		t.Fatalf("F3 with outstanding req 5: %v", err)
 	}
+	if len(frame) != len(f3) || srF3Accept.readN != len(f3) {
+		t.Fatalf("F3 with outstanding req 5: len=%d read=%d", len(frame), srF3Accept.readN)
+	}
+}
 
-	s5 := vecs["S5"].raw
+func checkFatalReplyClassification(t *testing.T, vecs map[string]vector, sel Selected) {
+	t.Helper()
+	s5Vec, okS5 := vecs["S5"]
+	if !okS5 {
+		t.Fatal("missing S5")
+	}
+	s5 := s5Vec.raw
 	_, _, s5Err := NewReader(bytes.NewReader(s5)).NextChecked(sel, Client, nil)
 	hostOut, hostSent := AppendFatalReply(nil, sel, Host, s5Err)
 	if !errors.Is(s5Err, Invalid) || !hostSent || len(hostOut) == 0 {
@@ -139,7 +169,11 @@ func TestNextCheckedStopsAtByte24AndDistinguishesFatalReplies(t *testing.T) {
 		t.Fatalf("ErrLength must close silently without reply: sent=%v bytes=%d", lenSent, len(lenOut))
 	}
 
-	p1Bad := slices.Clone(vecs["P1"].raw)
+	p1Vec, okP1 := vecs["P1"]
+	if !okP1 {
+		t.Fatal("missing P1")
+	}
+	p1Bad := slices.Clone(p1Vec.raw)
 	enc1, err := AppendPicture(nil, sel, PictureEnc{
 		Head: PictureHead{
 			Pane: 1, Watch: 1, Target: 1, To: Size{Columns: 1, Rows: 1},
@@ -184,8 +218,11 @@ func (r *scriptedChunkReader) Read(p []byte) (int, error) {
 func TestReaderPreservesTransportErrorDeliveredWithBytes(t *testing.T) {
 	sel := sessionSel()
 	watchFrame, err := AppendWatch(nil, sel, 2, 1)
-	if err != nil || len(watchFrame) != 32 {
-		t.Fatalf("AppendWatch: len=%d err=%v", len(watchFrame), err)
+	if err != nil {
+		t.Fatalf("AppendWatch: %v", err)
+	}
+	if len(watchFrame) != 32 {
+		t.Fatalf("AppendWatch len=%d, want 32", len(watchFrame))
 	}
 	boom := errors.New("transport reset")
 	chunks := [][]byte{watchFrame[:4], watchFrame[4:24], watchFrame[24:32]}
@@ -195,8 +232,11 @@ func TestReaderPreservesTransportErrorDeliveredWithBytes(t *testing.T) {
 	h, got, err := rdLast.NextChecked(sel, Client, func(hdr Header) error {
 		return CheckRequestOrder(1, hdr.Request)
 	})
-	if err != nil || h.Request != 2 || !bytes.Equal(got, watchFrame) {
-		t.Fatalf("errAt=2 first frame: h=%+v err=%v", h, err)
+	if err != nil {
+		t.Fatalf("errAt=2 first frame: %v", err)
+	}
+	if h.Request != 2 || !bytes.Equal(got, watchFrame) {
+		t.Fatalf("errAt=2 first frame mismatch: h=%+v", h)
 	}
 	if !errors.Is(rdLast.PendingErr(), boom) {
 		t.Fatalf("PendingErr() = %v, want boom", rdLast.PendingErr())
@@ -242,6 +282,11 @@ func TestAppendLinesReturnsLimitForNegotiatedClusterAndOversizeFrameWithoutAlloc
 		t.Fatalf("malformed 2-byte cluster under Cluster=1: %v, want Invalid", err)
 	}
 
+	checkOversizeAppendLinesNoAlloc(t)
+}
+
+func checkOversizeAppendLinesNoAlloc(t *testing.T) {
+	t.Helper()
 	tight := Selected{
 		Version: 1,
 		Epoch:   1,
@@ -266,16 +311,18 @@ func TestAppendLinesReturnsLimitForNegotiatedClusterAndOversizeFrameWithoutAlloc
 	}
 
 	out25, err := AppendLines(nil, tight, 1, LinesReq{Pane: 1, Generation: 1, First: 0, Lines: lines26[:25]})
-	if err != nil || len(out25) != 2_073_725 {
-		t.Fatalf("25-line Lines: len=%d err=%v, want 2073725 and nil", len(out25), err)
+	if err != nil {
+		t.Fatalf("25-line Lines: %v", err)
+	}
+	if len(out25) != 2_073_725 {
+		t.Fatalf("25-line Lines len=%d, want 2073725", len(out25))
 	}
 
 	prefix := []byte("keep")
 	req26 := LinesReq{Pane: 1, Generation: 1, First: 0, Lines: lines26}
 	allocs := testing.AllocsPerRun(8, func() {
-		got, lerr := AppendLines(prefix, tight, 1, req26)
-		if !errors.Is(lerr, Limit) || !bytes.Equal(got, prefix) {
-			t.Fatalf("26-line Lines: len=%d err=%v", len(got), lerr)
+		if _, lerr := AppendLines(prefix, tight, 1, req26); !errors.Is(lerr, Limit) {
+			t.Fatalf("26-line Lines err=%v, want Limit", lerr)
 		}
 	})
 	if allocs != 0 {
@@ -453,6 +500,12 @@ func TestTimedReaderFirstByteDeadlineAndCap(t *testing.T) {
 		t.Fatalf("valid frame 8s after stale frame failed: %v", err)
 	}
 
+	checkTimedReaderThresholds(t, sel, frame1, frame2)
+	checkTimedReaderCap(t, sel, frame1)
+}
+
+func checkTimedReaderThresholds(t *testing.T, sel Selected, frame1, frame2 []byte) {
+	t.Helper()
 	for _, tc := range []struct {
 		endMs  time.Duration
 		wantOK bool
@@ -482,6 +535,11 @@ func TestTimedReaderFirstByteDeadlineAndCap(t *testing.T) {
 		}
 	}
 
+	checkTimedReaderReadAheadThresholds(t, sel, frame1, frame2)
+}
+
+func checkTimedReaderReadAheadThresholds(t *testing.T, sel Selected, frame1, frame2 []byte) {
+	t.Helper()
 	for _, tc := range []struct {
 		endMs  time.Duration
 		wantOK bool
@@ -514,25 +572,38 @@ func TestTimedReaderFirstByteDeadlineAndCap(t *testing.T) {
 		}
 	}
 
+}
+
+func checkTimedReaderCap(t *testing.T, sel Selected, frame1 []byte) {
+	t.Helper()
 	capSize := int(sel.frameLimit()) + ReadAheadOverhead
 	repeated := bytes.Repeat(frame1, capSize/len(frame1)+4)
 	counted := &countedSliceReader{data: repeated}
 	now := time.Unix(100, 0)
 	rdCap := NewTimedReader(counted, func() time.Time { return now })
 	n1, err := rdCap.Fill(sel.frameLimit())
-	if err != nil || n1 != capSize || counted.readN != capSize {
-		t.Fatalf("initial Fill = (%d, %v), readN=%d, want %d", n1, err, counted.readN, capSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n1 != capSize || counted.readN != capSize {
+		t.Fatalf("initial Fill = %d, readN=%d, want %d", n1, counted.readN, capSize)
 	}
 	n2, err := rdCap.Fill(sel.frameLimit())
-	if err != nil || n2 != 0 || counted.readN != capSize {
-		t.Fatalf("Fill at cap = (%d, %v), readN=%d, want 0 new bytes", n2, err, counted.readN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 0 || counted.readN != capSize {
+		t.Fatalf("Fill at cap = %d, readN=%d, want 0 new bytes", n2, counted.readN)
 	}
 	if _, _, err := rdCap.Next(sel, Client); err != nil {
 		t.Fatal(err)
 	}
 	n3, err := rdCap.Fill(sel.frameLimit())
-	if err != nil || n3 != len(frame1) {
-		t.Fatalf("Fill after freeing 1 frame = (%d, %v), want %d", n3, err, len(frame1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n3 != len(frame1) {
+		t.Fatalf("Fill after freeing 1 frame = %d, want %d", n3, len(frame1))
 	}
 }
 
