@@ -2,6 +2,32 @@ package ui
 
 import "encoding/binary"
 
+// Rect describes an axis-aligned pixel rectangle on a Canvas.
+type Rect struct {
+	X, Y, W, H int
+}
+
+// RoundBox describes a rounded rectangle with optional border thickness.
+type RoundBox struct {
+	X, Y, W, H int
+	Radius     int
+	Thickness  int
+}
+
+// TextBox positions and clips a single-line glyph run.
+type TextBox struct {
+	X, Y int
+	MaxW int
+}
+
+// PillBox configures a rounded badge pill with horizontal padding and colors.
+type PillBox struct {
+	X, Y int
+	PadX int
+	Bg   ColorARGB
+	Fg   ColorARGB
+}
+
 // Canvas is a software ARGB8888 pixel surface backed by a byte slice (either
 // an in-memory buffer or a wl_shm memfd mmap region).
 type Canvas struct {
@@ -44,11 +70,11 @@ func (c *Canvas) PixelAt(x, y int) ColorARGB {
 	return ColorARGB(binary.NativeEndian.Uint32(c.Pixels[off : off+4]))
 }
 
-func (c *Canvas) FillRect(x, y, w, h int, col ColorARGB) {
-	x0 := max(x, 0)
-	y0 := max(y, 0)
-	x1 := min(x+w, c.Width)
-	y1 := min(y+h, c.Height)
+func (c *Canvas) FillRect(r Rect, col ColorARGB) {
+	x0 := max(r.X, 0)
+	y0 := max(r.Y, 0)
+	x1 := min(r.X+r.W, c.Width)
+	y1 := min(r.Y+r.H, c.Height)
 	if x0 >= x1 || y0 >= y1 {
 		return
 	}
@@ -63,33 +89,29 @@ func (c *Canvas) FillRect(x, y, w, h int, col ColorARGB) {
 	}
 }
 
-func (c *Canvas) FillRoundedRect(x, y, w, h, radius int, col ColorARGB) {
-	if w <= 0 || h <= 0 {
+func (c *Canvas) FillRoundedRect(b RoundBox, col ColorARGB) {
+	if b.W <= 0 || b.H <= 0 {
 		return
 	}
-	r := min(max(radius, 0), min(w, h)/2)
-	if r == 0 {
-		c.FillRect(x, y, w, h, col)
-		return
-	}
-	for dy := range h {
-		inset := cornerInset(dy, h, r)
-		c.FillRect(x+inset, y+dy, max(w-2*inset, 0), 1, col)
+	r := min(max(b.Radius, 0), min(b.W, b.H)/2)
+	for dy := range b.H {
+		inset := cornerInset(dy, b.H, r)
+		c.FillRect(Rect{X: b.X + inset, Y: b.Y + dy, W: max(b.W-2*inset, 0), H: 1}, col)
 	}
 }
 
-func (c *Canvas) StrokeRoundedRect(x, y, w, h, radius, thickness int, col ColorARGB) {
-	t := max(thickness, 1)
-	for dy := range h {
-		outIn := cornerInset(dy, h, radius)
-		if dy < t || dy >= h-t {
-			c.FillRect(x+outIn, y+dy, max(w-2*outIn, 0), 1, col)
+func (c *Canvas) StrokeRoundedRect(b RoundBox, col ColorARGB) {
+	t := max(b.Thickness, 1)
+	for dy := range b.H {
+		outIn := cornerInset(dy, b.H, b.Radius)
+		if dy < t || dy >= b.H-t {
+			c.FillRect(Rect{X: b.X + outIn, Y: b.Y + dy, W: max(b.W-2*outIn, 0), H: 1}, col)
 			continue
 		}
-		inIn := cornerInset(dy-t, h-2*t, max(radius-t, 0)) + t
+		inIn := cornerInset(dy-t, b.H-2*t, max(b.Radius-t, 0)) + t
 		leftW := max(inIn-outIn, t)
-		c.FillRect(x+outIn, y+dy, leftW, 1, col)
-		c.FillRect(x+w-outIn-leftW, y+dy, leftW, 1, col)
+		c.FillRect(Rect{X: b.X + outIn, Y: b.Y + dy, W: leftW, H: 1}, col)
+		c.FillRect(Rect{X: b.X + b.W - outIn - leftW, Y: b.Y + dy, W: leftW, H: 1}, col)
 	}
 }
 
@@ -125,24 +147,24 @@ func (c *Canvas) DrawGlyph(x, y int, ch rune, fg ColorARGB) {
 	}
 }
 
-func (c *Canvas) DrawText(x, y, maxWidth int, text string, fg ColorARGB) int {
-	cx := x
-	limit := x + maxWidth
+func (c *Canvas) DrawText(tb TextBox, text string, fg ColorARGB) int {
+	cx := tb.X
+	limit := tb.X + tb.MaxW
 	for _, r := range text {
-		if maxWidth > 0 && cx+GlyphW > limit {
+		if tb.MaxW > 0 && cx+GlyphW > limit {
 			break
 		}
-		c.DrawGlyph(cx, y, r, fg)
+		c.DrawGlyph(cx, tb.Y, r, fg)
 		cx += GlyphW
 	}
-	return cx - x
+	return cx - tb.X
 }
 
-func (c *Canvas) DrawPill(x, y, padX int, text string, bg, fg ColorARGB) int {
+func (c *Canvas) DrawPill(pb PillBox, text string) int {
 	runes := len([]rune(text))
-	w := runes*GlyphW + padX*2
+	w := runes*GlyphW + pb.PadX*2
 	h := GlyphH + 6
-	c.FillRoundedRect(x, y, w, h, h/2, bg)
-	c.DrawText(x+padX, y+3, w-padX*2, text, fg)
+	c.FillRoundedRect(RoundBox{X: pb.X, Y: pb.Y, W: w, H: h, Radius: h / 2}, pb.Bg)
+	c.DrawText(TextBox{X: pb.X + pb.PadX, Y: pb.Y + 3, MaxW: w - pb.PadX*2}, text, pb.Fg)
 	return w
 }

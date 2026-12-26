@@ -136,19 +136,27 @@ func encodePatchSpans(spans []screen.Span) []SpanEnc {
 	return out
 }
 
+// PictureRef identifies the watched pane and revision pair for an outbound Picture.
+type PictureRef struct {
+	Pane   uint64
+	Watch  uint64
+	Base   uint64
+	Target uint64
+}
+
 // FullPicture constructs a base-zero full PictureEnc from target using
 // screen.Full so even a blank 1x1 initial or post-Reject screen carries one
 // complete span per row and an absent From source size.
-func FullPicture(pane, watch, targetRev uint64, target screen.State, lim Limits) PictureEnc {
+func FullPicture(ref PictureRef, target screen.State, lim Limits) PictureEnc {
 	p := screen.Full(target)
 	meta := p.Metadata
 	title := TruncateUTF8(CanonicalTitle(meta.Title), int(lim.Title))
 	return PictureEnc{
 		Head: PictureHead{
-			Pane:   pane,
-			Watch:  watch,
+			Pane:   ref.Pane,
+			Watch:  ref.Watch,
 			Base:   0,
-			Target: targetRev,
+			Target: ref.Target,
 			From:   SourceSize{},
 			To:     Size{Columns: uint16(p.Size.Columns), Rows: uint16(p.Size.Rows)},
 			Cursor: Cursor{
@@ -167,9 +175,9 @@ func FullPicture(pane, watch, targetRev uint64, target screen.State, lim Limits)
 }
 
 // DiffPicture constructs an incremental PictureEnc between base and target.
-func DiffPicture(pane, watch, baseRev, targetRev uint64, base, target screen.State, lim Limits) PictureEnc {
-	if baseRev == 0 {
-		return FullPicture(pane, watch, targetRev, target, lim)
+func DiffPicture(ref PictureRef, base, target screen.State, lim Limits) PictureEnc {
+	if ref.Base == 0 {
+		return FullPicture(ref, target, lim)
 	}
 	p := screen.Diff(base, target)
 	meta := p.Metadata
@@ -187,10 +195,10 @@ func DiffPicture(pane, watch, baseRev, targetRev uint64, base, target screen.Sta
 	}
 	return PictureEnc{
 		Head: PictureHead{
-			Pane:   pane,
-			Watch:  watch,
-			Base:   baseRev,
-			Target: targetRev,
+			Pane:   ref.Pane,
+			Watch:  ref.Watch,
+			Base:   ref.Base,
+			Target: ref.Target,
 			From:   SourceSize{Columns: uint16(p.Base.Columns), Rows: uint16(p.Base.Rows)},
 			To:     Size{Columns: uint16(p.Size.Columns), Rows: uint16(p.Size.Rows)},
 			Cursor: Cursor{
@@ -211,7 +219,7 @@ func DiffPicture(pane, watch, baseRev, targetRev uint64, base, target screen.Sta
 
 // ApplyPicture applies a decoded PictureHead to prev (when h.Base > 0) or
 // materializes a fresh screen.State (when h.Base == 0).
-func ApplyPicture(prev *screen.State, h PictureHead) (screen.State, error) {
+func ApplyPicture(prev *screen.State?, h PictureHead) (screen.State, error) {
 	toSize := screen.Size{Columns: int(h.To.Columns), Rows: int(h.To.Rows)}
 	var baseState screen.State
 	var baseSize screen.Size

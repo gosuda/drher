@@ -23,6 +23,25 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
+func writeBestEffortFmt(w io.Writer, msg string) {
+	if _, err := io.WriteString(w, msg); err != nil {
+		return
+	}
+}
+
+func closeCloserBestEffort(c io.Closer) {
+	if err := c.Close(); err != nil {
+		return
+	}
+}
+
+func runHeadlessGUICheck(width, height int, target string, stdout io.Writer) int {
+	cv := ui.NewMemoryCanvas(width, height)
+	ui.PaintWorkspace(&cv, ui.GUIState{Width: width, Height: height, TargetLabel: target})
+	writeBestEffortFmt(stdout, fmt.Sprintf("drher-gui headless frame ok (%dx%d)\n", cv.Width, cv.Height))
+	return 0
+}
+
 func runGUI(argv []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("drher-gui", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -34,16 +53,13 @@ func runGUI(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *headlessCheck {
-		cv := ui.NewMemoryCanvas(*width, *height)
-		ui.PaintWorkspace(&cv, ui.GUIState{Width: *width, Height: *height, TargetLabel: *target})
-		_, _ = fmt.Fprintf(stdout, "drher-gui headless frame ok (%dx%d)\n", cv.Width, cv.Height)
-		return 0
+		return runHeadlessGUICheck(*width, *height, *target, stdout)
 	}
 	folder := ""
 	if fs.NArg() > 0 {
 		abs, err := filepath.Abs(fs.Arg(0))
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "drher-gui: bad folder: %v\n", err)
+			writeBestEffortFmt(stderr, fmt.Sprintf("drher-gui: bad folder: %v\n", err))
 			return 2
 		}
 		folder = abs
@@ -52,21 +68,20 @@ func runGUI(argv []string, stdout, stderr io.Writer) int {
 	defer stop()
 
 	peer, err := connectGUIPeer(ctx, *target)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "drher-gui: %v\n", err)
+	if err != nil || peer == nil {
+		writeBestEffortFmt(stderr, fmt.Sprintf("drher-gui: %v\n", err))
 		return 5
 	}
-	defer peer.Close()
+	defer closeCloserBestEffort(peer)
 
-	err = ui.RunWindow(ctx, peer, ui.WindowConfig{
+	if err := ui.RunWindow(ctx, peer, ui.WindowConfig{
 		Width:         *width,
 		Height:        *height,
 		Title:         "drher Studio",
 		TargetLabel:   *target,
 		InitialFolder: folder,
-	})
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "drher-gui: %v\n", err)
+	}); err != nil {
+		writeBestEffortFmt(stderr, fmt.Sprintf("drher-gui: %v\n", err))
 		return 1
 	}
 	return 0
@@ -77,11 +92,35 @@ func guiAffinityPrefix(rawTarget string) string {
 		return "pool-local"
 	}
 	h := fnv.New32a()
-	_, _ = io.WriteString(h, rawTarget)
+	if _, err := h.Write([]byte(rawTarget)); err != nil {
+		return "pool-remote"
+	}
 	return fmt.Sprintf("pool-m%08x", h.Sum32())
 }
 
-func connectGUIPeer(ctx context.Context, rawTarget string) (*client.Peer, error) {
+func dialRemoteGUIPeer(ctx context.Context, dir, rawTarget string, cfg client.Config) (*client.Peer?, error) {
+	trustPath := filepath.Join(dir, "known_hosts")
+	if ucfg, uerr := os.UserConfigDir(); uerr == nil && ucfg != "" {
+		trustPath = filepath.Join(ucfg, "drher", "known_hosts")
+	}
+	stream, err := machine.ConnectBridge(ctx, machine.BridgeSpec{
+		RawDest:      rawTarget,
+		OwnTrustPath: trustPath,
+		AgentSocket:  os.Getenv("SSH_AUTH_SOCK"),
+		RemoteCmd:    "drher connect",
+	})
+	if err != nil {
+		return nil, err
+	}
+	peer, err := client.Dial(ctx, stream, cfg)
+	if err != nil {
+		closeCloserBestEffort(stream)
+		return nil, err
+	}
+	return peer, nil
+}
+
+func connectGUIPeer(ctx context.Context, rawTarget string) (*client.Peer?, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	dir, err := runtime.DefaultRuntimeDir()
@@ -99,20 +138,10 @@ func connectGUIPeer(ctx context.Context, rawTarget string) (*client.Peer, error)
 		OnClose: lease.Release,
 	}
 	if rawTarget != "" {
-		trustPath := filepath.Join(dir, "known_hosts")
-		if ucfg, uerr := os.UserConfigDir(); uerr == nil && ucfg != "" {
-			trustPath = filepath.Join(ucfg, "drher", "known_hosts")
-		}
-		stream, err := machine.ConnectBridge(dialCtx, rawTarget, trustPath, os.Getenv("SSH_AUTH_SOCK"), "drher connect")
-		if err != nil {
+		peer, derr := dialRemoteGUIPeer(dialCtx, dir, rawTarget, cfg)
+		if derr != nil {
 			lease.Release()
-			return nil, err
-		}
-		peer, err := client.Dial(dialCtx, stream, cfg)
-		if err != nil {
-			_ = stream.Close()
-			lease.Release()
-			return nil, err
+			return nil, derr
 		}
 		return peer, nil
 	}

@@ -29,19 +29,28 @@ type timedConnReader struct {
 	rd                *wire.Reader?
 }
 
-func (r *timedConnReader) Read(p []byte) (int, error) {
+func (r *timedConnReader) applyDeadline() error {
 	if r.handshake {
-		_ = r.conn.SetReadDeadline(r.handshakeDeadline)
-	} else if rd := r.rd; rd != nil {
-		if start, active := rd.FrameStart(); active {
-			deadline := start.Add(wire.FrameTimeout)
-			if !time.Now().Before(deadline) {
-				return 0, wire.ErrFrameTimeout
-			}
-			_ = r.conn.SetReadDeadline(deadline)
-		} else {
-			_ = r.conn.SetReadDeadline(time.Time{})
-		}
+		return r.conn.SetReadDeadline(r.handshakeDeadline)
+	}
+	rd := r.rd
+	if rd == nil {
+		return nil
+	}
+	start, active := rd.FrameStart()
+	if !active {
+		return r.conn.SetReadDeadline(time.Time{})
+	}
+	deadline := start.Add(wire.FrameTimeout)
+	if !time.Now().Before(deadline) {
+		return wire.ErrFrameTimeout
+	}
+	return r.conn.SetReadDeadline(deadline)
+}
+
+func (r *timedConnReader) Read(p []byte) (int, error) {
+	if err := r.applyDeadline(); err != nil {
+		return 0, err
 	}
 	n, err := r.conn.Read(p)
 	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
@@ -67,7 +76,7 @@ type connEpoch struct {
 	welcomeAt     time.Time
 	idleSince     time.Time
 
-	outMu        sync.Mutex
+	outMu        *sync.Mutex
 	outCond      *sync.Cond
 	outQ         []outItem
 	treeDirtyGen uint64
@@ -76,18 +85,40 @@ type connEpoch struct {
 	outStop      bool
 }
 
+func (c *connEpoch) writeDirectBytes(data []byte) bool {
+	if err := c.conn.SetWriteDeadline(time.Now().Add(WriteProgressTimeout)); err != nil {
+		c.host.recordDiag(err)
+		return false
+	}
+	_, werr := c.conn.Write(data)
+	cErr := c.conn.SetWriteDeadline(time.Time{})
+	if werr != nil || cErr != nil {
+		c.host.recordDiag(errors.Join(werr, cErr))
+		return false
+	}
+	return true
+}
+
+func (c *connEpoch) sendHandshakeFatal(err error) {
+	if reply, ok := wire.AppendFatalReply(nil, wire.Selected{}, wire.Host, err); ok {
+		c.writeDirectBytes(reply)
+	}
+}
+
 func (h *Host) serveConn(uconn *net.UnixConn) {
+	outMu := &sync.Mutex{}
 	c := &connEpoch{
 		host:      h,
 		conn:      uconn,
 		leaseBusy: make(map[session.ID]bool),
+		outMu:     outMu,
+		outCond:   sync.NewCond(outMu),
 	}
-	c.outCond = sync.NewCond(&c.outMu)
 
 	h.mu.Lock()
 	if h.stopping {
 		h.mu.Unlock()
-		_ = uconn.Close()
+		h.recordDiag(uconn.Close())
 		return
 	}
 	h.conns[c] = struct{}{}
@@ -99,7 +130,9 @@ func (h *Host) serveConn(uconn *net.UnixConn) {
 	if !ok || rd == nil {
 		return
 	}
-	_ = c.runConnSession(rd)
+	if err := c.runConnSession(rd); err != nil {
+		h.recordDiag(err)
+	}
 }
 
 func (c *connEpoch) runConnSession(rd *wire.Reader) error {
@@ -130,45 +163,23 @@ func (h *Host) handshakeConn(c *connEpoch) (*wire.Reader?, bool) {
 	tcr.rd = rd
 	rawHello, err := rd.NextHello(h.hostOffer)
 	if err != nil {
-		if reply, ok := wire.AppendFatalReply(nil, wire.Selected{}, wire.Host, err); ok {
-			_ = c.conn.SetWriteDeadline(time.Now().Add(WriteProgressTimeout))
-			_, _ = c.conn.Write(reply)
-		}
+		c.sendHandshakeFatal(err)
 		return nil, false
 	}
 	hello, err := wire.DecodeHello(rawHello, h.hostOffer)
 	if err != nil {
-		if reply, ok := wire.AppendFatalReply(nil, wire.Selected{}, wire.Host, err); ok {
-			_ = c.conn.SetWriteDeadline(time.Now().Add(WriteProgressTimeout))
-			_, _ = c.conn.Write(reply)
-		}
+		c.sendHandshakeFatal(err)
 		return nil, false
 	}
 	tcr.handshake = false
-	_ = c.conn.SetReadDeadline(time.Time{})
-
-	sel, code := wire.Select(&hello, h.hostOffer)
-	if code != 0 {
-		c.writeDirectFailure(wire.Selected{}, code)
+	if err := c.conn.SetReadDeadline(time.Time{}); err != nil {
+		h.recordDiag(err)
 		return nil, false
 	}
-
-	welcome, admitCode := h.admitWelcome(c, &hello, &sel)
-	if admitCode != 0 {
-		c.writeDirectFailure(wire.Selected{}, admitCode)
+	if !h.negotiateAndSendWelcome(c, &hello) {
 		return nil, false
 	}
-	wBytes, err := wire.AppendWelcome(nil, &welcome, nil)
-	if err != nil {
-		return nil, false
-	}
-	_ = c.conn.SetWriteDeadline(time.Now().Add(WriteProgressTimeout))
-	if _, err := c.conn.Write(wBytes); err != nil {
-		return nil, false
-	}
-	_ = c.conn.SetWriteDeadline(time.Time{})
 	rd.SetWelcomeStart(time.Now())
-
 	h.mu.Lock()
 	if !c.closed {
 		h.enqueueInitialTreeLocked(c, h.nowDur())
@@ -178,11 +189,64 @@ func (h *Host) handshakeConn(c *connEpoch) (*wire.Reader?, bool) {
 	return rd, true
 }
 
-func (c *connEpoch) writeDirectFailure(sel wire.Selected, code wire.Code) {
-	if frame, err := wire.AppendFailure(nil, sel, 0, code); err == nil {
-		_ = c.conn.SetWriteDeadline(time.Now().Add(WriteProgressTimeout))
-		_, _ = c.conn.Write(frame)
+func (h *Host) negotiateAndSendWelcome(c *connEpoch, hello const *wire.Hello) bool {
+	sel, code := wire.Select(hello, h.hostOffer)
+	if code != 0 {
+		c.writeDirectFailure(wire.Selected{}, code)
+		return false
 	}
+	welcome, admitCode := h.admitWelcome(c, hello, &sel)
+	if admitCode != 0 {
+		c.writeDirectFailure(wire.Selected{}, admitCode)
+		return false
+	}
+	wBytes, err := wire.AppendWelcome(nil, &welcome, nil)
+	if err != nil {
+		return false
+	}
+	return c.writeDirectBytes(wBytes)
+}
+
+func (c *connEpoch) writeDirectFailure(sel wire.Selected, code wire.Code) {
+	frame, err := wire.AppendFailure(nil, sel, 0, code)
+	if err == nil {
+		c.writeDirectBytes(frame)
+	}
+}
+
+func (h *Host) admitPersistentPeerLocked(c *connEpoch, tok wire.Token) (uint64, uint64, wire.Code) {
+	slot, exists := h.persistent[tok]
+	if !exists {
+		if len(h.persistent) >= MaxPersistentPeers {
+			return 0, 0, wire.Limit
+		}
+		slot = &persistentSlot{
+			token:   tok,
+			peerID:  uint64(len(h.persistent) + 1),
+			watches: make(map[session.ID]bool),
+		}
+		h.persistent[tok] = slot
+	}
+	if slot.lastEpoch == ^uint64(0) {
+		return 0, 0, wire.Limit
+	}
+	slot.lastEpoch++
+	if old := slot.active; old != nil {
+		h.retireConnLocked(old)
+	}
+	slot.active = c
+	c.persistent = slot
+	return slot.peerID, slot.lastEpoch, 0
+}
+
+func (h *Host) admitCommandPeerLocked() (uint64, uint64, wire.Code) {
+	if h.activeCmdCnt >= MaxActiveCommandPeers || h.nextCmdPeer == ^uint64(0) {
+		return 0, 0, wire.Limit
+	}
+	peerID := h.nextCmdPeer
+	h.nextCmdPeer++
+	h.activeCmdCnt++
+	return peerID, 1, 0
 }
 
 func (h *Host) admitWelcome(c *connEpoch, hello const *wire.Hello, sel *wire.Selected) (wire.Welcome, wire.Code) {
@@ -198,40 +262,15 @@ func (h *Host) admitWelcome(c *connEpoch, hello const *wire.Hello, sel *wire.Sel
 	if err != nil {
 		return wire.Welcome{}, wire.Limit
 	}
-
 	var peerID, epoch uint64
+	var code wire.Code
 	if hello.PeerMode == 0 {
-		slot, exists := h.persistent[hello.Client]
-		if !exists {
-			if len(h.persistent) >= MaxPersistentPeers {
-				return wire.Welcome{}, wire.Limit
-			}
-			slot = &persistentSlot{
-				token:   hello.Client,
-				peerID:  uint64(len(h.persistent) + 1),
-				watches: make(map[session.ID]bool),
-			}
-			h.persistent[hello.Client] = slot
-		}
-		if slot.lastEpoch == ^uint64(0) {
-			return wire.Welcome{}, wire.Limit
-		}
-		slot.lastEpoch++
-		peerID = slot.peerID
-		epoch = slot.lastEpoch
-		if old := slot.active; old != nil {
-			h.retireConnLocked(old)
-		}
-		slot.active = c
-		c.persistent = slot
+		peerID, epoch, code = h.admitPersistentPeerLocked(c, hello.Client)
 	} else {
-		if h.activeCmdCnt >= MaxActiveCommandPeers || h.nextCmdPeer == ^uint64(0) {
-			return wire.Welcome{}, wire.Limit
-		}
-		peerID = h.nextCmdPeer
-		h.nextCmdPeer++
-		h.activeCmdCnt++
-		epoch = 1
+		peerID, epoch, code = h.admitCommandPeerLocked()
+	}
+	if code != 0 {
+		return wire.Welcome{}, code
 	}
 
 	sel.Epoch = epoch
@@ -280,8 +319,10 @@ func (h *Host) cleanupConn(c *connEpoch) {
 		if c.admitted && c.mode == 1 && h.activeCmdCnt > 0 {
 			h.activeCmdCnt--
 		}
-		if slot := c.persistent; slot != nil && slot.active == c {
-			slot.active = nil
+		if slot := c.persistent; slot != nil {
+			if active := slot.active; active != nil && active == c {
+				slot.active = nil
+			}
 		}
 		h.detachConnResourcesLocked(c)
 	} else if c.admitted && c.mode == 1 && h.activeCmdCnt > 0 {
@@ -293,327 +334,34 @@ func (h *Host) cleanupConn(c *connEpoch) {
 func (h *Host) detachConnResourcesLocked(c *connEpoch) {
 	now := h.nowDur()
 	for _, lp := range h.panes {
-		delete(lp.peerFits, c)
-		lp.dropQueuedInputsForConnLocked(c)
-		if _, ok := lp.watches[c]; ok {
-			delete(lp.watches, c)
-			lp.adapter.EndWatch(c.peerID)
-		}
-		if cur := lp.lease; cur != nil && cur.conn == c {
-			lp.lease = nil
-			lp.adapter.EndWatch(c.peerID)
-			lp.grantNextWaiterLocked(now)
-		}
-		if len(lp.waiters) > 0 {
-			kept := lp.waiters[:0]
-			for _, w := range lp.waiters {
-				if w.conn != c {
-					kept = append(kept, w)
-				}
-			}
-			lp.waiters = kept
-		}
+		detachConnFromPaneLocked(lp, c, now)
 	}
 	clear(c.leaseBusy)
 }
 
-func (c *connEpoch) abort() {
-	c.stopWriter(true)
-	_ = c.conn.Close()
-}
-
-func (c *connEpoch) stopWriter(discard bool) {
-	c.outMu.Lock()
-	if discard {
-		c.outQ = nil
-		c.treeSentGen = c.treeDirtyGen
-		c.treeInQueue = false
+func detachConnFromPaneLocked(lp *livePane, c *connEpoch, now time.Duration) {
+	delete(lp.peerFits, c)
+	lp.dropQueuedInputsForConnLocked(c)
+	if _, ok := lp.watches[c]; ok {
+		delete(lp.watches, c)
+		lp.adapter.EndWatch(c.peerID)
 	}
-	c.outStop = true
-	c.outCond.Broadcast()
-	c.outMu.Unlock()
-}
-
-// markTreeDirty coalesces pending Tree updates into a single marker placed at
-// the tail of outQ so command results (such as Watch OK and Picture) queued
-// earlier are never overtaken by a later watch cancellation folded into the snapshot.
-func (c *connEpoch) markTreeDirty() {
-	c.outMu.Lock()
-	if !c.outStop {
-		c.treeDirtyGen++
-		if c.treeInQueue {
-			kept := c.outQ[:0]
-			for _, it := range c.outQ {
-				if !it.isTree {
-					kept = append(kept, it)
-				}
-			}
-			for i := len(kept); i < len(c.outQ); i++ {
-				c.outQ[i] = outItem{}
-			}
-			c.outQ = kept
-		}
-		c.treeInQueue = true
-		c.outQ = append(c.outQ, outItem{isTree: true})
-		c.outCond.Signal()
+	if cur := lp.lease; cur != nil && cur.conn == c {
+		lp.lease = nil
+		lp.adapter.EndWatch(c.peerID)
+		lp.grantNextWaiterLocked(now)
 	}
-	c.outMu.Unlock()
-}
-
-func (c *connEpoch) enqueueFrame(data []byte, onStart func(), closeAfter bool) {
-	c.outMu.Lock()
-	if !c.outStop {
-		c.outQ = append(c.outQ, outItem{data: data, onStart: onStart, closeAfter: closeAfter})
-		c.outCond.Signal()
+	if len(lp.waiters) > 0 {
+		lp.waiters = filterOutConnWaiters(lp.waiters, c)
 	}
-	c.outMu.Unlock()
 }
 
-// enqueueFatalClose discards all unsent queued frames and schedules only the
-// terminal Failure frame followed by transport close so no extra frames follow
-// a fatal protocol error.
-func (c *connEpoch) enqueueFatalClose(reply []byte) {
-	c.outMu.Lock()
-	if !c.outStop {
-		c.outQ = []outItem{{data: reply, closeAfter: true}}
-		c.treeInQueue = false
-		c.treeSentGen = c.treeDirtyGen
-		c.outStop = true
-		c.outCond.Broadcast()
-	}
-	c.outMu.Unlock()
-}
-
-func (c *connEpoch) enqueueResultLocked(data []byte, extraOnStart func()) {
-	c.enqueueFrame(data, func() {
-		c.releaseCommandSlot()
-		if extraOnStart != nil {
-			extraOnStart()
-		}
-	}, false)
-}
-
-func (c *connEpoch) enqueueDynamicResultLocked(build func() ([]byte, bool)) {
-	c.outMu.Lock()
-	if !c.outStop {
-		c.outQ = append(c.outQ, outItem{
-			build: build,
-			onStart: func() {
-				c.releaseCommandSlot()
-			},
-		})
-		c.outCond.Signal()
-	}
-	c.outMu.Unlock()
-}
-
-func (c *connEpoch) sendOKLocked(req, id uint64) {
-	frame, err := wire.AppendOK(nil, c.selected, req, id)
-	if err != nil {
-		return
-	}
-	c.enqueueResultLocked(frame, nil)
-}
-
-func (c *connEpoch) sendFailureLocked(req uint64, code wire.Code) {
-	c.sendFailureWithHookLocked(req, code, nil)
-}
-
-func (c *connEpoch) sendFailureWithHookLocked(req uint64, code wire.Code, hook func()) {
-	frame, err := wire.AppendFailure(nil, c.selected, req, code)
-	if err != nil {
-		return
-	}
-	c.enqueueResultLocked(frame, hook)
-}
-
-func (c *connEpoch) releaseCommandSlot() {
-	c.host.mu.Lock()
-	if c.occupiedSlots > 0 {
-		c.occupiedSlots--
-	}
-	if c.occupiedSlots == 0 {
-		c.idleSince = time.Now()
-	}
-	c.host.mu.Unlock()
-}
-
-func (c *connEpoch) unsetLeaseObligationLocked(pane session.ID) {
-	delete(c.leaseBusy, pane)
-}
-
-func (c *connEpoch) unsetLeaseObligationWithLock(pane session.ID) {
-	c.host.mu.Lock()
-	delete(c.leaseBusy, pane)
-	c.host.mu.Unlock()
-}
-
-func (c *connEpoch) popOutItem() (outItem, bool) {
-	c.outMu.Lock()
-	defer c.outMu.Unlock()
-	for len(c.outQ) == 0 && !c.outStop {
-		c.outCond.Wait()
-	}
-	if len(c.outQ) == 0 {
-		return outItem{}, false
-	}
-	item := c.outQ[0]
-	c.outQ[0] = outItem{}
-	c.outQ = c.outQ[1:]
-	if item.isTree {
-		c.treeInQueue = false
-	}
-	return item, true
-}
-
-func (c *connEpoch) buildLatestTreeFrame() ([]byte, bool) {
-	h := c.host
-	h.mu.Lock()
-	if c.closed || h.stopping {
-		h.mu.Unlock()
-		return nil, false
-	}
-	c.outMu.Lock()
-	if c.treeInQueue {
-		if len(c.outQ) == 1 && c.outQ[0].isTree {
-			c.outQ[0] = outItem{}
-			c.outQ = c.outQ[:0]
-			c.treeInQueue = false
-		} else {
-			c.outMu.Unlock()
-			h.mu.Unlock()
-			return nil, false
+func filterOutConnWaiters(waiters []*leaseWaiter, c *connEpoch) []*leaseWaiter {
+	kept := waiters[:0]
+	for _, w := range waiters {
+		if w.conn != c {
+			kept = append(kept, w)
 		}
 	}
-	if c.treeSentGen >= c.treeDirtyGen {
-		c.outMu.Unlock()
-		h.mu.Unlock()
-		return nil, false
-	}
-	c.treeSentGen = c.treeDirtyGen
-	c.outMu.Unlock()
-
-	scopes := h.buildScopesForConnLocked(c, h.nowDur())
-	sel := c.selected
-	h.mu.Unlock()
-
-	frame, err := wire.AppendTree(nil, sel, scopes)
-	if err != nil {
-		return nil, false
-	}
-	return frame, true
-}
-
-func (c *connEpoch) materializeOutItem(item outItem) ([]byte, bool) {
-	if item.isTree {
-		return c.buildLatestTreeFrame()
-	}
-	data := item.data
-	if item.build != nil {
-		built, ok := item.build()
-		if !ok {
-			if item.onStart != nil {
-				item.onStart()
-			}
-			return nil, false
-		}
-		data = built
-	}
-	if item.onStart != nil {
-		item.onStart()
-	}
-	return data, true
-}
-
-func (c *connEpoch) runWriter() {
-	for {
-		item, ok := c.popOutItem()
-		if !ok {
-			return
-		}
-		data, send := c.materializeOutItem(item)
-		if !send {
-			continue
-		}
-		_ = c.conn.SetWriteDeadline(time.Now().Add(WriteProgressTimeout))
-		_, err := c.conn.Write(data)
-		_ = c.conn.SetWriteDeadline(time.Time{})
-		if err != nil || item.closeAfter {
-			_ = c.conn.Close()
-			return
-		}
-	}
-}
-
-func (c *connEpoch) watchCommandTimers(timerStop <-chan struct{}) {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-c.host.stopCh:
-			return
-		case <-timerStop:
-			return
-		case now := <-ticker.C:
-			c.host.mu.Lock()
-			closed := c.closed
-			busy := c.occupiedSlots > 0
-			idleElapsed := now.Sub(c.idleSince) >= CommandIdleTimeout
-			lifeElapsed := now.Sub(c.welcomeAt) >= CommandMaxLifetime
-			c.host.mu.Unlock()
-			if closed {
-				return
-			}
-			if lifeElapsed || (!busy && idleElapsed) {
-				c.abort()
-				return
-			}
-		}
-	}
-}
-
-func (c *connEpoch) runSessionReader(rd *wire.Reader) {
-	for {
-		hdr, frame, err := rd.NextChecked(c.selected, wire.Client, c.checkSessionHeader)
-		if errors.Is(err, wire.ErrEpoch) {
-			continue
-		}
-		if err != nil {
-			c.finishFatalReadError(err)
-			return
-		}
-		if fatalErr := c.dispatchClientFrame(hdr, frame); fatalErr != nil {
-			c.finishFatalReadError(fatalErr)
-			return
-		}
-	}
-}
-
-func (c *connEpoch) finishFatalReadError(err error) {
-	if reply, ok := wire.AppendFatalReply(nil, c.selected, wire.Host, err); ok {
-		c.enqueueFatalClose(reply)
-		return
-	}
-	c.stopWriter(true)
-	_ = c.conn.Close()
-}
-
-func (c *connEpoch) checkSessionHeader(h wire.Header) error {
-	c.host.mu.Lock()
-	defer c.host.mu.Unlock()
-	if c.closed {
-		return wire.Invalid
-	}
-	if h.Op == 31 || h.Op == 32 {
-		return nil
-	}
-	if err := wire.CheckRequestOrder(c.lastReq, h.Request); err != nil {
-		return err
-	}
-	if c.occupiedSlots >= MaxHostWindow {
-		return wire.Limit
-	}
-	c.lastReq = h.Request
-	c.occupiedSlots++
-	return nil
+	return kept
 }

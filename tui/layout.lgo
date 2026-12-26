@@ -46,117 +46,137 @@ type WorkspaceLayout struct {
 	Dividers  []SplitDivider
 }
 
-// ComputeLayout partitions cols x rows according to mode and activeView.
-func ComputeLayout(cols, rows int, mode LayoutMode, activeView client.ViewState, hasView bool, focusedPane uint64) WorkspaceLayout {
-	return ComputeLayoutWithOverrides(cols, rows, mode, activeView, hasView, focusedPane, nil)
+// LayoutParams specifies dimensions, active view, focus, and live drag overrides.
+type LayoutParams struct {
+	Cols        int
+	Rows        int
+	Mode        LayoutMode
+	ActiveView  client.ViewState
+	HasView     bool
+	FocusedPane uint64
+	Overrides   map[[2]uint64]uint16
 }
 
-// ComputeLayoutWithOverrides partitions cols x rows while applying live split-drag ratio overrides.
-func ComputeLayoutWithOverrides(
-	cols, rows int,
-	mode LayoutMode,
-	activeView client.ViewState,
-	hasView bool,
-	focusedPane uint64,
-	overrides map[[2]uint64]uint16,
-) WorkspaceLayout {
-	w := max(cols, 20)
-	h := max(rows, 6)
+func computeRailWidth(w int, mode LayoutMode) int {
+	switch mode {
+	case LayoutRail:
+		if w >= 72 {
+			return min(26, w/4)
+		}
+	case LayoutStudio:
+		if w >= 84 {
+			return min(30, w/3)
+		}
+	}
+	return 0
+}
+
+// ComputeLayout partitions Cols x Rows according to p.Mode, p.ActiveView, and p.Overrides.
+func ComputeLayout(p LayoutParams) WorkspaceLayout {
+	w := max(p.Cols, 20)
+	h := max(p.Rows, 6)
 	out := WorkspaceLayout{
 		TopBar:    Rect{X: 0, Y: 0, W: w, H: 1},
 		BottomBar: Rect{X: 0, Y: h - 1, W: w, H: 1},
 	}
 	bodyY := 1
 	bodyH := max(h-2, 1)
-
-	railW := 0
-	switch mode {
-	case LayoutRail:
-		if w >= 72 {
-			railW = min(26, w/4)
-		}
-	case LayoutStudio:
-		if w >= 84 {
-			railW = min(30, w/3)
-		}
-	}
+	railW := computeRailWidth(w, p.Mode)
 	if railW > 0 {
 		out.Rail = Rect{X: 0, Y: bodyY, W: railW, H: bodyH}
 	}
 	out.Canvas = Rect{X: railW, Y: bodyY, W: max(w-railW, 1), H: bodyH}
-	if !hasView {
+	if !p.HasView {
 		return out
 	}
-	if mode == LayoutFocus && focusedPane != 0 {
-		out.Panes = []PaneBox{{Pane: focusedPane, Outer: out.Canvas, Inner: out.Canvas.Inner()}}
+	if p.Mode == LayoutFocus && p.FocusedPane != 0 {
+		out.Panes = []PaneBox{{Pane: p.FocusedPane, Outer: out.Canvas, Inner: out.Canvas.Inner()}}
 		return out
 	}
-	out.Panes, out.Dividers = solveNodeLayout(activeView.Root, out.Canvas, overrides, nil, nil)
+	acc := layoutAcc{overrides: p.Overrides}
+	acc.solve(p.ActiveView.Root, out.Canvas)
+	out.Panes = acc.panes
+	out.Dividers = acc.divs
 	return out
 }
 
-func solveNodeLayout(
-	n client.NodeState,
-	box Rect,
-	overrides map[[2]uint64]uint16,
-	panes []PaneBox,
-	divs []SplitDivider,
-) ([]PaneBox, []SplitDivider) {
-	if !n.Split {
-		if n.Pane == 0 || box.W <= 0 || box.H <= 0 {
-			return panes, divs
-		}
-		return append(panes, PaneBox{Pane: n.Pane, Outer: box, Inner: box.Inner()}), divs
-	}
-	first := n.First
-	second := n.Second
-	if first == nil || second == nil {
-		return panes, divs
-	}
-	firstLeaf := FirstLeafPane(*first)
-	secondLeaf := FirstLeafPane(*second)
+type layoutAcc struct {
+	overrides map[[2]uint64]uint16
+	panes     []PaneBox
+	divs      []SplitDivider
+}
+
+func (a *layoutAcc) effectiveRatio(n client.NodeState, firstLeaf, secondLeaf uint64) int {
 	ratio := int(n.Ratio)
-	if overrides != nil && firstLeaf != 0 && secondLeaf != 0 {
-		if ov, ok := overrides[[2]uint64{firstLeaf, secondLeaf}]; ok && ov >= 1 && ov <= 9999 {
+	if a.overrides != nil && firstLeaf != 0 && secondLeaf != 0 {
+		if ov, ok := a.overrides[[2]uint64{firstLeaf, secondLeaf}]; ok && ov >= 1 && ov <= 9999 {
 			ratio = int(ov)
 		}
 	}
 	if ratio <= 0 || ratio >= 10000 {
-		ratio = 5000
+		return 5000
 	}
+	return ratio
+}
+
+func (a *layoutAcc) solve(n client.NodeState, box Rect) {
+	if !n.Split {
+		if n.Pane != 0 && box.W > 0 && box.H > 0 {
+			a.panes = append(a.panes, PaneBox{Pane: n.Pane, Outer: box, Inner: box.Inner()})
+		}
+		return
+	}
+	first := n.First
+	second := n.Second
+	if first == nil || second == nil {
+		return
+	}
+	firstLeaf := FirstLeafPane(*first)
+	secondLeaf := FirstLeafPane(*second)
+	ratio := a.effectiveRatio(n, firstLeaf, secondLeaf)
+	pair := [2]uint64{firstLeaf, secondLeaf}
 	if n.Axis == 0 {
-		w1 := max((box.W*ratio)/10000, 1)
-		if w1 >= box.W && box.W > 1 {
-			w1 = box.W - 1
-		}
-		w2 := max(box.W-w1, 0)
-		if firstLeaf != 0 && secondLeaf != 0 && box.W >= 4 && box.H >= 1 {
-			seamX := max(box.X+w1-1, box.X)
-			hitW := min(2, box.X+box.W-seamX)
-			divs = append(divs, SplitDivider{
-				FirstPane:  firstLeaf,
-				SecondPane: secondLeaf,
-				Axis:       0,
-				Ratio:      uint16(ratio),
-				Hit:        Rect{X: seamX, Y: box.Y, W: hitW, H: box.H},
-				SpanStart:  box.X,
-				SpanSize:   box.W,
-			})
-		}
-		panes, divs = solveNodeLayout(*first, Rect{X: box.X, Y: box.Y, W: w1, H: box.H}, overrides, panes, divs)
-		return solveNodeLayout(*second, Rect{X: box.X + w1, Y: box.Y, W: w2, H: box.H}, overrides, panes, divs)
+		a.solveHorizontal([2]client.NodeState{*first, *second}, pair, box, ratio)
+		return
 	}
+	a.solveVertical([2]client.NodeState{*first, *second}, pair, box, ratio)
+}
+
+func (a *layoutAcc) solveHorizontal(children [2]client.NodeState, pair [2]uint64, box Rect, ratio int) {
+	w1 := max((box.W*ratio)/10000, 1)
+	if w1 >= box.W && box.W > 1 {
+		w1 = box.W - 1
+	}
+	w2 := max(box.W-w1, 0)
+	if pair[0] != 0 && pair[1] != 0 && box.W >= 4 && box.H >= 1 {
+		seamX := max(box.X+w1-1, box.X)
+		hitW := min(2, box.X+box.W-seamX)
+		a.divs = append(a.divs, SplitDivider{
+			FirstPane:  pair[0],
+			SecondPane: pair[1],
+			Axis:       0,
+			Ratio:      uint16(ratio),
+			Hit:        Rect{X: seamX, Y: box.Y, W: hitW, H: box.H},
+			SpanStart:  box.X,
+			SpanSize:   box.W,
+		})
+	}
+	a.solve(children[0], Rect{X: box.X, Y: box.Y, W: w1, H: box.H})
+	a.solve(children[1], Rect{X: box.X + w1, Y: box.Y, W: w2, H: box.H})
+}
+
+func (a *layoutAcc) solveVertical(children [2]client.NodeState, pair [2]uint64, box Rect, ratio int) {
 	h1 := max((box.H*ratio)/10000, 1)
 	if h1 >= box.H && box.H > 1 {
 		h1 = box.H - 1
 	}
 	h2 := max(box.H-h1, 0)
-	if firstLeaf != 0 && secondLeaf != 0 && box.H >= 4 && box.W >= 1 {
+	if pair[0] != 0 && pair[1] != 0 && box.H >= 4 && box.W >= 1 {
 		seamY := max(box.Y+h1-1, box.Y)
 		hitH := min(2, box.Y+box.H-seamY)
-		divs = append(divs, SplitDivider{
-			FirstPane:  firstLeaf,
-			SecondPane: secondLeaf,
+		a.divs = append(a.divs, SplitDivider{
+			FirstPane:  pair[0],
+			SecondPane: pair[1],
 			Axis:       1,
 			Ratio:      uint16(ratio),
 			Hit:        Rect{X: box.X, Y: seamY, W: box.W, H: hitH},
@@ -164,8 +184,8 @@ func solveNodeLayout(
 			SpanSize:   box.H,
 		})
 	}
-	panes, divs = solveNodeLayout(*first, Rect{X: box.X, Y: box.Y, W: box.W, H: h1}, overrides, panes, divs)
-	return solveNodeLayout(*second, Rect{X: box.X, Y: box.Y + h1, W: box.W, H: h2}, overrides, panes, divs)
+	a.solve(children[0], Rect{X: box.X, Y: box.Y, W: box.W, H: h1})
+	a.solve(children[1], Rect{X: box.X, Y: box.Y + h1, W: box.W, H: h2})
 }
 
 // FirstLeafPane returns the first non-zero leaf Pane ID inside n.
@@ -214,8 +234,7 @@ func RatioForCoordinate(div SplitDivider, x, y int) uint16 {
 	span := max(div.SpanSize, 1)
 	rel := pos - div.SpanStart
 	raw := (rel * 10000) / span
-	clamped := min(max(raw, 1000), 9000)
-	return uint16(clamped)
+	return uint16(min(max(raw, 1000), 9000))
 }
 
 func CollectViewPanes(n client.NodeState, dst []uint64) []uint64 {
@@ -225,12 +244,10 @@ func CollectViewPanes(n client.NodeState, dst []uint64) []uint64 {
 		}
 		return dst
 	}
-	first := n.First
-	second := n.Second
-	if first != nil {
+	if first := n.First; first != nil {
 		dst = CollectViewPanes(*first, dst)
 	}
-	if second != nil {
+	if second := n.Second; second != nil {
 		dst = CollectViewPanes(*second, dst)
 	}
 	return dst

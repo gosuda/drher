@@ -124,22 +124,34 @@ type LinesReq struct {
 	Lines      []LineEnc
 }
 
+func validateLineCells(ln LineEnc) error {
+	for _, c := range ln.Cells {
+		checkCellBasic(c, MaxLimits.Cluster)?
+	}
+	return checkCellsAdj(ln.Cells, adjPolicy{})
+}
+
+func measureLineBytes(lim Limits, ln LineEnc) (uint64, error) {
+	if len(ln.Cells) > int(lim.Columns) {
+		return 0, Limit
+	}
+	rowBytes := uint64(3)
+	for _, c := range ln.Cells {
+		if len(c.Cluster) > int(lim.Cluster) {
+			return 0, Limit
+		}
+		rowBytes += 17 + uint64(len(c.Cluster))
+	}
+	return rowBytes, nil
+}
+
 func checkLinesEnc(s Selected, req uint64, r LinesReq) (int, error) {
 	if !validPlain(r.Pane) || !validPlain(r.Generation) {
 		return 0, Invalid
 	}
-	if err := checkSessionOut(s, 34, req); err != nil {
-		return 0, err
-	}
+	checkSessionOut(s, 34, req)?
 	for _, ln := range r.Lines {
-		for _, c := range ln.Cells {
-			if err := checkCellBasic(c, MaxLimits.Cluster); err != nil {
-				return 0, err
-			}
-		}
-		if err := checkCellsAdj(ln.Cells, adjPolicy{}); err != nil {
-			return 0, err
-		}
+		validateLineCells(ln)?
 	}
 	if len(r.Lines) > int(s.Limits.Lines) {
 		return 0, Limit
@@ -150,16 +162,8 @@ func checkLinesEnc(s Selected, req uint64, r LinesReq) (int, error) {
 		return 0, Limit
 	}
 	for _, ln := range r.Lines {
-		if len(ln.Cells) > int(s.Limits.Columns) {
-			return 0, Limit
-		}
-		total += 3
-		for _, c := range ln.Cells {
-			if len(c.Cluster) > int(s.Limits.Cluster) {
-				return 0, Limit
-			}
-			total += 17 + uint64(len(c.Cluster))
-		}
+		add := measureLineBytes(s.Limits, ln)?
+		total += add
 		if total > frameMax {
 			return 0, Limit
 		}

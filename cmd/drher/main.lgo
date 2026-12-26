@@ -24,7 +24,7 @@ func runWithStdin(argv []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		if o.mode == OutputJSON {
 			text = `{"topic":` + jsonQuote(h.Topic) + `,"help":` + jsonQuote(text) + "}\n"
 		}
-		_, _ = io.WriteString(o.stdout, text)
+		writeStringQuiet(o.stdout, text)
 		return int(ExitOK)
 	}
 	return int(execute(inv, stdin, o))

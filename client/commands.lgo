@@ -2,199 +2,252 @@ package client
 
 import (
 	"context"
+	"errors"
+	"math"
 
 	"github.com/gosuda/drher/session"
 	"github.com/gosuda/drher/wire"
 )
 
-func (p *Peer) Open(ctx context.Context, layout uint64, folder, program string, size wire.Size) (uint64, error) {
-	out, err := p.doCommand(ctx, 10, 4, 0, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+func (p *Peer) Open(ctx context.Context, params OpenParams) (uint64, error) {
+	out := p.doCommand(ctx, cmdSpec{op: 10, wantReply: 4}, func(req uint64) ([]byte, error) {
 		return wire.AppendOpen(nil, p.selected, req, wire.OpenReq{
-			Layout:  layout,
-			Folder:  const []byte(folder),
-			Program: const []byte(program),
-			Size:    size,
+			Layout:  params.Layout,
+			Folder:  const []byte(params.Folder),
+			Program: const []byte(params.Program),
+			Size:    params.Size,
 		})
-	})
-	return out.id, err
+	})?
+	return out.id, nil
 }
 
-func (p *Peer) NewView(ctx context.Context, layout, project uint64, program string, size wire.Size) (uint64, error) {
-	out, err := p.doCommand(ctx, 11, 4, 0, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+func (p *Peer) NewView(ctx context.Context, params NewViewParams) (uint64, error) {
+	out := p.doCommand(ctx, cmdSpec{op: 11, wantReply: 4}, func(req uint64) ([]byte, error) {
 		return wire.AppendNewView(nil, p.selected, req, wire.NewViewReq{
-			Layout:  layout,
-			Project: project,
-			Program: const []byte(program),
-			Size:    size,
+			Layout:  params.Layout,
+			Project: params.Project,
+			Program: const []byte(params.Program),
+			Size:    params.Size,
 		})
-	})
-	return out.id, err
+	})?
+	return out.id, nil
 }
 
-func (p *Peer) Divide(ctx context.Context, layout, pane uint64, axis session.Axis, program string, size wire.Size) (uint64, error) {
-	out, err := p.doCommand(ctx, 12, 4, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+func (p *Peer) Divide(ctx context.Context, params DivideParams) (uint64, error) {
+	out := p.doCommand(ctx, cmdSpec{op: 12, wantReply: 4, pane: params.Pane}, func(req uint64) ([]byte, error) {
 		return wire.AppendDivide(nil, p.selected, req, wire.DivideReq{
-			Layout:  layout,
-			Pane:    pane,
-			Axis:    uint8(axis),
-			Program: const []byte(program),
-			Size:    size,
+			Layout:  params.Layout,
+			Pane:    params.Pane,
+			Axis:    uint8(params.Axis),
+			Program: const []byte(params.Program),
+			Size:    params.Size,
 		})
-	})
-	return out.id, err
+	})?
+	return out.id, nil
 }
 
-func (p *Peer) Move(ctx context.Context, layout, pane, beside uint64, edge session.Edge) error {
-	_, err := p.doCommand(ctx, 13, 4, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
-		return wire.AppendMove(nil, p.selected, req, wire.MoveReq{
-			Layout: layout,
-			Pane:   pane,
-			Beside: beside,
-			Edge:   uint8(edge),
-		})
-	})
-	return err
+func (p *Peer) Move(ctx context.Context, reqMsg wire.MoveReq) error {
+	_ = p.doCommand(ctx, cmdSpec{op: 13, wantReply: 4, pane: reqMsg.Pane}, func(req uint64) ([]byte, error) {
+		return wire.AppendMove(nil, p.selected, req, reqMsg)
+	})?
+	return nil
 }
 
-func (p *Peer) Swap(ctx context.Context, layout, pane, other uint64) error {
-	_, err := p.doCommand(ctx, 14, 4, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
-		return wire.AppendSwap(nil, p.selected, req, wire.SwapReq{
-			Layout: layout,
-			Pane:   pane,
-			Other:  other,
-		})
-	})
-	return err
+func (p *Peer) Swap(ctx context.Context, reqMsg wire.SwapReq) error {
+	_ = p.doCommand(ctx, cmdSpec{op: 14, wantReply: 4, pane: reqMsg.Pane}, func(req uint64) ([]byte, error) {
+		return wire.AppendSwap(nil, p.selected, req, reqMsg)
+	})?
+	return nil
 }
 
-func (p *Peer) Proportion(ctx context.Context, layout, first, second uint64, ratio uint16) error {
-	_, err := p.doCommand(ctx, 15, 4, first, wire.RangeReq{}, func(req uint64) ([]byte, error) {
-		return wire.AppendProportion(nil, p.selected, req, wire.ProportionReq{
-			Layout: layout,
-			First:  first,
-			Second: second,
-			Ratio:  ratio,
-		})
-	})
-	return err
+func (p *Peer) Proportion(ctx context.Context, reqMsg wire.ProportionReq) error {
+	_ = p.doCommand(ctx, cmdSpec{op: 15, wantReply: 4, pane: reqMsg.First}, func(req uint64) ([]byte, error) {
+		return wire.AppendProportion(nil, p.selected, req, reqMsg)
+	})?
+	return nil
 }
 
 func (p *Peer) CloseTarget(ctx context.Context, layout uint64, kind session.Kind, target uint64) (uint64, error) {
-	out, err := p.doCommand(ctx, 17, 4, 0, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	out := p.doCommand(ctx, cmdSpec{op: 17, wantReply: 4}, func(req uint64) ([]byte, error) {
 		return wire.AppendClose(nil, p.selected, req, wire.CloseReq{
 			Layout: layout,
 			Kind:   uint8(kind),
 			Target: target,
 		})
-	})
-	return out.id, err
+	})?
+	return out.id, nil
 }
 
 func (p *Peer) Restore(ctx context.Context, layout, park uint64) (uint64, error) {
-	out, err := p.doCommand(ctx, 18, 4, 0, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	out := p.doCommand(ctx, cmdSpec{op: 18, wantReply: 4}, func(req uint64) ([]byte, error) {
 		return wire.AppendRestore(nil, p.selected, req, wire.RestoreReq{
 			Layout: layout,
 			Park:   park,
 		})
-	})
-	return out.id, err
+	})?
+	return out.id, nil
 }
 
 func (p *Peer) Detach(ctx context.Context) error {
-	_, err := p.doCommand(ctx, 19, 4, 0, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	_, err := p.doCommand(ctx, cmdSpec{op: 19, wantReply: 4}, func(req uint64) ([]byte, error) {
 		return wire.AppendDetach(nil, p.selected, req)
 	})
-	_ = p.Close()
-	return err
+	closeErr := p.Close()
+	return errors.Join(err, closeErr)
 }
 
 // Watch subscribes to Picture updates for pane and returns the assigned watch ID
 // (which equals the Watch command's request number in this epoch).
 func (p *Peer) Watch(ctx context.Context, pane uint64) (uint64, error) {
 	var watchID uint64
-	_, err := p.doCommand(ctx, 20, 4, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	_ = p.doCommand(ctx, cmdSpec{op: 20, wantReply: 4, pane: pane}, func(req uint64) ([]byte, error) {
 		watchID = req
 		return wire.AppendWatch(nil, p.selected, req, pane)
-	})
-	if err != nil {
-		return 0, err
-	}
+	})?
 	return watchID, nil
 }
 
 func (p *Peer) Unwatch(ctx context.Context, pane, watch uint64) error {
-	_, err := p.doCommand(ctx, 21, 4, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	_ = p.doCommand(ctx, cmdSpec{op: 21, wantReply: 4, pane: pane}, func(req uint64) ([]byte, error) {
 		return wire.AppendUnwatch(nil, p.selected, req, wire.UnwatchReq{
 			Pane:  pane,
 			Watch: watch,
 		})
-	})
-	return err
+	})?
+	return nil
 }
 
 func (p *Peer) SendInput(ctx context.Context, in wire.Input) error {
-	_, err := p.doCommand(ctx, 22, 4, in.Pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	_ = p.doCommand(ctx, cmdSpec{op: 22, wantReply: 4, pane: in.Pane}, func(req uint64) ([]byte, error) {
 		return wire.AppendInput(nil, p.selected, req, in)
-	})
-	return err
+	})?
+	return nil
 }
 
 func (p *Peer) Bounds(ctx context.Context, pane uint64) (wire.HistoryBoundsRes, error) {
-	out, err := p.doCommand(ctx, 23, 33, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	out := p.doCommand(ctx, cmdSpec{op: 23, wantReply: 33, pane: pane}, func(req uint64) ([]byte, error) {
 		return wire.AppendBounds(nil, p.selected, req, pane)
-	})
-	return out.bounds, err
+	})?
+	return out.bounds, nil
 }
 
 func (p *Peer) Range(ctx context.Context, r wire.RangeReq) ([]wire.CachedLine, error) {
-	out, err := p.doCommand(ctx, 24, 34, r.Pane, r, func(req uint64) ([]byte, error) {
+	out := p.doCommand(ctx, cmdSpec{op: 24, wantReply: 34, pane: r.Pane, rangeReq: r}, func(req uint64) ([]byte, error) {
 		return wire.AppendRange(nil, p.selected, req, r)
-	})
-	return out.lines, err
+	})?
+	return out.lines, nil
 }
 
 func (p *Peer) Acquire(ctx context.Context, pane uint64) (wire.LeaseGrant, error) {
-	out, err := p.doCommand(ctx, 25, 35, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	out := p.doCommand(ctx, cmdSpec{op: 25, wantReply: 35, pane: pane}, func(req uint64) ([]byte, error) {
 		return wire.AppendAcquire(nil, p.selected, req, pane)
-	})
-	return out.lease, err
+	})?
+	return out.lease, nil
 }
 
 func (p *Peer) Resize(ctx context.Context, pane, lease uint64, size wire.Size) error {
-	_, err := p.doCommand(ctx, 26, 4, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	_ = p.doCommand(ctx, cmdSpec{op: 26, wantReply: 4, pane: pane}, func(req uint64) ([]byte, error) {
 		return wire.AppendResize(nil, p.selected, req, wire.ResizeReq{
 			Pane:  pane,
 			Lease: lease,
 			Size:  size,
 		})
-	})
-	return err
+	})?
+	return nil
 }
 
 func (p *Peer) Release(ctx context.Context, pane, lease uint64) error {
-	_, err := p.doCommand(ctx, 27, 4, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	_ = p.doCommand(ctx, cmdSpec{op: 27, wantReply: 4, pane: pane}, func(req uint64) ([]byte, error) {
 		return wire.AppendRelease(nil, p.selected, req, wire.ReleaseReq{
 			Pane:  pane,
 			Lease: lease,
 		})
-	})
-	return err
+	})?
+	return nil
 }
 
 func (p *Peer) Reply(ctx context.Context, r wire.ReplyReq) error {
-	_, err := p.doCommand(ctx, 28, 4, r.Pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
+	_ = p.doCommand(ctx, cmdSpec{op: 28, wantReply: 4, pane: r.Pane}, func(req uint64) ([]byte, error) {
 		return wire.AppendReply(nil, p.selected, req, r)
-	})
-	return err
+	})?
+	return nil
 }
 
-func (p *Peer) Seen(ctx context.Context, pane, run, completion uint64) error {
-	_, err := p.doCommand(ctx, 29, 4, pane, wire.RangeReq{}, func(req uint64) ([]byte, error) {
-		return wire.AppendSeen(nil, p.selected, req, wire.SeenReq{
-			Pane:       pane,
-			Run:        run,
-			Completion: completion,
-		})
-	})
-	return err
+func (p *Peer) Seen(ctx context.Context, reqMsg wire.SeenReq) error {
+	_ = p.doCommand(ctx, cmdSpec{op: 29, wantReply: 4, pane: reqMsg.Pane}, func(req uint64) ([]byte, error) {
+		return wire.AppendSeen(nil, p.selected, req, reqMsg)
+	})?
+	return nil
+}
+
+func (p *Peer) doCommand(ctx context.Context, spec cmdSpec, encode func(req uint64) ([]byte, error)) (callOutcome, error) {
+	select {
+	case p.slots <- struct{}{}:
+	case <-p.readerDone:
+		return callOutcome{}, p.closedError()
+	case <-ctx.Done():
+		return callOutcome{}, ctx.Err()
+	}
+
+	call := p.enqueueCommand(spec, encode)?
+	select {
+	case out := <-call.done:
+		return out, out.err
+	case <-p.readerDone:
+		return callOutcome{}, p.closedError()
+	case <-ctx.Done():
+		return callOutcome{}, ctx.Err()
+	}
+}
+
+func (p *Peer) enqueueCommand(spec cmdSpec, encode func(req uint64) ([]byte, error)) (*pendingCall, error) {
+	p.mu.Lock()
+	if p.closed {
+		err := p.closeErr
+		p.mu.Unlock()
+		p.releaseSlot()
+		return &pendingCall{}, err
+	}
+	if p.nextReq == math.MaxUint64 {
+		p.mu.Unlock()
+		p.releaseSlot()
+		return &pendingCall{}, ErrExhausted
+	}
+	req := p.nextReq + 1
+	frame, encErr := encode(req)
+	if encErr != nil {
+		p.mu.Unlock()
+		p.releaseSlot()
+		return &pendingCall{}, encErr
+	}
+	p.nextReq = req
+	call := &pendingCall{
+		op:        spec.op,
+		wantReply: spec.wantReply,
+		pane:      spec.pane,
+		rangeReq:  spec.rangeReq,
+		done:      make(chan callOutcome, 1),
+	}
+	p.pending[req] = call
+	if !p.enqueueWrite(frame) {
+		delete(p.pending, req)
+		err := p.closeErr
+		if err == nil {
+			err = ErrClosed
+		}
+		p.mu.Unlock()
+		p.releaseSlot()
+		return &pendingCall{}, err
+	}
+	p.mu.Unlock()
+	return call, nil
+}
+
+func (p *Peer) closedError() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closeErr != nil {
+		return p.closeErr
+	}
+	return ErrClosed
 }

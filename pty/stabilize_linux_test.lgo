@@ -64,8 +64,13 @@ func runHoldHelper() {
 	}
 	gatePath := os.Getenv("DRHER_PTY_GATE")
 	outPath := os.Getenv("DRHER_PTY_OUT")
-	wantBytes, _ := strconv.Atoi(os.Getenv("DRHER_PTY_WANT"))
-	_, _ = os.Stdout.Write([]byte("R"))
+	wantBytes, convErr := strconv.Atoi(os.Getenv("DRHER_PTY_WANT"))
+	if convErr != nil {
+		os.Exit(4)
+	}
+	if _, werr := os.Stdout.Write([]byte("R")); werr != nil {
+		os.Exit(5)
+	}
 	for {
 		if _, err := os.Stat(gatePath); err == nil {
 			break
@@ -86,7 +91,9 @@ func runHoldHelper() {
 		}
 	}
 	summary := fmt.Sprintf("%d:%s", got, hex.EncodeToString(h.Sum(nil)))
-	_ = os.WriteFile(outPath, []byte(summary), 0o600)
+	if werr := os.WriteFile(outPath, []byte(summary), 0o600); werr != nil {
+		os.Exit(6)
+	}
 }
 
 func TestStartConfigAppliesDirSizeAndEnv(t *testing.T) {
@@ -112,7 +119,7 @@ func TestStartConfigAppliesDirSizeAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = sessA.Close() }()
+	defer closeTestPTY(t, sessA)
 
 	sessB, err := StartConfig(Config{
 		Name: exe,
@@ -125,12 +132,12 @@ func TestStartConfigAppliesDirSizeAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = sessB.Close() }()
+	defer closeTestPTY(t, sessB)
 
 	outA := readAllPTY(t, sessA)
 	outB := readAllPTY(t, sessB)
-	checkInspectOutput(t, outA, dirA, "132x43", "inherited-marker")
-	checkInspectOutput(t, outB, dirB, "91x29", "")
+	checkInspectOutput(t, outA, [3]string{dirA, "132x43", "inherited-marker"})
+	checkInspectOutput(t, outB, [3]string{dirB, "91x29", ""})
 }
 
 func TestStartConfigRejectsInvalidBounds(t *testing.T) {
@@ -150,35 +157,41 @@ func readAllPTY(t *testing.T, sess *Session) string {
 		t.Fatal(err)
 	}
 	code, werr := sess.Wait()
-	if werr != nil || code != 0 {
-		t.Fatalf("Wait() = (%d, %v), want (0, nil)", code, werr)
+	if werr != nil {
+		t.Fatalf("Wait() error = %v, want nil", werr)
+	}
+	if code != 0 {
+		t.Fatalf("Wait() code = %d, want 0", code)
 	}
 	return strings.ReplaceAll(string(data), "\r\n", "\n")
 }
 
-func checkInspectOutput(t *testing.T, got, wantDir, wantSize, wantMarker string) {
+func closeTestPTY(t *testing.T, sess *Session) {
+	t.Helper()
+	if cerr := sess.Close(); cerr != nil {
+		t.Logf("close: %v", cerr)
+	}
+}
+
+func checkInspectOutput(t *testing.T, got string, want [3]string) {
 	t.Helper()
 	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
 	if len(lines) < 3 {
 		t.Fatalf("short inspect output %q", got)
 	}
-	if lines[0] != wantDir || lines[1] != wantSize || lines[2] != wantMarker {
-		t.Fatalf("inspect output = %q, want dir=%q size=%q marker=%q", lines, wantDir, wantSize, wantMarker)
+	if lines[0] != want[0] || lines[1] != want[1] || lines[2] != want[2] {
+		t.Fatalf("inspect output = %q, want %q", lines, want)
 	}
 }
 
-func TestWriteOnceAndWaitWritable(t *testing.T) {
+func startHoldPTY(t *testing.T, dir, gatePath, outPath string) (*Session, []byte, string) {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	gatePath := filepath.Join(dir, "gate")
-	outPath := filepath.Join(dir, "out")
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 16384)
 	sum := sha256.Sum256(payload)
-	wantHash := hex.EncodeToString(sum[:])
-
 	sess, err := StartConfig(Config{
 		Name: exe,
 		Args: []string{"-test.run=^TestPTYStabilizeHelper$"},
@@ -195,7 +208,15 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = sess.Close() }()
+	return sess, payload, hex.EncodeToString(sum[:])
+}
+
+func TestWriteOnceAndWaitWritable(t *testing.T) {
+	dir := t.TempDir()
+	gatePath := filepath.Join(dir, "gate")
+	outPath := filepath.Join(dir, "out")
+	sess, payload, wantHash := startHoldPTY(t, dir, gatePath, outPath)
+	defer closeTestPTY(t, sess)
 
 	var ready [1]byte
 	if _, err := io.ReadFull(sess, ready[:]); err != nil || ready[0] != 'R' {
@@ -217,8 +238,11 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 	}
 	flushRemaining(t, sess, payload[sent:])
 	code, werr := sess.Wait()
-	if werr != nil || code != 0 {
-		t.Fatalf("Wait() = (%d, %v), want (0, nil)", code, werr)
+	if werr != nil {
+		t.Fatalf("Wait() error = %v, want nil", werr)
+	}
+	if code != 0 {
+		t.Fatalf("Wait() code = %d, want 0", code)
 	}
 	gotSummary, err := os.ReadFile(outPath)
 	if err != nil {
@@ -288,10 +312,14 @@ func TestFailedWaitFallbackReapsChildAndReleasesHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.ReadAll(sess)
-	code, werr := sess.Wait()
-	if code != -1 || !errors.Is(werr, unix.EPERM) {
-		t.Fatalf("Wait() = (%d, %v), want (-1, EPERM)", code, werr)
+	if _, rerr := io.ReadAll(sess); rerr != nil {
+		t.Fatalf("ReadAll: %v", rerr)
+	}
+	if _, werr := sess.Wait(); !errors.Is(werr, unix.EPERM) {
+		t.Fatalf("Wait() err = %v, want EPERM", werr)
+	}
+	if sess.waitCode != -1 {
+		t.Fatalf("waitCode = %d, want -1", sess.waitCode)
 	}
 	var status unix.WaitStatus
 	if _, err := unix.Wait4(sess.Pid(), &status, unix.WNOHANG, nil); !errors.Is(err, unix.ECHILD) {

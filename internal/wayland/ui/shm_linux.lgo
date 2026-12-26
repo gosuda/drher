@@ -17,7 +17,16 @@ type ShmBuffer struct {
 	Busy   bool
 }
 
-func AllocateShmBuffer(width, height int) (*ShmBuffer, error) {
+func closeBestEffortFD(fd int) {
+	if fd < 0 {
+		return
+	}
+	if err := unix.Close(fd); err != nil {
+		return
+	}
+}
+
+func AllocateShmBuffer(width, height int) (*ShmBuffer?, error) {
 	w := max(width, 1)
 	h := max(height, 1)
 	stride := w * 4
@@ -27,12 +36,12 @@ func AllocateShmBuffer(width, height int) (*ShmBuffer, error) {
 		return nil, err
 	}
 	if err := unix.Ftruncate(fd, int64(size)); err != nil {
-		_ = unix.Close(fd)
+		closeBestEffortFD(fd)
 		return nil, err
 	}
 	data, err := unix.Mmap(fd, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
-		_ = unix.Close(fd)
+		closeBestEffortFD(fd)
 		return nil, err
 	}
 	return &ShmBuffer{
@@ -56,11 +65,14 @@ func (b *ShmBuffer) Canvas() Canvas {
 
 func (b *ShmBuffer) Close() {
 	if len(b.Data) > 0 {
-		_ = unix.Munmap(b.Data)
-		b.Data = nil
+		if err := unix.Munmap(b.Data); err != nil {
+			b.Data = nil
+		} else {
+			b.Data = nil
+		}
 	}
 	if b.Fd >= 0 {
-		_ = unix.Close(b.Fd)
+		closeBestEffortFD(b.Fd)
 		b.Fd = -1
 	}
 }

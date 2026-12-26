@@ -248,15 +248,20 @@ func TestPaneAdapterPointerCommitmentFocusAndW3CKeyLookup(t *testing.T) {
 		}
 	}
 
-	// T4 & T6: Two-peer pointer hold/last-cell commitment, blocked retry resampling, and local-only focus.
+}
+
+func TestPaneAdapterTwoPeerPointerHoldAndLocalFocus(t *testing.T) {
 	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 80, Rows: 24}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pane.FeedOutput([]byte("\x1b[?1003;1006;1004h"))
 	st, err := pane.Snapshot()
-	if err != nil || !st.Metadata().Modes.FocusReporting {
-		t.Fatalf("mode 1004 bit not reflected in picture: err=%v modes=%+v", err, st.Metadata().Modes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Metadata().Modes.FocusReporting {
+		t.Fatalf("mode 1004 bit not reflected in picture: modes=%+v", st.Metadata().Modes)
 	}
 
 	var childBytes []byte
@@ -265,14 +270,17 @@ func TestPaneAdapterPointerCommitmentFocusAndW3CKeyLookup(t *testing.T) {
 		return len(b), false, nil
 	}
 	// Focus events are rejected by v1 PaneAdapter and emit zero child bytes.
-	if ok, err := pane.TryInput(1, vt.Focus(true), acceptAll); ok || err == nil || len(childBytes) != 0 {
-		t.Fatalf("Focus input = (%t, %v), bytes=%q; want rejected with 0 bytes", ok, err, childBytes)
+	if _, ferr := pane.TryInput(1, vt.Focus(true), acceptAll); ferr == nil || len(childBytes) != 0 {
+		t.Fatalf("Focus input err=%v, bytes=%q; want rejected with 0 bytes", ferr, childBytes)
 	}
 
 	// Peer A (1) presses wire button 1 (ButtonUnknown) at (5,5) -> accepted empty encoding!
 	ok, err := pane.TryInput(1, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonUnknown, X: 5, Y: 5}, acceptAll)
-	if err != nil || !ok || len(childBytes) != 0 {
-		t.Fatalf("Peer A button 1 press = (ok=%t, err=%v, bytes=%q), want (true, nil, empty)", ok, err, childBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(childBytes) != 0 {
+		t.Fatalf("Peer A button 1 press = (ok=%t, bytes=%q), want (true, empty)", ok, childBytes)
 	}
 	if pane.HeldButtons(1) == 0 {
 		t.Fatal("Peer A held button not committed on empty encoding")
@@ -280,16 +288,26 @@ func TestPaneAdapterPointerCommitmentFocusAndW3CKeyLookup(t *testing.T) {
 
 	// Peer B (2) moves without button in the same cell (5,5) -> silent because (5,5) was committed!
 	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 5, Y: 5}, acceptAll)
-	if err != nil || !ok || len(childBytes) != 0 {
-		t.Fatalf("Peer B same-cell motion = (ok=%t, err=%v, bytes=%q), want silent", ok, err, childBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(childBytes) != 0 {
+		t.Fatalf("Peer B same-cell motion = (ok=%t, bytes=%q), want silent", ok, childBytes)
 	}
 
-	// Blocked attempt to (90,5): must NOT mutate pointer state or held buttons!
+	checkBlockedRetryAndEndWatch(t, pane, &childBytes, acceptAll)
+}
+
+func checkBlockedRetryAndEndWatch(t *testing.T, pane *vt.PaneAdapter, childBytes *[]byte, acceptAll vt.PaneWriteFunc) {
+	t.Helper()
 	blockedOnce := func(b []byte) (int, bool, error) { return 0, true, nil }
 	prevPtr := pane.PointerState()
-	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 5}, blockedOnce)
-	if err != nil || ok {
-		t.Fatalf("blocked motion = (ok=%t, err=%v), want (false, nil)", ok, err)
+	ok, err := pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 5}, blockedOnce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("blocked motion unexpectedly committed")
 	}
 	if pane.PointerState() != prevPtr {
 		t.Fatal("blocked TryInput prematurely mutated last-cell PointerState")
@@ -297,19 +315,25 @@ func TestPaneAdapterPointerCommitmentFocusAndW3CKeyLookup(t *testing.T) {
 
 	// Now succeed while Peer A still holds button 1 -> must produce "\x1b[<35;80;6M"!
 	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 5}, acceptAll)
-	if err != nil || !ok || string(childBytes) != "\x1b[<35;80;6M" {
-		t.Fatalf("Peer B outside motion with Peer A hold = (ok=%t, err=%v, bytes=%q), want \\x1b[<35;80;6M", ok, err, childBytes)
+	if err != nil {
+		t.Fatal(err)
 	}
-	childBytes = nil
+	if !ok || string(*childBytes) != "\x1b[<35;80;6M" {
+		t.Fatalf("Peer B outside motion with Peer A hold = (ok=%t, bytes=%q), want \\x1b[<35;80;6M", ok, *childBytes)
+	}
+	*childBytes = nil
 
 	// End Peer A's watch -> clears Peer A hold without synthetic release; outside motion on row 6 is silent.
 	pane.EndWatch(1)
-	if len(childBytes) != 0 || pane.UnionHeldButtons() != 0 {
-		t.Fatalf("EndWatch left bytes=%q or held=%v", childBytes, pane.UnionHeldButtons())
+	if len(*childBytes) != 0 || pane.UnionHeldButtons() != 0 {
+		t.Fatalf("EndWatch left bytes=%q or held=%v", *childBytes, pane.UnionHeldButtons())
 	}
 	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 6}, acceptAll)
-	if err != nil || !ok || len(childBytes) != 0 {
-		t.Fatalf("outside motion after EndWatch = (ok=%t, err=%v, bytes=%q), want silent", ok, err, childBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(*childBytes) != 0 {
+		t.Fatalf("outside motion after EndWatch = (ok=%t, bytes=%q), want silent", ok, *childBytes)
 	}
 }
 
@@ -328,13 +352,7 @@ func TestPaneAdapterReplyBudgetOrderingShortWriteAndSaturation(t *testing.T) {
 		t.Fatalf("seeded pending = %d dropped = %d, want 65533 and 0", pane.PendingReplyBytes(), pane.DroppedReplies())
 	}
 
-	// Enable Kitty flags 1 -> "\x1b[?u" replies "\x1b[?1u" (5 bytes? No: \x1b [ ? 1 u = 5 bytes;
-	// wait: without Kitty flags, "\x1b[?u" replies "\x1b[?0u" = 5 bytes, whereas "\x1b[5n" replies "\x1b[0n" = 4 bytes!
-	// And how do we get a 3-byte reply? Let's check: with 65,532 pending + write 1 byte = 65,531 pending -> 5-byte "\x1b[?0u" fits, 6-byte "\x1b[1;1R" overflows!
-	// Wait: can we get 65,533 pending after a short write of 3 bytes from 65,536?! YES!!
-	// 16,384 * "\x1b[5n" = 65,536 bytes! Write 3 bytes -> 65,533 bytes pending!
-	// Then offer 5-byte "\x1b[?0u" (overflows 3 remaining -> dropped!) followed by... wait: 16,384*4 = 65,536, write 4 bytes -> 65,532 pending!
-	// Even better: write 1 byte from 65,533 -> 65,532 pending! Offer 5-byte "\x1b[?0u" (overflows 4 remaining -> dropped, counter=1) AND 4-byte "\x1b[0n" (exact fit -> 65,536 pending)!
+
 	var sink []byte
 	writeN := func(limit int) vt.PaneWriteFunc {
 		left := limit
@@ -360,25 +378,36 @@ func TestPaneAdapterReplyBudgetOrderingShortWriteAndSaturation(t *testing.T) {
 		t.Fatalf("after 5-then-4 offer: dropped=%d pending=%d, want 1 and 65536", pane.DroppedReplies(), pane.PendingReplyBytes())
 	}
 
-	// Drain all 65,536 bytes, verify short-write committed input suffix ordering before next reply.
 	if err := pane.FlushWrites(writeN(1 << 20)); err != nil {
 		t.Fatal(err)
 	}
 	sink = nil
-	// Commit a 5-byte paste where only 2 bytes write initially, then feed a 4-byte reply "\x1b[0n".
+	checkShortWriteInputBeforeReply(t, pane, writeN, &sink)
+}
+
+func checkShortWriteInputBeforeReply(t *testing.T, pane *vt.PaneAdapter, writeN func(int) vt.PaneWriteFunc, sink *[]byte) {
+	t.Helper()
 	ok, err := pane.TryInput(1, vt.Paste("ABCDE"), writeN(2))
-	if err != nil || !ok {
-		t.Fatalf("short-write TryInput = (%t, %v), want (true, nil)", ok, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("short-write TryInput returned false, want true")
 	}
 	pane.FeedOutput([]byte("\x1b[5n"))
 	if err := pane.FlushWrites(writeN(1 << 20)); err != nil {
 		t.Fatal(err)
 	}
-	if string(sink) != "ABCDE\x1b[0n" {
-		t.Fatalf("ordered writer output = %q, want %q", sink, "ABCDE\x1b[0n")
+	if string(*sink) != "ABCDE\x1b[0n" {
+		t.Fatalf("ordered writer output = %q, want %q", *sink, "ABCDE\x1b[0n")
 	}
+}
 
-	// Saturation at math.MaxUint64 and unchanged counter on permanent writer failure + final screen update.
+func TestPaneAdapterReplyCounterSaturationAndWriterClose(t *testing.T) {
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 20, Rows: 4}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pane.SetDroppedRepliesForTest(math.MaxUint64)
 	pane.FeedOutput(bytes.Repeat([]byte("\x1b[5n"), 16385))
 	if pane.DroppedReplies() != math.MaxUint64 {
@@ -387,7 +416,9 @@ func TestPaneAdapterReplyBudgetOrderingShortWriteAndSaturation(t *testing.T) {
 	beforeClose := uint64(42)
 	pane.SetDroppedRepliesForTest(beforeClose)
 	werr := errors.New("epipe")
-	_ = pane.FlushWrites(func([]byte) (int, bool, error) { return 0, false, werr })
+	if ferr := pane.FlushWrites(func([]byte) (int, bool, error) { return 0, false, werr }); !errors.Is(ferr, werr) {
+		t.Fatalf("FlushWrites failure = %v, want %v", ferr, werr)
+	}
 	if pane.DroppedReplies() != beforeClose {
 		t.Fatalf("writer failure changed DroppedReplies from %d to %d", beforeClose, pane.DroppedReplies())
 	}
@@ -396,7 +427,10 @@ func TestPaneAdapterReplyBudgetOrderingShortWriteAndSaturation(t *testing.T) {
 		t.Fatalf("post-close output changed DroppedReplies to %d", pane.DroppedReplies())
 	}
 	st, err := pane.Snapshot()
-	if err != nil || st.Row(0)[0].Cluster != "F" {
-		t.Fatalf("final screen update after writer failure missing: err=%v cell=%q", err, st.Row(0)[0].Cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Row(0)[0].Cluster != "F" {
+		t.Fatalf("final screen update after writer failure missing: cell=%q", st.Row(0)[0].Cluster)
 	}
 }

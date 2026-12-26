@@ -182,12 +182,28 @@ func TestTrustAppendChargesExactNewlineSeparator(t *testing.T) {
 		{"no_newline_one_over", false, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkExactNewlineCase(t, target, key, line, tc.trailing, tc.over, tc.wantOK)
+			checkExactNewlineCase(t, exactNewlineCase{
+				target:   target,
+				key:      key,
+				line:     line,
+				trailing: tc.trailing,
+				over:     tc.over,
+				wantOK:   tc.wantOK,
+			})
 		})
 	}
 }
 
-func checkExactNewlineCase(t *testing.T, target Target, key ssh.PublicKey, line string, trailing bool, over int, wantOK bool) {
+type exactNewlineCase struct {
+	target   Target
+	key      ssh.PublicKey
+	line     string
+	trailing bool
+	over     int
+	wantOK   bool
+}
+
+func seedPriorKnownHosts(t *testing.T, tc exactNewlineCase) (string, []byte) {
 	t.Helper()
 	ownDir := filepath.Join(t.TempDir(), "store")
 	if err := os.MkdirAll(ownDir, 0o700); err != nil {
@@ -195,61 +211,87 @@ func checkExactNewlineCase(t *testing.T, target Target, key ssh.PublicKey, line 
 	}
 	ownPath := filepath.Join(ownDir, "known_hosts")
 	sepBytes := 1
-	if trailing {
+	if tc.trailing {
 		sepBytes = 0
 	}
-	priorLen := maxKnownHosts - len(line) - 1 - sepBytes + over
-	prior := make([]byte, priorLen)
+	prior := bytes.Repeat([]byte("p"), maxKnownHosts-len(tc.line)-1-sepBytes+tc.over)
 	prior[0] = '#'
-	for i := 1; i < len(prior); i++ {
-		prior[i] = 'p'
-	}
-	if trailing {
+	if tc.trailing {
 		prior[len(prior)-1] = '\n'
 	}
 	if err := os.WriteFile(ownPath, prior, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return ownPath, prior
+}
 
+func checkExactNewlineCase(t *testing.T, tc exactNewlineCase) {
+	t.Helper()
+	ownPath, prior := seedPriorKnownHosts(t, tc)
 	trust, err := OpenTrust(ownPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	verify, _, err := trust.HostKeys(target)
+	verify, _, err := trust.HostKeys(tc.target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	offer, ok := errors.AsType[*UnknownHost](verify(target.Address(), &net.TCPAddr{}, key))
+	offer, ok := errors.AsType[*UnknownHost](verify(tc.target.Address(), &net.TCPAddr{}, tc.key))
 	if !ok {
 		t.Fatal("expected UnknownHost offer")
 	}
 	aerr := trust.Accept(offer)
-	if !wantOK {
-		if aerr == nil {
-			t.Fatal("oversized append succeeded")
-		}
-		got, rerr := os.ReadFile(ownPath)
-		if rerr != nil || !bytes.Equal(got, prior) {
-			t.Fatal("rejected append modified prior file")
-		}
+	if !tc.wantOK {
+		assertRejectedTrustUnchanged(t, aerr, ownPath, prior)
 		return
 	}
 	if aerr != nil {
 		t.Fatalf("exact-fit append failed: %v", aerr)
 	}
+	assertPrefixPreserved(t, ownPath, prior)
+	assertPinnedMaxTrust(t, trust, tc, ownPath)
+}
+
+func assertRejectedTrustUnchanged(t *testing.T, aerr error, ownPath string, prior []byte) {
+	t.Helper()
+	if aerr == nil {
+		t.Fatal("oversized append succeeded")
+	}
 	got, rerr := os.ReadFile(ownPath)
 	if rerr != nil {
 		t.Fatal(rerr)
 	}
-	if len(got) != maxKnownHosts || !bytes.HasPrefix(got, prior) {
-		t.Fatalf("written len = %d (want %d), prefix preserved = %v", len(got), maxKnownHosts, bytes.HasPrefix(got, prior))
+	if !bytes.Equal(got, prior) {
+		t.Fatal("rejected append modified prior file")
 	}
-	verifyAfter, _, err := trust.HostKeys(target)
+}
+
+func assertPinnedMaxTrust(t *testing.T, trust *Trust, tc exactNewlineCase, ownPath string) {
+	t.Helper()
+	got, rerr := os.ReadFile(ownPath)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if len(got) != maxKnownHosts {
+		t.Fatalf("written len = %d, want %d", len(got), maxKnownHosts)
+	}
+	verifyAfter, _, err := trust.HostKeys(tc.target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyAfter(target.Address(), &net.TCPAddr{}, key); err != nil {
+	if err := verifyAfter(tc.target.Address(), &net.TCPAddr{}, tc.key); err != nil {
 		t.Fatalf("reopened maxKnownHosts store rejected pinned key: %v", err)
+	}
+}
+
+func assertPrefixPreserved(t *testing.T, ownPath string, prior []byte) {
+	t.Helper()
+	got, rerr := os.ReadFile(ownPath)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if !bytes.HasPrefix(got, prior) {
+		t.Fatal("accepted append did not preserve prior bytes")
 	}
 }
 

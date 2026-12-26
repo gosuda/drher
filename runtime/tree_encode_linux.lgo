@@ -10,6 +10,11 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
+type treeEncodeCtx struct {
+	conn *connEpoch
+	now  time.Duration
+}
+
 func (h *Host) enqueueInitialTreeLocked(c *connEpoch, now time.Duration) {
 	scopes := h.buildScopesForConnLocked(c, now)
 	frame, err := wire.AppendTree(nil, c.selected, scopes)
@@ -46,24 +51,54 @@ func (h *Host) buildScopesForConnLocked(c *connEpoch, now time.Duration) []wire.
 	panes := tree.AppendPanes(nil, 0)
 	parks := tree.AppendParks(nil, 0)
 
-	viewsByProj := make(map[session.ID][]session.View, len(projects))
-	for _, vw := range views {
-		prev, _ := viewsByProj[vw.Project]
-		viewsByProj[vw.Project] = append(prev, vw)
-	}
-	panesByProj := make(map[session.ID][]session.Pane, len(projects))
-	for _, pn := range panes {
-		prev, _ := panesByProj[pn.Project]
-		panesByProj[pn.Project] = append(prev, pn)
-	}
+	viewsByProj := groupViewsByProject(views, len(projects))
+	panesByProj := groupPanesByProject(panes, len(projects))
 
+	ec := treeEncodeCtx{conn: c, now: now}
 	projEncs := make([]wire.ProjectEnc, 0, len(projects))
 	for _, pr := range projects {
 		vList, _ := viewsByProj[pr.ID]
 		pList, _ := panesByProj[pr.ID]
-		projEncs = append(projEncs, h.encodeProjectLocked(c, pr, vList, pList, now))
+		projEncs = append(projEncs, h.encodeProjectLocked(ec, pr, vList, pList))
 	}
 
+	parkEncs := encodeScopeParks(parks, now)
+	return []wire.ScopeEnc{{
+		Layout:   tree.Serial(0),
+		Limits:   encodeCounts(share),
+		Projects: projEncs,
+		Parks:    parkEncs,
+	}}
+}
+
+func groupViewsByProject(views []session.View, capHint int) map[session.ID][]session.View {
+	out := make(map[session.ID][]session.View, capHint)
+	for _, vw := range views {
+		prev, _ := out[vw.Project]
+		out[vw.Project] = append(prev, vw)
+	}
+	return out
+}
+
+func groupPanesByProject(panes []session.Pane, capHint int) map[session.ID][]session.Pane {
+	out := make(map[session.ID][]session.Pane, capHint)
+	for _, pn := range panes {
+		prev, _ := out[pn.Project]
+		out[pn.Project] = append(prev, pn)
+	}
+	return out
+}
+
+func encodeCounts(c session.Counts) wire.Counts {
+	return wire.Counts{
+		Projects: uint16(c.Projects),
+		Views:    uint16(c.Views),
+		Panes:    uint16(c.Panes),
+		Parks:    uint16(c.Parks),
+	}
+}
+
+func encodeScopeParks(parks []session.Park, now time.Duration) []wire.ParkEnc {
 	parkEncs := make([]wire.ParkEnc, 0, len(parks))
 	for _, pk := range parks {
 		rem := pk.Deadline - now
@@ -75,34 +110,17 @@ func (h *Host) buildScopesForConnLocked(c *connEpoch, now time.Duration) []wire.
 			Kind:        uint8(pk.Kind),
 			Target:      uint64(pk.Target),
 			RemainingMs: uint16(ms),
-			Charge: wire.Counts{
-				Projects: uint16(pk.Charge.Projects),
-				Views:    uint16(pk.Charge.Views),
-				Panes:    uint16(pk.Charge.Panes),
-				Parks:    uint16(pk.Charge.Parks),
-			},
+			Charge:      encodeCounts(pk.Charge),
 		})
 	}
-
-	return []wire.ScopeEnc{{
-		Layout: tree.Serial(0),
-		Limits: wire.Counts{
-			Projects: uint16(share.Projects),
-			Views:    uint16(share.Views),
-			Panes:    uint16(share.Panes),
-			Parks:    uint16(share.Parks),
-		},
-		Projects: projEncs,
-		Parks:    parkEncs,
-	}}
+	return parkEncs
 }
 
 func (h *Host) encodeProjectLocked(
-	c *connEpoch,
+	ec treeEncodeCtx,
 	pr session.Project,
 	views []session.View,
 	panes []session.Pane,
-	now time.Duration,
 ) wire.ProjectEnc {
 	viewEncs := make([]wire.ViewEnc, 0, len(views))
 	for _, vw := range views {
@@ -116,7 +134,7 @@ func (h *Host) encodeProjectLocked(
 	}
 	paneEncs := make([]wire.PaneEnc, 0, len(panes))
 	for _, pn := range panes {
-		paneEncs = append(paneEncs, h.encodePaneLocked(c, pn, now))
+		paneEncs = append(paneEncs, h.encodePaneLocked(ec.conn, pn, ec.now))
 	}
 	return wire.ProjectEnc{
 		ID:    uint64(pr.ID),
@@ -147,34 +165,32 @@ func decodeLayoutPreorder(nodes []session.Node, idx int) (wire.NodeEnc, int) {
 
 func (h *Host) encodePaneLocked(c *connEpoch, pn session.Pane, now time.Duration) wire.PaneEnc {
 	status := uint8(pn.Status)
-	lp, hasLP := h.panes[pn.ID]
-	var watchID uint64
-	fits := true
-	var dropped uint64
 	ag := wire.AgentEnc{Label: uint8(agent.Unknown)}
 	if status == 1 {
 		ag = wire.AgentEnc{Label: uint8(agent.Exited)}
 	}
-	if hasLP {
-		dropped = lp.adapter.DroppedReplies()
-		fits = lp.fullFits(c.selected)
-		lp.peerFits[c] = fits
-		if pn.Park == 0 {
-			if sub, ok := lp.watches[c]; ok {
-				watchID = sub.watchID
-			}
+	lp, hasLP := h.panes[pn.ID]
+	if !hasLP {
+		return wire.PaneEnc{ID: uint64(pn.ID), Status: status, Fits: true, Agent: ag}
+	}
+	fits := lp.fullFits(c.selected)
+	lp.peerFits[c] = fits
+	var watchID uint64
+	if pn.Park == 0 {
+		if sub, ok := lp.watches[c]; ok {
+			watchID = sub.watchID
 		}
-		if status == 0 {
-			av, _ := lp.tracker.StartTree(now, pn.Park == 0, 0)
-			ag = lp.encodeAgentView(av)
-		}
+	}
+	if status == 0 {
+		av, _ := lp.tracker.StartTree(now, pn.Park == 0, 0)
+		ag = lp.encodeAgentView(av)
 	}
 	return wire.PaneEnc{
 		ID:      uint64(pn.ID),
 		Status:  status,
 		Watch:   watchID,
 		Fits:    fits,
-		Dropped: dropped,
+		Dropped: lp.adapter.DroppedReplies(),
 		Agent:   ag,
 	}
 }

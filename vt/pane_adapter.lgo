@@ -375,42 +375,46 @@ func (a *PaneAdapter) FeedOutput(data []byte) {
 
 // FlushWrites drains all queued replies and committed input suffixes in FIFO order.
 func (a *PaneAdapter) FlushWrites(writeOnce PaneWriteFunc) error {
-	return a.FlushWritesBefore(math.MaxUint64, writeOnce)
+	return a.flushWrites(0, false, writeOnce)
 }
 
 // FlushWritesBefore drains queued chunks whose stream sequence is strictly less
 // than maxSeq so newer replies never overtake earlier queued user inputs.
 func (a *PaneAdapter) FlushWritesBefore(maxSeq uint64, writeOnce PaneWriteFunc) error {
+	return a.flushWrites(maxSeq, true, writeOnce)
+}
+
+func (a *PaneAdapter) consumeFrontBytes(n int) {
+	head := &a.queue[0]
+	accepted := min(n, len(head.data))
+	if head.reply {
+		a.replyPending -= accepted
+	}
+	head.data = head.data[accepted:]
+	if len(head.data) > 0 {
+		return
+	}
+	a.queue[0] = paneChunk{}
+	a.queue = a.queue[1:]
+	if len(a.queue) == 0 {
+		a.queue = nil
+	}
+}
+
+func (a *PaneAdapter) flushWrites(maxSeq uint64, bounded bool, writeOnce PaneWriteFunc) error {
 	if a.writerClosed {
 		return ErrPaneWriterClosed
 	}
-	for len(a.queue) > 0 && a.queue[0].seq < maxSeq {
-		head := &a.queue[0]
-		n, blocked, err := writeOnce(head.data)
-		if n > 0 {
-			if n > len(head.data) {
-				n = len(head.data)
-			}
-			if head.reply {
-				a.replyPending -= n
-			}
-			head.data = head.data[n:]
-			if len(head.data) == 0 {
-				a.queue[0] = paneChunk{}
-				a.queue = a.queue[1:]
-				if len(a.queue) == 0 {
-					a.queue = nil
-				}
-			}
-		}
+	for len(a.queue) > 0 && (!bounded || a.queue[0].seq < maxSeq) {
+		n, blocked, err := writeOnce(a.queue[0].data)
 		if err != nil {
 			a.CloseWriter()
 			return err
 		}
-		if blocked {
-			return nil
+		if n > 0 {
+			a.consumeFrontBytes(n)
 		}
-		if n == 0 {
+		if blocked || n <= 0 {
 			return nil
 		}
 	}
@@ -420,26 +424,16 @@ func (a *PaneAdapter) FlushWritesBefore(maxSeq uint64, writeOnce PaneWriteFunc) 
 // TryInput attempts to encode and commit one peer input event after all
 // currently queued chunks.
 func (a *PaneAdapter) TryInput(peerID uint64, ev InputEvent, writeOnce PaneWriteFunc) (bool, error) {
-	return a.TryInputAtSeq(peerID, math.MaxUint64, ev, writeOnce)
-}
-
-// TryInputAtSeq flushes queued chunks older than seq and attempts to encode and
-// commit ev at stream position seq under current pane modes.
-func (a *PaneAdapter) TryInputAtSeq(peerID, seq uint64, ev InputEvent, writeOnce PaneWriteFunc) (bool, error) {
 	if _, isFocus := ev.(Focus); isFocus {
 		return false, ErrInputEvent
 	}
 	if a.writerClosed {
 		return false, ErrPaneWriterClosed
 	}
-	if a.HasWriteBefore(seq) {
-		if err := a.FlushWritesBefore(seq, writeOnce); err != nil {
-			return false, err
-		}
-		if a.HasWriteBefore(seq) {
-			return false, nil
-		}
-	}
+	return a.TryInputAtSeq(peerID, a.ReserveSeq(), ev, writeOnce)
+}
+
+func (a *PaneAdapter) encodeForPeer(peerID uint64, ev InputEvent) ([]byte, MouseButtonMask, PointerState, error) {
 	modes := a.term.InputModes()
 	nextPeer := a.peerHeld[peerID] ?? 0
 	if ptr, ok := ev.(Pointer); ok {
@@ -452,40 +446,45 @@ func (a *PaneAdapter) TryInputAtSeq(peerID, seq uint64, ev InputEvent, writeOnce
 		}
 	}
 	modes.HeldButtons = union
-	encoded, nextPtr, err := Encode(nil, modes, a.pointer, ev)
-	if err != nil {
-		return false, err
+	encoded, nextPtr := Encode(nil, modes, a.pointer, ev)?
+	return encoded, nextPeer, nextPtr, nil
+}
+
+// TryInputAtSeq flushes queued chunks older than seq and attempts to encode and
+// commit ev at stream position seq under current pane modes.
+func (a *PaneAdapter) TryInputAtSeq(peerID, seq uint64, ev InputEvent, writeOnce PaneWriteFunc) (bool, error) {
+	if _, isFocus := ev.(Focus); isFocus {
+		return false, ErrInputEvent
 	}
+	if a.writerClosed {
+		return false, ErrPaneWriterClosed
+	}
+	if a.HasWriteBefore(seq) {
+		a.FlushWritesBefore(seq, writeOnce)?
+		if a.HasWriteBefore(seq) {
+			return false, nil
+		}
+	}
+	encoded, nextPeer, nextPtr := a.encodeForPeer(peerID, ev)?
 	if len(encoded) == 0 {
 		a.commitPointer(peerID, nextPeer, nextPtr)
 		return true, nil
 	}
-	n, blocked, werr := writeOnce(encoded)
-	if n == 0 {
-		if werr != nil {
-			a.CloseWriter()
-			return false, werr
-		}
-		if blocked {
-			return false, nil
-		}
-		return false, nil
-	}
-	if n > len(encoded) {
-		n = len(encoded)
-	}
-	a.commitPointer(peerID, nextPeer, nextPtr)
+	n, _, werr := writeOnce(encoded)
 	if werr != nil {
 		a.CloseWriter()
-		return true, nil
+		return false, werr
 	}
-	if n < len(encoded) {
-		rem := paneChunk{
-			seq:   seq,
-			data:  slices.Clone(encoded[n:]),
-			reply: false,
-		}
-		a.queue = slices.Insert(a.queue, 0, rem)
+	if n <= 0 {
+		return false, nil
+	}
+	accepted := min(n, len(encoded))
+	a.commitPointer(peerID, nextPeer, nextPtr)
+	if accepted < len(encoded) {
+		a.queue = slices.Insert(a.queue, 0, paneChunk{
+			seq:  seq,
+			data: slices.Clone(encoded[accepted:]),
+		})
 	}
 	return true, nil
 }

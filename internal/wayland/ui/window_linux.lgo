@@ -7,20 +7,21 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 
-	"github.com/gosuda/drher/agent"
 	"github.com/gosuda/drher/client"
 	"github.com/gosuda/drher/internal/wayland/proto"
 	wlwire "github.com/gosuda/drher/internal/wayland/wire"
-	"github.com/gosuda/drher/session"
 	"github.com/gosuda/drher/wire"
 )
+
+type shmSlot struct {
+	buf *ShmBuffer?
+}
 
 type guiPendingProp struct {
 	first  uint64
@@ -63,7 +64,7 @@ type Window struct {
 	configured bool
 	closed     bool
 	dirty      bool
-	buffers    [2]*ShmBuffer?
+	buffers    [2]shmSlot
 	keymap     KeymapState
 
 	repeatRate    int
@@ -157,13 +158,12 @@ func newWindow(peer *client.Peer?, cfg WindowConfig, fd int) *Window {
 	if height <= 0 {
 		height = 760
 	}
+	lim := wlwire.ConnLimits{MaxInBytes: 1 << 20, MaxInFds: 64, MaxOutBytes: 1 << 20, MaxOutFds: 64}
 	return &Window{
-		peer:   peer,
-		cfg:    cfg,
-		sockFD: fd,
-		conn: wlwire.NewConn(1<<20, 64, 1<<20, 64, func(cfd int) {
-			_ = unix.Close(cfd)
-		}),
+		peer:           peer,
+		cfg:            cfg,
+		sockFD:         fd,
+		conn:           wlwire.NewConn(lim, closeBestEffortFD),
 		width:          width,
 		height:         height,
 		dirty:          true,
@@ -176,6 +176,12 @@ func newWindow(peer *client.Peer?, cfg WindowConfig, fd int) *Window {
 		desiredSizes:   make(map[uint64]wire.Size),
 		parkReceipts:   make(map[uint64]GUIParkReceipt),
 		dragOverrides:  make(map[[2]uint64]uint16),
+	}
+}
+
+func (w *Window) requestBestEffort(id uint32, op uint16, args []wlwire.Value) {
+	if err := w.conn.Request(id, op, args); err != nil {
+		return
 	}
 }
 
@@ -193,7 +199,7 @@ func dialWaylandSocket(path string) (int, error) {
 		return -1, err
 	}
 	if err := unix.Connect(fd, &unix.SockaddrUnix{Name: path}); err != nil {
-		_ = unix.Close(fd)
+		closeBestEffortFD(fd)
 		return -1, err
 	}
 	return fd, nil
@@ -202,19 +208,18 @@ func dialWaylandSocket(path string) (int, error) {
 func (w *Window) cleanup() {
 	w.stopKeyRepeat()
 	for i := range w.buffers {
-		b := w.buffers[i]
-		if b != nil {
+		if b := w.buffers[i].buf; b != nil {
 			b.Close()
-			w.buffers[i] = nil
+			w.buffers[i].buf = nil
 		}
 	}
-	if w.conn != nil {
-		_ = w.conn.Fail(nil)
-	}
-	if w.sockFD >= 0 {
-		_ = unix.Close(w.sockFD)
+	if err := w.conn.Fail(nil); err != nil {
+		closeBestEffortFD(w.sockFD)
 		w.sockFD = -1
+		return
 	}
+	closeBestEffortFD(w.sockFD)
+	w.sockFD = -1
 }
 
 func (w *Window) initProtocol(ctx context.Context) error {
@@ -245,6 +250,30 @@ func (w *Window) initProtocol(ctx context.Context) error {
 		}
 	}
 	return w.createXDGSurface(ctx)
+}
+
+func (w *Window) bootstrapPeerWorkspace(ctx context.Context) error {
+	peer := w.peer
+	if peer == nil {
+		return nil
+	}
+	ts, err := peer.WaitTree(ctx)
+	if err != nil {
+		return err
+	}
+	if w.cfg.InitialFolder == "" {
+		return nil
+	}
+	pid, oerr := peer.Open(ctx, client.OpenParams{
+		Layout: ts.ScopeLayout(0),
+		Folder: w.cfg.InitialFolder,
+		Size:   wire.Size{Columns: 80, Rows: 24},
+	})
+	if oerr != nil {
+		return oerr
+	}
+	w.activeProj = pid
+	return nil
 }
 
 func (w *Window) createXDGSurface(ctx context.Context) error {
@@ -279,24 +308,49 @@ func (w *Window) createXDGSurface(ctx context.Context) error {
 	if title == "" {
 		title = "drher — Coding Agent Workspace"
 	}
-	_ = w.conn.Request(top, 2, []wlwire.Value{{Kind: proto.TString, Bytes: []byte(title)}})
-	_ = w.conn.Request(top, 3, []wlwire.Value{{Kind: proto.TString, Bytes: []byte("com.gosuda.drher")}})
-	_ = w.conn.Request(surf, 6, nil)
+	w.requestBestEffort(top, 2, []wlwire.Value{{Kind: proto.TString, Bytes: []byte(title)}})
+	w.requestBestEffort(top, 3, []wlwire.Value{{Kind: proto.TString, Bytes: []byte("com.gosuda.drher")}})
+	w.requestBestEffort(surf, 6, nil)
 	if err := w.flushOut(); err != nil {
 		return err
 	}
-	if peer := w.peer; peer != nil {
-		ts, err := peer.WaitTree(ctx)
-		if err != nil {
-			return err
-		}
-		if w.cfg.InitialFolder != "" {
-			pid, oerr := peer.Open(ctx, ts.ScopeLayout(0), w.cfg.InitialFolder, "", wire.Size{Columns: 80, Rows: 24})
-			if oerr != nil {
-				return oerr
-			}
-			w.activeProj = pid
-		}
+	return w.bootstrapPeerWorkspace(ctx)
+}
+
+func (w *Window) isPeerDone() bool {
+	peer := w.peer
+	if peer == nil {
+		return false
+	}
+	select {
+	case <-peer.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *Window) stepLoop(ctx context.Context, lastSync *time.Time) error {
+	timeoutMs := w.nextPollTimeoutMs(time.Now(), 25)
+	if err := w.pumpOnce(ctx, timeoutMs); err != nil {
+		return err
+	}
+	w.fireDueKeyRepeats(ctx, time.Now())
+	if time.Since(*lastSync) >= 50*time.Millisecond {
+		w.syncPanes(ctx)
+		w.dirty = true
+		*lastSync = time.Now()
+	}
+	if !w.configured || !w.dirty {
+		return nil
+	}
+	presented, err := w.presentFrame()
+	if err != nil {
+		return err
+	}
+	if presented {
+		w.dirty = false
+		w.syncPanes(ctx)
 	}
 	return nil
 }
@@ -304,38 +358,23 @@ func (w *Window) createXDGSurface(ctx context.Context) error {
 func (w *Window) loop(ctx context.Context) error {
 	lastSync := time.Now().Add(-time.Second)
 	for !w.closed {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if peer := w.peer; peer != nil {
-			select {
-			case <-peer.Done():
-				return nil
-			default:
-			}
-		}
-		timeoutMs := w.nextPollTimeoutMs(time.Now(), 25)
-		if err := w.pumpOnce(ctx, timeoutMs); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		w.fireDueKeyRepeats(ctx, time.Now())
-		if time.Since(lastSync) >= 50*time.Millisecond {
-			w.syncPanes(ctx)
-			w.dirty = true
-			lastSync = time.Now()
+		if w.isPeerDone() {
+			return nil
 		}
-		if w.configured && w.dirty {
-			presented, err := w.presentFrame()
-			if err != nil {
-				return err
-			}
-			if presented {
-				w.dirty = false
-				w.syncPanes(ctx)
-			}
+		if err := w.stepLoop(ctx, &lastSync); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func closeAllFDsBestEffort(fds []int) {
+	for _, fd := range fds {
+		closeBestEffortFD(fd)
+	}
 }
 
 func (w *Window) flushOut() error {
@@ -345,17 +384,15 @@ func (w *Window) flushOut() error {
 			oob = unix.UnixRights(fds...)
 		}
 		n, err := unix.SendmsgN(w.sockFD, data, oob, nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
-		if n > 0 {
-			for _, fd := range fds {
-				_ = unix.Close(fd)
-			}
-			return n, false, err
-		}
 		if err != nil {
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
 				return 0, true, nil
 			}
 			return 0, false, err
+		}
+		if n > 0 {
+			closeAllFDsBestEffort(fds)
+			return n, false, nil
 		}
 		return 0, true, nil
 	})
@@ -376,6 +413,10 @@ func (w *Window) pumpOnce(ctx context.Context, timeoutMs int) error {
 	if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
 		return nil
 	}
+	return w.recvAndDrainOnce(ctx)
+}
+
+func (w *Window) recvAndDrainOnce(ctx context.Context) error {
 	var data [8192]byte
 	var oob [256]byte
 	nr, oobn, flags, _, rerr := unix.Recvmsg(w.sockFD, data[:], oob[:], unix.MSG_CMSG_CLOEXEC)
@@ -394,8 +435,7 @@ func (w *Window) pumpOnce(ctx context.Context, timeoutMs int) error {
 		w.stopKeyRepeat()
 		return w.conn.Finish(handler)
 	}
-	trunc := flags&unix.MSG_CTRUNC != 0
-	if err := w.conn.PushIn(data[:nr], fds, trunc); err != nil {
+	if err := w.conn.PushIn(data[:nr], fds, flags&unix.MSG_CTRUNC != 0); err != nil {
 		return err
 	}
 	if err := w.conn.Drain(handler); err != nil {
@@ -419,992 +459,4 @@ func parseRightsFds(oob []byte) []int {
 		}
 	}
 	return out
-}
-
-func (w *Window) handleEvent(ctx context.Context, ev wlwire.ReceivedEvent) error {
-	switch ev.Interface {
-	case "wl_registry":
-		return w.onRegistryEvent(ev)
-	case "xdg_wm_base":
-		if ev.Name == "ping" && len(ev.Args) == 1 {
-			return w.conn.Request(w.wmBaseID, 3, []wlwire.Value{{Kind: proto.TUint, Num: uint64(ev.Args[0].Uint())}})
-		}
-	case "xdg_surface":
-		if ev.Name == "configure" && len(ev.Args) == 1 {
-			_ = w.conn.Request(w.xdgSurfID, 4, []wlwire.Value{{Kind: proto.TUint, Num: uint64(ev.Args[0].Uint())}})
-			w.configured = true
-			w.dirty = true
-		}
-	case "xdg_toplevel":
-		return w.onToplevelEvent(ev)
-	case "wl_seat":
-		return w.onSeatEvent(ev)
-	case "wl_keyboard":
-		return w.onKeyboardEvent(ctx, ev)
-	case "wl_pointer":
-		return w.onPointerEvent(ctx, ev)
-	case "wl_buffer":
-		if ev.Name == "release" {
-			for i := range w.buffers {
-				b := w.buffers[i]
-				if b != nil && b.BufID == ev.ID {
-					b.Busy = false
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func (w *Window) onRegistryEvent(ev wlwire.ReceivedEvent) error {
-	if ev.Name != "global" || len(ev.Args) < 3 {
-		return nil
-	}
-	globalName := ev.Args[0].Uint()
-	iface := string(ev.Args[1].Bytes)
-	ver := ev.Args[2].Uint()
-
-	switch iface {
-	case "wl_compositor":
-		if w.compositorID == 0 {
-			id, err := w.bindGlobal(globalName, iface, min(ver, 4))
-			w.compositorID = id
-			return err
-		}
-	case "wl_shm":
-		if w.shmID == 0 {
-			id, err := w.bindGlobal(globalName, iface, 1)
-			w.shmID = id
-			return err
-		}
-	case "xdg_wm_base":
-		if w.wmBaseID == 0 {
-			id, err := w.bindGlobal(globalName, iface, min(ver, 2))
-			w.wmBaseID = id
-			return err
-		}
-	case "wl_seat":
-		if w.seatID == 0 {
-			id, err := w.bindGlobal(globalName, iface, min(ver, 5))
-			w.seatID = id
-			return err
-		}
-	}
-	return nil
-}
-
-func (w *Window) bindGlobal(name uint32, iface string, ver uint32) (uint32, error) {
-	id, err := w.conn.NextClientID()
-	if err != nil {
-		return 0, err
-	}
-	err = w.conn.Request(w.registryID, 0, []wlwire.Value{
-		{Kind: proto.TUint, Num: uint64(name)},
-		{Kind: proto.TNewID, Bytes: []byte(iface), Ver: ver, Num: uint64(id)},
-	})
-	return id, err
-}
-
-func (w *Window) onToplevelEvent(ev wlwire.ReceivedEvent) error {
-	switch ev.Name {
-	case "configure":
-		if len(ev.Args) >= 2 {
-			nw := int(ev.Args[0].Int())
-			nh := int(ev.Args[1].Int())
-			if nw > 200 && nh > 160 && (nw != w.width || nh != w.height) {
-				w.width = nw
-				w.height = nh
-				w.releaseBuffers()
-				w.dirty = true
-			}
-		}
-	case "close":
-		w.stopKeyRepeat()
-		w.closed = true
-	}
-	return nil
-}
-
-func (w *Window) onSeatEvent(ev wlwire.ReceivedEvent) error {
-	if ev.Name != "capabilities" || len(ev.Args) < 1 {
-		return nil
-	}
-	caps := ev.Args[0].Uint()
-	if caps&1 != 0 && w.pointerID == 0 {
-		pid, err := w.conn.NextClientID()
-		if err != nil {
-			return err
-		}
-		w.pointerID = pid
-		if err := w.conn.Request(w.seatID, 0, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(pid)}}); err != nil {
-			return err
-		}
-	}
-	if caps&2 != 0 && w.keyboardID == 0 {
-		kid, err := w.conn.NextClientID()
-		if err != nil {
-			return err
-		}
-		w.keyboardID = kid
-		if err := w.conn.Request(w.seatID, 1, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(kid)}}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (w *Window) onKeyboardEvent(ctx context.Context, ev wlwire.ReceivedEvent) error {
-	switch ev.Name {
-	case "keymap":
-		if len(ev.Args) >= 3 {
-			fd := ev.Args[1].Fd()
-			sz := int(min(ev.Args[2].Uint(), 512*1024))
-			w.readAndApplyKeymapFD(fd, sz)
-			_ = unix.Close(fd)
-		} else if len(ev.Args) >= 2 {
-			_ = unix.Close(ev.Args[1].Fd())
-		}
-	case "enter":
-		w.stopKeyRepeat()
-		var keys []byte
-		if len(ev.Args) >= 3 {
-			keys = ev.Args[2].Bytes
-		}
-		w.keymap.SyncEnteredKeys(keys)
-	case "leave":
-		w.stopKeyRepeat()
-		w.keymap.ResetFocus()
-	case "modifiers":
-		if len(ev.Args) >= 4 {
-			w.keymap.UpdateWaylandModifiers(ev.Args[1].Uint(), ev.Args[2].Uint(), ev.Args[3].Uint())
-		}
-	case "repeat_info":
-		if len(ev.Args) >= 2 {
-			w.setRepeatInfo(int(ev.Args[0].Int()), int(ev.Args[1].Int()))
-		}
-	case "key":
-		if len(ev.Args) >= 4 {
-			w.handleRawKeyEvent(ctx, ev.Args[2].Uint(), ev.Args[3].Uint(), time.Now())
-		}
-	}
-	return nil
-}
-
-func (w *Window) setRepeatInfo(rate, delayMs int) {
-	if rate <= 0 || delayMs < 0 {
-		w.repeatRate = 0
-		w.repeatDelayMs = 0
-		w.stopKeyRepeat()
-		return
-	}
-	w.repeatRate = min(rate, 200)
-	w.repeatDelayMs = delayMs
-}
-
-func (w *Window) armKeyRepeat(evdev uint32, now time.Time) {
-	if w.repeatRate <= 0 {
-		w.stopKeyRepeat()
-		return
-	}
-	w.repeatActive = true
-	w.repeatEvdev = evdev
-	w.repeatNext = now.Add(time.Duration(w.repeatDelayMs) * time.Millisecond)
-}
-
-func (w *Window) stopKeyRepeat() {
-	w.repeatActive = false
-	w.repeatEvdev = 0
-	w.repeatNext = time.Time{}
-}
-
-func (w *Window) nextPollTimeoutMs(now time.Time, maxMs int) int {
-	if !w.repeatActive || w.repeatRate <= 0 {
-		return maxMs
-	}
-	if !now.Before(w.repeatNext) {
-		return 0
-	}
-	remMs := int(w.repeatNext.Sub(now).Milliseconds())
-	return min(max(remMs, 1), maxMs)
-}
-
-func (w *Window) fireDueKeyRepeats(ctx context.Context, now time.Time) {
-	if !w.repeatActive || w.repeatRate <= 0 || now.Before(w.repeatNext) {
-		return
-	}
-	step := time.Second / time.Duration(w.repeatRate)
-	if step <= 0 {
-		step = 5 * time.Millisecond
-	}
-	fired := 0
-	for w.repeatActive && !now.Before(w.repeatNext) && fired < 4 {
-		_ = w.forwardEvdevKey(ctx, w.repeatEvdev, 2)
-		w.repeatNext = w.repeatNext.Add(step)
-		fired++
-	}
-	if !now.Before(w.repeatNext) {
-		w.repeatNext = now.Add(step)
-	}
-}
-
-func (w *Window) handleRawKeyEvent(ctx context.Context, evdev, state uint32, now time.Time) {
-	if state == 0 {
-		_, _ = w.keymap.TranslateKey(evdev, 0)
-		if w.repeatActive && w.repeatEvdev == evdev {
-			w.stopKeyRepeat()
-		}
-		return
-	}
-	if state == 1 {
-		if w.forwardEvdevKey(ctx, evdev, 1) {
-			w.armKeyRepeat(evdev, now)
-		}
-		return
-	}
-	_ = w.forwardEvdevKey(ctx, evdev, state)
-}
-
-func (w *Window) readAndApplyKeymapFD(fd int, size int) {
-	if fd < 0 || size <= 0 {
-		return
-	}
-	data, err := unix.Mmap(fd, 0, size, unix.PROT_READ, unix.MAP_PRIVATE)
-	if err != nil {
-		buf := make([]byte, size)
-		n, rerr := unix.Pread(fd, buf, 0)
-		if rerr == nil && n > 0 {
-			w.keymap.LoadXKBKeymap(trimNullSuffix(buf[:n]))
-		}
-		return
-	}
-	raw := trimNullSuffix(data)
-	_ = unix.Munmap(data)
-	w.keymap.LoadXKBKeymap(raw)
-}
-
-func trimNullSuffix(b []byte) string {
-	for i, c := range b {
-		if c == 0 {
-			return string(b[:i])
-		}
-	}
-	return string(b)
-}
-
-func (w *Window) onPointerEvent(ctx context.Context, ev wlwire.ReceivedEvent) error {
-	switch ev.Name {
-	case "enter":
-		if len(ev.Args) >= 4 {
-			w.pointerX = int(ev.Args[2].Fixed().Float())
-			w.pointerY = int(ev.Args[3].Fixed().Float())
-			w.updateDividerHover()
-		}
-	case "leave":
-		if w.hoverDivider != ([2]uint64{}) {
-			w.hoverDivider = [2]uint64{}
-			w.dirty = true
-		}
-	case "motion":
-		if len(ev.Args) >= 3 {
-			w.pointerX = int(ev.Args[1].Fixed().Float())
-			w.pointerY = int(ev.Args[2].Fixed().Float())
-			if w.draggingDivider {
-				w.updateActiveDividerDrag(ctx)
-			} else {
-				w.updateDividerHover()
-			}
-		}
-	case "button":
-		if len(ev.Args) >= 4 {
-			state := ev.Args[3].Uint()
-			if state == 1 {
-				if div, hit := hitPixelDivider(w.dividers, w.pointerX, w.pointerY); hit {
-					w.draggingDivider = true
-					w.dragDiv = div
-					w.updateActiveDividerDrag(ctx)
-					return nil
-				}
-				w.handleClick(ctx, w.pointerX, w.pointerY)
-			} else if state == 0 && w.draggingDivider {
-				w.updateActiveDividerDrag(ctx)
-				w.draggingDivider = false
-				w.dirty = true
-			}
-		}
-	}
-	return nil
-}
-
-func hitPixelDivider(divs []PixelSplitDivider, px, py int) (PixelSplitDivider, bool) {
-	for i := len(divs) - 1; i >= 0; i-- {
-		if divs[i].Contains(px, py) {
-			return divs[i], true
-		}
-	}
-	return PixelSplitDivider{}, false
-}
-
-func (w *Window) updateDividerHover() {
-	var next [2]uint64
-	if div, hit := hitPixelDivider(w.dividers, w.pointerX, w.pointerY); hit {
-		next = [2]uint64{div.FirstPane, div.SecondPane}
-	}
-	if next != w.hoverDivider {
-		w.hoverDivider = next
-		w.dirty = true
-	}
-}
-
-func (w *Window) updateActiveDividerDrag(ctx context.Context) {
-	div := w.dragDiv
-	ratio := PixelDividerRatio(div, w.pointerX, w.pointerY)
-	pair := [2]uint64{div.FirstPane, div.SecondPane}
-
-	pct := int(ratio+50) / 100
-	w.statusNote = "Split ratio: " + strconv.Itoa(pct) + "% / " + strconv.Itoa(100-pct) + "%"
-	w.dirty = true
-
-	peer := w.peer
-	w.asyncMu.Lock()
-	w.dragOverrides[pair] = ratio
-	if peer == nil {
-		w.asyncMu.Unlock()
-		return
-	}
-	w.propPending = guiPendingProp{first: div.FirstPane, second: div.SecondPane, ratio: ratio, valid: true}
-	if w.propInFlight {
-		w.asyncMu.Unlock()
-		return
-	}
-	w.propInFlight = true
-	w.asyncMu.Unlock()
-
-	w.spawnAsync(func() {
-		for {
-			w.asyncMu.Lock()
-			req := w.propPending
-			if !req.valid {
-				w.propInFlight = false
-				w.asyncMu.Unlock()
-				return
-			}
-			w.propPending.valid = false
-			w.asyncMu.Unlock()
-
-			w.sendProportionWithFreshSerial(ctx, peer, req)
-		}
-	})
-}
-
-func (w *Window) sendProportionWithFreshSerial(ctx context.Context, peer *client.Peer, req guiPendingProp) {
-	scopeIdx := int(req.first >> 58)
-	for attempt := range 2 {
-		prevSeq := peer.TreeSeq()
-		ts, ok := peer.Tree()
-		if !ok {
-			return
-		}
-		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := peer.Proportion(pCtx, ts.ScopeLayout(scopeIdx), req.first, req.second, req.ratio)
-		cancel()
-		if err == nil {
-			wCtx, wCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-			_, _ = peer.WaitTreeAfter(wCtx, prevSeq)
-			wCancel()
-			return
-		}
-		if attempt == 0 && errors.Is(err, wire.Conflict) {
-			if peer.TreeSeq() == prevSeq {
-				wCtx, wCancel := context.WithTimeout(ctx, 300*time.Millisecond)
-				_, _ = peer.WaitTreeAfter(wCtx, prevSeq)
-				wCancel()
-			}
-			continue
-		}
-		return
-	}
-}
-
-func (w *Window) releaseBuffers() {
-	for i := range w.buffers {
-		b := w.buffers[i]
-		if b != nil {
-			if b.BufID != 0 {
-				_ = w.conn.Request(b.BufID, 0, nil)
-			}
-			if b.PoolID != 0 {
-				_ = w.conn.Request(b.PoolID, 1, nil)
-			}
-			b.Close()
-			w.buffers[i] = nil
-		}
-	}
-}
-
-func (w *Window) acquireSlotBuffer() (*ShmBuffer?, error) {
-	for i := range w.buffers {
-		b := w.buffers[i]
-		if b != nil && !b.Busy && b.Width == w.width && b.Height == w.height {
-			return b, nil
-		}
-	}
-	for i := range w.buffers {
-		if w.buffers[i] == nil {
-			sb, err := w.allocateBoundShmBuffer(w.width, w.height)
-			if err != nil {
-				return nil, err
-			}
-			w.buffers[i] = sb
-			return sb, nil
-		}
-	}
-	return nil, nil
-}
-
-func (w *Window) allocateBoundShmBuffer(width, height int) (*ShmBuffer, error) {
-	sb, err := AllocateShmBuffer(width, height)
-	if err != nil {
-		return nil, err
-	}
-	dupFD, err := unix.Dup(sb.Fd)
-	if err != nil {
-		sb.Close()
-		return nil, err
-	}
-	poolID, err := w.conn.NextClientID()
-	if err != nil {
-		_ = unix.Close(dupFD)
-		sb.Close()
-		return nil, err
-	}
-	if err := w.conn.Request(w.shmID, 0, []wlwire.Value{
-		{Kind: proto.TNewID, Num: uint64(poolID)},
-		{Kind: proto.TFd, Num: uint64(dupFD)},
-		{Kind: proto.TInt, Num: uint64(uint32(sb.Size))},
-	}); err != nil {
-		if !w.conn.Retired() {
-			_ = unix.Close(dupFD)
-		}
-		sb.Close()
-		return nil, err
-	}
-	bufID, err := w.conn.NextClientID()
-	if err != nil {
-		sb.Close()
-		return nil, err
-	}
-	if err := w.conn.Request(poolID, 0, []wlwire.Value{
-		{Kind: proto.TNewID, Num: uint64(bufID)},
-		{Kind: proto.TInt, Num: 0},
-		{Kind: proto.TInt, Num: uint64(uint32(sb.Width))},
-		{Kind: proto.TInt, Num: uint64(uint32(sb.Height))},
-		{Kind: proto.TInt, Num: uint64(uint32(sb.Stride))},
-		{Kind: proto.TUint, Num: 0},
-	}); err != nil {
-		sb.Close()
-		return nil, err
-	}
-	sb.PoolID = poolID
-	sb.BufID = bufID
-	return sb, nil
-}
-
-func (w *Window) presentFrame() (bool, error) {
-	sb, err := w.acquireSlotBuffer()
-	if err != nil {
-		return false, err
-	}
-	if sb == nil {
-		return false, nil
-	}
-	cv := sb.Canvas()
-	var ts client.TreeState
-	screens := make(map[uint64]client.WatchedPane)
-	w.asyncMu.Lock()
-	receipts := make(map[uint64]GUIParkReceipt, len(w.parkReceipts))
-	for k, v := range w.parkReceipts {
-		receipts[k] = v
-	}
-	overrides := make(map[[2]uint64]uint16, len(w.dragOverrides))
-	for k, v := range w.dragOverrides {
-		overrides[k] = v
-	}
-	if peer := w.peer; peer != nil {
-		ts, _ = peer.Tree()
-		for pid := range w.watches {
-			if wp, ok := peer.Screen(pid); ok {
-				screens[pid] = wp
-			}
-		}
-	}
-	w.asyncMu.Unlock()
-
-	var activeDrag [2]uint64
-	if w.draggingDivider {
-		activeDrag = [2]uint64{w.dragDiv.FirstPane, w.dragDiv.SecondPane}
-	}
-	w.hits, w.slots, w.dividers = PaintWorkspace(&cv, GUIState{
-		Width:         w.width,
-		Height:        w.height,
-		TargetLabel:   w.cfg.TargetLabel,
-		ThemeIndex:    w.themeIdx,
-		LayoutIndex:   w.layoutIdx,
-		Tree:          ts,
-		Screens:       screens,
-		ActiveProject: w.activeProj,
-		ActiveView:    w.activeView,
-		FocusedPane:   w.focusedPane,
-		StatusNote:    w.statusNote,
-		Now:           time.Now(),
-		ParkReceipts:  receipts,
-		DragOverrides: overrides,
-		ActiveDrag:    activeDrag,
-		HoverDivider:  w.hoverDivider,
-	})
-	sb.Busy = true
-	_ = w.conn.Request(w.surfaceID, 1, []wlwire.Value{
-		{Kind: proto.TObject, Num: uint64(sb.BufID)},
-		{Kind: proto.TInt, Num: 0},
-		{Kind: proto.TInt, Num: 0},
-	})
-	_ = w.conn.Request(w.surfaceID, 2, []wlwire.Value{
-		{Kind: proto.TInt, Num: 0},
-		{Kind: proto.TInt, Num: 0},
-		{Kind: proto.TInt, Num: uint64(uint32(w.width))},
-		{Kind: proto.TInt, Num: uint64(uint32(w.height))},
-	})
-	_ = w.conn.Request(w.surfaceID, 6, nil)
-	return true, w.flushOut()
-}
-
-func (w *Window) syncPanes(ctx context.Context) {
-	peer := w.peer
-	if peer == nil {
-		return
-	}
-	ts, ok := peer.Tree()
-	if !ok {
-		return
-	}
-	activeTS := ts.Active()
-	seq := peer.TreeSeq()
-	now := time.Now()
-
-	w.asyncMu.Lock()
-	w.reconcileWatchesAndParksLocked(peer, activeTS, seq, now)
-	w.asyncMu.Unlock()
-
-	pr, vw, hasView := selectActiveWorkspace(activeTS, w.activeProj, w.activeView)
-	if pr.ID != 0 {
-		w.activeProj = pr.ID
-	}
-	if hasView {
-		w.activeView = vw.ID
-		viewPanes := collectNodePanes(vw.Root, nil)
-		if len(viewPanes) > 0 && !containsPaneID(viewPanes, w.focusedPane) {
-			w.focusedPane = viewPanes[0]
-		} else if len(viewPanes) == 0 {
-			w.focusedPane = 0
-		}
-	} else {
-		w.focusedPane = 0
-	}
-	for _, sl := range w.slots {
-		w.ensureSlotWatchedAndSizedAsync(ctx, peer, sl)
-	}
-	if w.focusedPane != 0 {
-		w.ensurePaneWatchedAsync(ctx, peer, w.focusedPane)
-	}
-}
-
-func (w *Window) reconcileWatchesAndParksLocked(peer *client.Peer, ts client.TreeState, seq uint64, now time.Time) {
-	treeWatches := make(map[uint64]uint64)
-	activeParks := make(map[uint64]client.ParkState)
-	for _, sc := range ts.Scopes {
-		for _, pr := range sc.Projects {
-			for _, pn := range pr.Panes {
-				if pn.Watch != 0 {
-					treeWatches[pn.ID] = pn.Watch
-				}
-			}
-		}
-		for _, pk := range sc.Parks {
-			activeParks[pk.ID] = pk
-		}
-	}
-	for pid, saved := range w.watches {
-		wp, hasLocal := peer.Screen(pid)
-		if !hasLocal || wp.Watch != saved {
-			delete(w.watches, pid)
-		}
-	}
-	for pid, wid := range treeWatches {
-		if _, exists := w.watches[pid]; !exists {
-			w.watches[pid] = wid
-		}
-	}
-	if seq != w.lastTreeSeq {
-		w.lastTreeSeq = seq
-		for id, pk := range activeParks {
-			w.parkReceipts[id] = GUIParkReceipt{InitialMs: pk.RemainingMs, ReceivedAt: now}
-		}
-		for id := range w.parkReceipts {
-			if _, still := activeParks[id]; !still {
-				delete(w.parkReceipts, id)
-			}
-		}
-		if !w.draggingDivider {
-			clear(w.dragOverrides)
-		}
-	}
-}
-
-func (w *Window) ensurePaneWatchedAsync(ctx context.Context, peer *client.Peer, paneID uint64) {
-	w.asyncMu.Lock()
-	_, watched := w.watches[paneID]
-	wBusy, _ := w.watchInFlight[paneID]
-	if watched || wBusy {
-		w.asyncMu.Unlock()
-		return
-	}
-	w.watchInFlight[paneID] = true
-	w.asyncMu.Unlock()
-
-	w.spawnAsync(func() {
-		wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		wid, err := peer.Watch(wCtx, paneID)
-		cancel()
-		w.asyncMu.Lock()
-		delete(w.watchInFlight, paneID)
-		if err == nil && wid != 0 {
-			w.watches[paneID] = wid
-		}
-		w.asyncMu.Unlock()
-	})
-}
-
-func (w *Window) ensureSlotWatchedAndSizedAsync(ctx context.Context, peer *client.Peer, sl PixelPaneSlot) {
-	paneID := sl.Pane
-	wantCols := uint16(max(sl.TermCols, 1))
-	wantRows := uint16(max(sl.TermRows, 1))
-
-	w.asyncMu.Lock()
-	_, watched := w.watches[paneID]
-	wBusy, _ := w.watchInFlight[paneID]
-	if !watched && !wBusy {
-		w.watchInFlight[paneID] = true
-		w.asyncMu.Unlock()
-		w.spawnAsync(func() {
-			wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			wid, err := peer.Watch(wCtx, paneID)
-			cancel()
-			w.asyncMu.Lock()
-			delete(w.watchInFlight, paneID)
-			if err == nil && wid != 0 {
-				w.watches[paneID] = wid
-			}
-			w.asyncMu.Unlock()
-			if err == nil {
-				w.scheduleSlotResizeAsync(ctx, peer, paneID, wantCols, wantRows)
-			}
-		})
-		return
-	}
-	w.asyncMu.Unlock()
-
-	if !watched {
-		return
-	}
-	if wp, ok := peer.Screen(paneID); ok && wp.Ready {
-		sz := wp.Screen.Size()
-		if sz.Columns == int(wantCols) && sz.Rows == int(wantRows) {
-			return
-		}
-	}
-	w.scheduleSlotResizeAsync(ctx, peer, paneID, wantCols, wantRows)
-}
-
-func (w *Window) scheduleSlotResizeAsync(ctx context.Context, peer *client.Peer, paneID uint64, cols, rows uint16) {
-	w.asyncMu.Lock()
-	w.desiredSizes[paneID] = wire.Size{Columns: cols, Rows: rows}
-	rBusy, _ := w.resizeInFlight[paneID]
-	if rBusy {
-		w.asyncMu.Unlock()
-		return
-	}
-	w.resizeInFlight[paneID] = true
-	w.asyncMu.Unlock()
-
-	w.spawnAsync(func() {
-		defer func() {
-			w.asyncMu.Lock()
-			delete(w.resizeInFlight, paneID)
-			w.asyncMu.Unlock()
-		}()
-		w.applyOwnedSlotLease(ctx, peer, paneID)
-	})
-}
-
-func (w *Window) applyOwnedSlotLease(ctx context.Context, peer *client.Peer, paneID uint64) {
-	var leaseID uint64
-	if ls, ok := peer.Lease(paneID); ok && ls.Lease != 0 {
-		leaseID = ls.Lease
-	} else {
-		grant, err := peer.Acquire(ctx, paneID)
-		if err != nil {
-			if ls2, ok2 := peer.Lease(paneID); ok2 && ls2.Lease != 0 {
-				leaseID = ls2.Lease
-			} else {
-				return
-			}
-		} else {
-			leaseID = grant.Lease
-		}
-	}
-
-	for {
-		w.asyncMu.Lock()
-		want, hasWant := w.desiredSizes[paneID]
-		w.asyncMu.Unlock()
-		if !hasWant {
-			break
-		}
-		rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
-		_ = peer.Resize(rCtx, paneID, leaseID, want)
-		rCancel()
-
-		w.asyncMu.Lock()
-		latest, _ := w.desiredSizes[paneID]
-		same := latest == want
-		w.asyncMu.Unlock()
-		if same {
-			break
-		}
-	}
-
-	relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = peer.Release(relCtx, paneID, leaseID)
-	relCancel()
-}
-
-func (w *Window) reselectFocusForActiveWorkspace(ctx context.Context) {
-	peer := w.peer
-	if peer == nil {
-		w.focusedPane = 0
-		return
-	}
-	ts, ok := peer.Tree()
-	if !ok {
-		w.focusedPane = 0
-		return
-	}
-	activeTS := ts.Active()
-	pr, vw, hasView := selectActiveWorkspace(activeTS, w.activeProj, w.activeView)
-	if pr.ID != 0 {
-		w.activeProj = pr.ID
-	}
-	if !hasView {
-		w.focusedPane = 0
-		return
-	}
-	w.activeView = vw.ID
-	panes := collectNodePanes(vw.Root, nil)
-	if len(panes) == 0 {
-		w.focusedPane = 0
-		return
-	}
-	if !containsPaneID(panes, w.focusedPane) {
-		w.focusedPane = panes[0]
-	}
-	w.ensurePaneWatchedAsync(ctx, peer, w.focusedPane)
-}
-
-func (w *Window) selectProjectAndViewForPane(ctx context.Context, paneID uint64) {
-	w.focusedPane = paneID
-	peer := w.peer
-	if peer == nil || paneID == 0 {
-		return
-	}
-	ts, ok := peer.Tree()
-	if !ok {
-		return
-	}
-	for _, sc := range ts.Active().Scopes {
-		for _, pr := range sc.Projects {
-			for _, vw := range pr.Views {
-				if containsPaneID(collectNodePanes(vw.Root, nil), paneID) {
-					w.activeProj = pr.ID
-					w.activeView = vw.ID
-					w.ensurePaneWatchedAsync(ctx, peer, paneID)
-					return
-				}
-			}
-		}
-	}
-	w.ensurePaneWatchedAsync(ctx, peer, paneID)
-}
-
-func containsPaneID(ids []uint64, target uint64) bool {
-	for _, id := range ids {
-		if id == target {
-			return true
-		}
-	}
-	return false
-}
-
-func (w *Window) handleClick(ctx context.Context, px, py int) {
-	for i := len(w.hits) - 1; i >= 0; i-- {
-		hz := w.hits[i]
-		if !hz.Contains(px, py) {
-			continue
-		}
-		w.dispatchHit(ctx, hz)
-		w.dirty = true
-		return
-	}
-}
-
-func (w *Window) dispatchHit(ctx context.Context, hz HitZone) {
-	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	switch hz.Kind {
-	case HitSelectProject:
-		w.activeProj = hz.TargetID
-		w.activeView = 0
-		w.reselectFocusForActiveWorkspace(ctx)
-	case HitSelectView:
-		w.activeView = hz.TargetID
-		w.reselectFocusForActiveWorkspace(ctx)
-	case HitFocusPane:
-		w.selectProjectAndViewForPane(ctx, hz.TargetID)
-	case HitCycleLayout:
-		w.layoutIdx = (w.layoutIdx + 1) % 4
-	case HitCycleTheme:
-		w.themeIdx = (w.themeIdx + 1) % len(GUIThemes)
-	case HitSplitRight, HitSplitDown:
-		if peer := w.peer; peer != nil && w.focusedPane != 0 {
-			axis := session.LeftRight
-			if hz.Kind == HitSplitDown {
-				axis = session.TopBottom
-			}
-			ts, _ := peer.Tree()
-			if id, err := peer.Divide(cCtx, ts.ScopeLayout(0), w.focusedPane, axis, "", wire.Size{Columns: 80, Rows: 24}); err == nil {
-				w.focusedPane = id
-			}
-		}
-	case HitParkPane:
-		if peer := w.peer; peer != nil && hz.TargetID != 0 {
-			ts, _ := peer.Tree()
-			if _, err := peer.CloseTarget(cCtx, ts.ScopeLayout(0), session.PaneKind, hz.TargetID); err == nil {
-				if w.focusedPane == hz.TargetID {
-					w.focusedPane = 0
-				}
-			}
-		}
-	case HitRestorePark:
-		if peer := w.peer; peer != nil && hz.TargetID != 0 {
-			ts, _ := peer.Tree()
-			if id, err := peer.Restore(cCtx, ts.ScopeLayout(0), hz.TargetID); err == nil && id != 0 {
-				w.focusedPane = id
-			}
-		}
-	case HitApprovePrompt, HitRejectPrompt:
-		w.replyPrompt(cCtx, hz.TargetID, hz.Kind == HitRejectPrompt)
-	}
-}
-
-func chooseGUIPromptAction(actions, kind uint8, reject bool) (uint8, bool) {
-	if reject {
-		if actions&0x04 != 0 {
-			return 2, true
-		}
-		if actions&0x02 != 0 && kind != 2 {
-			return 1, true
-		}
-		return 0, false
-	}
-	if kind == 2 || actions&0x02 != 0 {
-		return 1, true
-	}
-	if actions&0x01 != 0 {
-		return 0, true
-	}
-	return 0, false
-}
-
-func (w *Window) replyPrompt(ctx context.Context, paneID uint64, reject bool) {
-	peer := w.peer
-	if peer == nil {
-		return
-	}
-	ts, ok := peer.Tree()
-	if !ok {
-		return
-	}
-	pn, _, _, found := ts.Active().FindPane(paneID)
-	w.asyncMu.Lock()
-	wid, watched := w.watches[paneID]
-	w.asyncMu.Unlock()
-	if !found || !watched || agent.Label(pn.Agent.Label) != agent.NeedsYou || pn.Agent.Prompt.Serial == 0 {
-		return
-	}
-	act, okAct := chooseGUIPromptAction(pn.Agent.Prompt.Actions, pn.Agent.Prompt.Kind, reject)
-	if !okAct {
-		return
-	}
-	_ = peer.Reply(ctx, wire.ReplyReq{
-		Pane:   paneID,
-		Watch:  wid,
-		Run:    pn.Agent.Run,
-		Prompt: pn.Agent.Prompt.Serial,
-		Action: act,
-		Kind:   pn.Agent.Prompt.Kind,
-	})
-}
-
-func (w *Window) forwardEvdevKey(ctx context.Context, evdev, state uint32) bool {
-	ev, mapped := w.keymap.TranslateKey(evdev, state)
-	if !mapped {
-		return false
-	}
-	peer := w.peer
-	paneID := w.focusedPane
-	if peer == nil || paneID == 0 {
-		return true
-	}
-	w.asyncMu.Lock()
-	wid, ok := w.watches[paneID]
-	if !ok {
-		w.asyncMu.Unlock()
-		return true
-	}
-	w.inputQ = append(w.inputQ, wire.Input{Pane: paneID, Watch: wid, Event: ev})
-	if w.inputWorkerOn {
-		w.asyncMu.Unlock()
-		return true
-	}
-	w.inputWorkerOn = true
-	w.asyncMu.Unlock()
-
-	w.spawnAsync(func() {
-		for {
-			w.asyncMu.Lock()
-			if len(w.inputQ) == 0 {
-				w.inputWorkerOn = false
-				w.asyncMu.Unlock()
-				return
-			}
-			item := w.inputQ[0]
-			w.inputQ[0] = wire.Input{}
-			w.inputQ = w.inputQ[1:]
-			w.asyncMu.Unlock()
-
-			sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_ = peer.SendInput(sCtx, item)
-			cancel()
-		}
-	})
-	return true
 }

@@ -1,0 +1,68 @@
+//go:build linux
+
+package runtime
+
+import (
+	"errors"
+	"os"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+)
+
+func TestPanePostExitIngestOutputDoesNotDeadlockOrRecordClosedWriterDiag(t *testing.T) {
+	dir, err := os.MkdirTemp("", "drh-diag-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if rerr := os.RemoveAll(dir); rerr != nil {
+			return
+		}
+	})
+
+	host, err := NewHost(Config{RuntimeDir: dir, DefaultShell: "/bin/sh"})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	lp, err := host.spawnLivePane(session.Launch{
+		Pane:   1,
+		Folder: dir,
+		Start:  session.Start{Size: session.Size{Columns: 80, Rows: 24}},
+	})
+	if err != nil {
+		t.Fatalf("spawnLivePane: %v", err)
+	}
+	defer lp.closePTY()
+
+	// Simulate waitExitLoop closing the adapter writer before final buffered PTY bytes arrive.
+	host.mu.Lock()
+	lp.exited = true
+	lp.adapter.CloseWriter()
+	host.mu.Unlock()
+
+	lp.ingestOutput([]byte("final buffered line after exit\r\n"))
+
+	host.diagMu.Lock()
+	gotDiag := host.diagErr
+	host.diagMu.Unlock()
+	if gotDiag != nil {
+		t.Fatalf("expected nil diagErr after post-exit ingestOutput, got %v", gotDiag)
+	}
+
+	// Verify recordDiag while holding host.mu never deadlocks.
+	boom := errors.New("synthetic pty write error")
+	host.mu.Lock()
+	lp.recordFlushDiag(boom)
+	host.mu.Unlock()
+
+	host.diagMu.Lock()
+	gotBoom := host.diagErr
+	host.diagMu.Unlock()
+	if !errors.Is(gotBoom, boom) {
+		t.Fatalf("diagErr = %v, want %v", gotBoom, boom)
+	}
+}

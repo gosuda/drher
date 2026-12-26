@@ -1,0 +1,595 @@
+//go:build linux
+
+package ui
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+func (w *Window) updateActiveDividerDrag(ctx context.Context) {
+	div := w.dragDiv
+	ratio := PixelDividerRatio(div, w.pointerX, w.pointerY)
+	pair := [2]uint64{div.FirstPane, div.SecondPane}
+
+	pct := int(ratio+50) / 100
+	w.statusNote = "Split ratio: " + strconv.Itoa(pct) + "% / " + strconv.Itoa(100-pct) + "%"
+	w.dirty = true
+
+	peer := w.peer
+	w.asyncMu.Lock()
+	w.dragOverrides[pair] = ratio
+	if peer == nil {
+		w.asyncMu.Unlock()
+		return
+	}
+	w.propPending = guiPendingProp{first: div.FirstPane, second: div.SecondPane, ratio: ratio, valid: true}
+	if w.propInFlight {
+		w.asyncMu.Unlock()
+		return
+	}
+	w.propInFlight = true
+	w.asyncMu.Unlock()
+
+	w.spawnAsync(func() {
+		w.drainProportionWorker(ctx, peer)
+	})
+}
+
+func (w *Window) drainProportionWorker(ctx context.Context, peer *client.Peer) {
+	for {
+		w.asyncMu.Lock()
+		req := w.propPending
+		if !req.valid {
+			w.propInFlight = false
+			w.asyncMu.Unlock()
+			return
+		}
+		w.propPending.valid = false
+		w.asyncMu.Unlock()
+
+		w.sendProportionWithFreshSerial(ctx, peer, req)
+	}
+}
+
+func waitGUITreeAfterBestEffort(ctx context.Context, peer *client.Peer, prevSeq uint64, d time.Duration) {
+	wCtx, wCancel := context.WithTimeout(ctx, d)
+	defer wCancel()
+	if _, err := peer.WaitTreeAfter(wCtx, prevSeq); err != nil {
+		return
+	}
+}
+
+func (w *Window) sendProportionWithFreshSerial(ctx context.Context, peer *client.Peer, req guiPendingProp) {
+	scopeIdx := int(req.first >> 58)
+	for attempt := range 2 {
+		prevSeq := peer.TreeSeq()
+		ts, ok := peer.Tree()
+		if !ok {
+			return
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := peer.Proportion(pCtx, wire.ProportionReq{
+			Layout: ts.ScopeLayout(scopeIdx),
+			First:  req.first,
+			Second: req.second,
+			Ratio:  req.ratio,
+		})
+		cancel()
+		if err == nil {
+			waitGUITreeAfterBestEffort(ctx, peer, prevSeq, 500*time.Millisecond)
+			return
+		}
+		if attempt == 0 && errors.Is(err, wire.Conflict) {
+			if peer.TreeSeq() == prevSeq {
+				waitGUITreeAfterBestEffort(ctx, peer, prevSeq, 300*time.Millisecond)
+			}
+			continue
+		}
+		return
+	}
+}
+
+func (w *Window) updateFocusedPaneForView(vw client.ViewState, hasView bool) {
+	if !hasView {
+		w.focusedPane = 0
+		return
+	}
+	viewPanes := collectNodePanes(vw.Root, nil)
+	if len(viewPanes) == 0 {
+		w.focusedPane = 0
+		return
+	}
+	if !containsPaneID(viewPanes, w.focusedPane) {
+		w.focusedPane = viewPanes[0]
+	}
+}
+
+func (w *Window) syncPanes(ctx context.Context) {
+	peer := w.peer
+	if peer == nil {
+		return
+	}
+	ts, ok := peer.Tree()
+	if !ok {
+		return
+	}
+	activeTS := ts.Active()
+	seq := peer.TreeSeq()
+	now := time.Now()
+
+	w.asyncMu.Lock()
+	w.reconcileWatchesAndParksLocked(peer, activeTS, seq, now)
+	w.asyncMu.Unlock()
+
+	pr, vw, hasView := selectActiveWorkspace(activeTS, w.activeProj, w.activeView)
+	if pr.ID != 0 {
+		w.activeProj = pr.ID
+	}
+	if hasView {
+		w.activeView = vw.ID
+	}
+	w.updateFocusedPaneForView(vw, hasView)
+	for _, sl := range w.slots {
+		w.ensureSlotWatchedAndSizedAsync(ctx, peer, sl)
+	}
+	if w.focusedPane != 0 {
+		w.ensurePaneWatchedAsync(ctx, peer, w.focusedPane)
+	}
+}
+
+func recordGUIProjectWatches(dst map[uint64]uint64, panes []client.PaneState) {
+	for _, pn := range panes {
+		if pn.Watch != 0 {
+			dst[pn.ID] = pn.Watch
+		}
+	}
+}
+
+func collectGUITreeWatchesAndParks(ts client.TreeState) (map[uint64]uint64, map[uint64]client.ParkState) {
+	treeWatches := make(map[uint64]uint64)
+	activeParks := make(map[uint64]client.ParkState)
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			recordGUIProjectWatches(treeWatches, pr.Panes)
+		}
+		for _, pk := range sc.Parks {
+			activeParks[pk.ID] = pk
+		}
+	}
+	return treeWatches, activeParks
+}
+
+func (w *Window) syncGUIParkReceiptsLocked(activeParks map[uint64]client.ParkState, now time.Time) {
+	for id, pk := range activeParks {
+		w.parkReceipts[id] = GUIParkReceipt{InitialMs: pk.RemainingMs, ReceivedAt: now}
+	}
+	for id := range w.parkReceipts {
+		if _, still := activeParks[id]; !still {
+			delete(w.parkReceipts, id)
+		}
+	}
+	if !w.draggingDivider {
+		clear(w.dragOverrides)
+	}
+}
+
+func (w *Window) reconcileWatchesAndParksLocked(peer *client.Peer, ts client.TreeState, seq uint64, now time.Time) {
+	treeWatches, activeParks := collectGUITreeWatchesAndParks(ts)
+	for pid, saved := range w.watches {
+		wp, hasLocal := peer.Screen(pid)
+		if !hasLocal || wp.Watch != saved {
+			delete(w.watches, pid)
+		}
+	}
+	for pid, wid := range treeWatches {
+		if _, exists := w.watches[pid]; !exists {
+			w.watches[pid] = wid
+		}
+	}
+	if seq != w.lastTreeSeq {
+		w.lastTreeSeq = seq
+		w.syncGUIParkReceiptsLocked(activeParks, now)
+	}
+}
+
+func (w *Window) ensurePaneWatchedAsync(ctx context.Context, peer *client.Peer, paneID uint64) {
+	w.asyncMu.Lock()
+	_, watched := w.watches[paneID]
+	wBusy, _ := w.watchInFlight[paneID]
+	if watched || wBusy {
+		w.asyncMu.Unlock()
+		return
+	}
+	w.watchInFlight[paneID] = true
+	w.asyncMu.Unlock()
+
+	w.spawnAsync(func() {
+		wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		wid, err := peer.Watch(wCtx, paneID)
+		cancel()
+		w.asyncMu.Lock()
+		delete(w.watchInFlight, paneID)
+		if err == nil && wid != 0 {
+			w.watches[paneID] = wid
+		}
+		w.asyncMu.Unlock()
+	})
+}
+
+func (w *Window) watchAndResizeSlot(ctx context.Context, peer *client.Peer, paneID uint64, wantSize wire.Size) {
+	wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	wid, err := peer.Watch(wCtx, paneID)
+	cancel()
+	w.asyncMu.Lock()
+	delete(w.watchInFlight, paneID)
+	if err == nil && wid != 0 {
+		w.watches[paneID] = wid
+	}
+	w.asyncMu.Unlock()
+	if err == nil {
+		w.scheduleSlotResizeAsync(ctx, peer, paneID, wantSize)
+	}
+}
+
+func (w *Window) ensureSlotWatchedAndSizedAsync(ctx context.Context, peer *client.Peer, sl PixelPaneSlot) {
+	paneID := sl.Pane
+	wantSize := wire.Size{
+		Columns: uint16(max(sl.TermCols, 1)),
+		Rows:    uint16(max(sl.TermRows, 1)),
+	}
+
+	w.asyncMu.Lock()
+	_, watched := w.watches[paneID]
+	wBusy, _ := w.watchInFlight[paneID]
+	if !watched && !wBusy {
+		w.watchInFlight[paneID] = true
+		w.asyncMu.Unlock()
+		w.spawnAsync(func() {
+			w.watchAndResizeSlot(ctx, peer, paneID, wantSize)
+		})
+		return
+	}
+	w.asyncMu.Unlock()
+
+	if !watched {
+		return
+	}
+	if wp, ok := peer.Screen(paneID); ok && wp.Ready {
+		sz := wp.Screen.Size()
+		if sz.Columns == int(wantSize.Columns) && sz.Rows == int(wantSize.Rows) {
+			return
+		}
+	}
+	w.scheduleSlotResizeAsync(ctx, peer, paneID, wantSize)
+}
+
+func (w *Window) scheduleSlotResizeAsync(ctx context.Context, peer *client.Peer, paneID uint64, wantSize wire.Size) {
+	w.asyncMu.Lock()
+	w.desiredSizes[paneID] = wantSize
+	rBusy, _ := w.resizeInFlight[paneID]
+	if rBusy {
+		w.asyncMu.Unlock()
+		return
+	}
+	w.resizeInFlight[paneID] = true
+	w.asyncMu.Unlock()
+
+	w.spawnAsync(func() {
+		defer func() {
+			w.asyncMu.Lock()
+			delete(w.resizeInFlight, paneID)
+			w.asyncMu.Unlock()
+		}()
+		w.applyOwnedSlotLease(ctx, peer, paneID)
+	})
+}
+
+func acquireOrReuseSlotLease(ctx context.Context, peer *client.Peer, paneID uint64) (uint64, bool) {
+	if ls, ok := peer.Lease(paneID); ok && ls.Lease != 0 {
+		return ls.Lease, true
+	}
+	grant, err := peer.Acquire(ctx, paneID)
+	if err == nil {
+		return grant.Lease, true
+	}
+	if ls2, ok2 := peer.Lease(paneID); ok2 && ls2.Lease != 0 {
+		return ls2.Lease, true
+	}
+	return 0, false
+}
+
+func (w *Window) applyOwnedSlotLease(ctx context.Context, peer *client.Peer, paneID uint64) {
+	leaseID, ok := acquireOrReuseSlotLease(ctx, peer, paneID)
+	if !ok {
+		return
+	}
+	for {
+		w.asyncMu.Lock()
+		want, hasWant := w.desiredSizes[paneID]
+		w.asyncMu.Unlock()
+		if !hasWant {
+			break
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+		rerr := peer.Resize(rCtx, paneID, leaseID, want)
+		rCancel()
+		if rerr != nil {
+			break
+		}
+		w.asyncMu.Lock()
+		latest, _ := w.desiredSizes[paneID]
+		same := latest == want
+		w.asyncMu.Unlock()
+		if same {
+			break
+		}
+	}
+	relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer relCancel()
+	if err := peer.Release(relCtx, paneID, leaseID); err != nil {
+		return
+	}
+}
+
+func (w *Window) reselectFocusForActiveWorkspace(ctx context.Context) {
+	peer := w.peer
+	if peer == nil {
+		w.focusedPane = 0
+		return
+	}
+	ts, ok := peer.Tree()
+	if !ok {
+		w.focusedPane = 0
+		return
+	}
+	activeTS := ts.Active()
+	pr, vw, hasView := selectActiveWorkspace(activeTS, w.activeProj, w.activeView)
+	if pr.ID != 0 {
+		w.activeProj = pr.ID
+	}
+	if !hasView {
+		w.focusedPane = 0
+		return
+	}
+	w.activeView = vw.ID
+	w.updateFocusedPaneForView(vw, true)
+	if w.focusedPane != 0 {
+		w.ensurePaneWatchedAsync(ctx, peer, w.focusedPane)
+	}
+}
+
+func findProjectAndViewContainingPane(ts client.TreeState, paneID uint64) (uint64, uint64, bool) {
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			if vid, ok := findViewContainingPane(pr.Views, paneID); ok {
+				return pr.ID, vid, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func findViewContainingPane(views []client.ViewState, paneID uint64) (uint64, bool) {
+	for _, vw := range views {
+		if containsPaneID(collectNodePanes(vw.Root, nil), paneID) {
+			return vw.ID, true
+		}
+	}
+	return 0, false
+}
+
+func (w *Window) selectProjectAndViewForPane(ctx context.Context, paneID uint64) {
+	w.focusedPane = paneID
+	peer := w.peer
+	if peer == nil || paneID == 0 {
+		return
+	}
+	if ts, ok := peer.Tree(); ok {
+		if pid, vid, found := findProjectAndViewContainingPane(ts.Active(), paneID); found {
+			w.activeProj = pid
+			w.activeView = vid
+		}
+	}
+	w.ensurePaneWatchedAsync(ctx, peer, paneID)
+}
+
+func containsPaneID(ids []uint64, target uint64) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Window) handleClick(ctx context.Context, px, py int) {
+	for i := len(w.hits) - 1; i >= 0; i-- {
+		hz := w.hits[i]
+		if !hz.Contains(px, py) {
+			continue
+		}
+		w.dispatchHit(ctx, hz)
+		w.dirty = true
+		return
+	}
+}
+
+func (w *Window) splitFocusedGUIPane(ctx context.Context, peer *client.Peer, layout uint64, down bool) {
+	if w.focusedPane == 0 {
+		return
+	}
+	axis := session.LeftRight
+	if down {
+		axis = session.TopBottom
+	}
+	id, err := peer.Divide(ctx, client.DivideParams{
+		Layout: layout,
+		Pane:   w.focusedPane,
+		Axis:   axis,
+		Size:   wire.Size{Columns: 80, Rows: 24},
+	})
+	if err == nil {
+		w.focusedPane = id
+	}
+}
+
+func (w *Window) dispatchTreeMutationHit(ctx context.Context, hz HitZone) {
+	peer := w.peer
+	if peer == nil {
+		return
+	}
+	ts, _ := peer.Tree()
+	layout := ts.ScopeLayout(0)
+	switch hz.Kind {
+	case HitSplitRight, HitSplitDown:
+		w.splitFocusedGUIPane(ctx, peer, layout, hz.Kind == HitSplitDown)
+	case HitParkPane:
+		if hz.TargetID != 0 {
+			if _, err := peer.CloseTarget(ctx, layout, session.PaneKind, hz.TargetID); err == nil && w.focusedPane == hz.TargetID {
+				w.focusedPane = 0
+			}
+		}
+	case HitRestorePark:
+		if hz.TargetID != 0 {
+			if id, err := peer.Restore(ctx, layout, hz.TargetID); err == nil && id != 0 {
+				w.focusedPane = id
+			}
+		}
+	}
+}
+
+func (w *Window) dispatchHit(ctx context.Context, hz HitZone) {
+	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	switch hz.Kind {
+	case HitSelectProject:
+		w.activeProj = hz.TargetID
+		w.activeView = 0
+		w.reselectFocusForActiveWorkspace(ctx)
+	case HitSelectView:
+		w.activeView = hz.TargetID
+		w.reselectFocusForActiveWorkspace(ctx)
+	case HitFocusPane:
+		w.selectProjectAndViewForPane(ctx, hz.TargetID)
+	case HitCycleLayout:
+		w.layoutIdx = (w.layoutIdx + 1) % 4
+	case HitCycleTheme:
+		w.themeIdx = (w.themeIdx + 1) % len(GUIThemes)
+	case HitSplitRight, HitSplitDown, HitParkPane, HitRestorePark:
+		w.dispatchTreeMutationHit(cCtx, hz)
+	case HitApprovePrompt, HitRejectPrompt:
+		w.replyPrompt(cCtx, hz.TargetID, hz.Kind == HitRejectPrompt)
+	}
+}
+
+func chooseGUIPromptAction(actions, kind uint8, reject bool) (uint8, bool) {
+	if reject {
+		if actions&0x04 != 0 {
+			return 2, true
+		}
+		if actions&0x02 != 0 && kind != 2 {
+			return 1, true
+		}
+		return 0, false
+	}
+	if kind == 2 || actions&0x02 != 0 {
+		return 1, true
+	}
+	if actions&0x01 != 0 {
+		return 0, true
+	}
+	return 0, false
+}
+
+func (w *Window) replyPrompt(ctx context.Context, paneID uint64, reject bool) {
+	peer := w.peer
+	if peer == nil {
+		return
+	}
+	ts, ok := peer.Tree()
+	if !ok {
+		return
+	}
+	pn, _, _, found := ts.Active().FindPane(paneID)
+	w.asyncMu.Lock()
+	wid, watched := w.watches[paneID]
+	w.asyncMu.Unlock()
+	if !found || !watched || agent.Label(pn.Agent.Label) != agent.NeedsYou || pn.Agent.Prompt.Serial == 0 {
+		return
+	}
+	act, okAct := chooseGUIPromptAction(pn.Agent.Prompt.Actions, pn.Agent.Prompt.Kind, reject)
+	if !okAct {
+		return
+	}
+	if err := peer.Reply(ctx, wire.ReplyReq{
+		Pane:   paneID,
+		Watch:  wid,
+		Run:    pn.Agent.Run,
+		Prompt: pn.Agent.Prompt.Serial,
+		Action: act,
+		Kind:   pn.Agent.Prompt.Kind,
+	}); err != nil {
+		return
+	}
+}
+
+func (w *Window) drainInputQueue(ctx context.Context, peer *client.Peer) {
+	for {
+		w.asyncMu.Lock()
+		if len(w.inputQ) == 0 {
+			w.inputWorkerOn = false
+			w.asyncMu.Unlock()
+			return
+		}
+		item := w.inputQ[0]
+		w.inputQ[0] = wire.Input{}
+		w.inputQ = w.inputQ[1:]
+		w.asyncMu.Unlock()
+
+		sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := peer.SendInput(sCtx, item); err != nil {
+			cancel()
+			continue
+		}
+		cancel()
+	}
+}
+
+func (w *Window) forwardEvdevKey(ctx context.Context, evdev, state uint32) bool {
+	ev, mapped := w.keymap.TranslateKey(evdev, state)
+	if !mapped {
+		return false
+	}
+	peer := w.peer
+	paneID := w.focusedPane
+	if peer == nil || paneID == 0 {
+		return true
+	}
+	w.asyncMu.Lock()
+	wid, ok := w.watches[paneID]
+	if !ok {
+		w.asyncMu.Unlock()
+		return true
+	}
+	w.inputQ = append(w.inputQ, wire.Input{Pane: paneID, Watch: wid, Event: ev})
+	if w.inputWorkerOn {
+		w.asyncMu.Unlock()
+		return true
+	}
+	w.inputWorkerOn = true
+	w.asyncMu.Unlock()
+
+	w.spawnAsync(func() {
+		w.drainInputQueue(ctx, peer)
+	})
+	return true
+}

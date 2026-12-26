@@ -1,0 +1,451 @@
+package tui
+
+import (
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+)
+
+type paddedBarSpec struct {
+	left    string
+	right   string
+	width   int
+	leftFG  RGB
+	rightFG RGB
+	bg      RGB
+}
+
+func appendCellSGR(dst []byte, st screen.Style, th Theme) []byte {
+	dst = append(dst, "\x1b[0m"...)
+	if st.Attributes&screen.Bold != 0 {
+		dst = append(dst, "\x1b[1m"...)
+	}
+	if st.Attributes&screen.Faint != 0 {
+		dst = append(dst, "\x1b[2m"...)
+	}
+	if st.Attributes&screen.Italic != 0 {
+		dst = append(dst, "\x1b[3m"...)
+	}
+	if st.Underline != screen.NoUnderline {
+		dst = append(dst, "\x1b[4m"...)
+	}
+	if st.Attributes&screen.Inverse != 0 {
+		dst = append(dst, "\x1b[7m"...)
+	}
+	dst = appendScreenColor(dst, st.Foreground, true, th.Ink)
+	return appendScreenColor(dst, st.Background, false, th.Ground)
+}
+
+func appendScreenColor(dst []byte, c screen.Color, fg bool, fallback RGB) []byte {
+	switch c.Kind {
+	case screen.Palette:
+		if fg {
+			dst = append(dst, "\x1b[38;5;"...)
+		} else {
+			dst = append(dst, "\x1b[48;5;"...)
+		}
+		dst = strconv.AppendUint(dst, uint64(c.RedOrIndex), 10)
+		return append(dst, 'm')
+	case screen.RGB:
+		rgb := RGB{c.RedOrIndex, c.Green, c.Blue}
+		if fg {
+			return appendFG(dst, rgb)
+		}
+		return appendBG(dst, rgb)
+	default:
+		if fg {
+			return appendFG(dst, fallback)
+		}
+		return appendBG(dst, fallback)
+	}
+}
+
+func renderInlinePromptBanner(dst []byte, row Rect, th Theme, ag client.AgentState) []byte {
+	dst = append(dst, "\x1b[0m"...)
+	dst = appendCup(dst, row.Y+1, row.X+1)
+	dst = appendBG(dst, th.NeedsYou)
+	dst = appendFG(dst, RGB{16, 18, 22})
+	auth := ""
+	if ag.Authenticated {
+		auth = "[AUTH] "
+	}
+	q := sanitizeChrome(ag.Prompt.Question)
+	if q == "" {
+		q = "Agent awaits confirmation"
+	}
+	text := " ▲ " + auth + q + "  │ [Ctrl+B y] Approve  [Ctrl+B N] Reject "
+	return appendFixedCells(dst, text, row.W)
+}
+
+func renderScrollbackBody(dst []byte, rect Rect, th Theme, lines []string) []byte {
+	dst = append(dst, "\x1b[0m"...)
+	start := max(len(lines)-rect.H, 0)
+	for r := range rect.H {
+		dst = appendCup(dst, rect.Y+r+1, rect.X+1)
+		dst = appendBG(dst, th.Surface)
+		dst = appendFG(dst, th.Ink)
+		line := ""
+		if start+r < len(lines) {
+			line = sanitizeChrome(lines[start+r])
+		}
+		dst = appendFixedCells(dst, line, rect.W)
+	}
+	return dst
+}
+
+func renderBlankTerminal(dst []byte, rect Rect, th Theme, msg string) []byte {
+	dst = append(dst, "\x1b[0m"...)
+	for r := range rect.H {
+		dst = appendCup(dst, rect.Y+r+1, rect.X+1)
+		dst = appendBG(dst, th.Ground)
+		dst = appendFG(dst, th.Muted)
+		txt := ""
+		if r == rect.H/2 {
+			txt = msg
+		}
+		dst = appendFixedCells(dst, txt, rect.W)
+	}
+	return dst
+}
+
+func renderBottomBar(dst []byte, vm ViewModel, th Theme, bar Rect) []byte {
+	dst = append(dst, "\x1b[0m"...)
+	dst = appendCup(dst, bar.Y+1, bar.X+1)
+	dst = appendBG(dst, th.Elevated)
+	left := " ^B p Palette │ ^B %/\" Split │ Drag Borders Resize │ ^B x Park │ ^B l Layout │ ^B d Detach"
+	if vm.PrefixArmed {
+		left = " [PREFIX ^B]  p:Palette  %:Right  \":Down  c:View  x:Park  u:Undo  y:Approve  [:History  d:Detach"
+	} else if vm.ScrollMode {
+		left = " [SCROLLBACK]  Esc/q:Exit History"
+	} else if vm.StatusToast != "" {
+		left = " ◆ " + sanitizeChrome(vm.StatusToast)
+	}
+	return appendPaddedBar(dst, paddedBarSpec{
+		left:    left,
+		right:   latestParkSummary(vm),
+		width:   bar.W,
+		leftFG:  th.Muted,
+		rightFG: th.ParkAccent,
+		bg:      th.Elevated,
+	})
+}
+
+func latestParkSummary(vm ViewModel) string {
+	for _, sc := range vm.Tree.Scopes {
+		if len(sc.Parks) > 0 {
+			pk := sc.Parks[len(sc.Parks)-1]
+			remMs := ParkRemainingMs(pk, vm.ParkReceipts, vm.Now)
+			secs := strconv.Itoa(remMs/1000) + "." + strconv.Itoa((remMs%1000)/100) + "s"
+			return " ⟲ Parked (" + secs + " left) — ^B u Restore "
+		}
+	}
+	return " v1 wire · 64-window "
+}
+
+func formatPaletteMatchRow(matches []PaletteItem, idx int, th Theme) (string, RGB) {
+	if idx >= len(matches) {
+		return "", th.Ink
+	}
+	it := matches[idx]
+	if idx == 0 {
+		return " ▸ " + it.Title + "  (" + it.Hint + ")", th.Focus
+	}
+	return "   " + it.Title + "  (" + it.Hint + ")", th.Ink
+}
+
+func renderPaletteModal(dst []byte, vm ViewModel, th Theme) []byte {
+	dst = append(dst, "\x1b[0m"...)
+	modalW := min(max(vm.Cols-8, 32), 68)
+	matches := filterPalette(vm.PaletteQuery)
+	modalH := min(len(matches)+4, max(vm.Rows-2, 5))
+	startX := max((vm.Cols-modalW)/2, 0)
+	startY := max((vm.Rows-modalH)/2, 1)
+
+	for r := range modalH {
+		dst = appendCup(dst, startY+r+1, startX+1)
+		dst = appendBG(dst, th.Elevated)
+		if r == 0 {
+			dst = appendFG(dst, th.Focus)
+			dst = appendFixedCells(dst, " ⌘ Command Palette — > "+sanitizeChrome(vm.PaletteQuery), modalW)
+			continue
+		}
+		if r == modalH-1 {
+			dst = appendFG(dst, th.Muted)
+			dst = appendFixedCells(dst, " Enter:Run top match · Esc:Close", modalW)
+			continue
+		}
+		txt, fg := formatPaletteMatchRow(matches, r-1, th)
+		dst = appendFG(dst, fg)
+		dst = appendFixedCells(dst, txt, modalW)
+	}
+	return dst
+}
+
+func filterPalette(query string) []PaletteItem {
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]PaletteItem, 0, len(PaletteCatalog))
+	for _, it := range PaletteCatalog {
+		if q == "" || strings.Contains(strings.ToLower(it.Title), q) || strings.Contains(it.Key, q) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func appendCursorOverlay(dst []byte, vm ViewModel, ly WorkspaceLayout) []byte {
+	if vm.PaletteOpen || vm.ScrollMode {
+		return dst
+	}
+	for _, pb := range ly.Panes {
+		if pb.Pane != vm.FocusedPane {
+			continue
+		}
+		wp, ok := vm.Screens[pb.Pane]
+		if !ok || !wp.Ready {
+			return dst
+		}
+		cur := wp.Screen.Metadata().Cursor
+		if !cur.Visible || cur.Column >= pb.Inner.W || cur.Row >= pb.Inner.H {
+			return dst
+		}
+		dst = appendCup(dst, pb.Inner.Y+cur.Row+1, pb.Inner.X+cur.Column+1)
+		return append(dst, "\x1b[?25h"...)
+	}
+	return dst
+}
+
+func agentShortBadge(ag client.AgentState) string {
+	switch agent.Label(ag.Label) {
+	case agent.NeedsYou:
+		if ag.Run == 0 {
+			return ""
+		}
+		return "▲WAIT"
+	case agent.Working:
+		return "◆work"
+	case agent.Done:
+		return "✓done"
+	case agent.Quiet:
+		if ag.Run == 0 {
+			return ""
+		}
+		return "·quiet"
+	case agent.Exited:
+		return "✕exit"
+	default:
+		return ""
+	}
+}
+
+func agentHeaderSuffix(ag client.AgentState) string {
+	switch agent.Label(ag.Label) {
+	case agent.NeedsYou:
+		if ag.Run == 0 {
+			return ""
+		}
+		return ":NEEDS-YOU"
+	case agent.Working:
+		return ":WORKING"
+	case agent.Done:
+		return ":DONE"
+	case agent.Quiet:
+		if ag.Run == 0 {
+			return ""
+		}
+		return ":QUIET"
+	case agent.Exited:
+		return ":EXITED"
+	default:
+		return ""
+	}
+}
+
+func agentHeaderPill(ag client.AgentState) string {
+	suffix := agentHeaderSuffix(ag)
+	if suffix == "" {
+		return ""
+	}
+	name := sanitizeChrome(ag.Name)
+	if name == "" {
+		name = "agent"
+	}
+	if ag.Authenticated {
+		name += "✓"
+	}
+	return name + suffix
+}
+
+func viewDisplayName(vw client.ViewState) string {
+	n := sanitizeChrome(vw.Name)
+	if n == "" {
+		return "view-" + strconv.FormatUint(vw.ID&((1<<16)-1), 10)
+	}
+	return n
+}
+
+func isPrintableRune(r rune) bool {
+	return r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)
+}
+
+func sanitizeChrome(s string) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if isPrintableRune(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func sanitizeCellCluster(s string, wide bool) string {
+	fallback := " "
+	if wide {
+		fallback = "  "
+	}
+	if s == "" || !utf8.ValidString(s) {
+		return fallback
+	}
+	for _, r := range s {
+		if !isPrintableRune(r) {
+			return fallback
+		}
+	}
+	return s
+}
+
+var eastAsianWideRanges = [...][2]rune{
+	{0x1100, 0x115f},
+	{0x2329, 0x232a},
+	{0x2e80, 0x303e},
+	{0x3040, 0x33bf},
+	{0x3400, 0x4dbf},
+	{0x4e00, 0xa4cf},
+	{0xa960, 0xa97c},
+	{0xac00, 0xd7a3},
+	{0xf900, 0xfaff},
+	{0xfe10, 0xfe19},
+	{0xfe30, 0xfe6f},
+	{0xff01, 0xff60},
+	{0xffe0, 0xffe6},
+	{0x1f300, 0x1f64f},
+	{0x1f680, 0x1f6ff},
+	{0x1f900, 0x1f9ff},
+	{0x1fa70, 0x1faff},
+	{0x20000, 0x3fffd},
+}
+
+func isEastAsianWideRune(r rune) bool {
+	if r < 0x1100 {
+		return false
+	}
+	for _, rng := range eastAsianWideRanges {
+		if r < rng[0] {
+			return false
+		}
+		if r <= rng[1] {
+			return true
+		}
+	}
+	return false
+}
+
+func runeDisplayWidth(r rune) int {
+	if !isPrintableRune(r) {
+		return 0
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	if isEastAsianWideRune(r) {
+		return 2
+	}
+	return 1
+}
+
+func displayWidth(s string) int {
+	cols := 0
+	for _, r := range s {
+		cols += runeDisplayWidth(r)
+	}
+	return cols
+}
+
+func clipPrefixRunes(s string, limit int) (string, int) {
+	var b strings.Builder
+	used := 0
+	hasBase := false
+	for _, r := range s {
+		rw := runeDisplayWidth(r)
+		if rw == 0 {
+			if hasBase {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		if used+rw > limit {
+			break
+		}
+		b.WriteRune(r)
+		used += rw
+		hasBase = true
+	}
+	b.WriteString("…")
+	return b.String(), used + 1
+}
+
+func clipToColumns(s string, maxCols int) (string, int) {
+	if maxCols <= 0 {
+		return "", 0
+	}
+	total := displayWidth(s)
+	if total <= maxCols {
+		return s, total
+	}
+	if maxCols == 1 {
+		return "…", 1
+	}
+	return clipPrefixRunes(s, maxCols-1)
+}
+
+func truncateRunes(s string, maxCols int) string {
+	clipped, _ := clipToColumns(s, maxCols)
+	return clipped
+}
+
+func appendFixedCells(dst []byte, s string, width int) []byte {
+	if width <= 0 {
+		return dst
+	}
+	clipped, cols := clipToColumns(s, width)
+	dst = append(dst, clipped...)
+	for range max(width-cols, 0) {
+		dst = append(dst, ' ')
+	}
+	return dst
+}
+
+func appendPaddedBar(dst []byte, spec paddedBarSpec) []byte {
+	if spec.width <= 0 {
+		return dst
+	}
+	rightCols := displayWidth(spec.right)
+	if rightCols >= spec.width {
+		dst = appendBG(dst, spec.bg)
+		dst = appendFG(dst, spec.rightFG)
+		return appendFixedCells(dst, spec.right, spec.width)
+	}
+	availLeft := spec.width - rightCols
+	dst = appendBG(dst, spec.bg)
+	dst = appendFG(dst, spec.leftFG)
+	dst = appendFixedCells(dst, spec.left, availLeft)
+	dst = appendFG(dst, spec.rightFG)
+	return append(dst, spec.right...)
+}

@@ -1,7 +1,6 @@
 package wire
 
 import (
-	"bytes"
 	"errors"
 	"testing"
 
@@ -78,7 +77,7 @@ func TestTreeSnapshotValidatesReservationsAndPreservesPriorSnapshot(t *testing.T
 	if !ok || beforeView.Count != 1 {
 		t.Fatalf("snap.View() = (%+v, %t), want valid 1-scope snapshot", beforeView, ok)
 	}
-	savedRaw := bytes.Clone([]byte(beforeView.Raw))
+	savedRaw := append([]byte(nil), beforeView.Raw...)
 
 	wrongOwner := baselineReservedScope()
 	wrongOwner.Parks[0].Project = 10
@@ -117,7 +116,7 @@ func TestTreeSnapshotValidatesReservationsAndPreservesPriorSnapshot(t *testing.T
 			t.Fatalf("%s: snap.Apply = %v, want Invalid", name, err)
 		}
 		afterView, stillOK := snap.View()
-		if !stillOK || !bytes.Equal([]byte(afterView.Raw), savedRaw) {
+		if !stillOK || string(afterView.Raw) != string(savedRaw) {
 			t.Fatalf("%s overwrote prior coherent TreeSnapshot", name)
 		}
 	}
@@ -180,8 +179,13 @@ func TestTreeSnapshotAcceptsViewAndProjectSubtreeCharges(t *testing.T) {
 			},
 		},
 	}
-	var snap TreeSnapshot
+	checkViewAndProjectSnapshotApply(t, sel, sc)
+}
+
+func checkViewAndProjectSnapshotApply(t *testing.T, sel Selected, sc ScopeEnc) {
+	t.Helper()
 	frame := buildReservationTreeFrame(t, []ScopeEnc{sc})
+	var snap TreeSnapshot
 	if err := snap.Apply(frame, sel); err != nil {
 		t.Fatalf("Apply(view + project parks): %v", err)
 	}

@@ -105,6 +105,46 @@ func (sc *resScopeScratch) collectNodeLeaves(nv NodeView, projIdx, viewIdx uint8
 	return sc.collectNodeLeaves(second, projIdx, viewIdx, depth+1)
 }
 
+func (sc *resScopeScratch) indexProjectPanes(pv ProjectView, pIdx uint8, pr *resProj) error {
+	for pn := range pv.AllPanes() {
+		if sc.nPane >= 512 {
+			return Invalid
+		}
+		sc.panes[sc.nPane] = resPane{
+			id:      pn.ID,
+			projIdx: pIdx,
+			viewIdx: 0xff,
+			watch:   pn.Watch,
+		}
+		sc.nPane++
+		pr.paneCount++
+	}
+	return nil
+}
+
+func (sc *resScopeScratch) indexProjectViews(pv ProjectView, pIdx uint8, pr *resProj) error {
+	for vv := range pv.AllViews() {
+		if sc.nView >= 128 {
+			return Invalid
+		}
+		vIdx := uint8(sc.nView)
+		sc.views[vIdx] = resView{
+			id:        vv.ID,
+			projIdx:   pIdx,
+			paneStart: pr.paneStart,
+		}
+		sc.nView++
+		pr.viewCount++
+		sc.collectNodeLeaves(vv.Root, pIdx, vIdx, 0)?
+	}
+	for i := range pr.paneCount {
+		if sc.panes[pr.paneStart+i].viewIdx == 0xff {
+			return Invalid
+		}
+	}
+	return nil
+}
+
 func (sc *resScopeScratch) indexScope(sv ScopeView) error {
 	sc.reset()
 	for pv := range sv.AllProjects() {
@@ -116,38 +156,8 @@ func (sc *resScopeScratch) indexScope(sv ScopeView) error {
 		pr.id = pv.ID
 		pr.viewStart = sc.nView
 		pr.paneStart = sc.nPane
-		for pn := range pv.AllPanes() {
-			if sc.nPane >= 512 {
-				return Invalid
-			}
-			sc.panes[sc.nPane] = resPane{
-				id:      pn.ID,
-				projIdx: pIdx,
-				viewIdx: 0xff,
-				watch:   pn.Watch,
-			}
-			sc.nPane++
-			pr.paneCount++
-		}
-		for vv := range pv.AllViews() {
-			if sc.nView >= 128 {
-				return Invalid
-			}
-			vIdx := uint8(sc.nView)
-			sc.views[vIdx] = resView{
-				id:        vv.ID,
-				projIdx:   pIdx,
-				paneStart: pr.paneStart,
-			}
-			sc.nView++
-			pr.viewCount++
-			sc.collectNodeLeaves(vv.Root, pIdx, vIdx, 0)?
-		}
-		for i := range pr.paneCount {
-			if sc.panes[pr.paneStart+i].viewIdx == 0xff {
-				return Invalid
-			}
-		}
+		sc.indexProjectPanes(pv, pIdx, pr)?
+		sc.indexProjectViews(pv, pIdx, pr)?
 		sc.nProj++
 	}
 	return nil
@@ -227,25 +237,29 @@ func (sc *resScopeScratch) checkProjectPark(projIdx uint8, pk ParkEnc) error {
 // scope of tv using fixed-bound scratch arrays: target resolution by kind within
 // the owning project, exact subtree charges without double-charging, at most
 // one reservation per affected view, and zero active watches on reserved panes.
+func (sc *resScopeScratch) checkScopePark(pk ParkEnc) error {
+	projIdx, ok := sc.findProject(pk.Project)
+	if !ok {
+		return Invalid
+	}
+	switch session.Kind(pk.Kind) {
+	case session.PaneKind:
+		return sc.checkPanePark(projIdx, pk)
+	case session.ViewKind:
+		return sc.checkViewPark(projIdx, pk)
+	case session.ProjectKind:
+		return sc.checkProjectPark(projIdx, pk)
+	default:
+		return Invalid
+	}
+}
+
 func ValidateTreeReservations(tv TreeView) error {
 	var scratch resScopeScratch
 	for sv := range tv.AllScopes() {
 		scratch.indexScope(sv)?
 		for pk := range sv.AllParks() {
-			projIdx, ok := scratch.findProject(pk.Project)
-			if !ok {
-				return Invalid
-			}
-			switch session.Kind(pk.Kind) {
-			case session.PaneKind:
-				scratch.checkPanePark(projIdx, pk)?
-			case session.ViewKind:
-				scratch.checkViewPark(projIdx, pk)?
-			case session.ProjectKind:
-				scratch.checkProjectPark(projIdx, pk)?
-			default:
-				return Invalid
-			}
+			scratch.checkScopePark(pk)?
 		}
 	}
 	return nil

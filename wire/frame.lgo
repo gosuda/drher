@@ -170,63 +170,75 @@ func (r *Reader) drainAhead(dst []byte) (int, error) {
 	return n, nil
 }
 
+func classifyChunkEOF(err error, atBoundary bool, filled int) error {
+	if err == io.EOF && (!atBoundary || filled > 0) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+func (r *Reader) recordDirectRead(n int, readErr error) error {
+	r.inProgress += n
+	if r.clock == nil {
+		return nil
+	}
+	now := r.clock()
+	if !r.hasFrameStart {
+		r.frameStart = now
+		r.hasFrameStart = true
+	}
+	derr := r.checkDeadline(now)
+	if derr != nil && readErr != nil {
+		r.pendingErr = readErr
+	}
+	return derr
+}
+
+func (r *Reader) stepAheadFill(limit uint32, atBoundary bool, filled int) error {
+	n, ferr := r.Fill(limit)
+	if ferr != nil {
+		return ferr
+	}
+	if n == 0 && r.pendingErr != nil {
+		return classifyChunkEOF(r.pendingErr, atBoundary, filled)
+	}
+	return nil
+}
+
+func (r *Reader) stepDirectRead(dst []byte, atBoundary bool, filled *int) error {
+	n, err := r.input.Read(dst[*filled:])
+	if n > 0 {
+		*filled += n
+		if derr := r.recordDirectRead(n, err); derr != nil {
+			return derr
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	r.pendingErr = err
+	if *filled == len(dst) {
+		return nil
+	}
+	return classifyChunkEOF(err, atBoundary, *filled)
+}
+
 func (r *Reader) readChunk(dst []byte, atBoundary bool, limit uint32) error {
 	filled := 0
 	for filled < len(dst) {
 		if r.aheadPos < r.aheadEnd {
-			n, derr := r.drainAhead(dst[filled:])
+			n := r.drainAhead(dst[filled:])?
 			filled += n
-			if derr != nil {
-				return derr
-			}
 			continue
 		}
 		if r.pendingErr != nil {
-			err := r.pendingErr
-			if err == io.EOF && (!atBoundary || filled > 0) {
-				return io.ErrUnexpectedEOF
-			}
-			return err
+			return classifyChunkEOF(r.pendingErr, atBoundary, filled)
 		}
 		if r.readAhead {
-			n, _ := r.Fill(limit)
-			if n == 0 && r.pendingErr != nil {
-				err := r.pendingErr
-				if err == io.EOF && (!atBoundary || filled > 0) {
-					return io.ErrUnexpectedEOF
-				}
-				return err
-			}
+			r.stepAheadFill(limit, atBoundary, filled)?
 			continue
 		}
-		n, err := r.input.Read(dst[filled:])
-		if n > 0 {
-			r.inProgress += n
-			filled += n
-			if r.clock != nil {
-				now := r.clock()
-				if !r.hasFrameStart {
-					r.frameStart = now
-					r.hasFrameStart = true
-				}
-				if derr := r.checkDeadline(now); derr != nil {
-					if err != nil {
-						r.pendingErr = err
-					}
-					return derr
-				}
-			}
-		}
-		if err != nil {
-			r.pendingErr = err
-			if filled == len(dst) {
-				return nil
-			}
-			if err == io.EOF && (!atBoundary || filled > 0) {
-				return io.ErrUnexpectedEOF
-			}
-			return err
-		}
+		r.stepDirectRead(dst, atBoundary, &filled)?
 	}
 	return nil
 }
@@ -351,7 +363,10 @@ func AppendFatalReply(dst []byte, s Selected, receiver Sender, err error) ([]byt
 	}
 	if code, ok := errors.AsType[Code](err); ok && code != 0 {
 		out, encErr := AppendFailure(dst, s, 0, code)
-		return out, encErr == nil
+		if encErr != nil {
+			return dst, false
+		}
+		return out, true
 	}
 	return dst, false
 }

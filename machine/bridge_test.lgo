@@ -1,0 +1,311 @@
+package machine
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+)
+
+type bridgeSSHFixture struct {
+	addr      string
+	trustPath string
+	agentSock string
+}
+
+func closeTestQuiet(c io.Closer) {
+	if err := c.Close(); err != nil {
+		return
+	}
+}
+
+func removeAllTestQuiet(path string) {
+	if err := os.RemoveAll(path); err != nil {
+		return
+	}
+}
+
+func replyReqQuiet(req *ssh.Request, ok bool) {
+	if err := req.Reply(ok, nil); err != nil {
+		return
+	}
+}
+
+func rejectChanQuiet(ch ssh.NewChannel) {
+	if err := ch.Reject(ssh.UnknownChannelType, "unsupported"); err != nil {
+		return
+	}
+}
+
+func sendExitStatusQuiet(ch ssh.Channel, code uint32) {
+	var status [4]byte
+	binary.BigEndian.PutUint32(status[:], code)
+	if _, err := ch.SendRequest("exit-status", false, status[:]); err != nil {
+		return
+	}
+}
+
+func parseExecCommand(payload []byte) string {
+	if len(payload) < 4 {
+		return ""
+	}
+	n := int(binary.BigEndian.Uint32(payload[:4]))
+	if 4+n > len(payload) {
+		return ""
+	}
+	return string(payload[4 : 4+n])
+}
+
+func startTestSSHAgent(t *testing.T, clientPriv ed25519.PrivateKey) string {
+	t.Helper()
+	ring := agent.NewKeyring()
+	if err := ring.Add(agent.AddedKey{PrivateKey: clientPriv}); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp("", "drh-ag-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(dir, "agent.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: sockPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	time.AfterFunc(0, func() {
+		defer wg.Done()
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			c := conn
+			time.AfterFunc(0, func() {
+				defer wg.Done()
+				if serr := agent.ServeAgent(ring, c); serr != nil {
+					closeTestQuiet(c)
+					return
+				}
+				closeTestQuiet(c)
+			})
+		}
+	})
+	t.Cleanup(func() {
+		closeTestQuiet(ln)
+		wg.Wait()
+		removeAllTestQuiet(dir)
+	})
+	return sockPath
+}
+
+func handleOneExecRequest(channel ssh.Channel, req *ssh.Request) bool {
+	if req.Type != "exec" {
+		if req.WantReply {
+			replyReqQuiet(req, false)
+		}
+		return false
+	}
+	if req.WantReply {
+		replyReqQuiet(req, true)
+	}
+	var code uint32
+	if parseExecCommand(req.Payload) == "drher fail" {
+		code = 7
+	}
+	sendExitStatusQuiet(channel, code)
+	return true
+}
+
+func serveOneExecChannel(ctx context.Context, ch ssh.NewChannel) {
+	channel, reqs, err := ch.Accept()
+	if err != nil {
+		return
+	}
+	defer closeTestQuiet(channel)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case req, ok := <-reqs:
+			if !ok {
+				return
+			}
+			if handleOneExecRequest(channel, req) {
+				return
+			}
+		}
+	}
+}
+
+func serveBridgeSSHConn(ctx context.Context, rawConn net.Conn, srvCfg *ssh.ServerConfig, wg *sync.WaitGroup) {
+	sc, chans, reqs, herr := ssh.NewServerConn(rawConn, srvCfg)
+	if herr != nil {
+		closeTestQuiet(rawConn)
+		return
+	}
+	wg.Add(1)
+	time.AfterFunc(0, func() {
+		defer wg.Done()
+		ssh.DiscardRequests(reqs)
+	})
+	defer closeTestQuiet(sc)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case newCh, ok := <-chans:
+			if !ok {
+				return
+			}
+			if newCh.ChannelType() != "session" {
+				rejectChanQuiet(newCh)
+				continue
+			}
+			serveOneExecChannel(ctx, newCh)
+		}
+	}
+}
+
+func newBridgeServerConfig(t *testing.T) (*ssh.ServerConfig, ssh.Signer, ed25519.PrivateKey) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPub, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshClientPub, err := ssh.NewPublicKey(clientPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(c ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permissions, error) {
+			if c.User() == "alice" && string(pub.Marshal()) == string(sshClientPub.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return &ssh.Permissions{}, errors.New("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	return srvCfg, hostSigner, clientPriv
+}
+
+func trustBridgeHostKey(t *testing.T, tcpAddr *net.TCPAddr, hostSigner ssh.Signer) string {
+	t.Helper()
+	trustDir, err := os.MkdirTemp("", "drh-tr-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(trustDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { removeAllTestQuiet(trustDir) })
+	ownPath := filepath.Join(trustDir, "known_hosts")
+	trust, err := OpenTrust(ownPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt := Target{Name: "127.0.0.1", User: "alice", Host: "127.0.0.1", Port: uint16(tcpAddr.Port)}
+	verify, _, err := trust.HostKeys(tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, ok := errors.AsType[*UnknownHost](verify(tgt.Address(), tcpAddr, hostSigner.PublicKey()))
+	if !ok {
+		t.Fatal("expected UnknownHost offer")
+	}
+	if err := trust.Accept(offer); err != nil {
+		t.Fatal(err)
+	}
+	return ownPath
+}
+
+func startBridgeSSHFixture(t *testing.T) bridgeSSHFixture {
+	t.Helper()
+	srvCfg, hostSigner, clientPriv := newBridgeServerConfig(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	time.AfterFunc(0, func() {
+		defer wg.Done()
+		for {
+			tc, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			rawConn := tc
+			time.AfterFunc(0, func() {
+				defer wg.Done()
+				serveBridgeSSHConn(ctx, rawConn, srvCfg, &wg)
+			})
+		}
+	})
+	t.Cleanup(func() {
+		closeTestQuiet(ln)
+		wg.Wait()
+	})
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatal("expected TCPAddr")
+	}
+	return bridgeSSHFixture{
+		addr:      "alice@127.0.0.1:" + strconv.Itoa(tcpAddr.Port),
+		trustPath: trustBridgeHostKey(t, tcpAddr, hostSigner),
+		agentSock: startTestSSHAgent(t, clientPriv),
+	}
+}
+
+func TestRunRemoteCommandZeroAndNonZeroExitOverSSH(t *testing.T) {
+	t.Setenv("PATH", "")
+	fx := startBridgeSSHFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := RunRemoteCommand(ctx, BridgeSpec{
+		RawDest:      fx.addr,
+		OwnTrustPath: fx.trustPath,
+		AgentSocket:  fx.agentSock,
+		RemoteCmd:    "drher stop",
+	}); err != nil {
+		t.Fatalf("RunRemoteCommand(exit 0) = %v, want nil", err)
+	}
+
+	failErr := RunRemoteCommand(ctx, BridgeSpec{
+		RawDest:      fx.addr,
+		OwnTrustPath: fx.trustPath,
+		AgentSocket:  fx.agentSock,
+		RemoteCmd:    "drher fail",
+	})
+	exitErr, ok := errors.AsType[*ssh.ExitError](failErr)
+	if !ok || exitErr.ExitStatus() != 7 {
+		t.Fatalf("RunRemoteCommand(exit 7) = %v, want *ssh.ExitError status 7", failErr)
+	}
+}
