@@ -1,0 +1,27 @@
+//go:build !linux && !windows
+
+package machine
+
+import (
+	"os"
+	"syscall"
+)
+
+func isPrivateOwnerOnlyFile(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	return int(stat.Uid) == os.Getuid() && info.Mode().Perm()&0o077 == 0
+}
+
+func isRootOrSelfReadableFile(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	return stat.Uid == 0 || int(stat.Uid) == os.Getuid()
+}

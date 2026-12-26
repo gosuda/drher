@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-
 )
 
 type Target struct {
@@ -249,6 +248,9 @@ func (r Resolver) release(ctx context.Context) (opensshRelease, error) {
 func parseRelease(banner string) (opensshRelease, error) {
 	line, _, _ := strings.Cut(strings.TrimSpace(banner), "\n")
 	version, named := strings.CutPrefix(line, "OpenSSH_")
+	if named {
+		version, _ = strings.CutPrefix(version, "for_Windows_")
+	}
 	majorText, rest, dotted := strings.Cut(version, ".")
 	end := strings.IndexFunc(rest, func(r rune) bool { return r < '0' || r > '9' })
 	if end < 0 {

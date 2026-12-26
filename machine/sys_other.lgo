@@ -11,14 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
 
 type identityStat struct {
-	mode os.FileMode
+	info os.FileInfo
 }
 
 func isAgentUnavailable(err error) bool {
@@ -54,7 +53,7 @@ func readIdentityFile(path string) ([]byte, identityStat, error) {
 	if err != nil {
 		return nil, identityStat{}, &IdentityError{path, err}
 	}
-	st := identityStat{mode: info.Mode()}
+	st := identityStat{info: info}
 	if !info.Mode().IsRegular() || info.Size() > maxIdentity {
 		return nil, st, &IdentityError{path, errIdentity}
 	}
@@ -71,7 +70,7 @@ func readIdentityFile(path string) ([]byte, identityStat, error) {
 }
 
 func ownerOnly(path string, stat identityStat) error {
-	if runtime.GOOS != "windows" && stat.mode.Perm()&0o077 != 0 {
+	if stat.info == nil || !isPrivateOwnerOnlyFile(stat.info) {
 		return &IdentityError{path, os.ErrPermission}
 	}
 	return nil
@@ -86,10 +85,7 @@ func checkedConfig(path string) (string, error) {
 	file := os.Open(path)?
 	defer file.Close()?
 	info := file.Stat()?
-	if !info.Mode().IsRegular() {
-		return "", os.ErrPermission
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o022 != 0 {
+	if !info.Mode().IsRegular() || !isRootOrSelfReadableFile(info) {
 		return "", os.ErrPermission
 	}
 	if info.Size() > configLimit {

@@ -1,0 +1,105 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/gosuda/drher/wire"
+)
+
+type termRawState struct {
+	mode uint32
+}
+
+func ignoreBrokenPipe() {}
+
+func notifyDaemonSignals(parent context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(parent, os.Interrupt)
+}
+
+func notifyWinch(_ chan<- os.Signal, _ bool) func() {
+	return func() {}
+}
+
+func asTerminalFile(rw any) (*os.File?, bool) {
+	if rw == nil {
+		return nil, false
+	}
+	f, ok := rw.(*os.File)
+	if !ok {
+		return nil, false
+	}
+	var mode uint32
+	err := windows.GetConsoleMode(windows.Handle(f.Fd()), &mode)
+	return f, err == nil
+}
+
+func attachTermSize(outFile *os.File?, isTTY bool) wire.Size {
+	if !isTTY || outFile == nil {
+		return defaultPaneSize()
+	}
+	var info windows.ConsoleScreenBufferInfo
+	if err := windows.GetConsoleScreenBufferInfo(windows.Handle(outFile.Fd()), &info); err != nil {
+		return defaultPaneSize()
+	}
+	cols := int(info.Window.Right) - int(info.Window.Left) + 1
+	rows := int(info.Window.Bottom) - int(info.Window.Top) + 1
+	if cols <= 0 || rows <= 0 {
+		return defaultPaneSize()
+	}
+	return wire.Size{Columns: uint16(cols), Rows: uint16(rows)}
+}
+
+func enterAttachRaw(f *os.File) (termRawState, error) {
+	h := windows.Handle(f.Fd())
+	var orig uint32
+	if err := windows.GetConsoleMode(h, &orig); err != nil {
+		return termRawState{}, err
+	}
+	raw := (orig &^ (windows.ENABLE_ECHO_INPUT | windows.ENABLE_LINE_INPUT | windows.ENABLE_PROCESSED_INPUT)) | windows.ENABLE_VIRTUAL_TERMINAL_INPUT
+	if err := windows.SetConsoleMode(h, raw); err != nil {
+		return termRawState{}, err
+	}
+	return termRawState{mode: orig}, nil
+}
+
+func restoreAttachRaw(f *os.File, orig termRawState) {
+	if err := windows.SetConsoleMode(windows.Handle(f.Fd()), orig.mode); err != nil {
+		return
+	}
+}
+
+func enterAttachOutput(outFile *os.File?, isTTY bool) func() {
+	if !isTTY || outFile == nil {
+		return func() {}
+	}
+	h := windows.Handle(outFile.Fd())
+	var orig uint32
+	if err := windows.GetConsoleMode(h, &orig); err != nil {
+		return func() {}
+	}
+	vtMode := orig | windows.ENABLE_PROCESSED_OUTPUT | windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
+	if err := windows.SetConsoleMode(h, vtMode); err != nil {
+		return func() {}
+	}
+	return func() {
+		if err := windows.SetConsoleMode(h, orig); err != nil {
+			return
+		}
+	}
+}
+
+func pumpAttachFileInput(ctx context.Context, stdin io.Reader, _ *os.File, out chan<- []byte) {
+	pumpGenericAttachReader(ctx, stdin, out)
+}
+
+func pumpConnectFileInput(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, stdin *os.File) {
+	pumpGenericConnectReader(ctx, conn, uconn, stdin)
+}

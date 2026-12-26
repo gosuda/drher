@@ -1,0 +1,36 @@
+//go:build !linux && !windows
+
+package runtime
+
+import (
+	"errors"
+	"os"
+	"syscall"
+)
+
+func verifyRuntimeDirOwner(info os.FileInfo, dir string) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() {
+		return ErrSocketDenied
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		os.Chmod(dir, privateDirPerm)?
+	}
+	return nil
+}
+
+func openLockedTokenSlot(lockPath string) (*os.File?, bool, error) {
+	lf := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, privateFilePerm)?
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		cErr := lf.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, false, cErr
+		}
+		return nil, false, errors.Join(err, cErr)
+	}
+	return lf, true, nil
+}
+
+func unlockTokenFile(f *os.File) error {
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+}

@@ -90,14 +90,15 @@ func runStreamedAttachSession(peer *client.Peer, spec attachSessionSpec, paneID,
 	sz := attachTermSize(outFile, isOutTTY)
 
 	if isInTTY && inFile != nil {
-		inFD := int(inFile.Fd())
-		orig, rerr := enterAttachRaw(inFD)
+		orig, rerr := enterAttachRaw(inFile)
 		if rerr != nil {
 			return diagnostic{ExitFailed, "Failed", "cannot configure terminal"}
 		}
-		defer restoreAttachRaw(inFD, orig)
+		defer restoreAttachRaw(inFile, orig)
 	}
 	if isOutTTY {
+		restoreOut := enterAttachOutput(outFile, isOutTTY)
+		defer restoreOut()
 		writeStringQuiet(spec.out.stdout, "\x1b[?1049h\x1b[?25l\x1b[2J")
 		defer writeStringQuiet(spec.out.stdout, "\x1b[0m\x1b[?25h\x1b[?1049l")
 	}
