@@ -448,3 +448,4 @@ func supervisorCommand(r Resolver, args []string, pipes linkPipes) *exec.Cmd {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd
 }
+

@@ -553,3 +553,4 @@ func (a *App) scheduleAsyncResize(ctx context.Context, paneID uint64, wantSize w
 		a.applyOwnedSizeLease(ctx, paneID)
 	})
 }
+

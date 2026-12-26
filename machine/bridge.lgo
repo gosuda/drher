@@ -105,7 +105,7 @@ func ConnectBridge(ctx context.Context, spec BridgeSpec) (io.ReadWriteCloser, er
 	stopCancel := context.AfterFunc(ctx, func() {
 		defer cancelWG.Done()
 		cancelCloseErr = netConn.Close()
-	} )
+	})
 	stream, setupErr := setupSSHBridge(bridgeDialArgs{
 		netConn:   netConn,
 		addr:      target.Address(),

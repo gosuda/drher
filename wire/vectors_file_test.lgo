@@ -820,7 +820,7 @@ func scopeEnc(sv ScopeView) (ScopeEnc, error) {
 	for pk := range sv.AllParks() {
 		sc.Parks = append(sc.Parks, pk)
 	}
-	return sc
+	return sc, nil
 }
 
 func projectEnc(pv ProjectView) (ProjectEnc, error) {

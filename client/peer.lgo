@@ -535,3 +535,4 @@ func (p *Peer) WaitPicture(ctx context.Context, paneID uint64) (WatchedPane, err
 		}
 	}
 }
+
