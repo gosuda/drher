@@ -1,0 +1,71 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/wire"
+)
+
+type failingCloseStream struct {
+	ctx     context.Context
+	unblock chan struct{}
+	once    sync.Once
+}
+
+func (f *failingCloseStream) Read(_ []byte) (int, error) {
+	select {
+	case <-f.unblock:
+	case <-f.ctx.Done():
+	}
+	return 0, io.ErrClosedPipe
+}
+
+func (f *failingCloseStream) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func (f *failingCloseStream) Close() error {
+	f.once.Do(func() {
+		close(f.unblock)
+	})
+	return errors.New("transport close error")
+}
+
+func TestTimedPeerReaderConcurrentTimeoutAndCloseHasNoRace(t *testing.T) {
+	for range 20 {
+		stream := &failingCloseStream{
+			ctx:     t.Context(),
+			unblock: make(chan struct{}),
+		}
+		t0 := time.Unix(1_700_000_000, 0)
+		tpr := &timedPeerReader{
+			conn:              stream,
+			clock:             func() time.Time { return t0 },
+			handshake:         true,
+			handshakeDeadline: t0.Add(2 * time.Millisecond),
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		time.AfterFunc(0, func() {
+			defer wg.Done()
+			var buf [16]byte
+			_, err := tpr.Read(buf[:])
+			if err != nil && !errors.Is(err, wire.ErrFrameTimeout) && !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("unexpected Read error: %v", err)
+			}
+		})
+		time.AfterFunc(time.Millisecond, func() {
+			defer wg.Done()
+			tpr.closeConnQuiet()
+		})
+		wg.Wait()
+		if err := tpr.closeConn(); err == nil {
+			t.Fatal("expected cached transport close error")
+		}
+	}
+}

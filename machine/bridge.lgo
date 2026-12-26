@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -27,10 +28,22 @@ type sshBridgeStream struct {
 	stdout    io.Reader
 	sess      *ssh.Session
 	sshClient *ssh.Client
-	netConn   net.Conn
 	signers   *IdentitySet
+	stdinOnce sync.Once
+	stdinErr  error
 	closeOnce sync.Once
 	closeErr  error
+}
+
+func isBenignBridgeCloseErr(err error) bool {
+	return err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)
+}
+
+func cleanBridgeCloseErr(err error) error {
+	if isBenignBridgeCloseErr(err) {
+		return nil
+	}
+	return err
 }
 
 func (b *sshBridgeStream) Read(p []byte) (int, error) {
@@ -42,17 +55,19 @@ func (b *sshBridgeStream) Write(p []byte) (int, error) {
 }
 
 func (b *sshBridgeStream) CloseWrite() error {
-	return b.stdin.Close()
+	b.stdinOnce.Do(func() {
+		b.stdinErr = cleanBridgeCloseErr(b.stdin.Close())
+	})
+	return b.stdinErr
 }
 
 func (b *sshBridgeStream) Close() error {
 	b.closeOnce.Do(func() {
-		e1 := b.stdin.Close()
-		e2 := b.sess.Close()
-		e3 := b.sshClient.Close()
-		e4 := b.netConn.Close()
-		e5 := b.signers.Close()
-		b.closeErr = errors.Join(e1, e2, e3, e4, e5)
+		e1 := b.CloseWrite()
+		e2 := cleanBridgeCloseErr(b.sess.Close())
+		e3 := cleanBridgeCloseErr(b.sshClient.Close())
+		e4 := b.signers.Close()
+		b.closeErr = errors.Join(e1, e2, e3, e4)
 	})
 	return b.closeErr
 }
@@ -104,7 +119,7 @@ func ConnectBridge(ctx context.Context, spec BridgeSpec) (io.ReadWriteCloser, er
 	cancelWG.Add(1)
 	stopCancel := context.AfterFunc(ctx, func() {
 		defer cancelWG.Done()
-		cancelCloseErr = netConn.Close()
+		cancelCloseErr = cleanBridgeCloseErr(netConn.Close())
 	})
 	stream, setupErr := setupSSHBridge(bridgeDialArgs{
 		netConn:   netConn,
@@ -118,10 +133,10 @@ func ConnectBridge(ctx context.Context, spec BridgeSpec) (io.ReadWriteCloser, er
 		cancelWG.Wait()
 	}
 	if setupErr != nil {
-		return nil, finishBridgeError(ctx, cancelled, errors.Join(setupErr, cancelCloseErr, signers.Close()))
+		return nil, finishBridgeError(ctx, cancelled, errors.Join(setupErr, cancelCloseErr))
 	}
 	if cancelled {
-		return nil, finishBridgeError(ctx, true, errors.Join(stream.Close(), cancelCloseErr, signers.Close()))
+		return nil, finishBridgeError(ctx, true, errors.Join(stream.Close(), cancelCloseErr))
 	}
 	return stream, nil
 }
@@ -137,13 +152,18 @@ func finishBridgeError(ctx context.Context, cancelled bool, cause error) error {
 }
 
 func setupSSHBridge(args bridgeDialArgs) (io.ReadWriteCloser, error) {
-	errdefer args.signers.Close()?
-	errdefer args.netConn.Close()?
-	cc, chans, reqs := ssh.NewClientConn(args.netConn, args.addr, args.cfg)?
-	return startBridgeSession(ssh.NewClient(cc, chans, reqs), args.netConn, args.signers, args.remoteCmd)
+	cc, chans, reqs, err := ssh.NewClientConn(args.netConn, args.addr, args.cfg)
+	if err != nil {
+		return nil, errors.Join(err, cleanBridgeCloseErr(args.netConn.Close()), args.signers.Close())
+	}
+	stream, serr := startBridgeSession(ssh.NewClient(cc, chans, reqs), args.signers, args.remoteCmd)
+	if serr != nil {
+		return nil, errors.Join(serr, args.signers.Close())
+	}
+	return stream, nil
 }
 
-func startBridgeSession(sshClient *ssh.Client, netConn net.Conn, signers *IdentitySet, remoteCmd string) (io.ReadWriteCloser, error) {
+func startBridgeSession(sshClient *ssh.Client, signers *IdentitySet, remoteCmd string) (io.ReadWriteCloser, error) {
 	errdefer sshClient.Close()?
 	sess := sshClient.NewSession()?
 	errdefer sess.Close()?
@@ -156,7 +176,6 @@ func startBridgeSession(sshClient *ssh.Client, netConn net.Conn, signers *Identi
 		stdout:    stdout,
 		sess:      sess,
 		sshClient: sshClient,
-		netConn:   netConn,
 		signers:   signers,
 	}, nil
 }
@@ -167,7 +186,7 @@ func RunRemoteCommand(ctx context.Context, spec BridgeSpec) error {
 	stream := ConnectBridge(ctx, spec)?
 	bs, ok := stream.(*sshBridgeStream)
 	if !ok {
-		return stream.Close()
+		return cleanBridgeCloseErr(stream.Close())
 	}
 	var cancelWG sync.WaitGroup
 	var cancelCloseErr error
@@ -176,7 +195,7 @@ func RunRemoteCommand(ctx context.Context, spec BridgeSpec) error {
 		defer cancelWG.Done()
 		cancelCloseErr = bs.Close()
 	})
-	inCloseErr := bs.stdin.Close()
+	inCloseErr := bs.CloseWrite()
 	_, drainErr := io.Copy(io.Discard, bs.stdout)
 	waitErr := bs.sess.Wait()
 	closeErr := bs.Close()

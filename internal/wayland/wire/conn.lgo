@@ -42,6 +42,16 @@ type EventHandler func(ReceivedEvent) error
 // and err == nil pauses flushing without retiring the connection.
 type SendFunc func(data []byte, fds []int) (n int, retry bool, err error)
 
+type sendStep struct {
+	n     int
+	retry bool
+	err   error
+}
+
+func packSendStep(n int, retry bool, err error) sendStep {
+	return sendStep{n: n, retry: retry, err: err}
+}
+
 // Conn binds one ObjectMap, one InQueue and one OutQueue to a single Wayland
 // transport lifetime. Any permanent send or protocol failure retires the
 // connection and discards its ObjectMap so callers reconnect with fresh state.
@@ -187,6 +197,15 @@ func (c *Conn) Request(obj uint32, opcode uint16, args []Value) error {
 	return nil
 }
 
+func (c *Conn) retireAfterSendErr(sent int, sendErr error) error {
+	if sent > 0 {
+		if serr := c.out.Sent(sent); serr != nil {
+			return c.retire(errors.Join(sendErr, serr))
+		}
+	}
+	return c.retire(sendErr)
+}
+
 // Flush drains queued outbound requests through send until empty or retry.
 // Any permanent transport error retires the connection and discards ObjectMap.
 func (c *Conn) Flush(send SendFunc) error {
@@ -195,20 +214,20 @@ func (c *Conn) Flush(send SendFunc) error {
 	}
 	for !c.out.Empty() {
 		data, fds := c.out.Offer()
-		n, retry, err := send(data, fds)
-		if err != nil {
-			return c.retire(err)
+		step := packSendStep(send(data, fds))
+		if step.err != nil {
+			return c.retireAfterSendErr(step.n, step.err)
 		}
-		if retry && n == 0 {
+		if step.retry && step.n == 0 {
 			if err := c.out.Sent(0); err != nil {
 				return c.retire(err)
 			}
 			return nil
 		}
-		if n <= 0 {
-			return c.retire(&SizeError{Size: n})
+		if step.n <= 0 {
+			return c.retire(&SizeError{Size: step.n})
 		}
-		if err := c.out.Sent(n); err != nil {
+		if err := c.out.Sent(step.n); err != nil {
 			return c.retire(err)
 		}
 	}

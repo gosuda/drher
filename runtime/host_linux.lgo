@@ -63,7 +63,9 @@ type Host struct {
 	nextCmdPeer  uint64
 	activeCmdCnt int
 	stopping     bool
-	diagErr      error
+
+	diagMu  sync.Mutex
+	diagErr error
 
 	connWg      sync.WaitGroup
 	bgWg        sync.WaitGroup
@@ -77,9 +79,9 @@ func (h *Host) recordDiag(err error) {
 	if err == nil {
 		return
 	}
-	h.mu.Lock()
+	h.diagMu.Lock()
 	h.diagErr = err
-	h.mu.Unlock()
+	h.diagMu.Unlock()
 }
 
 // NewHost initializes a fresh Host instance ready to bind and serve.

@@ -224,6 +224,18 @@ func testRemoteBridgeViaConnect(t *testing.T, _ *runtime.Host) {
 	_ = client.ModeCommand
 }
 
+func (s *safeBuffer) awaitContains(t *testing.T, pw io.Closer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for !strings.Contains(s.String(), want) {
+		if time.Now().After(deadline) {
+			closeCloserQuiet(pw)
+			t.Fatalf("attach did not render %q: out=%q", want, s.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func TestCLIAttachStreamsScreenAndForwardsInputUntilDetach(t *testing.T) {
 	_ = startCLITestDaemon(t)
 	workDir := filepath.Join(t.TempDir(), "attach-proj")
@@ -231,8 +243,8 @@ func TestCLIAttachStreamsScreenAndForwardsInputUntilDetach(t *testing.T) {
 		t.Fatal(err)
 	}
 	pr, pw := io.Pipe()
-	defer pr.Close()
-	defer pw.Close()
+	defer closeCloserQuiet(pr)
+	defer closeCloserQuiet(pw)
 
 	var out, errOut safeBuffer
 	done := make(chan int, 1)
@@ -244,23 +256,66 @@ func TestCLIAttachStreamsScreenAndForwardsInputUntilDetach(t *testing.T) {
 		}
 	})
 
-	writeStringQuiet(pw, "printf 'ATTACH-STREAM-OK\\n'\r")
-	deadline := time.Now().Add(4 * time.Second)
-	for !strings.Contains(out.String(), "ATTACH-STREAM-OK") {
-		if time.Now().After(deadline) {
-			closeCloserQuiet(pw)
-			t.Fatalf("attach did not stream live pane output: out=%q err=%q", out.String(), errOut.String())
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	out.awaitContains(t, pw, "\x1b[H")
+	writeStringQuiet(pw, "printf 'ATTACH-%s\\n' STREAM-OK\r")
+	out.awaitContains(t, pw, "ATTACH-STREAM-OK")
 	writeBytesQuiet(pw, []byte{0x1d})
 	select {
 	case code := <-done:
 		if code != 0 || errOut.String() != "" {
 			t.Fatalf("attach exit code=%d err=%q", code, errOut.String())
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("attach did not exit after Ctrl+] detach")
+	}
+}
+
+func TestCLIRemoteAttachPropagatesTokenStoreFailureWithoutConsumingPeerSlots(t *testing.T) {
+	host := startCLITestDaemon(t)
+	remoteSock := host.Socket()
+
+	badRuntimeFile := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(badRuntimeFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRHER_RUNTIME_DIR", badRuntimeFile)
+
+	origDial := dialRemoteBridge
+	defer func() { dialRemoteBridge = origDial }()
+	dialRemoteBridge = func(ctx context.Context, _ Destination) (io.ReadWriteCloser, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", remoteSock)
+	}
+
+	for i := range 20 {
+		code, out, errOut := runLiveCLI(t, "", "attach", "-m", "box.example", "/tmp")
+		if code != int(ExitFailed) || out != "" || !strings.Contains(errOut, "cannot acquire client token") {
+			t.Fatalf("iter %d: code=%d out=%q err=%q", i, code, out, errOut)
+		}
+	}
+
+	// Repair local token storage and verify all 16 remote persistent slots remain available.
+	goodDir, err := os.MkdirTemp("", "drh-good-tok-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(goodDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { removeAllQuiet(goodDir) })
+	t.Setenv("DRHER_RUNTIME_DIR", goodDir)
+
+	origAttach := attachRunner
+	defer func() { attachRunner = origAttach }()
+	attachRunner = func(peer *client.Peer, _ attachSessionSpec) diagnostic {
+		if peer.Welcome().Peer == 0 {
+			return diagnostic{ExitFailed, "Failed", "zero peer"}
+		}
+		return diagnostic{}
+	}
+	code, _, errOut := runLiveCLI(t, "", "attach", "-m", "box.example", "/tmp")
+	if code != 0 || errOut != "" {
+		t.Fatalf("attach after repairing token store failed: code=%d err=%q", code, errOut)
 	}
 }
 

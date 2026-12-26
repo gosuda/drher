@@ -41,6 +41,12 @@ func (r *timedPeerReader) closeConn() error {
 	return r.closeErr
 }
 
+func (r *timedPeerReader) closeConnQuiet() {
+	if err := r.closeConn(); err != nil {
+		return
+	}
+}
+
 func (r *timedPeerReader) activeDeadline() (time.Time, bool) {
 	if r.handshake {
 		return r.handshakeDeadline, true
@@ -95,9 +101,7 @@ func (r *timedPeerReader) readWithTimer(p []byte, rem time.Duration, active bool
 	}
 	timer := time.AfterFunc(rem, func() {
 		r.timedOut.Store(true)
-		if cerr := r.closeConn(); cerr != nil {
-			r.closeErr = cerr
-		}
+		r.closeConnQuiet()
 	})
 	n, err := r.conn.Read(p)
 	stopped := timer.Stop()
@@ -205,9 +209,7 @@ func dialNegotiate(ctx context.Context, tpr *timedPeerReader, hello *wire.Hello)
 	cancelWG.Add(1)
 	stopCancel := context.AfterFunc(ctx, func() {
 		defer cancelWG.Done()
-		if cerr := tpr.closeConn(); cerr != nil {
-			tpr.closeErr = cerr
-		}
+		tpr.closeConnQuiet()
 	})
 	rd := wire.NewTimedReader(tpr, tpr.clock)
 	tpr.rd = rd
@@ -335,9 +337,7 @@ func (p *Peer) failWith(cause error) {
 	p.mu.Unlock()
 
 	p.stopWriter(true)
-	if cerr := p.tpr.closeConn(); cerr != nil {
-		p.tpr.closeErr = cerr
-	}
+	p.tpr.closeConnQuiet()
 	p.fireClose()
 	for _, call := range waiters {
 		deliverCall(call, callOutcome{err: cause})
@@ -535,4 +535,3 @@ func (p *Peer) WaitPicture(ctx context.Context, paneID uint64) (WatchedPane, err
 		}
 	}
 }
-

@@ -164,6 +164,13 @@ func (lp *livePane) wakeFlush() {
 	}
 }
 
+func (lp *livePane) recordFlushDiag(err error) {
+	if err == nil || errors.Is(err, vt.ErrPaneWriterClosed) {
+		return
+	}
+	lp.host.recordDiag(err)
+}
+
 func (lp *livePane) onOSC7501(body string) {
 	rep, err := agent.ParseOSC7501(body)
 	if err != nil {
@@ -320,9 +327,7 @@ func (lp *livePane) flushPTYLoop() {
 }
 
 func (lp *livePane) drainFrontQueuedInputLocked(pi pendingInput) bool {
-	if ferr := lp.adapter.FlushWritesBefore(pi.seq, lp.pty.WriteOnce); ferr != nil {
-		lp.host.recordDiag(ferr)
-	}
+	lp.recordFlushDiag(lp.adapter.FlushWritesBefore(pi.seq, lp.pty.WriteOnce))
 	if lp.adapter.HasWriteBefore(pi.seq) {
 		return false
 	}
@@ -361,9 +366,7 @@ func (lp *livePane) drainWriteQueueLocked() {
 			return
 		}
 	}
-	if ferr := lp.adapter.FlushWrites(lp.pty.WriteOnce); ferr != nil {
-		lp.host.recordDiag(ferr)
-	}
+	lp.recordFlushDiag(lp.adapter.FlushWrites(lp.pty.WriteOnce))
 }
 
 func (lp *livePane) popFrontInputLocked() {

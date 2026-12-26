@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -81,20 +82,26 @@ func closeCloserQuiet(c io.Closer) {
 	}
 }
 
+func mapTokenStoreError(err error) diagnostic {
+	if errors.Is(err, runtime.ErrSocketDenied) || errors.Is(err, os.ErrPermission) {
+		return diagnostic{ExitDenied, "Denied", "permission denied"}
+	}
+	return diagnostic{ExitFailed, "Failed", "cannot acquire client token"}
+}
+
 func acquirePersistentToken(dest Destination, affinity string) (wire.Token, func(), diagnostic) {
 	if affinity == "" {
 		affinity = persistentAffinityPrefix(dest)
 	}
-	if dir, err := runtime.DefaultRuntimeDir(); err == nil {
-		if acquired, aerr := runtime.AcquireClientToken(dir, affinity); aerr == nil {
-			return acquired.Token(), acquired.Release, diagnostic{}
-		}
-	}
-	tok, err := runtime.RandomToken()
+	dir, err := runtime.DefaultRuntimeDir()
 	if err != nil {
-		return wire.Token{}, func() {}, diagnostic{ExitFailed, "Failed", "cannot load client token"}
+		return wire.Token{}, func() {}, mapTokenStoreError(err)
 	}
-	return tok, func() {}, diagnostic{}
+	acquired, err := runtime.AcquireClientToken(dir, affinity)
+	if err != nil {
+		return wire.Token{}, func() {}, mapTokenStoreError(err)
+	}
+	return acquired.Token(), acquired.Release, diagnostic{}
 }
 
 func openTargetStream(ctx context.Context, dest Destination) (io.ReadWriteCloser, diagnostic) {

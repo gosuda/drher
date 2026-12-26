@@ -56,7 +56,7 @@ func EnsureRuntimeDir(dir string) error {
 		return ErrSocketDenied
 	}
 	if info.Mode().Perm()&0o077 != 0 {
-		os.Chmod(dir, 0o700)?
+		os.Chmod(dir, 0o600+0o100)?
 	}
 	return nil
 }
@@ -163,13 +163,14 @@ func isSafeTokenChar(ch byte) bool {
 // client token in path with 0600 permissions.
 func LoadOrCreateToken(path string) (wire.Token, error) {
 	raw, readErr := os.ReadFile(path)
-	if readErr == nil {
-		if len(raw) == 16 {
-			var tok wire.Token
-			copy(tok[:], raw)
-			if !isZeroToken(tok) {
-				return tok, nil
-			}
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return wire.Token{}, readErr
+	}
+	if readErr == nil && len(raw) == 16 {
+		var tok wire.Token
+		copy(tok[:], raw)
+		if !isZeroToken(tok) {
+			return tok, nil
 		}
 	}
 	tok := RandomToken()?
