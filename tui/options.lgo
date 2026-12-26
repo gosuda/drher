@@ -1,0 +1,11 @@
+package tui
+
+import "os"
+
+// Options configures an interactive TUI attachment session.
+type Options struct {
+	TargetLabel   string
+	InitialFolder string
+	Stdin         *os.File?
+	Stdout        *os.File?
+}

@@ -16,24 +16,6 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
-const (
-	MaxHostWindow         = 64
-	MaxPersistentPeers    = 16
-	MaxActiveCommandPeers = 8
-	LeaseDuration         = 30 * time.Second
-	CommandIdleTimeout    = 10 * time.Second
-	CommandMaxLifetime    = 120 * time.Second
-	WriteProgressTimeout  = 5 * time.Second
-)
-
-// Config configures a Host instance.
-type Config struct {
-	RuntimeDir   string
-	DefaultShell string
-	Env          []string
-	Limits       wire.Limits
-}
-
 type persistentSlot struct {
 	token     wire.Token
 	peerID    uint64

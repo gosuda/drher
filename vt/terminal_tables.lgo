@@ -39,7 +39,7 @@ const (
 	pageQuantum           = 4096
 	maxPageRows           = math.MaxUint16 // G/size.zig CellCountInt
 	maxCount              = math.MaxUint16 // StyleCountInt and HyperlinkCountInt
-	maxBytes              = math.MaxUint32 // G/size.zig:8 max_page_size; GraphemeBytesInt, StringBytesInt
+	maxBytes              = int(min(uint64(math.MaxUint32), uint64(math.MaxInt))) // G/size.zig:8 max_page_size
 	linkCarryMin          = 32             // G/PageList.zig:4904 hyperlink_set_carry_min
 	growHints             = 3              // G/PageList.zig:4673 grow_hint_pages
 )

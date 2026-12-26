@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const undefinedGroupFlag = 1 << 31
+const undefinedGroupFlag = 1 << 30
 
 func groupFailures(err error) int {
 	if err == nil {

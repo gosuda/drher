@@ -36,14 +36,6 @@ type loopChans struct {
 	escTimer *time.Timer
 }
 
-// Options configures an interactive TUI attachment session.
-type Options struct {
-	TargetLabel   string
-	InitialFolder string
-	Stdin         *os.File?
-	Stdout        *os.File?
-}
-
 // IsTerminal reports whether f refers to a live character terminal device.
 func IsTerminal(f *os.File?) bool {
 	if f == nil {
@@ -553,4 +545,3 @@ func (a *App) scheduleAsyncResize(ctx context.Context, paneID uint64, wantSize w
 		a.applyOwnedSizeLease(ctx, paneID)
 	})
 }
-

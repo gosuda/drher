@@ -1,0 +1,20 @@
+//go:build !linux
+
+package tailnet
+
+import (
+	"context"
+	"errors"
+)
+
+// Read reports Absent on non-Linux hosts where the Linux Peercred LocalAPI
+// socket transport is unavailable, honoring caller cancellation first.
+func Read(ctx context.Context, _ string) (Status, error) {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return Status{}, newError(TimedOut, deadlinePassed)
+		}
+		return Status{}, newError(Canceled, callerCanceled)
+	}
+	return Status{}, newError(Absent, socketMissing)
+}

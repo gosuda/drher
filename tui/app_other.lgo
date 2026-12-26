@@ -1,0 +1,21 @@
+//go:build !linux
+
+package tui
+
+import (
+	"context"
+	"errors"
+	"os"
+
+	"github.com/gosuda/drher/client"
+)
+
+// IsTerminal reports false on non-Linux hosts so attach streams ANSI frames cleanly.
+func IsTerminal(_ *os.File?) bool {
+	return false
+}
+
+// Run returns an error if invoked directly on a non-Linux host.
+func Run(_ context.Context, _ *client.Peer, _ Options) error {
+	return errors.New("tui: raw terminal ioctl requires Linux")
+}

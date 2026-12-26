@@ -1,0 +1,78 @@
+//go:build !linux
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/gosuda/drher/wire"
+)
+
+var ErrUnsupportedOS = errors.New("runtime: local host daemon requires Linux; pass -m [user@]host[:port] to target a remote Linux host")
+
+// Host represents the local drher multiplexer daemon (Linux-only).
+type Host struct {
+	dir string
+}
+
+func NewHost(_ Config) (*Host, error) {
+	return &Host{}, ErrUnsupportedOS
+}
+
+func (h *Host) Serve(_ context.Context) error {
+	_ = h
+	return ErrUnsupportedOS
+}
+
+func RequestStop(_ context.Context, _ string) error {
+	return ErrUnsupportedOS
+}
+
+// DefaultRuntimeDir returns the per-user state directory for persistent remote
+// client tokens on non-Linux hosts.
+func DefaultRuntimeDir() (string, error) {
+	if custom := strings.TrimSpace(os.Getenv("DRHER_RUNTIME_DIR")); custom != "" {
+		return filepath.Abs(custom)
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "drher"), nil
+	}
+	return filepath.Join(os.TempDir(), "drher"), nil
+}
+
+func EnsureRuntimeDir(dir string) error {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return ErrBadRuntime
+	}
+	os.MkdirAll(dir, privateDirPerm)?
+	info := os.Stat(dir)?
+	if !info.IsDir() {
+		return ErrBadRuntime
+	}
+	return nil
+}
+
+type TokenLease struct {
+	token wire.Token
+}
+
+func (l *TokenLease) Token() wire.Token {
+	return l.token
+}
+
+func (l *TokenLease) Release() {
+	_ = l
+}
+
+func AcquireClientToken(dir, prefix string) (*TokenLease, error) {
+	EnsureRuntimeDir(dir)?
+	tokensDir := filepath.Join(dir, "tokens")
+	os.MkdirAll(tokensDir, privateDirPerm)?
+	tokPath := filepath.Join(tokensDir, sanitizeTokenPrefix(prefix)+"-00.token")
+	tok := LoadOrCreateToken(tokPath)?
+	return &TokenLease{token: tok}, nil
+}
