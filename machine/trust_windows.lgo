@@ -16,10 +16,10 @@ import (
 )
 
 const (
-	trustPlatformKind       = "windows"
-	windowsTrustDirPerm     = 0o700
-	windowsTrustFilePerm    = 0o600
-	winErrSharingViolation  = syscall.Errno(32)
+	trustPlatformKind      = "windows"
+	windowsTrustDirPerm    = 0o700
+	windowsTrustFilePerm   = 0o600
+	winErrSharingViolation = syscall.Errno(32)
 )
 
 func (t *Trust) Accept(offer const *UnknownHost) error {
@@ -35,18 +35,18 @@ func (t *Trust) Accept(offer const *UnknownHost) error {
 		return &TrustError{err}
 	}
 	t.checkWindowsStoreAlias()?
-	lockFile := openExclusiveWindowsTrustLock(t.own + ".lock")?
-	defer lockFile.Close()?
+	lockHandle := openExclusiveWindowsTrustLockHandle(t.own + ".lock")?
+	defer syscall.CloseHandle(lockHandle)?
 	return t.acceptWindowsUnderLock(target, key)
 }
 
-func openExclusiveWindowsTrustLock(lockPath string) (*os.File, error) {
+func openExclusiveWindowsTrustLockHandle(lockPath string) (syscall.Handle, error) {
 	if info, err := os.Lstat(lockPath); err == nil && !info.Mode().IsRegular() {
-		return nil, &TrustError{os.ErrPermission}
+		return syscall.InvalidHandle, &TrustError{os.ErrPermission}
 	}
 	pathp, err := syscall.UTF16PtrFromString(lockPath)
 	if err != nil {
-		return nil, &TrustError{err}
+		return syscall.InvalidHandle, &TrustError{err}
 	}
 	h, err := syscall.CreateFile(
 		pathp,
@@ -59,15 +59,11 @@ func openExclusiveWindowsTrustLock(lockPath string) (*os.File, error) {
 	)
 	if err != nil {
 		if errors.Is(err, winErrSharingViolation) {
-			return nil, &TrustError{err}
+			return syscall.InvalidHandle, &TrustError{err}
 		}
-		return nil, &TrustError{&os.PathError{Op: "open", Path: lockPath, Err: err}}
+		return syscall.InvalidHandle, &TrustError{&os.PathError{Op: "open", Path: lockPath, Err: err}}
 	}
-	f := os.NewFile(uintptr(h), lockPath)
-	if f == nil {
-		return nil, &TrustError{errors.Join(os.ErrInvalid, syscall.CloseHandle(h))}
-	}
-	return f, nil
+	return h, nil
 }
 
 func (t *Trust) checkWindowsStoreAlias() error {
