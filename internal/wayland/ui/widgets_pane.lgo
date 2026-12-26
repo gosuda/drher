@@ -1,0 +1,357 @@
+package ui
+
+import (
+	"strconv"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+)
+
+type pixelSolveCtx struct {
+	gap       int
+	overrides map[[2]uint64]uint16
+	slots     []PixelPaneSlot
+	divs      []PixelSplitDivider
+}
+
+func (sc *pixelSolveCtx) resolveRatio(n client.NodeState, firstLeaf, secondLeaf uint64) int {
+	ratio := int(n.Ratio)
+	if sc.overrides != nil && firstLeaf != 0 && secondLeaf != 0 {
+		if ov, ok := sc.overrides[[2]uint64{firstLeaf, secondLeaf}]; ok && ov >= 1 && ov <= 9999 {
+			ratio = int(ov)
+		}
+	}
+	if ratio <= 0 || ratio >= 10000 {
+		return 5000
+	}
+	return ratio
+}
+
+func (sc *pixelSolveCtx) solveHorizontal(first, second client.NodeState, box Rect, ratio int) {
+	firstLeaf := firstNodeLeafPane(first)
+	secondLeaf := firstNodeLeafPane(second)
+	avail := max(box.W-sc.gap, 2)
+	w1 := max((avail*ratio)/10000, 1)
+	w2 := max(avail-w1, 1)
+	if firstLeaf != 0 && secondLeaf != 0 {
+		sc.divs = append(sc.divs, PixelSplitDivider{
+			FirstPane:  firstLeaf,
+			SecondPane: secondLeaf,
+			Axis:       0,
+			Ratio:      uint16(ratio),
+			X:          box.X + w1 - 2,
+			Y:          box.Y,
+			W:          sc.gap + 4,
+			H:          box.H,
+			SpanStart:  box.X,
+			SpanSize:   avail,
+		})
+	}
+	sc.solve(first, Rect{X: box.X, Y: box.Y, W: w1, H: box.H})
+	sc.solve(second, Rect{X: box.X + w1 + sc.gap, Y: box.Y, W: w2, H: box.H})
+}
+
+func (sc *pixelSolveCtx) solveVertical(first, second client.NodeState, box Rect, ratio int) {
+	firstLeaf := firstNodeLeafPane(first)
+	secondLeaf := firstNodeLeafPane(second)
+	avail := max(box.H-sc.gap, 2)
+	h1 := max((avail*ratio)/10000, 1)
+	h2 := max(avail-h1, 1)
+	if firstLeaf != 0 && secondLeaf != 0 {
+		sc.divs = append(sc.divs, PixelSplitDivider{
+			FirstPane:  firstLeaf,
+			SecondPane: secondLeaf,
+			Axis:       1,
+			Ratio:      uint16(ratio),
+			X:          box.X,
+			Y:          box.Y + h1 - 2,
+			W:          box.W,
+			H:          sc.gap + 4,
+			SpanStart:  box.Y,
+			SpanSize:   avail,
+		})
+	}
+	sc.solve(first, Rect{X: box.X, Y: box.Y, W: box.W, H: h1})
+	sc.solve(second, Rect{X: box.X, Y: box.Y + h1 + sc.gap, W: box.W, H: h2})
+}
+
+func (sc *pixelSolveCtx) solve(n client.NodeState, box Rect) {
+	if !n.Split {
+		if n.Pane != 0 && box.W > 0 && box.H > 0 {
+			sc.slots = append(sc.slots, PixelPaneSlot{Pane: n.Pane, X: box.X, Y: box.Y, W: box.W, H: box.H})
+		}
+		return
+	}
+	first := n.First
+	second := n.Second
+	if first == nil || second == nil {
+		return
+	}
+	ratio := sc.resolveRatio(n, firstNodeLeafPane(*first), firstNodeLeafPane(*second))
+	if n.Axis == 0 {
+		sc.solveHorizontal(*first, *second, box, ratio)
+		return
+	}
+	sc.solveVertical(*first, *second, box, ratio)
+}
+
+func paintPaneGrid(cv *Canvas, st GUIState, sel workspaceSelection, box Rect) ([]HitZone, []PixelPaneSlot, []PixelSplitDivider) {
+	th := st.theme()
+	if !sel.hasView {
+		emptyBox := RoundBox{X: box.X, Y: box.Y, W: box.W, H: box.H, Radius: 10, Thickness: 1}
+		cv.FillRoundedRect(emptyBox, th.Card)
+		cv.StrokeRoundedRect(emptyBox, th.Border)
+		cv.DrawText(
+			TextBox{X: box.X + 24, Y: box.Y + box.H/2 - 8, MaxW: box.W - 48},
+			"No open workspace project — launch with a folder argument",
+			th.Muted,
+		)
+		return nil, nil, nil
+	}
+	paneStates := make(map[uint64]client.PaneState, len(sel.pr.Panes))
+	for _, p := range sel.pr.Panes {
+		paneStates[p.ID] = p
+	}
+	var boxes []PixelPaneSlot
+	var divs []PixelSplitDivider
+	if st.LayoutIndex == 3 && st.FocusedPane != 0 {
+		boxes = []PixelPaneSlot{{Pane: st.FocusedPane, X: box.X, Y: box.Y, W: box.W, H: box.H}}
+	} else {
+		solver := pixelSolveCtx{gap: 8, overrides: st.DragOverrides}
+		solver.solve(sel.vw.Root, box)
+		boxes, divs = solver.slots, solver.divs
+	}
+	var hits []HitZone
+	for i := range boxes {
+		ps, _ := paneStates[boxes[i].Pane]
+		hits = append(hits, paintSinglePaneCard(cv, st, &boxes[i], ps)...)
+	}
+	paintSplitDividerGrips(cv, st, th, divs)
+	return hits, boxes, divs
+}
+
+func paintOneDividerGrip(cv *Canvas, div PixelSplitDivider, col ColorARGB, active bool) {
+	if div.Axis == 0 {
+		cx := div.X + div.W/2 - 1
+		if active {
+			cv.FillRoundedRect(RoundBox{X: cx, Y: div.Y + 4, W: 3, H: max(div.H-8, 8), Radius: 1}, col)
+			return
+		}
+		gripH := min(36, max(div.H-16, 8))
+		cv.FillRoundedRect(RoundBox{X: cx, Y: div.Y + (div.H-gripH)/2, W: 2, H: gripH, Radius: 1}, col)
+		return
+	}
+	cy := div.Y + div.H/2 - 1
+	if active {
+		cv.FillRoundedRect(RoundBox{X: div.X + 4, Y: cy, W: max(div.W-8, 8), H: 3, Radius: 1}, col)
+		return
+	}
+	gripW := min(36, max(div.W-16, 8))
+	cv.FillRoundedRect(RoundBox{X: div.X + (div.W-gripW)/2, Y: cy, W: gripW, H: 2, Radius: 1}, col)
+}
+
+func paintSplitDividerGrips(cv *Canvas, st GUIState, th GUITheme, divs []PixelSplitDivider) {
+	for _, div := range divs {
+		pair := [2]uint64{div.FirstPane, div.SecondPane}
+		active := st.ActiveDrag == pair
+		col := th.Border
+		if active {
+			col = th.Focus
+		} else if st.HoverDivider == pair {
+			col = th.Muted
+		}
+		paintOneDividerGrip(cv, div, col, active)
+	}
+}
+
+func paintPanePromptOverlay(cv *Canvas, slot *PixelPaneSlot, ps client.PaneState, th GUITheme) []HitZone {
+	by := slot.Y + slot.H - 38
+	barBox := RoundBox{X: slot.X + 6, Y: by, W: max(slot.W-12, 0), H: 30, Radius: 6, Thickness: 1}
+	cv.FillRoundedRect(barBox, th.Card)
+	cv.StrokeRoundedRect(barBox, th.NeedsYou)
+	q := ps.Agent.Prompt.Question
+	if q == "" {
+		q = "Approve agent action?"
+	}
+	cv.DrawText(TextBox{X: slot.X + 14, Y: by + 7, MaxW: max(slot.W-190, 20)}, "▲ "+q, th.NeedsYou)
+	ax := slot.X + slot.W - 164
+	aw := cv.DrawPill(PillBox{X: ax, Y: by + 4, PadX: 8, Bg: th.Done, Fg: RGBColor([3]uint8{10, 16, 12})}, "Approve")
+	rx := ax + aw + 6
+	rw := cv.DrawPill(PillBox{X: rx, Y: by + 4, PadX: 8, Bg: th.Alert, Fg: RGBColor([3]uint8{255, 255, 255})}, "Reject")
+	return []HitZone{
+		{X: ax, Y: by + 4, W: aw, H: 22, Kind: HitApprovePrompt, TargetID: slot.Pane},
+		{X: rx, Y: by + 4, W: rw, H: 22, Kind: HitRejectPrompt, TargetID: slot.Pane},
+	}
+}
+
+func paintSinglePaneCard(cv *Canvas, st GUIState, slot *PixelPaneSlot, ps client.PaneState) []HitZone {
+	th := st.theme()
+	focused := slot.Pane == st.FocusedPane
+	needsYou := agent.Label(ps.Agent.Label) == agent.NeedsYou && ps.Agent.Run != 0
+	border, thickness := th.Border, 1
+	if needsYou {
+		border, thickness = th.NeedsYou, 2
+	} else if focused {
+		border, thickness = th.Focus, 2
+	}
+	outerBox := RoundBox{X: slot.X, Y: slot.Y, W: slot.W, H: slot.H, Radius: 10, Thickness: thickness}
+	cv.FillRoundedRect(outerBox, th.Ground)
+	cv.FillRoundedRect(RoundBox{X: slot.X + 1, Y: slot.Y + 1, W: max(slot.W-2, 0), H: 28, Radius: 9}, th.Card)
+	cv.StrokeRoundedRect(outerBox, border)
+
+	hits := []HitZone{{X: slot.X, Y: slot.Y, W: slot.W, H: slot.H, Kind: HitFocusPane, TargetID: slot.Pane}}
+	title := "pane-" + strconv.FormatUint(slot.Pane&((1<<16)-1), 10)
+	cv.DrawText(TextBox{X: slot.X + 12, Y: slot.Y + 7, MaxW: max(slot.W-120, 40)}, title, th.Ink)
+
+	if ps.Agent.Run != 0 || ps.Status == 1 {
+		if pCol, pTxt := guiAgentBadge(ps.Agent, ps.Status, th); pTxt != "" {
+			cv.DrawPill(PillBox{X: slot.X + 92, Y: slot.Y + 4, PadX: 8, Bg: pCol, Fg: RGBColor([3]uint8{12, 14, 18})}, pTxt)
+		}
+	}
+	closeX := slot.X + slot.W - 34
+	cv.DrawPill(PillBox{X: closeX, Y: slot.Y + 4, PadX: 7, Bg: th.CardHover, Fg: th.Muted}, "x")
+	hits = append(hits, HitZone{X: closeX, Y: slot.Y + 4, W: 22, H: 22, Kind: HitParkPane, TargetID: slot.Pane})
+
+	promptH := 0
+	if needsYou && ps.Agent.Prompt.Serial != 0 && slot.H >= 96 && slot.W >= 200 {
+		promptH = 34
+		hits = append(hits, paintPanePromptOverlay(cv, slot, ps, th)...)
+	}
+	slot.TermX, slot.TermY = slot.X+10, slot.Y+34
+	availW, availH := max(slot.W-20, GlyphW), max(slot.H-42-promptH, GlyphH)
+	slot.TermCols, slot.TermRows = max(availW/GlyphW, 1), max(availH/GlyphH, 1)
+
+	if wp, ok := st.Screens[slot.Pane]; ok && wp.Ready {
+		paintTerminalGrid(cv, termGridSpec{
+			x0: slot.TermX, y0: slot.TermY, cols: slot.TermCols, rows: slot.TermRows, focused: focused,
+		}, wp.Screen, th)
+	} else {
+		cv.DrawText(TextBox{X: slot.TermX, Y: slot.TermY + 4, MaxW: availW}, "synchronizing pane picture...", th.Muted)
+	}
+	return hits
+}
+
+type termGridSpec struct {
+	x0      int
+	y0      int
+	cols    int
+	rows    int
+	focused bool
+}
+
+func firstClusterRune(s string) (rune, bool) {
+	if s == "" || s == " " {
+		return 0, false
+	}
+	for _, r := range s {
+		return r, true
+	}
+	return 0, false
+}
+
+func paintTerminalCell(cv *Canvas, cell screen.Cell, cellRect Rect, th GUITheme) {
+	fg := mapScreenColor(cell.Style.Foreground, th.Ink, th)
+	bg := mapScreenColor(cell.Style.Background, th.Ground, th)
+	if cell.Style.Attributes&screen.Inverse != 0 {
+		fg, bg = bg, fg
+	}
+	if bg != th.Ground {
+		cv.FillRect(cellRect, bg)
+	}
+	if ch, ok := firstClusterRune(cell.Cluster); ok {
+		cv.DrawGlyph(cellRect.X, cellRect.Y, ch, fg)
+	}
+}
+
+func paintTerminalGrid(cv *Canvas, spec termGridSpec, st screen.State, th GUITheme) {
+	sz := st.Size()
+	for r := range min(spec.rows, sz.Rows) {
+		rowCells := st.Row(r)
+		py := spec.y0 + r*GlyphH
+		limitCols := min(spec.cols, len(rowCells))
+		for c := range limitCols {
+			cell := rowCells[c]
+			if cell.Width == screen.WideTail {
+				continue
+			}
+			cellCols := 1
+			if cell.Width == screen.WideHead && c+1 < spec.cols {
+				cellCols = 2
+			}
+			paintTerminalCell(cv, cell, Rect{X: spec.x0 + c*GlyphW, Y: py, W: GlyphW * cellCols, H: GlyphH}, th)
+		}
+	}
+	cur := st.Metadata().Cursor
+	if spec.focused && cur.Visible && cur.Column < spec.cols && cur.Row < spec.rows {
+		cx := spec.x0 + cur.Column*GlyphW
+		cy := spec.y0 + cur.Row*GlyphH
+		cv.FillRect(Rect{X: cx, Y: cy + GlyphH - 3, W: GlyphW, H: 2}, th.Focus)
+	}
+}
+
+func mapScreenColor(c screen.Color, fallback ColorARGB, th GUITheme) ColorARGB {
+	switch c.Kind {
+	case screen.Palette:
+		return ansi256Color(c.RedOrIndex, th)
+	case screen.RGB:
+		return RGBColor([3]uint8{c.RedOrIndex, c.Green, c.Blue})
+	default:
+		return fallback
+	}
+}
+
+func ansi256Color(idx uint8, th GUITheme) ColorARGB {
+	ansi16 := [16]ColorARGB{
+		RGBColor([3]uint8{28, 32, 42}),
+		th.Alert,
+		th.Done,
+		th.NeedsYou,
+		th.Working,
+		th.ParkAccent,
+		RGBColor([3]uint8{86, 204, 218}),
+		RGBColor([3]uint8{204, 212, 226}),
+		RGBColor([3]uint8{98, 108, 128}),
+		RGBColor([3]uint8{255, 118, 114}),
+		RGBColor([3]uint8{92, 232, 156}),
+		RGBColor([3]uint8{255, 204, 96}),
+		RGBColor([3]uint8{120, 190, 255}),
+		RGBColor([3]uint8{210, 166, 255}),
+		RGBColor([3]uint8{118, 228, 242}),
+		RGBColor([3]uint8{246, 249, 255}),
+	}
+	if idx < 16 {
+		return ansi16[idx]
+	}
+	if idx < 232 {
+		cubeLevels := [6]uint8{0, 95, 135, 175, 215, 255}
+		v := idx - 16
+		return RGBColor([3]uint8{cubeLevels[v/36], cubeLevels[(v/6)%6], cubeLevels[v%6]})
+	}
+	gray := uint8(8 + int(idx-232)*10)
+	return RGBColor([3]uint8{gray, gray, gray})
+}
+
+func guiAgentBadge(ag client.AgentState, status uint8, th GUITheme) (ColorARGB, string) {
+	if status == 1 {
+		return th.Alert, "EXITED"
+	}
+	prefix := ""
+	if ag.Authenticated {
+		prefix = "✓ "
+	}
+	switch agent.Label(ag.Label) {
+	case agent.NeedsYou:
+		return th.NeedsYou, prefix + "NEEDS YOU"
+	case agent.Working:
+		return th.Working, prefix + "WORKING"
+	case agent.Done:
+		return th.Done, prefix + "DONE"
+	case agent.Quiet:
+		return th.Muted, prefix + "QUIET"
+	case agent.Exited:
+		return th.Alert, prefix + "EXITED"
+	default:
+		return th.Muted, ""
+	}
+}

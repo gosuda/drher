@@ -17,6 +17,13 @@ type keyBinding struct {
 	unshifted rune
 }
 
+// WaylandMods bundles wl_keyboard.modifiers depressed/latched/locked bitmasks.
+type WaylandMods struct {
+	Depressed uint32
+	Latched   uint32
+	Locked    uint32
+}
+
 // KeymapState tracks the Wayland compositor's XKB keymap and live modifier state.
 type KeymapState struct {
 	entries    map[uint32]keyBinding
@@ -35,7 +42,7 @@ type KeymapState struct {
 }
 
 func NewKeymapState() KeymapState {
-	ks := KeymapState{
+	return KeymapState{
 		entries:  defaultUSKeyTable(),
 		shiftBit: 1 << 0,
 		capsBit:  1 << 1,
@@ -43,7 +50,6 @@ func NewKeymapState() KeymapState {
 		altBit:   1 << 3,
 		superBit: 1 << 6,
 	}
-	return ks
 }
 
 // LoadXKBKeymap parses xkb_keycodes and xkb_symbols sections from a compositor
@@ -83,54 +89,66 @@ func parseXKBKeycodes(raw string) map[string]uint32 {
 	return out
 }
 
+func parseXKBSymbolLine(s string, nameToEvdev map[string]uint32) (uint32, string, string, bool) {
+	if !strings.HasPrefix(s, "key <") {
+		return 0, "", "", false
+	}
+	openKey := strings.IndexByte(s, '<')
+	closeKey := strings.IndexByte(s, '>')
+	openBr := strings.IndexByte(s, '[')
+	closeBr := strings.IndexByte(s, ']')
+	if openKey < 0 || closeKey <= openKey || openBr <= closeKey || closeBr <= openBr {
+		return 0, "", "", false
+	}
+	evdev, ok := nameToEvdev[s[openKey:closeKey+1]]
+	if !ok {
+		return 0, "", "", false
+	}
+	syms := strings.Split(s[openBr+1:closeBr], ",")
+	if len(syms) == 0 {
+		return 0, "", "", false
+	}
+	norm, ok0 := keysymToText(strings.TrimSpace(syms[0]))
+	if !ok0 || norm == "" {
+		return 0, "", "", false
+	}
+	return evdev, norm, resolveShiftedSymbol(syms, norm), true
+}
+
+func resolveShiftedSymbol(syms []string, norm string) string {
+	if len(syms) >= 2 {
+		if s1, ok1 := keysymToText(strings.TrimSpace(syms[1])); ok1 && s1 != "" {
+			return s1
+		}
+	} else if len(norm) == 1 {
+		return strings.ToUpper(norm)
+	}
+	return norm
+}
+
+func firstLowerRune(s string) rune {
+	for _, r := range s {
+		return unicode.ToLower(r)
+	}
+	return 0
+}
+
 func applyXKBSymbols(dst map[uint32]keyBinding, nameToEvdev map[string]uint32, raw string) {
 	for line := range strings.SplitSeq(raw, "\n") {
-		s := strings.TrimSpace(line)
-		if !strings.HasPrefix(s, "key <") {
-			continue
-		}
-		openKey := strings.IndexByte(s, '<')
-		closeKey := strings.IndexByte(s, '>')
-		openBr := strings.IndexByte(s, '[')
-		closeBr := strings.IndexByte(s, ']')
-		if openKey < 0 || closeKey <= openKey || openBr <= closeKey || closeBr <= openBr {
-			continue
-		}
-		evdev, ok := nameToEvdev[s[openKey:closeKey+1]]
+		evdev, norm, sh, ok := parseXKBSymbolLine(strings.TrimSpace(line), nameToEvdev)
 		if !ok {
 			continue
-		}
-		syms := strings.Split(s[openBr+1:closeBr], ",")
-		if len(syms) == 0 {
-			continue
-		}
-		norm, ok0 := keysymToText(strings.TrimSpace(syms[0]))
-		if !ok0 || norm == "" {
-			continue
-		}
-		sh := norm
-		if len(syms) >= 2 {
-			if s1, ok1 := keysymToText(strings.TrimSpace(syms[1])); ok1 && s1 != "" {
-				sh = s1
-			}
-		} else if len(norm) == 1 {
-			sh = strings.ToUpper(norm)
 		}
 		prev, hasPrev := dst[evdev]
 		w3c := prev.w3c
 		if !hasPrev || w3c == "" {
 			w3c = inferW3CFromText(norm)
 		}
-		var unshifted rune
-		for _, r := range norm {
-			unshifted = unicode.ToLower(r)
-			break
-		}
 		dst[evdev] = keyBinding{
 			w3c:       w3c,
 			normal:    norm,
 			shifted:   sh,
-			unshifted: unshifted,
+			unshifted: firstLowerRune(norm),
 		}
 	}
 }
@@ -225,16 +243,16 @@ func (k *KeymapState) SyncEnteredKeys(keys []byte) {
 	for i := 0; i+4 <= len(keys); i += 4 {
 		code := binary.NativeEndian.Uint32(keys[i : i+4])
 		if code != 58 {
-			_ = k.UpdateEvdevModifier(code, 1)
+			k.UpdateEvdevModifier(code, 1)
 		}
 	}
 }
 
 // UpdateWaylandModifiers updates depressed/latched/locked modifier masks from
 // wl_keyboard.modifiers and reconciles physical modifier latches against the compositor's state.
-func (k *KeymapState) UpdateWaylandModifiers(depressed, latched, locked uint32) {
-	k.wlMods = depressed | latched
-	k.wlLocked = locked
+func (k *KeymapState) UpdateWaylandModifiers(mods WaylandMods) {
+	k.wlMods = mods.Depressed | mods.Latched
+	k.wlLocked = mods.Locked
 	if k.wlMods&k.shiftBit == 0 {
 		k.heldShift = 0
 	}
@@ -247,7 +265,7 @@ func (k *KeymapState) UpdateWaylandModifiers(depressed, latched, locked uint32) 
 	if k.wlMods&k.superBit == 0 {
 		k.heldSuper = 0
 	}
-	k.toggledCap = locked&k.capsBit != 0
+	k.toggledCap = mods.Locked&k.capsBit != 0
 }
 
 // UpdateEvdevModifier updates physical modifier press/release tracking and returns
@@ -314,16 +332,50 @@ func (k *KeymapState) activeMods() (vt.Mods, bool) {
 	return mods, caps
 }
 
+func isASCIIAlphaString(s string) bool {
+	if len(s) != 1 {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func formatPrintableKeyEvent(bind keyBinding, action vt.KeyAction, mods vt.Mods, caps bool) wire.Event {
+	txt := bind.normal
+	shifted := mods&vt.Shift != 0
+	if isASCIIAlphaString(bind.normal) {
+		if shifted != caps {
+			txt = bind.shifted
+		}
+	} else if shifted {
+		txt = bind.shifted
+	}
+	if mods&(vt.Ctrl|vt.Alt|vt.Super) != 0 {
+		w3c := bind.w3c
+		if w3c == "" {
+			w3c = "Unidentified"
+		}
+		return wire.Event{
+			Tag: 0,
+			Key: wire.Key{
+				Action:    uint8(action),
+				Key:       const []byte(w3c),
+				Mods:      uint16(mods),
+				Text:      const []byte(txt),
+				Unshifted: uint32(bind.unshifted),
+			},
+		}
+	}
+	return wire.Event{Tag: 3, Commit: const []byte(txt)}
+}
+
 // TranslateKey converts a Wayland evdev key press (state=1) or repeat (state=2)
 // into a protocol wire.Event honoring current modifiers and keymap symbols.
 func (k *KeymapState) TranslateKey(evdev, state uint32) (wire.Event, bool) {
 	if k.entries == nil {
 		*k = NewKeymapState()
 	}
-	if k.UpdateEvdevModifier(evdev, state) {
-		return wire.Event{}, false
-	}
-	if state == 0 {
+	if k.UpdateEvdevModifier(evdev, state) || state == 0 {
 		return wire.Event{}, false
 	}
 	action := vt.KeyPress
@@ -345,35 +397,7 @@ func (k *KeymapState) TranslateKey(evdev, state uint32) (wire.Event, bool) {
 			},
 		}, true
 	}
-
-	txt := bind.normal
-	shifted := mods&vt.Shift != 0
-	isAlpha := len(bind.normal) == 1 && ((bind.normal[0] >= 'a' && bind.normal[0] <= 'z') || (bind.normal[0] >= 'A' && bind.normal[0] <= 'Z'))
-	if isAlpha {
-		if shifted != caps {
-			txt = bind.shifted
-		}
-	} else if shifted {
-		txt = bind.shifted
-	}
-
-	if mods&(vt.Ctrl|vt.Alt|vt.Super) != 0 {
-		w3c := bind.w3c
-		if w3c == "" {
-			w3c = "Unidentified"
-		}
-		return wire.Event{
-			Tag: 0,
-			Key: wire.Key{
-				Action:    uint8(action),
-				Key:       const []byte(w3c),
-				Mods:      uint16(mods),
-				Text:      const []byte(txt),
-				Unshifted: uint32(bind.unshifted),
-			},
-		}, true
-	}
-	return wire.Event{Tag: 3, Commit: const []byte(txt)}, true
+	return formatPrintableKeyEvent(bind, action, mods, caps), true
 }
 
 func defaultUSKeyTable() map[uint32]keyBinding {
@@ -428,6 +452,11 @@ func defaultUSKeyTable() map[uint32]keyBinding {
 		52:  {w3c: "Period", normal: ".", shifted: ">", unshifted: '.'},
 		53:  {w3c: "Slash", normal: "/", shifted: "?", unshifted: '/'},
 	}
+	addDefaultLetters(m)
+	return m
+}
+
+func addDefaultLetters(m map[uint32]keyBinding) {
 	letters := [...]struct {
 		code uint32
 		ch   byte
@@ -448,5 +477,4 @@ func defaultUSKeyTable() map[uint32]keyBinding {
 			unshifted: rune(it.ch),
 		}
 	}
-	return m
 }
