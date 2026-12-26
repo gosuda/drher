@@ -92,6 +92,13 @@ type Selected struct {
 	Epoch    uint64
 }
 
+func (w Welcome) Selected() Selected {
+	var sel Selected
+	sel.Version, sel.Features = w.Version, w.Features
+	sel.Limits, sel.Epoch = w.Limits, w.Epoch
+	return sel
+}
+
 func (l Limits) within(ceiling Limits) bool {
 	const for _, field := range comptime.Fields[Limits]() {
 		if l.[field] < minLimits.[field] || l.[field] > ceiling.[field] {

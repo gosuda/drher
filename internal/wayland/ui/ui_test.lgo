@@ -17,13 +17,8 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
-func TestPaintWorkspaceRendersARGB8888PaletteColorsSplitDividersAndHitZones(t *testing.T) {
-	sb, err := AllocateShmBuffer(960, 600)
-	if err != nil {
-		t.Fatalf("AllocateShmBuffer: %v", err)
-	}
-	defer sb.Close()
-
+func buildGUITestScreen(t *testing.T) screen.State {
+	t.Helper()
 	st, err := screen.New(screen.Size{Columns: 32, Rows: 8})
 	if err != nil {
 		t.Fatal(err)
@@ -49,18 +44,15 @@ func TestPaintWorkspaceRendersARGB8888PaletteColorsSplitDividersAndHitZones(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
+	return st
+}
 
+func buildGUITestTree() client.TreeState {
 	leaf3 := client.NodeState{Pane: 3}
 	leaf4 := client.NodeState{Pane: 4}
 	leaf5 := client.NodeState{Pane: 5}
-	rightSplit := client.NodeState{
-		Split:  true,
-		Axis:   1,
-		Ratio:  5000,
-		First:  &leaf4,
-		Second: &leaf5,
-	}
-	ts := client.TreeState{
+	rightSplit := client.NodeState{Split: true, Axis: 1, Ratio: 5000, First: &leaf4, Second: &leaf5}
+	return client.TreeState{
 		Scopes: []client.ScopeState{{
 			Layout: 1,
 			Projects: []client.ProjectState{{
@@ -69,13 +61,7 @@ func TestPaintWorkspaceRendersARGB8888PaletteColorsSplitDividersAndHitZones(t *t
 				Views: []client.ViewState{{
 					ID:   2,
 					Name: "main",
-					Root: client.NodeState{
-						Split:  true,
-						Axis:   0,
-						Ratio:  5000,
-						First:  &leaf3,
-						Second: &rightSplit,
-					},
+					Root: client.NodeState{Split: true, Axis: 0, Ratio: 5000, First: &leaf3, Second: &rightSplit},
 				}},
 				Panes: []client.PaneState{
 					{
@@ -98,14 +84,46 @@ func TestPaintWorkspaceRendersARGB8888PaletteColorsSplitDividersAndHitZones(t *t
 			}},
 		}},
 	}
+}
 
+func assertGUIInteractiveHits(t *testing.T, hits []HitZone) {
+	t.Helper()
+	hasApprove := false
+	hasRestore := false
+	for _, hz := range hits {
+		if hz.Kind == HitApprovePrompt {
+			hasApprove = true
+		}
+		if hz.Kind == HitRestorePark {
+			hasRestore = true
+		}
+		if hz.Kind == HitFocusPane && hz.TargetID == 5 {
+			t.Fatal("parked pane 5 must not emit a focus hit zone")
+		}
+	}
+	if !hasApprove || !hasRestore {
+		t.Fatalf("missing interactive hit zones: approve=%v restore=%v (total=%d)", hasApprove, hasRestore, len(hits))
+	}
+}
+
+func TestPaintWorkspaceRendersARGB8888PaletteColorsSplitDividersAndHitZones(t *testing.T) {
+	sb, err := AllocateShmBuffer(960, 600)
+	if err != nil {
+		t.Fatalf("AllocateShmBuffer: %v", err)
+	}
+	if sb == nil {
+		t.Fatal("AllocateShmBuffer returned nil")
+		return
+	}
+	defer sb.Close()
+
+	st := buildGUITestScreen(t)
+	ts := buildGUITestTree()
 	cv := sb.Canvas()
 	hits, slots, divs := PaintWorkspace(&cv, GUIState{
 		Width:         960,
 		Height:        600,
 		TargetLabel:   "local",
-		ThemeIndex:    0,
-		LayoutIndex:   0,
 		Tree:          ts,
 		Screens:       map[uint64]client.WatchedPane{3: {Pane: 3, Watch: 1, Revision: 1, Screen: st, Ready: true}},
 		ActiveProject: 1,
@@ -136,23 +154,7 @@ func TestPaintWorkspaceRendersARGB8888PaletteColorsSplitDividersAndHitZones(t *t
 	if draggedSlots[0].W <= slots[0].W {
 		t.Fatalf("DragOverrides did not widen slot 0: before=%d after=%d", slots[0].W, draggedSlots[0].W)
 	}
-
-	hasApprove := false
-	hasRestore := false
-	for _, hz := range hits {
-		if hz.Kind == HitApprovePrompt {
-			hasApprove = true
-		}
-		if hz.Kind == HitRestorePark {
-			hasRestore = true
-		}
-		if hz.Kind == HitFocusPane && hz.TargetID == 5 {
-			t.Fatal("parked pane 5 must not emit a focus hit zone")
-		}
-	}
-	if !hasApprove || !hasRestore {
-		t.Fatalf("missing interactive hit zones: approve=%v restore=%v (total=%d)", hasApprove, hasRestore, len(hits))
-	}
+	assertGUIInteractiveHits(t, hits)
 	if mapScreenColor(screen.Color{Kind: screen.Palette, RedOrIndex: 196}, GUIThemes[0].Ground, GUIThemes[0]) == GUIThemes[0].Ground {
 		t.Fatal("mapScreenColor dropped screen.Palette index 196")
 	}
@@ -168,14 +170,14 @@ func TestKeymapAndModifierTranslationShiftCtrlAndCustomXKB(t *testing.T) {
 	if !ok || evShiftC.Tag != 3 || string(evShiftC.Commit) != "C" {
 		t.Fatalf("Shift+C = (%+v, %v), want Commit \"C\"", evShiftC, ok)
 	}
-	_, _ = km.TranslateKey(42, 0)
+	km.TranslateKey(42, 0)
 
-	km.UpdateWaylandModifiers(4, 0, 0)
+	km.UpdateWaylandModifiers(WaylandMods{Depressed: 4})
 	evCtrlC, ok := km.TranslateKey(46, 1)
 	if !ok || evCtrlC.Tag != 0 || string(evCtrlC.Key.Key) != "KeyC" || vt.Mods(evCtrlC.Key.Mods)&vt.Ctrl == 0 {
 		t.Fatalf("Ctrl+C = (%+v, %v), want KeyC with vt.Ctrl", evCtrlC, ok)
 	}
-	km.UpdateWaylandModifiers(0, 0, 0)
+	km.UpdateWaylandModifiers(WaylandMods{})
 
 	km.LoadXKBKeymap("xkb_keycodes {\n <AD01> = 24;\n};\nxkb_symbols {\n key <AD01> { [ a, A ] };\n};\n")
 	evRemap, ok := km.TranslateKey(16, 1)
@@ -187,16 +189,16 @@ func TestKeymapAndModifierTranslationShiftCtrlAndCustomXKB(t *testing.T) {
 func TestKeymapFocusChangesAndCompositorAuthorityClearStuckModifiers(t *testing.T) {
 	km := NewKeymapState()
 
-	_, _ = km.TranslateKey(29, 1)
+	km.TranslateKey(29, 1)
 	km.ResetFocus()
-	km.UpdateWaylandModifiers(0, 0, 0)
+	km.UpdateWaylandModifiers(WaylandMods{})
 	evPlain, ok := km.TranslateKey(46, 1)
 	if !ok || evPlain.Tag != 3 || string(evPlain.Commit) != "c" {
 		t.Fatalf("after focus leave + release elsewhere, 'c' = (%+v, %v), want plain Commit \"c\"", evPlain, ok)
 	}
 
-	_, _ = km.TranslateKey(29, 1)
-	km.UpdateWaylandModifiers(0, 0, 0)
+	km.TranslateKey(29, 1)
+	km.UpdateWaylandModifiers(WaylandMods{})
 	evPlain2, ok := km.TranslateKey(46, 1)
 	if !ok || evPlain2.Tag != 3 || string(evPlain2.Commit) != "c" {
 		t.Fatalf("after compositor modifiers=0, 'c' = (%+v, %v), want plain Commit \"c\"", evPlain2, ok)
@@ -211,18 +213,19 @@ func TestKeymapFocusChangesAndCompositorAuthorityClearStuckModifiers(t *testing.
 	}
 }
 
-func TestWindowClientSideKeyRepeatRateDelayReleaseAndFocusLoss(t *testing.T) {
+func TestWindowClientSideKeyRepeatRateAndDelay(t *testing.T) {
 	w := newWindow(nil, WindowConfig{}, -1)
 	defer w.cleanup()
 
 	ctx := context.Background()
 	t0 := time.Now()
-
-	_ = w.onKeyboardEvent(ctx, wlwire.ReceivedEvent{
+	if err := w.onKeyboardEvent(ctx, wlwire.ReceivedEvent{
 		Interface: "wl_keyboard",
 		Name:      "repeat_info",
 		Args:      []wlwire.Value{{Num: 20}, {Num: 300}},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if w.repeatRate != 20 || w.repeatDelayMs != 300 {
 		t.Fatalf("repeat_info = (%d, %d), want (20, 300)", w.repeatRate, w.repeatDelayMs)
 	}
@@ -244,18 +247,26 @@ func TestWindowClientSideKeyRepeatRateDelayReleaseAndFocusLoss(t *testing.T) {
 	if !w.repeatNext.Equal(t0.Add(350 * time.Millisecond)) {
 		t.Fatalf("repeatNext after first repeat = %v, want %v", w.repeatNext, t0.Add(350*time.Millisecond))
 	}
-
 	w.handleRawKeyEvent(ctx, 14, 0, t0.Add(360*time.Millisecond))
 	if w.repeatActive {
 		t.Fatal("releasing held key must stop repeat")
 	}
+}
 
+func TestWindowClientSideKeyRepeatFocusLossAndDisable(t *testing.T) {
+	w := newWindow(nil, WindowConfig{}, -1)
+	defer w.cleanup()
+
+	ctx := context.Background()
+	t0 := time.Now()
 	w.handleRawKeyEvent(ctx, 29, 1, t0)
 	w.handleRawKeyEvent(ctx, 105, 1, t0)
 	if !w.repeatActive {
 		t.Fatal("expected ArrowLeft repeat armed")
 	}
-	_ = w.onKeyboardEvent(ctx, wlwire.ReceivedEvent{Interface: "wl_keyboard", Name: "leave"})
+	if err := w.onKeyboardEvent(ctx, wlwire.ReceivedEvent{Interface: "wl_keyboard", Name: "leave"}); err != nil {
+		t.Fatal(err)
+	}
 	if w.repeatActive {
 		t.Fatal("wl_keyboard.leave must stop key repeat")
 	}

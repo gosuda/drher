@@ -1,0 +1,517 @@
+//go:build linux
+
+package tui
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+func (a *App) flushPendingEscape(ctx context.Context) bool {
+	for {
+		a.mu.Lock()
+		if !a.decoder.HasPendingEscape() {
+			a.mu.Unlock()
+			return false
+		}
+		a.syncDecoderStateLocked()
+		act, ok := a.decoder.FlushEscape()
+		a.prefixArmed = a.decoder.PrefixArmed
+		a.mu.Unlock()
+		if !ok {
+			return false
+		}
+		if a.executeAction(ctx, act) {
+			return true
+		}
+	}
+}
+
+func (a *App) syncDecoderStateLocked() {
+	a.decoder.PrefixArmed = a.prefixArmed
+	a.decoder.PaletteOpen = a.paletteOpen
+	a.decoder.ScrollMode = a.scrollMode
+}
+
+func (a *App) handleInputChunk(ctx context.Context, chunk []byte) bool {
+	a.mu.Lock()
+	a.syncDecoderStateLocked()
+	a.decoder.Feed(chunk)
+	a.mu.Unlock()
+
+	for {
+		a.mu.Lock()
+		a.syncDecoderStateLocked()
+		act, ok := a.decoder.Next()
+		a.prefixArmed = a.decoder.PrefixArmed
+		a.mu.Unlock()
+		if !ok {
+			return false
+		}
+		if a.executeAction(ctx, act) {
+			return true
+		}
+	}
+}
+
+func (a *App) handlePaletteAction(ctx context.Context, act DecodedAction) bool {
+	switch act.Kind {
+	case ActionPaletteToggle:
+		a.mu.Lock()
+		a.paletteOpen = !a.paletteOpen
+		a.paletteText = ""
+		a.mu.Unlock()
+	case ActionPaletteCancel:
+		a.mu.Lock()
+		a.paletteOpen = false
+		a.paletteText = ""
+		a.mu.Unlock()
+	case ActionPaletteBackspace:
+		a.mu.Lock()
+		runes := []rune(a.paletteText)
+		if len(runes) > 0 {
+			a.paletteText = string(runes[:len(runes)-1])
+		}
+		a.mu.Unlock()
+	case ActionPaletteType:
+		a.mu.Lock()
+		a.paletteText += act.Text
+		a.mu.Unlock()
+	case ActionPaletteRun:
+		a.mu.Lock()
+		matches := filterPalette(a.paletteText)
+		a.paletteOpen = false
+		a.paletteText = ""
+		a.mu.Unlock()
+		if len(matches) > 0 {
+			return a.executeAction(ctx, DecodedAction{Kind: MapPaletteCommand(matches[0].Key)})
+		}
+	}
+	return false
+}
+
+func (a *App) executeAction(ctx context.Context, act DecodedAction) bool {
+	switch act.Kind {
+	case ActionDetach:
+		return true
+	case ActionPrefixArm:
+		return false
+	case ActionPaletteToggle, ActionPaletteCancel, ActionPaletteBackspace, ActionPaletteType, ActionPaletteRun:
+		return a.handlePaletteAction(ctx, act)
+	case ActionCycleLayout:
+		a.mu.Lock()
+		a.layoutMode = a.layoutMode.Next()
+		a.toast = "Layout: " + a.layoutMode.String()
+		a.mu.Unlock()
+	case ActionCycleTheme:
+		a.mu.Lock()
+		a.themeIdx = (a.themeIdx + 1) % len(Themes)
+		a.toast = "Theme: " + Themes[a.themeIdx].Name
+		a.mu.Unlock()
+	case ActionFocusNext, ActionNextProject, ActionNextView:
+		a.cycleNavigation(act.Kind)
+	case ActionSplitRight, ActionSplitDown, ActionNewView, ActionParkPane, ActionRestorePark:
+		a.runTreeMutation(ctx, act.Kind)
+	case ActionApprovePrompt, ActionRejectPrompt, ActionMarkSeen:
+		a.runAgentInteraction(ctx, act.Kind)
+	case ActionToggleScrollback:
+		a.toggleScrollback(ctx)
+	case ActionForwardKey:
+		a.forwardKeyToPane(ctx, act.Event)
+	case ActionMouse:
+		a.handleMouseEvent(ctx, act.Mouse)
+	}
+	return false
+}
+
+func (a *App) handleMousePressLocked(ly WorkspaceLayout, ev MouseEvent) {
+	if ev.Button != 0 {
+		return
+	}
+	if div, hit := HitTestDivider(ly.Dividers, ev.X, ev.Y); hit {
+		a.dragActive = true
+		a.dragDiv = div
+		ratio := RatioForCoordinate(div, ev.X, ev.Y)
+		a.dragOverrides[[2]uint64{div.FirstPane, div.SecondPane}] = ratio
+		a.toast = formatRatioToast(ratio)
+		return
+	}
+	if paneID, hitPane := HitTestPane(ly.Panes, ev.X, ev.Y); hitPane {
+		a.focusedPane = paneID
+	}
+}
+
+func (a *App) updateActiveDragLocked(ev MouseEvent, release bool) (pendingProportion, bool) {
+	if !a.dragActive {
+		return pendingProportion{}, false
+	}
+	div := a.dragDiv
+	ratio := RatioForCoordinate(div, ev.X, ev.Y)
+	if release {
+		a.dragActive = false
+	}
+	a.dragOverrides[[2]uint64{div.FirstPane, div.SecondPane}] = ratio
+	a.toast = formatRatioToast(ratio)
+	return pendingProportion{first: div.FirstPane, second: div.SecondPane, ratio: ratio, valid: true}, true
+}
+
+func (a *App) handleMouseEvent(ctx context.Context, ev MouseEvent) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	activeTS := ts.Active()
+	a.mu.Lock()
+	if a.paletteOpen {
+		a.mu.Unlock()
+		return
+	}
+	_, vw, hasView := activeProjectAndView(activeTS, a.activeProj, a.activeView)
+	ly := a.computeViewLayoutLocked(vw, hasView)
+
+	switch ev.Kind {
+	case MousePress:
+		a.handleMousePressLocked(ly, ev)
+		a.mu.Unlock()
+	case MouseDrag, MouseRelease:
+		req, okDrag := a.updateActiveDragLocked(ev, ev.Kind == MouseRelease)
+		a.mu.Unlock()
+		if okDrag {
+			a.enqueueProportionAsync(ctx, req)
+		}
+	default:
+		a.mu.Unlock()
+	}
+}
+
+func formatRatioToast(ratio uint16) string {
+	pct := int(ratio+50) / 100
+	return "Split ratio: " + strconv.Itoa(pct) + "% / " + strconv.Itoa(100-pct) + "%"
+}
+
+func (a *App) enqueueProportionAsync(ctx context.Context, next pendingProportion) {
+	a.mu.Lock()
+	a.propPending = next
+	if a.propInFlight {
+		a.mu.Unlock()
+		return
+	}
+	a.propInFlight = true
+	a.mu.Unlock()
+
+	a.spawnAsync(func() {
+		a.drainProportionQueue(ctx)
+	})
+}
+
+func (a *App) drainProportionQueue(ctx context.Context) {
+	for {
+		a.mu.Lock()
+		req := a.propPending
+		if !req.valid {
+			a.propInFlight = false
+			a.mu.Unlock()
+			a.syncSelectionAndWatches(ctx)
+			a.triggerRedraw()
+			return
+		}
+		a.propPending.valid = false
+		a.mu.Unlock()
+
+		a.sendProportionWithFreshSerial(ctx, req)
+		a.triggerRedraw()
+	}
+}
+
+func (a *App) waitTreeAfterBestEffort(ctx context.Context, prevSeq uint64, d time.Duration) {
+	wCtx, wCancel := context.WithTimeout(ctx, d)
+	defer wCancel()
+	if _, err := a.peer.WaitTreeAfter(wCtx, prevSeq); err != nil {
+		return
+	}
+}
+
+func (a *App) sendProportionWithFreshSerial(ctx context.Context, req pendingProportion) {
+	scopeIdx := int(req.first >> 58)
+	for attempt := range 2 {
+		prevSeq := a.peer.TreeSeq()
+		ts, ok := a.peer.Tree()
+		if !ok {
+			return
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := a.peer.Proportion(pCtx, wire.ProportionReq{
+			Layout: ts.ScopeLayout(scopeIdx),
+			First:  req.first,
+			Second: req.second,
+			Ratio:  req.ratio,
+		})
+		cancel()
+		if err == nil {
+			a.waitTreeAfterBestEffort(ctx, prevSeq, 500*time.Millisecond)
+			return
+		}
+		if attempt == 0 && errors.Is(err, wire.Conflict) {
+			if a.peer.TreeSeq() == prevSeq {
+				a.waitTreeAfterBestEffort(ctx, prevSeq, 300*time.Millisecond)
+			}
+			continue
+		}
+		return
+	}
+}
+
+func collectProjectIDs(ts client.TreeState) []uint64 {
+	var ids []uint64
+	for _, sc := range ts.Scopes {
+		for _, p := range sc.Projects {
+			ids = append(ids, p.ID)
+		}
+	}
+	return ids
+}
+
+func collectViewIDs(views []client.ViewState) []uint64 {
+	ids := make([]uint64, len(views))
+	for i, v := range views {
+		ids[i] = v.ID
+	}
+	return ids
+}
+
+func (a *App) stepNavigationTargetLocked(activeTS client.TreeState, kind ActionKind) {
+	pr, vw, hasView := activeProjectAndView(activeTS, a.activeProj, a.activeView)
+	switch kind {
+	case ActionFocusNext:
+		if hasView {
+			a.focusedPane = nextInRing(CollectViewPanes(vw.Root, nil), a.focusedPane)
+		}
+	case ActionNextView:
+		if len(pr.Views) > 0 {
+			a.activeView = nextInRing(collectViewIDs(pr.Views), a.activeView)
+		}
+	case ActionNextProject:
+		a.activeProj = nextInRing(collectProjectIDs(activeTS), a.activeProj)
+		a.activeView = 0
+	}
+}
+
+func (a *App) cycleNavigation(kind ActionKind) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	activeTS := ts.Active()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.stepNavigationTargetLocked(activeTS, kind)
+	_, nextVw, nextHasView := activeProjectAndView(activeTS, a.activeProj, a.activeView)
+	a.updateFocusedPaneForViewLocked(nextVw, nextHasView)
+}
+
+func (a *App) restoreLatestPark(ctx context.Context, ts client.TreeState) {
+	for _, sc := range ts.Scopes {
+		if len(sc.Parks) == 0 {
+			continue
+		}
+		pk := sc.Parks[len(sc.Parks)-1]
+		if id, err := a.peer.Restore(ctx, sc.Layout, pk.ID); err == nil {
+			a.setFocusAndToast(id, "Restored parked subtree")
+		}
+		return
+	}
+}
+
+func (a *App) runTreeMutation(ctx context.Context, kind ActionKind) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	paneID := a.focusedPane
+	projID := a.activeProj
+	a.mu.Unlock()
+	layout := ts.ScopeLayout(0)
+	sz := wire.Size{Columns: 80, Rows: 24}
+
+	mCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	switch kind {
+	case ActionSplitRight:
+		if id, err := a.peer.Divide(mCtx, client.DivideParams{Layout: layout, Pane: paneID, Axis: session.LeftRight, Size: sz}); err == nil {
+			a.setFocusAndToast(id, "Split pane right")
+		}
+	case ActionSplitDown:
+		if id, err := a.peer.Divide(mCtx, client.DivideParams{Layout: layout, Pane: paneID, Axis: session.TopBottom, Size: sz}); err == nil {
+			a.setFocusAndToast(id, "Split pane down")
+		}
+	case ActionNewView:
+		if id, err := a.peer.NewView(mCtx, client.NewViewParams{Layout: layout, Project: projID, Size: sz}); err == nil {
+			a.mu.Lock()
+			a.activeView = id
+			a.focusedPane = 0
+			a.toast = "Created new view"
+			a.mu.Unlock()
+		}
+	case ActionParkPane:
+		if _, err := a.peer.CloseTarget(mCtx, layout, session.PaneKind, paneID); err == nil {
+			a.setFocusAndToast(0, "Parked pane for 8s (^B u to undo)")
+		}
+	case ActionRestorePark:
+		a.restoreLatestPark(mCtx, ts)
+	}
+}
+
+func chooseTUIPromptAction(actions, kind uint8, reject bool) (uint8, bool) {
+	if reject {
+		if actions&0x04 != 0 {
+			return 2, true
+		}
+		if actions&0x02 != 0 && kind != 2 {
+			return 1, true
+		}
+		return 0, false
+	}
+	if kind == 2 || actions&0x02 != 0 {
+		return 1, true
+	}
+	if actions&0x01 != 0 {
+		return 0, true
+	}
+	return 0, false
+}
+
+func (a *App) runAgentInteraction(ctx context.Context, kind ActionKind) {
+	ts, ok := a.peer.Tree()
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	paneID := a.focusedPane
+	watchID, _ := a.watches[paneID]
+	a.mu.Unlock()
+	pn, _, _, found := ts.Active().FindPane(paneID)
+	if !found {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	if kind == ActionMarkSeen {
+		if pn.Agent.Completion != 0 {
+			if err := a.peer.Seen(rCtx, wire.SeenReq{Pane: paneID, Run: pn.Agent.Run, Completion: pn.Agent.Completion}); err != nil {
+				return
+			}
+		}
+		return
+	}
+	if agent.Label(pn.Agent.Label) != agent.NeedsYou || pn.Agent.Prompt.Serial == 0 || watchID == 0 {
+		return
+	}
+	action, okAct := chooseTUIPromptAction(pn.Agent.Prompt.Actions, pn.Agent.Prompt.Kind, kind == ActionRejectPrompt)
+	if !okAct {
+		return
+	}
+	if err := a.peer.Reply(rCtx, wire.ReplyReq{
+		Pane:   paneID,
+		Watch:  watchID,
+		Run:    pn.Agent.Run,
+		Prompt: pn.Agent.Prompt.Serial,
+		Action: action,
+		Kind:   pn.Agent.Prompt.Kind,
+	}); err != nil {
+		return
+	}
+}
+
+func formatCachedScrollLines(cached []wire.CachedLine) []string {
+	lines := make([]string, 0, len(cached))
+	for _, cl := range cached {
+		var sb strings.Builder
+		for _, c := range cl.Cells {
+			w := screen.Width(c.Width)
+			if w == screen.WideTail {
+				continue
+			}
+			sb.WriteString(sanitizeCellCluster(string(c.Cluster), w == screen.WideHead))
+		}
+		lines = append(lines, sb.String())
+	}
+	return lines
+}
+
+func (a *App) toggleScrollback(ctx context.Context) {
+	a.mu.Lock()
+	if a.scrollMode {
+		a.scrollMode = false
+		a.scrollLines = nil
+		a.mu.Unlock()
+		return
+	}
+	paneID := a.focusedPane
+	rows := max(a.rows-4, 10)
+	a.mu.Unlock()
+
+	sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	bounds, err := a.peer.Bounds(sCtx, paneID)
+	if err != nil || bounds.End <= bounds.First {
+		a.setToast("No scrollback lines yet")
+		return
+	}
+	count := uint16(min(bounds.End-bounds.First, uint64(min(rows*2, 128))))
+	cached, err := a.peer.Range(sCtx, wire.RangeReq{
+		Pane:       paneID,
+		Generation: bounds.Generation,
+		First:      bounds.End - uint64(count),
+		Count:      count,
+	})
+	if err != nil {
+		return
+	}
+	lines := formatCachedScrollLines(cached)
+	a.mu.Lock()
+	a.scrollMode = true
+	a.scrollLines = lines
+	a.mu.Unlock()
+}
+
+func (a *App) forwardKeyToPane(ctx context.Context, ev wire.Event) {
+	a.mu.Lock()
+	paneID := a.focusedPane
+	watchID, ok := a.watches[paneID]
+	a.mu.Unlock()
+	if !ok || paneID == 0 {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := a.peer.SendInput(sCtx, wire.Input{Pane: paneID, Watch: watchID, Event: ev}); err != nil {
+		return
+	}
+}
+
+func (a *App) setFocusAndToast(pane uint64, msg string) {
+	a.mu.Lock()
+	if pane != 0 {
+		a.focusedPane = pane
+	}
+	a.toast = msg
+	a.mu.Unlock()
+}
+
+func (a *App) setToast(msg string) {
+	a.mu.Lock()
+	a.toast = msg
+	a.mu.Unlock()
+}

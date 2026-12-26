@@ -28,7 +28,7 @@ func TestComputeLayoutSplitsDividersAndDragProportionOverrides(t *testing.T) {
 		},
 	}
 
-	lyRail := ComputeLayout(120, 32, LayoutRail, view, true, 3)
+	lyRail := ComputeLayout(LayoutParams{Cols: 120, Rows: 32, Mode: LayoutRail, ActiveView: view, HasView: true, FocusedPane: 3})
 	if lyRail.Rail.W <= 0 || len(lyRail.Panes) != 2 || len(lyRail.Dividers) != 1 {
 		t.Fatalf("LayoutRail expected rail + 2 panes + 1 divider, got rail=%+v panes=%d divs=%d",
 			lyRail.Rail, len(lyRail.Panes), len(lyRail.Dividers))
@@ -50,21 +50,28 @@ func TestComputeLayoutSplitsDividersAndDragProportionOverrides(t *testing.T) {
 	if newRatio < 6800 || newRatio > 7200 {
 		t.Fatalf("RatioForCoordinate(70%%) = %d, want ~7000", newRatio)
 	}
-	lyDragged := ComputeLayoutWithOverrides(120, 32, LayoutRail, view, true, 3, map[[2]uint64]uint16{
-		{3, 4}: newRatio,
+	lyDragged := ComputeLayout(LayoutParams{
+		Cols:        120,
+		Rows:        32,
+		Mode:        LayoutRail,
+		ActiveView:  view,
+		HasView:     true,
+		FocusedPane: 3,
+		Overrides:   map[[2]uint64]uint16{{3, 4}: newRatio},
 	})
 	if lyDragged.Panes[0].Outer.W <= lyRail.Panes[0].Outer.W {
 		t.Fatalf("drag override did not widen first pane: before=%d after=%d",
 			lyRail.Panes[0].Outer.W, lyDragged.Panes[0].Outer.W)
 	}
 
-	lyFocus := ComputeLayout(120, 32, LayoutFocus, view, true, 4)
+	lyFocus := ComputeLayout(LayoutParams{Cols: 120, Rows: 32, Mode: LayoutFocus, ActiveView: view, HasView: true, FocusedPane: 4})
 	if lyFocus.Rail.W != 0 || len(lyFocus.Panes) != 1 || lyFocus.Panes[0].Pane != 4 {
 		t.Fatalf("LayoutFocus expected fullscreen pane 4 without rail, got %+v", lyFocus)
 	}
 }
 
-func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAndHidesParkedPanes(t *testing.T) {
+func buildSampleScreenState(t *testing.T) screen.State {
+	t.Helper()
 	st, err := screen.New(screen.Size{Columns: 40, Rows: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -87,11 +94,13 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 	if err != nil {
 		t.Fatal(err)
 	}
+	return st
+}
 
+func buildSampleTreeState() client.TreeState {
 	leaf3 := client.NodeState{Pane: 3}
 	leaf7 := client.NodeState{Pane: 7}
-	baseTime := time.Now()
-	ts := client.TreeState{
+	return client.TreeState{
 		Scopes: []client.ScopeState{{
 			Layout: 1,
 			Limits: wire.Counts{Projects: 64, Views: 128, Panes: 512, Parks: 512},
@@ -101,13 +110,7 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 				Views: []client.ViewState{{
 					ID:   2,
 					Name: "메인뷰",
-					Root: client.NodeState{
-						Split:  true,
-						Axis:   0,
-						Ratio:  5000,
-						First:  &leaf3,
-						Second: &leaf7,
-					},
+					Root: client.NodeState{Split: true, Axis: 0, Ratio: 5000, First: &leaf3, Second: &leaf7},
 				}},
 				Panes: []client.PaneState{
 					{
@@ -117,21 +120,12 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 							Name:          "claude",
 							Label:         uint8(agent.NeedsYou),
 							Authenticated: true,
-							Prompt: client.PromptState{
-								Serial:   5,
-								Kind:     2,
-								Actions:  6,
-								Question: "Apply migration?",
-							},
+							Prompt:        client.PromptState{Serial: 5, Kind: 2, Actions: 6, Question: "Apply migration?"},
 						},
 					},
 					{
-						ID: 7,
-						Agent: client.AgentState{
-							Run:   22,
-							Name:  "parked-agent",
-							Label: uint8(agent.NeedsYou),
-						},
+						ID:    7,
+						Agent: client.AgentState{Run: 22, Name: "parked-agent", Label: uint8(agent.NeedsYou)},
 					},
 				},
 			}},
@@ -145,44 +139,9 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 			}},
 		}},
 	}
+}
 
-	raw := RenderFrame(ViewModel{
-		Cols:          110,
-		Rows:          28,
-		TargetLabel:   "prod-box",
-		LayoutMode:    LayoutRail,
-		Tree:          ts,
-		Screens:       map[uint64]client.WatchedPane{3: {Pane: 3, Watch: 1, Revision: 1, Screen: st, Ready: true}},
-		ActiveProject: 1,
-		ActiveView:    2,
-		FocusedPane:   3,
-		PaletteOpen:   false,
-		Now:           baseTime.Add(2200 * time.Millisecond),
-		ParkReceipts: map[uint64]ParkReceipt{
-			9: {InitialMs: 7400, ReceivedAt: baseTime},
-		},
-	})
-
-	if strings.Contains(string(raw), "evil") {
-		t.Fatal("RenderFrame leaked raw OSC escape sequence from cell.Cluster")
-	}
-
-	term, err := vt.NewTerminal(screen.Size{Columns: 110, Rows: 28})
-	if err != nil {
-		t.Fatalf("vt.NewTerminal: %v", err)
-	}
-	term.Feed(raw)
-	parsed, err := term.Snapshot()
-	if err != nil {
-		t.Fatalf("term.Snapshot: %v", err)
-	}
-
-	// Bottom bar cell must NOT inherit Bold or Inverse from the terminal's last cell.
-	bottomCell := parsed.Row(27)[2]
-	if bottomCell.Style.Attributes&(screen.Bold|screen.Inverse) != 0 {
-		t.Fatalf("terminal cell attributes leaked into bottom chrome: %+v", bottomCell.Style)
-	}
-
+func flattenParsedScreenText(parsed screen.State) string {
 	var screenText strings.Builder
 	for r := range parsed.Size().Rows {
 		for _, c := range parsed.Row(r) {
@@ -197,28 +156,58 @@ func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAnd
 		}
 		screenText.WriteByte('\n')
 	}
-	visible := screenText.String()
+	return screenText.String()
+}
 
+func TestRenderFrameIncludesNormalAndWideCellsAgentNeedsYouLocalParkCountdownAndHidesParkedPanes(t *testing.T) {
+	st := buildSampleScreenState(t)
+	ts := buildSampleTreeState()
+	baseTime := time.Now()
+	raw := RenderFrame(ViewModel{
+		Cols:          110,
+		Rows:          28,
+		TargetLabel:   "prod-box",
+		LayoutMode:    LayoutRail,
+		Tree:          ts,
+		Screens:       map[uint64]client.WatchedPane{3: {Pane: 3, Watch: 1, Revision: 1, Screen: st, Ready: true}},
+		ActiveProject: 1,
+		ActiveView:    2,
+		FocusedPane:   3,
+		PaletteOpen:   false,
+		Now:           baseTime.Add(2200 * time.Millisecond),
+		ParkReceipts:  map[uint64]ParkReceipt{9: {InitialMs: 7400, ReceivedAt: baseTime}},
+	})
+	if strings.Contains(string(raw), "evil") {
+		t.Fatal("RenderFrame leaked raw OSC escape sequence from cell.Cluster")
+	}
+
+	term, err := vt.NewTerminal(screen.Size{Columns: 110, Rows: 28})
+	if err != nil {
+		t.Fatalf("vt.NewTerminal: %v", err)
+	}
+	term.Feed(raw)
+	parsed, err := term.Snapshot()
+	if err != nil {
+		t.Fatalf("term.Snapshot: %v", err)
+	}
+	bottomCell := parsed.Row(27)[2]
+	if bottomCell.Style.Attributes&(screen.Bold|screen.Inverse) != 0 {
+		t.Fatalf("terminal cell attributes leaked into bottom chrome: %+v", bottomCell.Style)
+	}
+
+	visible := flattenParsedScreenText(parsed)
 	if strings.Contains(visible, "pane-7") {
 		t.Fatalf("parked pane-7 remained visible in rendered frame:\n%s", visible)
 	}
-	for _, want := range []string{
-		"drher @prod-box",
-		"1 NeedsYou",
-		"HI한 Z",
-		"[AUTH] Apply migration?",
-		"5.2s",
-	} {
+	for _, want := range []string{"drher @prod-box", "1 NeedsYou", "HI한 Z", "[AUTH] Apply migration?", "5.2s"} {
 		if !strings.Contains(visible, want) {
 			t.Fatalf("parsed terminal screen missing %q:\n%s", want, visible)
 		}
 	}
 }
 
-func TestStatefulInputDecoderHandlesSplitReadsModifiedKeysPaletteCatalogAndSGRMouse(t *testing.T) {
+func TestStatefulInputDecoderHandlesSplitReadsAndModifiedKeys(t *testing.T) {
 	var dec InputDecoder
-
-	// 1. Split 3-byte UTF-8 rune ("한") across two reads: must NOT report pending Escape.
 	utf8Bytes := []byte("한")
 	dec.Feed(utf8Bytes[:2])
 	if dec.HasPendingEscape() {
@@ -233,7 +222,6 @@ func TestStatefulInputDecoderHandlesSplitReadsModifiedKeysPaletteCatalogAndSGRMo
 		t.Fatalf("reassembled UTF-8 expected Commit '한', got (%+v, %v)", act, ok)
 	}
 
-	// 2. Modified CSI Ctrl+ArrowRight ("\x1b[1;5C"), Shift+F5 ("\x1b[15;2~"), and Alt+f ("\x1bf").
 	dec.Feed([]byte("\x1b[1;5C\x1b[15;2~\x1bf"))
 	ctrlRight, ok := dec.Next()
 	if !ok || string(ctrlRight.Event.Key.Key) != "ArrowRight" || vt.Mods(ctrlRight.Event.Key.Mods) != vt.Ctrl {
@@ -247,15 +235,16 @@ func TestStatefulInputDecoderHandlesSplitReadsModifiedKeysPaletteCatalogAndSGRMo
 	if !ok || string(altF.Event.Key.Key) != "KeyF" || vt.Mods(altF.Event.Key.Mods) != vt.Alt || string(altF.Event.Key.Text) != "f" {
 		t.Fatalf("Alt+f = (%+v, %v)", altF, ok)
 	}
+}
 
-	// 3. Every PaletteCatalog item key must map to a non-ActionNone command.
+func TestStatefulInputDecoderHandlesPaletteCatalogAndSGRMouse(t *testing.T) {
 	for _, item := range PaletteCatalog {
 		if MapPaletteCommand(item.Key) == ActionNone {
 			t.Fatalf("PaletteCatalog key %q mapped to ActionNone", item.Key)
 		}
 	}
 
-	// 4. Ctrl+P followed immediately by "park" in the SAME read routes "park" into palette.
+	var dec InputDecoder
 	dec.Feed([]byte("\x10park"))
 	toggle, ok := dec.Next()
 	if !ok || toggle.Kind != ActionPaletteToggle || !dec.PaletteOpen {
@@ -281,7 +270,6 @@ func TestStatefulInputDecoderHandlesSplitReadsModifiedKeysPaletteCatalogAndSGRMo
 		t.Fatalf("FlushEscape in palette expected ActionPaletteCancel, got (%+v, %v)", cancelAct, ok)
 	}
 
-	// 5. Split SGR mouse drag sequence "\x1b[<32;45;10M" across reads.
 	dec.Feed([]byte("\x1b[<32;45;"))
 	if early, hasEarly := dec.Next(); hasEarly {
 		t.Fatalf("incomplete SGR mouse should buffer, got %+v", early)

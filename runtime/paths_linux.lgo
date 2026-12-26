@@ -46,13 +46,8 @@ func EnsureRuntimeDir(dir string) error {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return ErrBadRuntime
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
+	os.MkdirAll(dir, 0o700)?
+	info := os.Lstat(dir)?
 	if !info.IsDir() {
 		return ErrBadRuntime
 	}
@@ -61,9 +56,7 @@ func EnsureRuntimeDir(dir string) error {
 		return ErrSocketDenied
 	}
 	if info.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return err
-		}
+		os.Chmod(dir, 0o700)?
 	}
 	return nil
 }
@@ -88,9 +81,10 @@ func TokenFilePath(dir string) string {
 // the bounded 16-slot pool so concurrent windows stay isolated while inactive
 // identities are reused across new terminals and reconnects.
 type TokenLease struct {
-	token wire.Token
-	file  *os.File?
-	once  sync.Once
+	token      wire.Token
+	file       *os.File?
+	once       sync.Once
+	releaseErr error
 }
 
 func (l *TokenLease) Token() wire.Token {
@@ -102,8 +96,9 @@ func (l *TokenLease) Release() {
 		f := l.file
 		l.file = nil
 		if f != nil {
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			_ = f.Close()
+			uErr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			cErr := f.Close()
+			l.releaseErr = errors.Join(uErr, cErr)
 		}
 	})
 }
@@ -113,48 +108,35 @@ func (l *TokenLease) Release() {
 // while sequential attachments from any number of terminals reuse released
 // saved identities without exhausting the Host's 16 persistent peer slots.
 func AcquireClientToken(dir, prefix string) (*TokenLease, error) {
-	if err := EnsureRuntimeDir(dir); err != nil {
-		return nil, err
-	}
+	EnsureRuntimeDir(dir)?
 	tokensDir := filepath.Join(dir, "tokens")
-	if err := os.MkdirAll(tokensDir, 0o700); err != nil {
-		return nil, err
-	}
+	os.MkdirAll(tokensDir, 0o700)?
 	safe := sanitizeTokenPrefix(prefix)
 	for slot := range maxClientLeases {
 		base := filepath.Join(tokensDir, fmt.Sprintf("%s-%02d", safe, slot))
-		lease, ok, err := tryLockTokenSlot(base)
-		if err != nil {
-			return nil, err
-		}
+		lease, ok := tryLockTokenSlot(base)?
 		if ok && lease != nil {
 			return lease, nil
 		}
 	}
-	tok, err := RandomToken()
-	if err != nil {
-		return nil, err
-	}
+	tok := RandomToken()?
 	return &TokenLease{token: tok}, nil
 }
 
 func tryLockTokenSlot(base string) (*TokenLease?, bool, error) {
-	lf, err := os.OpenFile(base+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, false, err
-	}
+	lf := os.OpenFile(base+".lock", os.O_CREATE|os.O_RDWR, 0o600)?
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = lf.Close()
+		cErr := lf.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, false, nil
+			return nil, false, cErr
 		}
-		return nil, false, err
+		return nil, false, errors.Join(err, cErr)
 	}
 	tok, err := LoadOrCreateToken(base + ".token")
 	if err != nil {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-		_ = lf.Close()
-		return nil, false, err
+		uErr := syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		cErr := lf.Close()
+		return nil, false, errors.Join(err, uErr, cErr)
 	}
 	return &TokenLease{token: tok, file: lf}, true, nil
 }
@@ -163,7 +145,7 @@ func sanitizeTokenPrefix(prefix string) string {
 	var sb strings.Builder
 	for i := 0; i < len(prefix) && sb.Len() < 48; i++ {
 		ch := prefix[i]
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+		if isSafeTokenChar(ch) {
 			sb.WriteByte(ch)
 		}
 	}
@@ -173,30 +155,29 @@ func sanitizeTokenPrefix(prefix string) string {
 	return sb.String()
 }
 
+func isSafeTokenChar(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+}
+
 // LoadOrCreateToken reads or atomically creates a 16-byte non-zero persistent
 // client token in path with 0600 permissions.
 func LoadOrCreateToken(path string) (wire.Token, error) {
-	if raw, err := os.ReadFile(path); err == nil && len(raw) == 16 {
-		var tok wire.Token
-		copy(tok[:], raw)
-		if !isZeroToken(tok) {
-			return tok, nil
+	raw, readErr := os.ReadFile(path)
+	if readErr == nil {
+		if len(raw) == 16 {
+			var tok wire.Token
+			copy(tok[:], raw)
+			if !isZeroToken(tok) {
+				return tok, nil
+			}
 		}
 	}
-	tok, err := RandomToken()
-	if err != nil {
-		return wire.Token{}, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return wire.Token{}, err
-	}
+	tok := RandomToken()?
+	os.MkdirAll(filepath.Dir(path), 0o700)?
 	tmp := path + ".tmp-" + strconv.Itoa(os.Getpid())
-	if err := os.WriteFile(tmp, tok[:], 0o600); err != nil {
-		return wire.Token{}, err
-	}
+	os.WriteFile(tmp, tok[:], 0o600)?
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return wire.Token{}, err
+		return wire.Token{}, errors.Join(err, os.Remove(tmp))
 	}
 	return tok, nil
 }
@@ -205,9 +186,7 @@ func LoadOrCreateToken(path string) (wire.Token, error) {
 func RandomToken() (wire.Token, error) {
 	var tok wire.Token
 	for {
-		if _, err := rand.Read(tok[:]); err != nil {
-			return wire.Token{}, err
-		}
+		_ = rand.Read(tok[:])?
 		if !isZeroToken(tok) {
 			return tok, nil
 		}
@@ -224,22 +203,17 @@ func isZeroToken(t wire.Token) bool {
 }
 
 func verifySameUID(conn *net.UnixConn) error {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return err
-	}
+	raw := conn.SyscallConn()?
 	var cred syscall.Ucred
 	var getErr error
-	if err := raw.Control(func(fd uintptr) {
+	raw.Control(func(fd uintptr) {
 		peer, cerr := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
 		if cerr != nil {
 			getErr = cerr
 			return
 		}
 		cred = *peer
-	}); err != nil {
-		return err
-	}
+	})?
 	if getErr != nil {
 		return getErr
 	}
@@ -260,8 +234,7 @@ func resolveProgramBinary(program, defaultShell string) (string, bool) {
 		}
 		return "", false
 	}
-	pathEnv := os.Getenv("PATH")
-	for dir := range strings.SplitSeq(pathEnv, string(os.PathListSeparator)) {
+	for dir := range strings.SplitSeq(os.Getenv("PATH"), string(os.PathListSeparator)) {
 		if dir == "" {
 			continue
 		}
@@ -275,7 +248,10 @@ func resolveProgramBinary(program, defaultShell string) (string, bool) {
 
 func isExecutableFile(path string) bool {
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	if err != nil {
+		return false
+	}
+	if info.IsDir() {
 		return false
 	}
 	return info.Mode()&0o111 != 0

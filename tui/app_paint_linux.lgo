@@ -1,0 +1,134 @@
+//go:build linux
+
+package tui
+
+import (
+	"context"
+	"io"
+	"time"
+
+	"github.com/gosuda/drher/client"
+)
+
+func (a *App) snapshotViewModel(ts client.TreeState, now time.Time) ViewModel {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	screens := make(map[uint64]client.WatchedPane, len(a.watches))
+	for paneID := range a.watches {
+		if wp, ok := a.peer.Screen(paneID); ok {
+			screens[paneID] = wp
+		}
+	}
+	receipts := make(map[uint64]ParkReceipt, len(a.parkReceipts))
+	for k, v := range a.parkReceipts {
+		receipts[k] = v
+	}
+	overrides := make(map[[2]uint64]uint16, len(a.dragOverrides))
+	for k, v := range a.dragOverrides {
+		overrides[k] = v
+	}
+	var activeDrag [2]uint64
+	if a.dragActive {
+		activeDrag = [2]uint64{a.dragDiv.FirstPane, a.dragDiv.SecondPane}
+	}
+	return ViewModel{
+		Cols:          a.cols,
+		Rows:          a.rows,
+		TargetLabel:   a.opts.TargetLabel,
+		ThemeIndex:    a.themeIdx,
+		LayoutMode:    a.layoutMode,
+		Tree:          ts,
+		Screens:       screens,
+		ActiveProject: a.activeProj,
+		ActiveView:    a.activeView,
+		FocusedPane:   a.focusedPane,
+		PrefixArmed:   a.prefixArmed,
+		PaletteOpen:   a.paletteOpen,
+		PaletteQuery:  a.paletteText,
+		ScrollMode:    a.scrollMode,
+		ScrollLines:   a.scrollLines,
+		StatusToast:   a.toast,
+		Now:           now,
+		ParkReceipts:  receipts,
+		DragOverrides: overrides,
+		ActiveDrag:    activeDrag,
+	}
+}
+
+func (a *App) paint(out io.Writer) {
+	ts, _ := a.peer.Tree()
+	vm := a.snapshotViewModel(ts, time.Now())
+	if _, err := out.Write(RenderFrame(vm)); err != nil {
+		return
+	}
+}
+
+func (a *App) ensureSizeLeaseID(ctx context.Context, paneID uint64) (uint64, bool) {
+	if ls, ok := a.peer.Lease(paneID); ok && ls.Lease != 0 {
+		return ls.Lease, true
+	}
+	grant, err := a.peer.Acquire(ctx, paneID)
+	if err == nil {
+		return grant.Lease, true
+	}
+	if ls2, ok2 := a.peer.Lease(paneID); ok2 && ls2.Lease != 0 {
+		return ls2.Lease, true
+	}
+	return 0, false
+}
+
+func (a *App) applyOwnedSizeLease(ctx context.Context, paneID uint64) {
+	leaseID, ok := a.ensureSizeLeaseID(ctx, paneID)
+	if !ok {
+		return
+	}
+	for {
+		a.mu.Lock()
+		want, hasWant := a.desiredSizes[paneID]
+		a.mu.Unlock()
+		if !hasWant {
+			break
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+		rerr := a.peer.Resize(rCtx, paneID, leaseID, want)
+		rCancel()
+		if rerr != nil {
+			break
+		}
+		a.mu.Lock()
+		latest, _ := a.desiredSizes[paneID]
+		same := latest == want
+		a.mu.Unlock()
+		if same {
+			break
+		}
+	}
+	relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer relCancel()
+	if err := a.peer.Release(relCtx, paneID, leaseID); err != nil {
+		a.triggerRedraw()
+		return
+	}
+	a.triggerRedraw()
+}
+
+func containsU64(items []uint64, target uint64) bool {
+	for _, x := range items {
+		if x == target {
+			return true
+		}
+	}
+	return false
+}
+
+func nextInRing(items []uint64, cur uint64) uint64 {
+	if len(items) == 0 {
+		return 0
+	}
+	for i, x := range items {
+		if x == cur {
+			return items[(i+1)%len(items)]
+		}
+	}
+	return items[0]
+}

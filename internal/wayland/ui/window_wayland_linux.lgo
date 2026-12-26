@@ -1,0 +1,529 @@
+//go:build linux
+
+package ui
+
+import (
+	"context"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/internal/wayland/proto"
+	wlwire "github.com/gosuda/drher/internal/wayland/wire"
+)
+
+func (w *Window) releaseBufferByID(bufID uint32) {
+	for i := range w.buffers {
+		if b := w.buffers[i].buf; b != nil && b.BufID == bufID {
+			b.Busy = false
+		}
+	}
+}
+
+func (w *Window) handleEvent(ctx context.Context, ev wlwire.ReceivedEvent) error {
+	switch ev.Interface {
+	case "wl_registry":
+		return w.onRegistryEvent(ev)
+	case "xdg_wm_base":
+		if ev.Name == "ping" && len(ev.Args) == 1 {
+			return w.conn.Request(w.wmBaseID, 3, []wlwire.Value{{Kind: proto.TUint, Num: uint64(ev.Args[0].Uint())}})
+		}
+	case "xdg_surface":
+		if ev.Name == "configure" && len(ev.Args) == 1 {
+			w.requestBestEffort(w.xdgSurfID, 4, []wlwire.Value{{Kind: proto.TUint, Num: uint64(ev.Args[0].Uint())}})
+			w.configured = true
+			w.dirty = true
+		}
+	case "xdg_toplevel":
+		return w.onToplevelEvent(ev)
+	case "wl_seat":
+		return w.onSeatEvent(ev)
+	case "wl_keyboard":
+		return w.onKeyboardEvent(ctx, ev)
+	case "wl_pointer":
+		return w.onPointerEvent(ctx, ev)
+	case "wl_buffer":
+		if ev.Name == "release" {
+			w.releaseBufferByID(ev.ID)
+		}
+	}
+	return nil
+}
+
+func (w *Window) bindIfUnset(dst *uint32, name uint32, iface string, ver uint32) error {
+	if *dst != 0 {
+		return nil
+	}
+	id, err := w.bindGlobal(name, iface, ver)
+	if err != nil {
+		return err
+	}
+	*dst = id
+	return nil
+}
+
+func (w *Window) onRegistryEvent(ev wlwire.ReceivedEvent) error {
+	if ev.Name != "global" || len(ev.Args) < 3 {
+		return nil
+	}
+	globalName := ev.Args[0].Uint()
+	iface := string(ev.Args[1].Bytes)
+	ver := ev.Args[2].Uint()
+
+	switch iface {
+	case "wl_compositor":
+		return w.bindIfUnset(&w.compositorID, globalName, iface, min(ver, 4))
+	case "wl_shm":
+		return w.bindIfUnset(&w.shmID, globalName, iface, 1)
+	case "xdg_wm_base":
+		return w.bindIfUnset(&w.wmBaseID, globalName, iface, min(ver, 2))
+	case "wl_seat":
+		return w.bindIfUnset(&w.seatID, globalName, iface, min(ver, 5))
+	}
+	return nil
+}
+
+func (w *Window) bindGlobal(name uint32, iface string, ver uint32) (uint32, error) {
+	id, err := w.conn.NextClientID()
+	if err != nil {
+		return 0, err
+	}
+	if err := w.conn.Request(w.registryID, 0, []wlwire.Value{
+		{Kind: proto.TUint, Num: uint64(name)},
+		{Kind: proto.TNewID, Bytes: []byte(iface), Ver: ver, Num: uint64(id)},
+	}); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func (w *Window) onToplevelEvent(ev wlwire.ReceivedEvent) error {
+	switch ev.Name {
+	case "configure":
+		if len(ev.Args) >= 2 {
+			nw := int(ev.Args[0].Int())
+			nh := int(ev.Args[1].Int())
+			if nw > 200 && nh > 160 && (nw != w.width || nh != w.height) {
+				w.width = nw
+				w.height = nh
+				w.releaseBuffers()
+				w.dirty = true
+			}
+		}
+	case "close":
+		w.stopKeyRepeat()
+		w.closed = true
+	}
+	return nil
+}
+
+func (w *Window) onSeatEvent(ev wlwire.ReceivedEvent) error {
+	if ev.Name != "capabilities" || len(ev.Args) < 1 {
+		return nil
+	}
+	caps := ev.Args[0].Uint()
+	if caps&1 != 0 && w.pointerID == 0 {
+		pid, err := w.conn.NextClientID()
+		if err != nil {
+			return err
+		}
+		w.pointerID = pid
+		if err := w.conn.Request(w.seatID, 0, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(pid)}}); err != nil {
+			return err
+		}
+	}
+	if caps&2 != 0 && w.keyboardID == 0 {
+		kid, err := w.conn.NextClientID()
+		if err != nil {
+			return err
+		}
+		w.keyboardID = kid
+		if err := w.conn.Request(w.seatID, 1, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(kid)}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Window) handleKeymapEvent(args []wlwire.Value) {
+	if len(args) >= 3 {
+		fd := args[1].Fd()
+		sz := int(min(args[2].Uint(), 512*1024))
+		w.readAndApplyKeymapFD(fd, sz)
+		closeBestEffortFD(fd)
+		return
+	}
+	if len(args) >= 2 {
+		closeBestEffortFD(args[1].Fd())
+	}
+}
+
+func (w *Window) onKeyboardEvent(ctx context.Context, ev wlwire.ReceivedEvent) error {
+	switch ev.Name {
+	case "keymap":
+		w.handleKeymapEvent(ev.Args)
+	case "enter":
+		w.stopKeyRepeat()
+		var keys []byte
+		if len(ev.Args) >= 3 {
+			keys = ev.Args[2].Bytes
+		}
+		w.keymap.SyncEnteredKeys(keys)
+	case "leave":
+		w.stopKeyRepeat()
+		w.keymap.ResetFocus()
+	case "modifiers":
+		if len(ev.Args) >= 4 {
+			w.keymap.UpdateWaylandModifiers(WaylandMods{
+				Depressed: ev.Args[1].Uint(),
+				Latched:   ev.Args[2].Uint(),
+				Locked:    ev.Args[3].Uint(),
+			})
+		}
+	case "repeat_info":
+		if len(ev.Args) >= 2 {
+			w.setRepeatInfo(int(ev.Args[0].Int()), int(ev.Args[1].Int()))
+		}
+	case "key":
+		if len(ev.Args) >= 4 {
+			w.handleRawKeyEvent(ctx, ev.Args[2].Uint(), ev.Args[3].Uint(), time.Now())
+		}
+	}
+	return nil
+}
+
+func (w *Window) setRepeatInfo(rate, delayMs int) {
+	if rate <= 0 || delayMs < 0 {
+		w.repeatRate = 0
+		w.repeatDelayMs = 0
+		w.stopKeyRepeat()
+		return
+	}
+	w.repeatRate = min(rate, 200)
+	w.repeatDelayMs = delayMs
+}
+
+func (w *Window) armKeyRepeat(evdev uint32, now time.Time) {
+	if w.repeatRate <= 0 {
+		w.stopKeyRepeat()
+		return
+	}
+	w.repeatActive = true
+	w.repeatEvdev = evdev
+	w.repeatNext = now.Add(time.Duration(w.repeatDelayMs) * time.Millisecond)
+}
+
+func (w *Window) stopKeyRepeat() {
+	w.repeatActive = false
+	w.repeatEvdev = 0
+	w.repeatNext = time.Time{}
+}
+
+func (w *Window) nextPollTimeoutMs(now time.Time, maxMs int) int {
+	if !w.repeatActive || w.repeatRate <= 0 {
+		return maxMs
+	}
+	if !now.Before(w.repeatNext) {
+		return 0
+	}
+	remMs := int(w.repeatNext.Sub(now).Milliseconds())
+	return min(max(remMs, 1), maxMs)
+}
+
+func (w *Window) fireDueKeyRepeats(ctx context.Context, now time.Time) {
+	if !w.repeatActive || w.repeatRate <= 0 || now.Before(w.repeatNext) {
+		return
+	}
+	step := time.Second / time.Duration(w.repeatRate)
+	if step <= 0 {
+		step = 5 * time.Millisecond
+	}
+	fired := 0
+	for w.repeatActive && !now.Before(w.repeatNext) && fired < 4 {
+		w.forwardEvdevKey(ctx, w.repeatEvdev, 2)
+		w.repeatNext = w.repeatNext.Add(step)
+		fired++
+	}
+	if !now.Before(w.repeatNext) {
+		w.repeatNext = now.Add(step)
+	}
+}
+
+func (w *Window) handleRawKeyEvent(ctx context.Context, evdev, state uint32, now time.Time) {
+	if state == 0 {
+		w.keymap.TranslateKey(evdev, 0)
+		if w.repeatActive && w.repeatEvdev == evdev {
+			w.stopKeyRepeat()
+		}
+		return
+	}
+	if state == 1 {
+		if w.forwardEvdevKey(ctx, evdev, 1) {
+			w.armKeyRepeat(evdev, now)
+		}
+		return
+	}
+	w.forwardEvdevKey(ctx, evdev, state)
+}
+
+func (w *Window) readAndApplyKeymapFD(fd int, size int) {
+	if fd < 0 || size <= 0 {
+		return
+	}
+	data, err := unix.Mmap(fd, 0, size, unix.PROT_READ, unix.MAP_PRIVATE)
+	if err != nil {
+		buf := make([]byte, size)
+		n, rerr := unix.Pread(fd, buf, 0)
+		if rerr != nil {
+			return
+		}
+		if n > 0 {
+			w.keymap.LoadXKBKeymap(trimNullSuffix(buf[:n]))
+		}
+		return
+	}
+	raw := trimNullSuffix(data)
+	if uerr := unix.Munmap(data); uerr != nil {
+		w.keymap.LoadXKBKeymap(raw)
+		return
+	}
+	w.keymap.LoadXKBKeymap(raw)
+}
+
+func trimNullSuffix(b []byte) string {
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i])
+		}
+	}
+	return string(b)
+}
+
+func (w *Window) handlePointerButton(ctx context.Context, state uint32) {
+	if state == 1 {
+		if div, hit := hitPixelDivider(w.dividers, w.pointerX, w.pointerY); hit {
+			w.draggingDivider = true
+			w.dragDiv = div
+			w.updateActiveDividerDrag(ctx)
+			return
+		}
+		w.handleClick(ctx, w.pointerX, w.pointerY)
+		return
+	}
+	if state == 0 && w.draggingDivider {
+		w.updateActiveDividerDrag(ctx)
+		w.draggingDivider = false
+		w.dirty = true
+	}
+}
+
+func (w *Window) handlePointerMotion(ctx context.Context, args []wlwire.Value) {
+	if len(args) < 3 {
+		return
+	}
+	w.pointerX = int(args[1].Fixed().Float())
+	w.pointerY = int(args[2].Fixed().Float())
+	if w.draggingDivider {
+		w.updateActiveDividerDrag(ctx)
+		return
+	}
+	w.updateDividerHover()
+}
+
+func (w *Window) onPointerEvent(ctx context.Context, ev wlwire.ReceivedEvent) error {
+	switch ev.Name {
+	case "enter":
+		if len(ev.Args) >= 4 {
+			w.pointerX = int(ev.Args[2].Fixed().Float())
+			w.pointerY = int(ev.Args[3].Fixed().Float())
+			w.updateDividerHover()
+		}
+	case "leave":
+		if w.hoverDivider != ([2]uint64{}) {
+			w.hoverDivider = [2]uint64{}
+			w.dirty = true
+		}
+	case "motion":
+		w.handlePointerMotion(ctx, ev.Args)
+	case "button":
+		if len(ev.Args) >= 4 {
+			w.handlePointerButton(ctx, ev.Args[3].Uint())
+		}
+	}
+	return nil
+}
+
+func hitPixelDivider(divs []PixelSplitDivider, px, py int) (PixelSplitDivider, bool) {
+	for i := len(divs) - 1; i >= 0; i-- {
+		if divs[i].Contains(px, py) {
+			return divs[i], true
+		}
+	}
+	return PixelSplitDivider{}, false
+}
+
+func (w *Window) updateDividerHover() {
+	var next [2]uint64
+	if div, hit := hitPixelDivider(w.dividers, w.pointerX, w.pointerY); hit {
+		next = [2]uint64{div.FirstPane, div.SecondPane}
+	}
+	if next != w.hoverDivider {
+		w.hoverDivider = next
+		w.dirty = true
+	}
+}
+
+func (w *Window) releaseBuffers() {
+	for i := range w.buffers {
+		b := w.buffers[i].buf
+		if b == nil {
+			continue
+		}
+		if b.BufID != 0 {
+			w.requestBestEffort(b.BufID, 0, nil)
+		}
+		if b.PoolID != 0 {
+			w.requestBestEffort(b.PoolID, 1, nil)
+		}
+		b.Close()
+		w.buffers[i].buf = nil
+	}
+}
+
+func (w *Window) acquireSlotBuffer() (*ShmBuffer?, error) {
+	for i := range w.buffers {
+		b := w.buffers[i].buf
+		if b != nil && !b.Busy && b.Width == w.width && b.Height == w.height {
+			return b, nil
+		}
+	}
+	for i := range w.buffers {
+		if w.buffers[i].buf == nil {
+			sb, err := w.allocateBoundShmBuffer(w.width, w.height)
+			if err != nil {
+				return nil, err
+			}
+			w.buffers[i].buf = sb
+			return sb, nil
+		}
+	}
+	return nil, nil
+}
+
+func (w *Window) allocateBoundShmBuffer(width, height int) (*ShmBuffer?, error) {
+	sb, err := AllocateShmBuffer(width, height)
+	if err != nil || sb == nil {
+		return nil, err
+	}
+	dupFD, err := unix.Dup(sb.Fd)
+	if err != nil {
+		sb.Close()
+		return nil, err
+	}
+	poolID, err := w.conn.NextClientID()
+	if err != nil {
+		closeBestEffortFD(dupFD)
+		sb.Close()
+		return nil, err
+	}
+	if err := w.conn.Request(w.shmID, 0, []wlwire.Value{
+		{Kind: proto.TNewID, Num: uint64(poolID)},
+		{Kind: proto.TFd, Num: uint64(dupFD)},
+		{Kind: proto.TInt, Num: uint64(uint32(sb.Size))},
+	}); err != nil {
+		if !w.conn.Retired() {
+			closeBestEffortFD(dupFD)
+		}
+		sb.Close()
+		return nil, err
+	}
+	bufID, err := w.conn.NextClientID()
+	if err != nil {
+		sb.Close()
+		return nil, err
+	}
+	if err := w.conn.Request(poolID, 0, []wlwire.Value{
+		{Kind: proto.TNewID, Num: uint64(bufID)},
+		{Kind: proto.TInt, Num: 0},
+		{Kind: proto.TInt, Num: uint64(uint32(sb.Width))},
+		{Kind: proto.TInt, Num: uint64(uint32(sb.Height))},
+		{Kind: proto.TInt, Num: uint64(uint32(sb.Stride))},
+		{Kind: proto.TUint, Num: 0},
+	}); err != nil {
+		sb.Close()
+		return nil, err
+	}
+	sb.PoolID = poolID
+	sb.BufID = bufID
+	return sb, nil
+}
+
+func (w *Window) snapshotGUIState() GUIState {
+	var ts client.TreeState
+	screens := make(map[uint64]client.WatchedPane)
+	w.asyncMu.Lock()
+	receipts := make(map[uint64]GUIParkReceipt, len(w.parkReceipts))
+	for k, v := range w.parkReceipts {
+		receipts[k] = v
+	}
+	overrides := make(map[[2]uint64]uint16, len(w.dragOverrides))
+	for k, v := range w.dragOverrides {
+		overrides[k] = v
+	}
+	if peer := w.peer; peer != nil {
+		ts, _ = peer.Tree()
+		for pid := range w.watches {
+			if wp, ok := peer.Screen(pid); ok {
+				screens[pid] = wp
+			}
+		}
+	}
+	w.asyncMu.Unlock()
+
+	var activeDrag [2]uint64
+	if w.draggingDivider {
+		activeDrag = [2]uint64{w.dragDiv.FirstPane, w.dragDiv.SecondPane}
+	}
+	return GUIState{
+		Width:         w.width,
+		Height:        w.height,
+		TargetLabel:   w.cfg.TargetLabel,
+		ThemeIndex:    w.themeIdx,
+		LayoutIndex:   w.layoutIdx,
+		Tree:          ts,
+		Screens:       screens,
+		ActiveProject: w.activeProj,
+		ActiveView:    w.activeView,
+		FocusedPane:   w.focusedPane,
+		StatusNote:    w.statusNote,
+		Now:           time.Now(),
+		ParkReceipts:  receipts,
+		DragOverrides: overrides,
+		ActiveDrag:    activeDrag,
+		HoverDivider:  w.hoverDivider,
+	}
+}
+
+func (w *Window) presentFrame() (bool, error) {
+	sb, err := w.acquireSlotBuffer()
+	if err != nil || sb == nil {
+		return false, err
+	}
+	cv := sb.Canvas()
+	w.hits, w.slots, w.dividers = PaintWorkspace(&cv, w.snapshotGUIState())
+	sb.Busy = true
+	w.requestBestEffort(w.surfaceID, 1, []wlwire.Value{
+		{Kind: proto.TObject, Num: uint64(sb.BufID)},
+		{Kind: proto.TInt, Num: 0},
+		{Kind: proto.TInt, Num: 0},
+	})
+	w.requestBestEffort(w.surfaceID, 2, []wlwire.Value{
+		{Kind: proto.TInt, Num: 0},
+		{Kind: proto.TInt, Num: 0},
+		{Kind: proto.TInt, Num: uint64(uint32(w.width))},
+		{Kind: proto.TInt, Num: uint64(uint32(w.height))},
+	})
+	w.requestBestEffort(w.surfaceID, 6, nil)
+	return true, w.flushOut()
+}

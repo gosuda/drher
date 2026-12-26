@@ -1,0 +1,163 @@
+//go:build linux
+
+package pty
+
+import (
+	"cmp"
+	"errors"
+	"os/exec"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func (s *Session) killLeader() error {
+	err := unix.PidfdSendSignal(s.pidfd, unix.SIGKILL, nil, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+	return wrapOp("kill leader", s.cmd.Path, err)
+}
+
+func (s *Session) killGroup(observe func() error) {
+	s.killOnce.Do(func() {
+		observation := observe()
+		if errors.Is(observation, unix.ECHILD) {
+			return
+		}
+		if observation != nil {
+			s.observeErr = errors.Join(observation, s.killLeader())
+			return
+		}
+		var err error
+		if s.route == numericRoute {
+			err = unix.Kill(-s.pid, unix.SIGKILL)
+		} else {
+			err = unix.PidfdSendSignal(s.pidfd, unix.SIGKILL, nil, s.groupFlag)
+		}
+		if err != nil && !errors.Is(err, unix.ESRCH) {
+			s.groupErr = errors.Join(wrapOp("kill group", s.cmd.Path, err), s.killLeader())
+		}
+	})
+}
+
+func (s *Session) observeExit(options int) error {
+	return s.observeExitWith(options, waitExited)
+}
+
+func waitExited(kind int, id int, options int) error {
+	var info unix.Siginfo
+	var usage unix.Rusage
+	return unix.Waitid(kind, id, &info, options, &usage)
+}
+
+// EINVAL and EPERM from the pidfd wait fall back to the pinned PID. The
+// pidfd stays owned by the session for signalling. ECHILD does not fall
+// back: the child may already be reaped and its number may be reused.
+func (s *Session) observeExitWith(options int, waitid func(int, int, int) error) error {
+	kind, id := unix.P_PIDFD, s.pidfd
+	for {
+		err := waitid(kind, id, unix.WEXITED|unix.WNOWAIT|options)
+		if kind == unix.P_PIDFD && (errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EPERM)) {
+			kind, id = unix.P_PID, s.pid
+			continue
+		}
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func reapPinnedPID(pid int) error {
+	var status unix.WaitStatus
+	for {
+		_, err := unix.Wait4(pid, &status, 0, nil)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func (s *Session) reap(observation error) {
+	err := observation
+	if !errors.Is(observation, unix.ECHILD) {
+		err = waitChild(s.cmd)
+		if err != nil && !errors.Is(err, unix.ECHILD) && s.cmd.ProcessState == nil {
+			s.reapFailedWait(observation, err)
+			return
+		}
+	}
+	if errors.Is(err, unix.ECHILD) {
+		s.waitCode = -1
+		s.waitErr = errors.Join(&ReapedError{Pid: s.pid}, s.cmd.Process.Release())
+		return
+	}
+	if cause := cmp.Or(s.observeErr, observation); cause != nil {
+		s.waitCode = -1
+		s.waitErr = &OpError{Op: "waitid", Path: s.cmd.Path, Err: errors.Join(cause, err)}
+		return
+	}
+	if err == nil {
+		s.waitCode = 0
+		return
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		s.waitCode = exitErr.ExitCode()
+		if !exitErr.Exited() {
+			s.waitErr = &SignalError{Pid: s.pid, Err: err}
+		}
+		return
+	}
+	s.waitCode = -1
+	s.waitErr = &OpError{Op: "wait", Path: s.cmd.Path, Err: err}
+}
+
+func (s *Session) reapFailedWait(observation, waitErr error) {
+	reapErr := reapPinnedPID(s.pid)
+	relErr := s.cmd.Process.Release()
+	s.waitCode = -1
+	op := "wait"
+	if cmp.Or(s.observeErr, observation) != nil {
+		op = "waitid"
+	}
+	cause := errors.Join(cmp.Or(s.observeErr, observation), waitErr, relErr)
+	if errors.Is(reapErr, unix.ECHILD) {
+		s.waitErr = &OpError{Op: op, Path: s.cmd.Path, Err: errors.Join(cause, &ReapedError{Pid: s.pid})}
+		return
+	}
+	s.waitErr = &OpError{Op: op, Path: s.cmd.Path, Err: errors.Join(cause, reapErr)}
+}
+
+func (s *Session) Wait() (int, error) {
+	s.waitOnce.Do(func() {
+		observation := s.observeExit(0)
+		s.killGroup(func() error { return observation })
+		s.reap(observation)
+		s.groupErr = errors.Join(s.groupErr, wrapOp("close pidfd", s.cmd.Path, unix.Close(s.pidfd)))
+		if s.groupErr != nil {
+			s.waitErr = errors.Join(s.waitErr, s.groupErr)
+		}
+	})
+	return s.waitCode, s.waitErr
+}
+
+func (s *Session) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		closeErr := wrapOp("close", s.master.Name(), s.master.Close())
+		finished := make(chan struct{})
+		timer := time.AfterFunc(hangupGrace, func() {
+			defer close(finished)
+			s.killGroup(func() error { return s.observeExit(unix.WNOHANG) })
+		})
+		_, waitErr := s.Wait()
+		if !timer.Stop() {
+			<-finished
+		}
+		if _, signaled := errors.AsType[*SignalError](waitErr); signaled {
+			waitErr = s.groupErr
+		}
+		s.closeErr = errors.Join(closeErr, waitErr)
+	})
+	return s.closeErr
+}

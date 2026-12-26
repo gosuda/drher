@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
-	"math"
 	"net"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/gosuda/drher/screen"
 	"github.com/gosuda/drher/wire"
 )
 
@@ -21,6 +19,10 @@ type readDeadlineSetter interface {
 	SetReadDeadline(time.Time) error
 }
 
+type writeDeadlineSetter interface {
+	SetWriteDeadline(time.Time) error
+}
+
 type timedPeerReader struct {
 	conn              io.ReadWriteCloser
 	clock             func() time.Time
@@ -28,6 +30,15 @@ type timedPeerReader struct {
 	handshakeDeadline time.Time
 	rd                *wire.Reader?
 	timedOut          atomic.Bool
+	closeOnce         sync.Once
+	closeErr          error
+}
+
+func (r *timedPeerReader) closeConn() error {
+	r.closeOnce.Do(func() {
+		r.closeErr = r.conn.Close()
+	})
+	return r.closeErr
 }
 
 func (r *timedPeerReader) activeDeadline() (time.Time, bool) {
@@ -49,18 +60,32 @@ func (r *timedPeerReader) Read(p []byte) (int, error) {
 		r.timedOut.Store(true)
 		return 0, wire.ErrFrameTimeout
 	}
-	if dc, ok := r.conn.(readDeadlineSetter); ok {
-		if active {
-			_ = dc.SetReadDeadline(deadline)
-		} else {
-			_ = dc.SetReadDeadline(time.Time{})
-		}
-		n, err := r.conn.Read(p)
-		if err != nil && (errors.Is(err, os.ErrDeadlineExceeded) || r.timedOut.Load()) {
-			return n, wire.ErrFrameTimeout
-		}
-		return n, err
+	var rem time.Duration
+	if active {
+		rem = deadline.Sub(now)
 	}
+	if dc, ok := r.conn.(readDeadlineSetter); ok {
+		return r.readWithDeadlineConn(dc, p, rem, active)
+	}
+	return r.readWithTimer(p, rem, active)
+}
+
+func (r *timedPeerReader) readWithDeadlineConn(dc readDeadlineSetter, p []byte, rem time.Duration, active bool) (int, error) {
+	var wallDeadline time.Time
+	if active {
+		wallDeadline = time.Now().Add(rem)
+	}
+	if err := dc.SetReadDeadline(wallDeadline); err != nil {
+		return 0, err
+	}
+	n, err := r.conn.Read(p)
+	if err != nil && (errors.Is(err, os.ErrDeadlineExceeded) || r.timedOut.Load()) {
+		return n, wire.ErrFrameTimeout
+	}
+	return n, err
+}
+
+func (r *timedPeerReader) readWithTimer(p []byte, rem time.Duration, active bool) (int, error) {
 	if !active {
 		n, err := r.conn.Read(p)
 		if err != nil && r.timedOut.Load() {
@@ -68,10 +93,11 @@ func (r *timedPeerReader) Read(p []byte) (int, error) {
 		}
 		return n, err
 	}
-	rem := deadline.Sub(now)
 	timer := time.AfterFunc(rem, func() {
 		r.timedOut.Store(true)
-		_ = r.conn.Close()
+		if cerr := r.closeConn(); cerr != nil {
+			r.closeErr = cerr
+		}
 	})
 	n, err := r.conn.Read(p)
 	stopped := timer.Stop()
@@ -79,6 +105,13 @@ func (r *timedPeerReader) Read(p []byte) (int, error) {
 		return n, wire.ErrFrameTimeout
 	}
 	return n, err
+}
+
+type cmdSpec struct {
+	op        wire.Op
+	wantReply wire.Op
+	pane      uint64
+	rangeReq  wire.RangeReq
 }
 
 type callOutcome struct {
@@ -100,7 +133,7 @@ type pendingCall struct {
 
 // Peer manages one version-1 client connection epoch with a drher Host.
 type Peer struct {
-	conn      io.ReadWriteCloser
+	tpr       *timedPeerReader
 	welcome   wire.Welcome
 	selected  wire.Selected
 	clock     func() time.Time
@@ -110,7 +143,7 @@ type Peer struct {
 
 	slots chan struct{}
 
-	outMu   sync.Mutex
+	outMu   *sync.Mutex
 	outCond *sync.Cond
 	outQ    [][]byte
 	outStop bool
@@ -130,30 +163,22 @@ type Peer struct {
 	closed    bool
 
 	readerDone chan struct{}
-	writerDone chan struct{}
+	workerWG   sync.WaitGroup
 }
 
 // DialUnix connects to a local Host Unix domain socket and completes handshake.
 func DialUnix(ctx context.Context, socketPath string, cfg Config) (*Peer, error) {
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", socketPath)
-	if err != nil {
-		return nil, err
-	}
-	peer, err := Dial(ctx, conn, cfg)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return peer, nil
+	conn := d.DialContext(ctx, "unix", socketPath)?
+	errdefer conn.Close()?
+	return Dial(ctx, conn, cfg)
 }
 
 // Dial performs version-1 Hello/Welcome negotiation on conn and starts the
 // background frame reader and ordered writer for the accepted epoch.
 func Dial(ctx context.Context, conn io.ReadWriteCloser, cfg Config) (*Peer, error) {
-	clock := cfg.Clock
-	if clock == nil {
-		clock = time.Now
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
 	}
 	lim := cfg.Limits
 	if lim == (wire.Limits{}) {
@@ -164,96 +189,88 @@ func Dial(ctx context.Context, conn io.ReadWriteCloser, cfg Config) (*Peer, erro
 		Offer:    wire.Offer{Low: 1, High: 1, Limits: lim},
 		PeerMode: cfg.Mode,
 	}
-	helloBytes, err := wire.AppendHello(nil, &hello, nil)
-	if err != nil {
-		return nil, err
+	tpr := &timedPeerReader{
+		conn:              conn,
+		clock:             cfg.Clock,
+		handshake:         true,
+		handshakeDeadline: cfg.Clock().Add(wire.FrameTimeout),
 	}
+	rd, welcome := dialNegotiate(ctx, tpr, &hello)?
+	return startPeer(tpr, rd, welcome, cfg), nil
+}
+
+func dialNegotiate(ctx context.Context, tpr *timedPeerReader, hello *wire.Hello) (*wire.Reader, wire.Welcome, error) {
+	helloBytes := wire.AppendHello(nil, hello, nil)?
 	var cancelWG sync.WaitGroup
 	cancelWG.Add(1)
 	stopCancel := context.AfterFunc(ctx, func() {
 		defer cancelWG.Done()
-		_ = conn.Close()
+		if cerr := tpr.closeConn(); cerr != nil {
+			tpr.closeErr = cerr
+		}
 	})
-	rd, welcome, err := negotiateClient(conn, clock, &hello, helloBytes)
+	rd := wire.NewTimedReader(tpr, tpr.clock)
+	tpr.rd = rd
+	welcome, negErr := negotiateClient(tpr, rd, hello, helloBytes)
 	if !stopCancel() {
 		cancelWG.Wait()
-		_ = conn.Close()
+		cErr := tpr.closeConn()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return rd, wire.Welcome{}, errors.Join(ctxErr, cErr)
 		}
-		return nil, ErrClosed
+		return rd, wire.Welcome{}, errors.Join(ErrClosed, cErr)
 	}
-	if err != nil {
+	if negErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return rd, wire.Welcome{}, ctxErr
 		}
-		return nil, err
+		return rd, wire.Welcome{}, negErr
 	}
-	return startPeer(conn, rd, welcome, clock, cfg.OnUpdate, cfg.OnClose), nil
-}
-
-func negotiateClient(conn io.ReadWriteCloser, clock func() time.Time, hello *wire.Hello, helloBytes []byte) (*wire.Reader, wire.Welcome, error) {
-	if _, err := conn.Write(helloBytes); err != nil {
-		return nil, wire.Welcome{}, err
-	}
-	tpr := &timedPeerReader{
-		conn:              conn,
-		clock:             clock,
-		handshake:         true,
-		handshakeDeadline: clock().Add(wire.FrameTimeout),
-	}
-	rd := wire.NewTimedReader(tpr, clock)
-	tpr.rd = rd
-	_, frame, err := rd.Next(wire.Selected{}, wire.Host)
-	if err != nil {
-		return nil, wire.Welcome{}, err
-	}
-	tpr.handshake = false
-	if dc, ok := conn.(readDeadlineSetter); ok {
-		_ = dc.SetReadDeadline(time.Time{})
-	}
-	welcome, failCode, err := wire.DecodeAnswer(frame)
-	if err != nil {
-		return nil, wire.Welcome{}, err
-	}
-	if failCode != 0 {
-		return nil, wire.Welcome{}, &HandshakeError{Code: failCode}
-	}
-	if err := wire.Check(hello, &welcome); err != nil {
-		return nil, wire.Welcome{}, err
-	}
-	rd.SetWelcomeStart(clock())
 	return rd, welcome, nil
 }
 
-func startPeer(conn io.ReadWriteCloser, rd *wire.Reader, w wire.Welcome, clock func() time.Time, onUpdate, onClose func()) *Peer {
-	sel := wire.Selected{
-		Version:  w.Version,
-		Features: w.Features,
-		Limits:   w.Limits,
-		Epoch:    w.Epoch,
+func negotiateClient(tpr *timedPeerReader, rd *wire.Reader, hello *wire.Hello, helloBytes []byte) (wire.Welcome, error) {
+	_ = tpr.conn.Write(helloBytes)?
+	_, frame := rd.Next(wire.Selected{}, wire.Host)?
+	tpr.handshake = false
+	if dc, ok := tpr.conn.(readDeadlineSetter); ok {
+		dc.SetReadDeadline(time.Time{})?
 	}
+	welcome, failCode := wire.DecodeAnswer(frame)?
+	if failCode != 0 {
+		return wire.Welcome{}, &HandshakeError{Code: failCode}
+	}
+	wire.Check(hello, &welcome)?
+	rd.SetWelcomeStart(tpr.clock())
+	return welcome, nil
+}
+
+func startPeer(tpr *timedPeerReader, rd *wire.Reader, w wire.Welcome, cfg Config) *Peer {
+	outMu := &sync.Mutex{}
 	p := &Peer{
-		conn:       conn,
+		tpr:        tpr,
 		welcome:    w,
-		selected:   sel,
-		clock:      clock,
-		onUpdate:   onUpdate,
-		onClose:    onClose,
+		selected:   w.Selected(),
+		clock:      cfg.Clock,
+		onUpdate:   cfg.OnUpdate,
+		onClose:    cfg.OnClose,
 		slots:      make(chan struct{}, MaxWindow),
+		outMu:      outMu,
+		outCond:    sync.NewCond(outMu),
 		pending:    make(map[uint64]*pendingCall),
 		watches:    make(map[uint64]*WatchedPane),
 		histories:  make(map[uint64]*wire.HistoryCache),
 		leases:     make(map[uint64]LeaseState),
 		notifyCh:   make(chan struct{}),
 		readerDone: make(chan struct{}),
-		writerDone: make(chan struct{}),
 	}
-	p.outCond = sync.NewCond(&p.outMu)
+	p.workerWG.Add(2)
 	time.AfterFunc(0, func() {
+		defer p.workerWG.Done()
 		p.runWriter()
 	})
 	time.AfterFunc(0, func() {
+		defer p.workerWG.Done()
 		p.runReader(rd)
 	})
 	return p
@@ -274,10 +291,23 @@ func (p *Peer) Updates() <-chan struct{} {
 // Close terminates the transport and joins both background reader and writer.
 func (p *Peer) Close() error {
 	p.failWith(ErrClosed)
-	err := p.conn.Close()
-	<-p.readerDone
-	<-p.writerDone
+	err := p.tpr.closeConn()
+	p.workerWG.Wait()
 	return err
+}
+
+func (p *Peer) releaseSlot() {
+	select {
+	case <-p.slots:
+	default:
+	}
+}
+
+func deliverCall(call *pendingCall, out callOutcome) {
+	select {
+	case call.done <- out:
+	default:
+	}
 }
 
 func (p *Peer) fireClose() {
@@ -305,10 +335,12 @@ func (p *Peer) failWith(cause error) {
 	p.mu.Unlock()
 
 	p.stopWriter(true)
-	_ = p.conn.Close()
+	if cerr := p.tpr.closeConn(); cerr != nil {
+		p.tpr.closeErr = cerr
+	}
 	p.fireClose()
 	for _, call := range waiters {
-		call.done <- callOutcome{err: cause}
+		deliverCall(call, callOutcome{err: cause})
 	}
 }
 
@@ -334,33 +366,48 @@ func (p *Peer) enqueueWrite(raw []byte) bool {
 	return true
 }
 
+func (p *Peer) popWriteFrame() ([]byte, bool) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	for len(p.outQ) == 0 && !p.outStop {
+		p.outCond.Wait()
+	}
+	if len(p.outQ) == 0 {
+		return nil, false
+	}
+	frame := p.outQ[0]
+	p.outQ[0] = nil
+	p.outQ = p.outQ[1:]
+	return frame, true
+}
+
+func (p *Peer) writeOneFrame(frame []byte, dc writeDeadlineSetter?, hasDeadline bool) error {
+	if hasDeadline && dc != nil {
+		dc.SetWriteDeadline(time.Now().Add(peerWriteProgressTimeout))?
+	}
+	_, werr := p.tpr.conn.Write(frame)
+	var clrErr error
+	if hasDeadline && dc != nil {
+		clrErr = dc.SetWriteDeadline(time.Time{})
+	}
+	if werr != nil {
+		return werr
+	}
+	return clrErr
+}
+
 func (p *Peer) runWriter() {
-	defer close(p.writerDone)
-	deadlineConn, hasDeadline := p.conn.(interface {
-		SetWriteDeadline(time.Time) error
-	})
+	var dc writeDeadlineSetter?
+	rawDC, hasDeadline := p.tpr.conn.(writeDeadlineSetter)
+	if hasDeadline {
+		dc = rawDC
+	}
 	for {
-		p.outMu.Lock()
-		for len(p.outQ) == 0 && !p.outStop {
-			p.outCond.Wait()
-		}
-		if len(p.outQ) == 0 && p.outStop {
-			p.outMu.Unlock()
+		frame, ok := p.popWriteFrame()
+		if !ok {
 			return
 		}
-		frame := p.outQ[0]
-		p.outQ[0] = nil
-		p.outQ = p.outQ[1:]
-		p.outMu.Unlock()
-
-		if hasDeadline {
-			_ = deadlineConn.SetWriteDeadline(p.clock().Add(peerWriteProgressTimeout))
-		}
-		_, err := p.conn.Write(frame)
-		if hasDeadline {
-			_ = deadlineConn.SetWriteDeadline(time.Time{})
-		}
-		if err != nil {
+		if err := p.writeOneFrame(frame, dc, hasDeadline); err != nil {
 			p.failWith(err)
 			return
 		}
@@ -489,416 +536,3 @@ func (p *Peer) WaitPicture(ctx context.Context, paneID uint64) (WatchedPane, err
 	}
 }
 
-func (p *Peer) runReader(rd *wire.Reader) {
-	defer close(p.readerDone)
-	for {
-		hdr, frame, err := rd.NextChecked(p.selected, wire.Host, p.checkIncomingHeader)
-		if errors.Is(err, wire.ErrEpoch) {
-			continue
-		}
-		if err != nil {
-			p.failWith(err)
-			return
-		}
-		if err := p.dispatchFrame(hdr, frame); err != nil {
-			p.failWith(err)
-			return
-		}
-	}
-}
-
-func (p *Peer) checkIncomingHeader(h wire.Header) error {
-	if h.Request == 0 {
-		switch h.Op {
-		case 3, 5, 30, 36:
-			return nil
-		default:
-			return wire.Invalid
-		}
-	}
-	p.mu.Lock()
-	call, ok := p.pending[h.Request]
-	p.mu.Unlock()
-	if !ok {
-		return wire.Invalid
-	}
-	if h.Op == 3 || h.Op == call.wantReply {
-		return nil
-	}
-	return wire.Invalid
-}
-
-func (p *Peer) dispatchFrame(h wire.Header, frame const []byte) error {
-	switch h.Op {
-	case 5:
-		return p.handleTree(frame)
-	case 30:
-		return p.handlePicture(frame)
-	case 36:
-		return p.handleLeaseEnded(frame)
-	case 3, 4, 33, 34, 35:
-		return p.handleResult(h, frame)
-	default:
-		return wire.Invalid
-	}
-}
-
-func (p *Peer) handleTree(frame const []byte) error {
-	var nextSnap wire.TreeSnapshot
-	if err := nextSnap.Apply(frame, p.selected); err != nil {
-		return err
-	}
-	tv, ok := nextSnap.View()
-	if !ok {
-		return wire.Invalid
-	}
-	ts, err := materializeTree(tv)
-	if err != nil {
-		return err
-	}
-	p.mu.Lock()
-	p.treeSnap = nextSnap
-	p.treeState = ts
-	p.hasTree = true
-	p.treeSeq++
-	p.reconcileWatchesLocked(ts)
-	p.signalUpdateLocked()
-	p.mu.Unlock()
-	p.fireUpdate()
-	return nil
-}
-
-func (p *Peer) reconcileWatchesLocked(ts TreeState) {
-	active := make(map[uint64]uint64)
-	for _, sc := range ts.Scopes {
-		for _, pr := range sc.Projects {
-			for _, pn := range pr.Panes {
-				if pn.Watch != 0 {
-					active[pn.ID] = pn.Watch
-				}
-			}
-		}
-	}
-	for paneID, wp := range p.watches {
-		if wID, ok := active[paneID]; !ok || wID != wp.Watch {
-			delete(p.watches, paneID)
-		}
-	}
-}
-
-func (p *Peer) handlePicture(frame const []byte) error {
-	head, err := wire.DecodePicture(frame, p.selected)
-	if err != nil {
-		return err
-	}
-	p.mu.Lock()
-	wp, ok := p.watches[head.Pane]
-	if !ok || wp.Watch != head.Watch {
-		p.mu.Unlock()
-		return nil
-	}
-	if head.Base > 0 && !pictureBaseMatches(wp, head) {
-		p.mu.Unlock()
-		return p.sendCreditFrame(false, head.Pane, head.Watch, head.Base, head.Target)
-	}
-	var prev *screen.State?
-	if head.Base > 0 {
-		cur := wp.Screen
-		prev = &cur
-	}
-	nextScreen, err := wire.ApplyPicture(prev, head)
-	if err != nil {
-		p.mu.Unlock()
-		return err
-	}
-	wp.Screen = nextScreen
-	wp.Revision = head.Target
-	p.mu.Unlock()
-
-	if err := p.sendCreditFrame(true, head.Pane, head.Watch, head.Base, head.Target); err != nil {
-		return err
-	}
-	p.mu.Lock()
-	if cur, still := p.watches[head.Pane]; still && cur == wp {
-		wp.Ready = true
-		p.signalUpdateLocked()
-	}
-	p.mu.Unlock()
-	p.fireUpdate()
-	return nil
-}
-
-func pictureBaseMatches(wp *WatchedPane, head wire.PictureHead) bool {
-	wantFrom := wire.SourceSize{
-		Columns: uint16(wp.Screen.Size().Columns),
-		Rows:    uint16(wp.Screen.Size().Rows),
-	}
-	return wp.Ready && wp.Revision == head.Base && head.From == wantFrom
-}
-
-func (p *Peer) sendCreditFrame(ack bool, pane, watch, base, target uint64) error {
-	var raw []byte
-	var err error
-	if ack {
-		raw, err = wire.AppendAck(nil, p.selected, wire.AckReq{
-			Pane: pane, Watch: watch, Base: base, Target: target,
-		})
-	} else {
-		raw, err = wire.AppendReject(nil, p.selected, wire.RejectReq{
-			Pane: pane, Watch: watch, Base: base, Target: target,
-		})
-	}
-	if err != nil {
-		return err
-	}
-	if !p.enqueueWrite(raw) {
-		return p.closedError()
-	}
-	return nil
-}
-
-func (p *Peer) handleLeaseEnded(frame const []byte) error {
-	nt, err := wire.DecodeLeaseEnded(frame, p.selected)
-	if err != nil {
-		return err
-	}
-	p.mu.Lock()
-	if cur, ok := p.leases[nt.Pane]; ok && cur.Lease == nt.Lease {
-		delete(p.leases, nt.Pane)
-		p.signalUpdateLocked()
-		p.mu.Unlock()
-		p.fireUpdate()
-		return nil
-	}
-	p.mu.Unlock()
-	return nil
-}
-
-func (p *Peer) handleResult(h wire.Header, frame const []byte) error {
-	p.mu.Lock()
-	call, ok := p.pending[h.Request]
-	p.mu.Unlock()
-	if !ok {
-		return wire.Invalid
-	}
-	out, fatalErr := p.decodeResultForCall(h, frame, call)
-	if fatalErr != nil {
-		return fatalErr
-	}
-	p.mu.Lock()
-	delete(p.pending, h.Request)
-	p.applySuccessSideEffectsLocked(h.Request, call, out)
-	p.mu.Unlock()
-
-	<-p.slots
-	call.done <- out
-	return nil
-}
-
-func (p *Peer) decodeResultForCall(h wire.Header, frame const []byte, call *pendingCall) (callOutcome, error) {
-	switch h.Op {
-	case 3:
-		req, code, err := wire.DecodeFailure(frame, p.selected, wire.Host)
-		if err != nil || req != h.Request || code == 0 {
-			return callOutcome{}, wire.Invalid
-		}
-		return callOutcome{err: &CommandError{Op: call.op, Request: req, Code: code}}, nil
-	case 4:
-		id, req, err := wire.DecodeOK(frame, p.selected)
-		if err != nil || req != h.Request {
-			return callOutcome{}, wire.Invalid
-		}
-		return callOutcome{id: id}, nil
-	case 33:
-		return p.decodeBoundsResult(frame, h.Request, call.pane)
-	case 34:
-		return p.decodeLinesResult(frame, h.Request, call.rangeReq)
-	case 35:
-		grant, req, err := wire.DecodeLease(frame, p.selected)
-		if err != nil || req != h.Request || grant.Pane != call.pane {
-			return callOutcome{}, wire.Invalid
-		}
-		return callOutcome{lease: grant}, nil
-	default:
-		return callOutcome{}, wire.Invalid
-	}
-}
-
-func (p *Peer) decodeBoundsResult(frame const []byte, wantReq, pane uint64) (callOutcome, error) {
-	res, req, err := wire.DecodeHistoryBounds(frame, p.selected)
-	if err != nil || req != wantReq {
-		return callOutcome{}, wire.Invalid
-	}
-	if err := wire.ValidateHistoryBounds(pane, res); err != nil {
-		return callOutcome{}, err
-	}
-	return callOutcome{bounds: res}, nil
-}
-
-func (p *Peer) decodeLinesResult(frame const []byte, wantReq uint64, rReq wire.RangeReq) (callOutcome, error) {
-	head, req, err := wire.DecodeLines(frame, p.selected)
-	if err != nil || req != wantReq {
-		return callOutcome{}, wire.Invalid
-	}
-	var scratch wire.HistoryCache
-	if err := scratch.ApplyLines(rReq, head); err != nil {
-		return callOutcome{}, err
-	}
-	lines := make([]wire.CachedLine, 0, head.Count)
-	for i := range uint64(head.Count) {
-		ln, ok := scratch.Line(head.First + i)
-		if !ok {
-			return callOutcome{}, wire.Invalid
-		}
-		lines = append(lines, ln)
-	}
-	return callOutcome{lines: lines, linesHead: head}, nil
-}
-
-func (p *Peer) applySuccessSideEffectsLocked(req uint64, call *pendingCall, out callOutcome) {
-	if out.err != nil {
-		return
-	}
-	switch call.op {
-	case 20:
-		p.watches[call.pane] = &WatchedPane{Pane: call.pane, Watch: req}
-		p.signalUpdateLocked()
-	case 21:
-		delete(p.watches, call.pane)
-		p.signalUpdateLocked()
-	case 23:
-		hc := p.ensureHistoryLocked(call.pane)
-		_ = hc.ApplyBounds(call.pane, out.bounds)
-	case 24:
-		p.recordRangeLinesLocked(call, out.linesHead)
-	case 25:
-		p.leases[call.pane] = LeaseState{
-			Pane:      call.pane,
-			Lease:     out.lease.Lease,
-			Duration:  time.Duration(out.lease.Duration) * time.Millisecond,
-			GrantedAt: p.clock(),
-		}
-	case 27:
-		delete(p.leases, call.pane)
-	}
-}
-
-func (p *Peer) ensureHistoryLocked(pane uint64) *wire.HistoryCache {
-	hc, ok := p.histories[pane]
-	if !ok {
-		hc = &wire.HistoryCache{}
-		p.histories[pane] = hc
-	}
-	return hc
-}
-
-func (p *Peer) recordRangeLinesLocked(call *pendingCall, head wire.LinesHead) {
-	hc := p.ensureHistoryLocked(call.pane)
-	end := call.rangeReq.First + uint64(call.rangeReq.Count)
-	if !hc.Valid || hc.Pane != call.pane || hc.Generation != call.rangeReq.Generation {
-		_ = hc.ApplyBounds(call.pane, wire.HistoryBoundsRes{
-			Pane:       call.pane,
-			Generation: call.rangeReq.Generation,
-			First:      call.rangeReq.First,
-			End:        end,
-		})
-	} else {
-		if call.rangeReq.First < hc.First {
-			hc.First = call.rangeReq.First
-		}
-		if end > hc.End {
-			hc.End = end
-		}
-	}
-	_ = hc.ApplyLines(call.rangeReq, head)
-}
-
-func (p *Peer) doCommand(
-	ctx context.Context,
-	op wire.Op,
-	wantReply wire.Op,
-	pane uint64,
-	rangeReq wire.RangeReq,
-	encode func(req uint64) ([]byte, error),
-) (callOutcome, error) {
-	select {
-	case p.slots <- struct{}{}:
-	case <-p.readerDone:
-		return callOutcome{}, p.closedError()
-	case <-ctx.Done():
-		return callOutcome{}, ctx.Err()
-	}
-
-	call, err := p.enqueueCommand(op, wantReply, pane, rangeReq, encode)
-	if err != nil {
-		return callOutcome{}, err
-	}
-
-	select {
-	case out := <-call.done:
-		return out, out.err
-	case <-p.readerDone:
-		return callOutcome{}, p.closedError()
-	case <-ctx.Done():
-		return callOutcome{}, ctx.Err()
-	}
-}
-
-func (p *Peer) enqueueCommand(
-	op wire.Op,
-	wantReply wire.Op,
-	pane uint64,
-	rangeReq wire.RangeReq,
-	encode func(req uint64) ([]byte, error),
-) (*pendingCall, error) {
-	p.mu.Lock()
-	if p.closed {
-		err := p.closeErr
-		p.mu.Unlock()
-		<-p.slots
-		return nil, err
-	}
-	if p.nextReq == math.MaxUint64 {
-		p.mu.Unlock()
-		<-p.slots
-		return nil, ErrExhausted
-	}
-	req := p.nextReq + 1
-	frame, encErr := encode(req)
-	if encErr != nil {
-		p.mu.Unlock()
-		<-p.slots
-		return nil, encErr
-	}
-	p.nextReq = req
-	call := &pendingCall{
-		op:        op,
-		wantReply: wantReply,
-		pane:      pane,
-		rangeReq:  rangeReq,
-		done:      make(chan callOutcome, 1),
-	}
-	p.pending[req] = call
-	queued := p.enqueueWrite(frame)
-	if !queued {
-		delete(p.pending, req)
-		err := p.closeErr
-		if err == nil {
-			err = ErrClosed
-		}
-		p.mu.Unlock()
-		<-p.slots
-		return nil, err
-	}
-	p.mu.Unlock()
-	return call, nil
-}
-
-func (p *Peer) closedError() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closeErr != nil {
-		return p.closeErr
-	}
-	return ErrClosed
-}

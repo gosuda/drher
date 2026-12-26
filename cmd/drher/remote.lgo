@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -39,11 +40,21 @@ func defaultTrustPath() string {
 }
 
 func defaultDialRemoteBridge(ctx context.Context, dest Destination) (io.ReadWriteCloser, error) {
-	return machine.ConnectBridge(ctx, dest.String(), defaultTrustPath(), os.Getenv("SSH_AUTH_SOCK"), "drher connect")
+	return machine.ConnectBridge(ctx, machine.BridgeSpec{
+		RawDest:      dest.String(),
+		OwnTrustPath: defaultTrustPath(),
+		AgentSocket:  os.Getenv("SSH_AUTH_SOCK"),
+		RemoteCmd:    "drher connect",
+	})
 }
 
 func defaultRunRemoteStop(ctx context.Context, dest Destination) error {
-	return machine.RunRemoteCommand(ctx, dest.String(), defaultTrustPath(), os.Getenv("SSH_AUTH_SOCK"), "drher stop")
+	return machine.RunRemoteCommand(ctx, machine.BridgeSpec{
+		RawDest:      dest.String(),
+		OwnTrustPath: defaultTrustPath(),
+		AgentSocket:  os.Getenv("SSH_AUTH_SOCK"),
+		RemoteCmd:    "drher stop",
+	})
 }
 
 func defaultReadTailnet(ctx context.Context) (tailnet.Status, error) {
@@ -53,72 +64,88 @@ func defaultReadTailnet(ctx context.Context) (tailnet.Status, error) {
 // persistentAffinityPrefix keys the bounded 16-slot persistent token pool by
 // destination host so concurrent windows get distinct tokens while inactive
 // terminals reuse saved identities without exhausting MaxPersistentPeers.
-func persistentAffinityPrefix(dest Destination, _ io.Reader, _ io.Writer) string {
+func persistentAffinityPrefix(dest Destination) string {
 	if !dest.Present() {
 		return "pool-local"
 	}
 	h := fnv.New32a()
-	_, _ = io.WriteString(h, dest.String())
+	if _, err := h.Write([]byte(dest.String())); err != nil {
+		return "pool-remote"
+	}
 	return fmt.Sprintf("pool-m%08x", h.Sum32())
 }
 
-func dialTargetPeer(ctx context.Context, dest Destination, mode uint8, onUpdate func()) (*client.Peer, diagnostic) {
-	return dialTargetPeerWithAffinity(ctx, dest, mode, "", onUpdate)
+func closeCloserQuiet(c io.Closer) {
+	if err := c.Close(); err != nil {
+		return
+	}
 }
 
-func dialTargetPeerWithAffinity(ctx context.Context, dest Destination, mode uint8, affinity string, onUpdate func()) (*client.Peer, diagnostic) {
-	var tok wire.Token
-	var lease *runtime.TokenLease?
-	if mode == client.ModePersistent {
-		dir, err := runtime.DefaultRuntimeDir()
-		if err != nil {
-			return nil, diagnostic{ExitFailed, "Failed", "cannot resolve runtime directory"}
-		}
-		if affinity == "" {
-			affinity = persistentAffinityPrefix(dest, nil, nil)
-		}
-		acquired, err := runtime.AcquireClientToken(dir, affinity)
-		if err != nil {
-			return nil, diagnostic{ExitFailed, "Failed", "cannot load client token"}
-		}
-		tok = acquired.Token()
-		lease = acquired
+func acquirePersistentToken(dest Destination, affinity string) (wire.Token, func(), diagnostic) {
+	if affinity == "" {
+		affinity = persistentAffinityPrefix(dest)
 	}
-	releaseLease := func() {
-		if l := lease; l != nil {
-			l.Release()
+	if dir, err := runtime.DefaultRuntimeDir(); err == nil {
+		if acquired, aerr := runtime.AcquireClientToken(dir, affinity); aerr == nil {
+			return acquired.Token(), acquired.Release, diagnostic{}
 		}
 	}
-	cfg := client.Config{
-		Mode:     mode,
-		Token:    tok,
-		Limits:   wire.MaxLimits,
-		OnUpdate: onUpdate,
-		OnClose:  releaseLease,
+	tok, err := runtime.RandomToken()
+	if err != nil {
+		return wire.Token{}, func() {}, diagnostic{ExitFailed, "Failed", "cannot load client token"}
 	}
+	return tok, func() {}, diagnostic{}
+}
+
+func openTargetStream(ctx context.Context, dest Destination) (io.ReadWriteCloser, diagnostic) {
 	if dest.Present() {
 		stream, err := dialRemoteBridge(ctx, dest)
 		if err != nil {
-			releaseLease()
 			return nil, diagnostic{ExitUnreached, "Unreached", "cannot reach machine target"}
 		}
-		peer, err := client.Dial(ctx, stream, cfg)
-		if err != nil {
-			_ = stream.Close()
-			releaseLease()
-			return nil, mapWireError(err, "cannot reach machine target")
-		}
-		return peer, diagnostic{}
+		return stream, diagnostic{}
 	}
 	dir, err := runtime.DefaultRuntimeDir()
 	if err != nil {
-		releaseLease()
 		return nil, diagnostic{ExitUnreached, "Unreached", "daemon is not running"}
 	}
-	peer, err := client.DialUnix(ctx, runtime.SocketPath(dir), cfg)
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", runtime.SocketPath(dir))
 	if err != nil {
-		releaseLease()
 		return nil, mapWireError(err, "daemon is not running")
+	}
+	return conn, diagnostic{}
+}
+
+func dialTargetPeer(ctx context.Context, dest Destination, mode uint8) (*client.Peer?, diagnostic) {
+	return dialTargetPeerWithAffinity(ctx, dest, mode, "")
+}
+
+func dialTargetPeerWithAffinity(ctx context.Context, dest Destination, mode uint8, affinity string) (*client.Peer?, diagnostic) {
+	stream, sDiag := openTargetStream(ctx, dest)
+	if sDiag.name != "" || stream == nil {
+		return nil, sDiag
+	}
+	var tok wire.Token
+	releaseLease := func() {}
+	if mode == client.ModePersistent {
+		var diag diagnostic
+		tok, releaseLease, diag = acquirePersistentToken(dest, affinity)
+		if diag.name != "" {
+			closeCloserQuiet(stream)
+			return nil, diag
+		}
+	}
+	peer, err := client.Dial(ctx, stream, client.Config{
+		Mode:    mode,
+		Token:   tok,
+		Limits:  wire.MaxLimits,
+		OnClose: releaseLease,
+	})
+	if err != nil {
+		closeCloserQuiet(stream)
+		releaseLease()
+		return nil, mapWireError(err, fallbackUnreached(dest))
 	}
 	return peer, diagnostic{}
 }

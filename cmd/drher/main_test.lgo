@@ -11,6 +11,18 @@ import (
 	"testing"
 )
 
+func setEnvQuiet(k, v string) {
+	if err := os.Setenv(k, v); err != nil {
+		return
+	}
+}
+
+func unsetEnvQuiet(k string) {
+	if err := os.Unsetenv(k); err != nil {
+		return
+	}
+}
+
 func withOfflineTargets(fn func()) {
 	origDial := dialRemoteBridge
 	origStop := runRemoteStop
@@ -23,20 +35,20 @@ func withOfflineTargets(fn func()) {
 	runRemoteStop = func(_ context.Context, _ Destination) error {
 		return errors.New("unreachable in unit test")
 	}
-	_ = os.Setenv("DRHER_RUNTIME_DIR", "/nonexistent/drher-offline-unit")
-	_ = os.Setenv("DRHER_TAILNET_SOCKET", "/nonexistent/tailscaled-offline-unit.sock")
+	setEnvQuiet("DRHER_RUNTIME_DIR", "/nonexistent/drher-offline-unit")
+	setEnvQuiet("DRHER_TAILNET_SOCKET", "/nonexistent/tailscaled-offline-unit.sock")
 	defer func() {
 		dialRemoteBridge = origDial
 		runRemoteStop = origStop
 		if hadRuntime {
-			_ = os.Setenv("DRHER_RUNTIME_DIR", origRuntime)
+			setEnvQuiet("DRHER_RUNTIME_DIR", origRuntime)
 		} else {
-			_ = os.Unsetenv("DRHER_RUNTIME_DIR")
+			unsetEnvQuiet("DRHER_RUNTIME_DIR")
 		}
 		if hadTailnet {
-			_ = os.Setenv("DRHER_TAILNET_SOCKET", origTailnet)
+			setEnvQuiet("DRHER_TAILNET_SOCKET", origTailnet)
 		} else {
-			_ = os.Unsetenv("DRHER_TAILNET_SOCKET")
+			unsetEnvQuiet("DRHER_TAILNET_SOCKET")
 		}
 	}()
 	fn()

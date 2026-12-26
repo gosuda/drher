@@ -51,12 +51,12 @@ func (o output) fail(d diagnostic) ExitCode {
 	} else {
 		text = "drher: " + d.message + "\n"
 	}
-	_, _ = io.WriteString(o.stderr, text)
+	writeStringQuiet(o.stderr, text)
 	return d.exit
 }
 
 func (o output) write(s string) ExitCode {
-	_, _ = io.WriteString(o.stdout, s)
+	writeStringQuiet(o.stdout, s)
 	return ExitOK
 }
 

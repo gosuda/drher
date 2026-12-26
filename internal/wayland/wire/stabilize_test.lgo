@@ -83,7 +83,7 @@ func TestOutQueueRejectsEmptyFrameWithDescriptorsBehindQueuedFrame(t *testing.T)
 
 func setupKeyboardConn(t *testing.T, log *stabilizeFdLog) (*Conn, uint32, uint32) {
 	t.Helper()
-	c := NewConn(0, 0, 0, 0, log.closer())
+	c := NewConn(ConnLimits{}, log.closer())
 	reg, err := c.NextClientID()
 	if err != nil {
 		t.Fatal(err)
@@ -112,17 +112,23 @@ func setupKeyboardConn(t *testing.T, log *stabilizeFdLog) (*Conn, uint32, uint32
 	return c, seat, kb
 }
 
-func encodeTestEvent(t *testing.T, ifaceName string, opcode uint16, obj uint32, args []Value) ([]byte, []int) {
+type testEventSpec struct {
+	iface  string
+	opcode uint16
+	obj    uint32
+}
+
+func encodeTestEvent(t *testing.T, spec testEventSpec, args []Value) ([]byte, []int) {
 	t.Helper()
-	iface, err := proto.Find(ifaceName)
+	iface, err := proto.Find(spec.iface)
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg, err := iface.Event(opcode)
+	msg, err := iface.Event(spec.opcode)
 	if err != nil {
 		t.Fatal(err)
 	}
-	frame, fds, err := Encode(msg, obj, args)
+	frame, fds, err := Encode(msg, spec.obj, args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,12 +138,12 @@ func encodeTestEvent(t *testing.T, ifaceName string, opcode uint16, obj uint32, 
 func TestConnDrainBlocksLaterEventsBehindPendingDescriptorFrame(t *testing.T) {
 	log := newStabilizeFdLog()
 	c, seat, kb := setupKeyboardConn(t, log)
-	keymapFrame, _ := encodeTestEvent(t, "wl_keyboard", 0, kb, []Value{
+	keymapFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_keyboard", opcode: 0, obj: kb}, []Value{
 		{Kind: proto.TUint, Num: 1},
 		{Kind: proto.TFd, Num: 501},
 		{Kind: proto.TUint, Num: 64},
 	})
-	capsFrame, _ := encodeTestEvent(t, "wl_seat", 0, seat, []Value{
+	capsFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_seat", opcode: 0, obj: seat}, []Value{
 		{Kind: proto.TUint, Num: 3},
 	})
 	combined := slices.Concat(keymapFrame, capsFrame)
@@ -180,7 +186,7 @@ func TestConnDrainBlocksLaterEventsBehindPendingDescriptorFrame(t *testing.T) {
 func TestConnDrainNilHandlerClosesDeliveredEventDescriptors(t *testing.T) {
 	log := newStabilizeFdLog()
 	c, _, kb := setupKeyboardConn(t, log)
-	keymapFrame, fds := encodeTestEvent(t, "wl_keyboard", 0, kb, []Value{
+	keymapFrame, fds := encodeTestEvent(t, testEventSpec{iface: "wl_keyboard", opcode: 0, obj: kb}, []Value{
 		{Kind: proto.TUint, Num: 1},
 		{Kind: proto.TFd, Num: 707},
 		{Kind: proto.TUint, Num: 64},
@@ -196,7 +202,7 @@ func TestConnDrainNilHandlerClosesDeliveredEventDescriptors(t *testing.T) {
 
 func TestConnFlushPartialSendWithErrorDoesNotDoubleCloseTransferredDescriptors(t *testing.T) {
 	log := newStabilizeFdLog()
-	c := NewConn(0, 0, 0, 0, log.closer())
+	c := NewConn(ConnLimits{}, log.closer())
 	reg, err := c.NextClientID()
 	if err != nil {
 		t.Fatal(err)
@@ -246,7 +252,7 @@ func TestConnFlushPartialSendWithErrorDoesNotDoubleCloseTransferredDescriptors(t
 func TestConnFinishReportsPendingDescriptorFrameAsTruncated(t *testing.T) {
 	log := newStabilizeFdLog()
 	c, _, kb := setupKeyboardConn(t, log)
-	keymapFrame, _ := encodeTestEvent(t, "wl_keyboard", 0, kb, []Value{
+	keymapFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_keyboard", opcode: 0, obj: kb}, []Value{
 		{Kind: proto.TUint, Num: 1},
 		{Kind: proto.TFd, Num: 601},
 		{Kind: proto.TUint, Num: 32},
@@ -308,9 +314,12 @@ func TestConnRetiresObjectMapOnSendFailureAndRecoversViaFreshConn(t *testing.T) 
 	if err := c.Request(DisplayID, 1, []Value{{Kind: proto.TNewID, Num: 99}}); !errors.Is(err, boom) {
 		t.Fatalf("Request on retired Conn = %v, want %v", err, boom)
 	}
-	fresh := NewConn(0, 0, 0, 0, log.closer())
+	fresh := NewConn(ConnLimits{}, log.closer())
 	firstID, err := fresh.NextClientID()
-	if err != nil || firstID != ClientIDMin {
-		t.Fatalf("fresh Conn first client ID = (%d, %v), want (%d, nil)", firstID, err, ClientIDMin)
+	if err != nil {
+		t.Fatalf("fresh Conn NextClientID error = %v", err)
+	}
+	if firstID != ClientIDMin {
+		t.Fatalf("fresh Conn first client ID = %d, want %d", firstID, ClientIDMin)
 	}
 }

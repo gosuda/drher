@@ -46,7 +46,7 @@ type SendFunc func(data []byte, fds []int) (n int, retry bool, err error)
 // transport lifetime. Any permanent send or protocol failure retires the
 // connection and discards its ObjectMap so callers reconnect with fresh state.
 type Conn struct {
-	objects      *ObjectMap
+	objects      *ObjectMap?
 	in           *InQueue
 	out          *OutQueue
 	closer       FdCloser
@@ -58,13 +58,21 @@ type Conn struct {
 	retireErr    error
 }
 
+// ConnLimits bounds inbound and outbound bytes and descriptors for NewConn.
+type ConnLimits struct {
+	MaxInBytes  int
+	MaxInFds    int
+	MaxOutBytes int
+	MaxOutFds   int
+}
+
 // NewConn allocates a connection with bounded queues and a fresh ObjectMap.
-func NewConn(maxInBytes, maxInFds, maxOutBytes, maxOutFds int, closer FdCloser) *Conn {
+func NewConn(lim ConnLimits, closer FdCloser) *Conn {
 	c := requireCloser(closer)
 	return &Conn{
 		objects: NewObjectMap(c),
-		in:      NewInQueue(maxInBytes, maxInFds, c),
-		out:     NewOutQueue(maxOutBytes, maxOutFds, c),
+		in:      NewInQueue(lim.MaxInBytes, lim.MaxInFds, c),
+		out:     NewOutQueue(lim.MaxOutBytes, lim.MaxOutFds, c),
 		closer:  c,
 		scratch: make([]Value, 16),
 	}
@@ -100,31 +108,35 @@ func (c *Conn) PendingInFds() int {
 }
 
 func (c *Conn) Lookup(id uint32) (Object, bool) {
-	if c.retired || c.objects == nil {
+	objs := c.objects
+	if c.retired || objs == nil {
 		return Object{}, false
 	}
-	return c.objects.Lookup(id)
+	return objs.Lookup(id)
 }
 
 func (c *Conn) Zombie(id uint32) bool {
-	if c.retired || c.objects == nil {
+	objs := c.objects
+	if c.retired || objs == nil {
 		return false
 	}
-	return c.objects.Zombie(id)
+	return objs.Zombie(id)
 }
 
 func (c *Conn) NextClientID() (uint32, error) {
-	if c.retired || c.objects == nil {
+	objs := c.objects
+	if c.retired || objs == nil {
 		return 0, c.stateErr("next_client_id")
 	}
-	return c.objects.NextClientID(), nil
+	return objs.NextClientID(), nil
 }
 
 func (c *Conn) Cancel(id uint32) error {
-	if c.retired || c.objects == nil {
+	objs := c.objects
+	if c.retired || objs == nil {
 		return c.stateErr("cancel")
 	}
-	return c.objects.Cancel(id)
+	return objs.Cancel(id)
 }
 
 func (c *Conn) stateErr(op string) error {
@@ -142,8 +154,12 @@ func (c *Conn) retire(err error) error {
 		c.objects = nil
 		c.pendingFrame = nil
 		c.pendingFds = 0
-		_ = c.in.Fail(cause)
-		_ = c.out.Fail(cause)
+		if ferr := c.in.Fail(cause); ferr != nil {
+			c.retireErr = cause
+		}
+		if ferr := c.out.Fail(cause); ferr != nil {
+			c.retireErr = cause
+		}
 	}
 	return c.retireErr
 }
@@ -157,10 +173,11 @@ func (c *Conn) Fail(err error) error {
 // resulting bytes and descriptors. Validation errors leave the connection open;
 // queue failures after ObjectMap mutation retire the connection permanently.
 func (c *Conn) Request(obj uint32, opcode uint16, args []Value) error {
-	if c.retired || c.objects == nil {
+	objs := c.objects
+	if c.retired || objs == nil {
 		return c.stateErr("request")
 	}
-	frame, fds, err := c.objects.Request(obj, opcode, args)
+	frame, fds, err := objs.Request(obj, opcode, args)
 	if err != nil {
 		return err
 	}
@@ -180,9 +197,6 @@ func (c *Conn) Flush(send SendFunc) error {
 		data, fds := c.out.Offer()
 		n, retry, err := send(data, fds)
 		if err != nil {
-			if n > 0 {
-				_ = c.out.Sent(min(n, len(data)))
-			}
 			return c.retire(err)
 		}
 		if retry && n == 0 {
@@ -239,6 +253,10 @@ func (c *Conn) Drain(handler EventHandler) error {
 }
 
 func (c *Conn) stepPending(handler EventHandler) (bool, error) {
+	objs := c.objects
+	if objs == nil {
+		return false, c.stateErr("drain")
+	}
 	if c.pendingFrame == nil {
 		frame, err := c.in.Next()
 		if err != nil {
@@ -247,7 +265,7 @@ func (c *Conn) stepPending(handler EventHandler) (bool, error) {
 			}
 			return false, c.retire(err)
 		}
-		want, err := c.objects.EventFds(frame)
+		want, err := objs.EventFds(frame)
 		if err != nil {
 			return false, c.retire(err)
 		}
@@ -261,6 +279,10 @@ func (c *Conn) stepPending(handler EventHandler) (bool, error) {
 }
 
 func (c *Conn) deliverPending(handler EventHandler) error {
+	objs := c.objects
+	if objs == nil {
+		return c.stateErr("drain")
+	}
 	frame := c.pendingFrame
 	want := c.pendingFds
 	c.pendingFrame = nil
@@ -269,7 +291,7 @@ func (c *Conn) deliverPending(handler EventHandler) error {
 	if err != nil {
 		return c.retire(err)
 	}
-	ev, err := c.objects.resolveEvent(frame)
+	ev, err := objs.resolveEvent(frame)
 	if err != nil {
 		fireClose(c.closer, fds)
 		return c.retire(err)
@@ -279,7 +301,7 @@ func (c *Conn) deliverPending(handler EventHandler) error {
 		c.scratch = make([]Value, argCount)
 	}
 	out := c.scratch[:argCount]
-	dropped, err := c.objects.Received(frame, fds, out)
+	dropped, err := objs.Received(frame, fds, out)
 	if err != nil {
 		return c.retire(err)
 	}
@@ -326,8 +348,8 @@ func (c *Conn) Finish(handler EventHandler) error {
 		total := len(c.pendingFrame) + c.in.PendingBytes()
 		c.pendingFrame = nil
 		c.pendingFds = 0
-		_ = c.in.End()
-		return c.retire(&TruncatedError{Bytes: total})
+		endErr := c.in.End()
+		return c.retire(errors.Join(&TruncatedError{Bytes: total}, endErr))
 	}
 	if err := c.in.End(); err != nil {
 		return c.retire(err)

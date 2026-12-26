@@ -1,0 +1,355 @@
+package client
+
+import (
+	"errors"
+	"time"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/wire"
+)
+
+func (p *Peer) runReader(rd *wire.Reader) {
+	defer close(p.readerDone)
+	for {
+		hdr, frame, err := rd.NextChecked(p.selected, wire.Host, p.checkIncomingHeader)
+		if errors.Is(err, wire.ErrEpoch) {
+			continue
+		}
+		if err != nil {
+			p.failWith(err)
+			return
+		}
+		if err := p.dispatchFrame(hdr, frame); err != nil {
+			p.failWith(err)
+			return
+		}
+	}
+}
+
+func (p *Peer) checkIncomingHeader(h wire.Header) error {
+	if h.Request == 0 {
+		switch h.Op {
+		case 3, 5, 30, 36:
+			return nil
+		default:
+			return wire.Invalid
+		}
+	}
+	p.mu.Lock()
+	call, ok := p.pending[h.Request]
+	p.mu.Unlock()
+	if !ok {
+		return wire.Invalid
+	}
+	if h.Op == 3 || h.Op == call.wantReply {
+		return nil
+	}
+	return wire.Invalid
+}
+
+func (p *Peer) dispatchFrame(h wire.Header, frame const []byte) error {
+	switch h.Op {
+	case 5:
+		return p.handleTree(frame)
+	case 30:
+		return p.handlePicture(frame)
+	case 36:
+		return p.handleLeaseEnded(frame)
+	case 3, 4, 33, 34, 35:
+		return p.handleResult(h, frame)
+	default:
+		return wire.Invalid
+	}
+}
+
+func (p *Peer) handleTree(frame const []byte) error {
+	var nextSnap wire.TreeSnapshot
+	nextSnap.Apply(frame, p.selected)?
+	tv, ok := nextSnap.View()
+	if !ok {
+		return wire.Invalid
+	}
+	ts := materializeTree(tv)?
+	p.mu.Lock()
+	p.treeSnap = nextSnap
+	p.treeState = ts
+	p.hasTree = true
+	p.treeSeq++
+	p.reconcileWatchesLocked(ts)
+	p.signalUpdateLocked()
+	p.mu.Unlock()
+	p.fireUpdate()
+	return nil
+}
+
+func collectActiveWatches(ts TreeState) map[uint64]uint64 {
+	active := make(map[uint64]uint64)
+	for _, sc := range ts.Scopes {
+		for _, pr := range sc.Projects {
+			recordProjectWatches(active, pr.Panes)
+		}
+	}
+	return active
+}
+
+func recordProjectWatches(dst map[uint64]uint64, panes []PaneState) {
+	for _, pn := range panes {
+		if pn.Watch != 0 {
+			dst[pn.ID] = pn.Watch
+		}
+	}
+}
+
+func (p *Peer) reconcileWatchesLocked(ts TreeState) {
+	active := collectActiveWatches(ts)
+	for paneID, wp := range p.watches {
+		if wID, ok := active[paneID]; !ok || wID != wp.Watch {
+			delete(p.watches, paneID)
+		}
+	}
+}
+
+func (p *Peer) handlePicture(frame const []byte) error {
+	head := wire.DecodePicture(frame, p.selected)?
+	p.mu.Lock()
+	wp, ok := p.watches[head.Pane]
+	if !ok || wp.Watch != head.Watch {
+		p.mu.Unlock()
+		return nil
+	}
+	if head.Base > 0 && !pictureBaseMatches(wp, head) {
+		p.mu.Unlock()
+		return p.sendCreditFrame(false, head)
+	}
+	var prev *screen.State?
+	if head.Base > 0 {
+		cur := wp.Screen
+		prev = &cur
+	}
+	nextScreen, err := wire.ApplyPicture(prev, head)
+	if err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	wp.Screen = nextScreen
+	wp.Revision = head.Target
+	p.mu.Unlock()
+
+	p.sendCreditFrame(true, head)?
+	p.mu.Lock()
+	if cur, still := p.watches[head.Pane]; still && cur == wp {
+		wp.Ready = true
+		p.signalUpdateLocked()
+	}
+	p.mu.Unlock()
+	p.fireUpdate()
+	return nil
+}
+
+func pictureBaseMatches(wp *WatchedPane, head wire.PictureHead) bool {
+	wantFrom := wire.SourceSize{
+		Columns: uint16(wp.Screen.Size().Columns),
+		Rows:    uint16(wp.Screen.Size().Rows),
+	}
+	return wp.Ready && wp.Revision == head.Base && head.From == wantFrom
+}
+
+func (p *Peer) sendCreditFrame(ack bool, head wire.PictureHead) error {
+	var raw []byte
+	var err error
+	if ack {
+		var req wire.AckReq
+		req.Pane, req.Watch = head.Pane, head.Watch
+		req.Base, req.Target = head.Base, head.Target
+		raw, err = wire.AppendAck(nil, p.selected, req)
+	} else {
+		var req wire.RejectReq
+		req.Pane, req.Watch = head.Pane, head.Watch
+		req.Base, req.Target = head.Base, head.Target
+		raw, err = wire.AppendReject(nil, p.selected, req)
+	}
+	if err != nil {
+		return err
+	}
+	if !p.enqueueWrite(raw) {
+		return p.closedError()
+	}
+	return nil
+}
+
+func (p *Peer) handleLeaseEnded(frame const []byte) error {
+	nt := wire.DecodeLeaseEnded(frame, p.selected)?
+	p.mu.Lock()
+	if cur, ok := p.leases[nt.Pane]; ok && cur.Lease == nt.Lease {
+		delete(p.leases, nt.Pane)
+		p.signalUpdateLocked()
+		p.mu.Unlock()
+		p.fireUpdate()
+		return nil
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *Peer) handleResult(h wire.Header, frame const []byte) error {
+	p.mu.Lock()
+	call, ok := p.pending[h.Request]
+	p.mu.Unlock()
+	if !ok {
+		return wire.Invalid
+	}
+	out := p.decodeResultForCall(h, frame, call)?
+	p.mu.Lock()
+	delete(p.pending, h.Request)
+	sideErr := p.applySuccessSideEffectsLocked(h.Request, call, out)
+	p.mu.Unlock()
+	if sideErr != nil {
+		return sideErr
+	}
+
+	p.releaseSlot()
+	deliverCall(call, out)
+	return nil
+}
+
+func (p *Peer) decodeResultForCall(h wire.Header, frame const []byte, call *pendingCall) (callOutcome, error) {
+	switch h.Op {
+	case 3:
+		return p.decodeFailureOutcome(frame, h.Request, call.op)
+	case 4:
+		return p.decodeOKOutcome(frame, h.Request)
+	case 33:
+		return p.decodeBoundsResult(frame, h.Request, call.pane)
+	case 34:
+		return p.decodeLinesResult(frame, h.Request, call.rangeReq)
+	case 35:
+		return p.decodeLeaseOutcome(frame, h.Request, call.pane)
+	default:
+		return callOutcome{}, wire.Invalid
+	}
+}
+
+func (p *Peer) decodeFailureOutcome(frame const []byte, wantReq uint64, op wire.Op) (callOutcome, error) {
+	req, code, err := wire.DecodeFailure(frame, p.selected, wire.Host)
+	if err != nil {
+		return callOutcome{}, wire.Invalid
+	}
+	if req != wantReq || code == 0 {
+		return callOutcome{}, wire.Invalid
+	}
+	return callOutcome{err: &CommandError{Op: op, Request: req, Code: code}}, nil
+}
+
+func (p *Peer) decodeOKOutcome(frame const []byte, wantReq uint64) (callOutcome, error) {
+	id, req, err := wire.DecodeOK(frame, p.selected)
+	if err != nil {
+		return callOutcome{}, wire.Invalid
+	}
+	if req != wantReq {
+		return callOutcome{}, wire.Invalid
+	}
+	return callOutcome{id: id}, nil
+}
+
+func (p *Peer) decodeLeaseOutcome(frame const []byte, wantReq, pane uint64) (callOutcome, error) {
+	grant, req, err := wire.DecodeLease(frame, p.selected)
+	if err != nil {
+		return callOutcome{}, wire.Invalid
+	}
+	if req != wantReq || grant.Pane != pane {
+		return callOutcome{}, wire.Invalid
+	}
+	return callOutcome{lease: grant}, nil
+}
+
+func (p *Peer) decodeBoundsResult(frame const []byte, wantReq, pane uint64) (callOutcome, error) {
+	res, req, err := wire.DecodeHistoryBounds(frame, p.selected)
+	if err != nil {
+		return callOutcome{}, wire.Invalid
+	}
+	if req != wantReq {
+		return callOutcome{}, wire.Invalid
+	}
+	wire.ValidateHistoryBounds(pane, res)?
+	return callOutcome{bounds: res}, nil
+}
+
+func (p *Peer) decodeLinesResult(frame const []byte, wantReq uint64, rReq wire.RangeReq) (callOutcome, error) {
+	head, req, err := wire.DecodeLines(frame, p.selected)
+	if err != nil {
+		return callOutcome{}, wire.Invalid
+	}
+	if req != wantReq {
+		return callOutcome{}, wire.Invalid
+	}
+	var scratch wire.HistoryCache
+	scratch.ApplyLines(rReq, head)?
+	lines := make([]wire.CachedLine, 0, head.Count)
+	for i := range uint64(head.Count) {
+		ln, ok := scratch.Line(head.First + i)
+		if !ok {
+			return callOutcome{}, wire.Invalid
+		}
+		lines = append(lines, ln)
+	}
+	return callOutcome{lines: lines, linesHead: head}, nil
+}
+
+func (p *Peer) applySuccessSideEffectsLocked(req uint64, call *pendingCall, out callOutcome) error {
+	if out.err != nil {
+		return nil
+	}
+	switch call.op {
+	case 20:
+		p.watches[call.pane] = &WatchedPane{Pane: call.pane, Watch: req}
+		p.signalUpdateLocked()
+	case 21:
+		delete(p.watches, call.pane)
+		p.signalUpdateLocked()
+	case 23:
+		hc := p.ensureHistoryLocked(call.pane)
+		return hc.ApplyBounds(call.pane, out.bounds)
+	case 24:
+		return p.recordRangeLinesLocked(call, out.linesHead)
+	case 25:
+		p.leases[call.pane] = LeaseState{
+			Pane:      call.pane,
+			Lease:     out.lease.Lease,
+			Duration:  time.Duration(out.lease.Duration) * time.Millisecond,
+			GrantedAt: p.clock(),
+		}
+	case 27:
+		delete(p.leases, call.pane)
+	}
+	return nil
+}
+
+func (p *Peer) ensureHistoryLocked(pane uint64) *wire.HistoryCache {
+	hc, ok := p.histories[pane]
+	if !ok {
+		hc = &wire.HistoryCache{}
+		p.histories[pane] = hc
+	}
+	return hc
+}
+
+func (p *Peer) recordRangeLinesLocked(call *pendingCall, head wire.LinesHead) error {
+	hc := p.ensureHistoryLocked(call.pane)
+	end := call.rangeReq.First + uint64(call.rangeReq.Count)
+	if !hc.Valid || hc.Pane != call.pane || hc.Generation != call.rangeReq.Generation {
+		hc.ApplyBounds(call.pane, wire.HistoryBoundsRes{
+			Pane:       call.pane,
+			Generation: call.rangeReq.Generation,
+			First:      call.rangeReq.First,
+			End:        end,
+		})?
+	} else {
+		if call.rangeReq.First < hc.First {
+			hc.First = call.rangeReq.First
+		}
+		if end > hc.End {
+			hc.End = end
+		}
+	}
+	return hc.ApplyLines(call.rangeReq, head)
+}

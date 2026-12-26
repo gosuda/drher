@@ -1,0 +1,302 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/tui"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+func copyBestEffort(dst io.Writer, src io.Reader) {
+	if _, err := io.Copy(dst, src); err != nil {
+		return
+	}
+}
+
+func setReadDeadlineQuiet(dl readDeadliner, t time.Time) {
+	if err := dl.SetReadDeadline(t); err != nil {
+		return
+	}
+}
+
+func bridgeConnect(conn net.Conn, stdin io.Reader, stdout io.Writer) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	uconn, _ := conn.(*net.UnixConn)
+	go group (ctx) {
+		go {
+			pumpConnectStdin(ctx, conn, uconn, stdin)
+		}
+		copyBestEffort(stdout, conn)
+		cancel()
+	}
+	return nil
+}
+
+func closeUnixWrite(uconn *net.UnixConn?) {
+	if uconn != nil {
+		if err := uconn.CloseWrite(); err != nil {
+			return
+		}
+	}
+}
+
+func readConnectFDOnce(fd int, buf []byte) (int, bool, bool) {
+	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(pfd, 20)
+	if err != nil {
+		return 0, false, !errors.Is(err, syscall.EINTR)
+	}
+	if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
+		return 0, false, false
+	}
+	nr, rerr := unix.Read(fd, buf)
+	if rerr != nil {
+		if errors.Is(rerr, syscall.EINTR) {
+			return 0, false, false
+		}
+		return 0, errors.Is(rerr, io.EOF), true
+	}
+	return nr, nr == 0, nr == 0
+}
+
+func pumpConnectFD(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, fd int) {
+	var buf [4096]byte
+	for ctx.Err() == nil {
+		nr, eof, done := readConnectFDOnce(fd, buf[:])
+		if nr > 0 {
+			if _, werr := conn.Write(buf[:nr]); werr != nil {
+				return
+			}
+		}
+		if eof {
+			closeUnixWrite(uconn)
+			return
+		}
+		if done {
+			return
+		}
+	}
+}
+
+func pumpConnectDeadliner(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, stdin io.Reader) {
+	dl, ok := stdin.(readDeadliner)
+	if !ok {
+		return
+	}
+	stop := context.AfterFunc(ctx, func() {
+		setReadDeadlineQuiet(dl, time.Now())
+	})
+	_, copyErr := io.Copy(conn, stdin)
+	stop()
+	setReadDeadlineQuiet(dl, time.Time{})
+	if copyErr == nil && ctx.Err() == nil {
+		closeUnixWrite(uconn)
+	}
+}
+
+func pumpConnectStdin(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, stdin io.Reader) {
+	if stdin == nil {
+		closeUnixWrite(uconn)
+		return
+	}
+	if f, ok := stdin.(*os.File); ok && f != nil {
+		pumpConnectFD(ctx, conn, uconn, int(f.Fd()))
+		return
+	}
+	if _, ok := stdin.(readDeadliner); ok {
+		pumpConnectDeadliner(ctx, conn, uconn, stdin)
+		return
+	}
+	pumpGenericConnectReader(ctx, conn, uconn, stdin)
+}
+
+type connectChunkMsg struct {
+	data []byte
+	eof  bool
+}
+
+func emitConnectChunk(ctx context.Context, ch chan<- connectChunkMsg, msg connectChunkMsg) bool {
+	select {
+	case ch <- msg:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func runGenericConnectReadLoop(ctx context.Context, stdin io.Reader, ch chan<- connectChunkMsg) {
+	var buf [4096]byte
+	for {
+		nr, rerr := stdin.Read(buf[:])
+		if nr > 0 {
+			cp := make([]byte, nr)
+			copy(cp, buf[:nr])
+			if !emitConnectChunk(ctx, ch, connectChunkMsg{data: cp, eof: errors.Is(rerr, io.EOF)}) || rerr != nil {
+				return
+			}
+			continue
+		}
+		if rerr != nil {
+			emitConnectChunk(ctx, ch, connectChunkMsg{eof: errors.Is(rerr, io.EOF)})
+			return
+		}
+	}
+}
+
+func spawnGenericConnectReadLoop(ctx context.Context, stdin io.Reader, ch chan<- connectChunkMsg) {
+	time.AfterFunc(0, func() {
+		runGenericConnectReadLoop(ctx, stdin, ch)
+	})
+}
+
+func applyConnectChunkMsg(conn net.Conn, uconn *net.UnixConn?, msg connectChunkMsg) bool {
+	if len(msg.data) > 0 {
+		if _, werr := conn.Write(msg.data); werr != nil {
+			return true
+		}
+	}
+	if msg.eof {
+		closeUnixWrite(uconn)
+		return true
+	}
+	return len(msg.data) == 0
+}
+
+func pumpGenericConnectReader(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, stdin io.Reader) {
+	ch := make(chan connectChunkMsg, 4)
+	spawnGenericConnectReadLoop(ctx, stdin, ch)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-ch:
+			if applyConnectChunkMsg(conn, uconn, msg) {
+				return
+			}
+		}
+	}
+}
+
+func decodeAttachCtrlFallback(b byte) wire.Event {
+	if b == 0x02 {
+		return wire.Event{
+			Tag: 0,
+			Key: wire.Key{
+				Action:    uint8(vt.KeyPress),
+				Key:       const []byte("KeyB"),
+				Mods:      uint16(vt.Ctrl),
+				Text:      const []byte("b"),
+				Unshifted: uint32('b'),
+			},
+		}
+	}
+	if b == 0x10 {
+		return wire.Event{
+			Tag: 0,
+			Key: wire.Key{
+				Action:    uint8(vt.KeyPress),
+				Key:       const []byte("KeyP"),
+				Mods:      uint16(vt.Ctrl),
+				Text:      const []byte("p"),
+				Unshifted: uint32('p'),
+			},
+		}
+	}
+	return attachNamedKey("Unidentified", 0)
+}
+
+func decodeOneAttachEvent(data []byte, eof bool) (wire.Event, int, bool) {
+	acts, _ := tui.DecodeRawInput(data, tui.InputMode{})
+	if !eof && len(data) > 0 && data[0] == 0x1b {
+		var dec tui.InputDecoder
+		dec.Feed(data)
+		act, ok := dec.Next()
+		if !ok {
+			return wire.Event{}, 0, true
+		}
+		if act.Kind == tui.ActionForwardKey {
+			return act.Event, len(data) - dec.BufferedLen(), false
+		}
+	}
+	if !eof && len(data) > 0 && !utf8.FullRune(data) && data[0] >= 0x80 {
+		return wire.Event{}, 0, true
+	}
+	if len(acts) > 0 && acts[0].Kind == tui.ActionForwardKey {
+		var dec tui.InputDecoder
+		dec.Feed(data)
+		act, ok := dec.FlushNext()
+		if ok && act.Kind == tui.ActionForwardKey {
+			return act.Event, max(len(data)-dec.BufferedLen(), 1), false
+		}
+	}
+	return decodeAttachCtrlFallback(data[0]), 1, false
+}
+
+func attachNamedKey(w3c string, mods uint16) wire.Event {
+	return wire.Event{
+		Tag: 0,
+		Key: wire.Key{
+			Action: uint8(vt.KeyPress),
+			Key:    const []byte(w3c),
+			Mods:   mods,
+		},
+	}
+}
+
+func sanitizeAttachCellCluster(s string, wide bool) string {
+	fallback := " "
+	if wide {
+		fallback = "  "
+	}
+	if s == "" || !utf8.ValidString(s) {
+		return fallback
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return fallback
+		}
+	}
+	return s
+}
+
+func renderAttachedScreen(st screen.State) []byte {
+	sz := st.Size()
+	out := make([]byte, 0, sz.Columns*sz.Rows*2+64)
+	out = append(out, "\x1b[?25l\x1b[H"...)
+	for r := range sz.Rows {
+		if r > 0 {
+			out = append(out, "\r\n"...)
+		}
+		row := st.Row(r)
+		for c := range len(row) {
+			cell := row[c]
+			if cell.Width == screen.WideTail {
+				continue
+			}
+			out = append(out, sanitizeAttachCellCluster(cell.Cluster, cell.Width == screen.WideHead)...)
+		}
+		out = append(out, "\x1b[K"...)
+	}
+	cur := st.Metadata().Cursor
+	if cur.Visible {
+		out = append(out, "\x1b["...)
+		out = strconv.AppendInt(out, int64(cur.Row+1), 10)
+		out = append(out, ';')
+		out = strconv.AppendInt(out, int64(cur.Column+1), 10)
+		out = append(out, "H\x1b[?25h"...)
+	}
+	return out
+}

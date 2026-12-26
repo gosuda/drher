@@ -81,64 +81,71 @@ func TestTerminalIgnoresMode2004Behind24SeparatorsAndKeepsPlainPaste(t *testing.
 	}
 }
 
+func feedOversizedOSC(sc *vt.Tokenizer, block []byte, mode string, got *meter) {
+	sc.Feed([]byte("\x1b]52;c;"), got)
+	fullBlocks := ((8 << 20) - 2) / len(block)
+	for range fullBlocks {
+		sc.Feed(block, got)
+	}
+	rem := ((8 << 20) - 2) % len(block)
+	switch mode {
+	case "delivered":
+		sc.Feed(block[:rem], got)
+		sc.Feed([]byte("\a\x1b]2;ok\a"), got)
+	case "cancelled":
+		sc.Feed(block[:rem], got)
+		sc.Feed([]byte("\x18\x1b]2;ok\a"), got)
+	case "unfinished":
+		sc.Feed(block[:rem], got)
+		sc.Finish(got)
+		sc.Feed([]byte("\x1b]2;ok\a"), got)
+	case "overrun":
+		sc.Feed(block[:rem+1], got)
+		sc.Feed([]byte("\a\x1b]2;ok\a"), got)
+	}
+	sc.Finish(got)
+}
+
+func checkOversizedOSCMode(t *testing.T, block []byte, mode string) {
+	t.Helper()
+	const count = 8
+	runtime.GC()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	scanners := make([]vt.Tokenizer, count)
+	var got meter
+	for i := range scanners {
+		feedOversizedOSC(&scanners[i], block, mode, &got)
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	var retained int64
+	if after.HeapAlloc > before.HeapAlloc {
+		retained = int64(after.HeapAlloc - before.HeapAlloc)
+	}
+	if retained >= 16<<20 {
+		t.Fatalf("%s retained %d bytes across %d reachable tokenizers", mode, retained, count)
+	}
+	short := []byte("\x1b]2;steady-title\a")
+	allocs := testing.AllocsPerRun(10, func() {
+		scanners[0].Feed(short, &got)
+	})
+	if allocs != 0 {
+		t.Fatalf("%s steady short OSC allocated %.2f times", mode, allocs)
+	}
+	runtime.KeepAlive(scanners)
+}
+
 func TestOversizedOSCReleasesBufferAcrossAllExitPaths(t *testing.T) {
 	block := bytes.Repeat([]byte{'x'}, 1<<16)
-	const count = 8
 	for _, mode := range []string{"delivered", "cancelled", "unfinished", "overrun"} {
 		t.Run(mode, func(t *testing.T) {
-			runtime.GC()
-			runtime.GC()
-			var before runtime.MemStats
-			runtime.ReadMemStats(&before)
-
-			scanners := make([]vt.Tokenizer, count)
-			var got meter
-			for i := range scanners {
-				scanners[i].Feed([]byte("\x1b]52;c;"), &got)
-				fullBlocks := ((8 << 20) - 2) / len(block)
-				for range fullBlocks {
-					scanners[i].Feed(block, &got)
-				}
-				rem := ((8 << 20) - 2) % len(block)
-				switch mode {
-				case "delivered":
-					scanners[i].Feed(block[:rem], &got)
-					scanners[i].Feed([]byte("\a\x1b]2;ok\a"), &got)
-				case "cancelled":
-					scanners[i].Feed(block[:rem], &got)
-					scanners[i].Feed([]byte("\x18\x1b]2;ok\a"), &got)
-				case "unfinished":
-					scanners[i].Feed(block[:rem], &got)
-					scanners[i].Finish(&got)
-					scanners[i].Feed([]byte("\x1b]2;ok\a"), &got)
-				case "overrun":
-					scanners[i].Feed(block[:rem+1], &got)
-					scanners[i].Feed([]byte("\a\x1b]2;ok\a"), &got)
-				}
-				scanners[i].Finish(&got)
-			}
-
-			runtime.GC()
-			runtime.GC()
-			var after runtime.MemStats
-			runtime.ReadMemStats(&after)
-			var retained int64
-			if after.HeapAlloc > before.HeapAlloc {
-				retained = int64(after.HeapAlloc - before.HeapAlloc)
-			}
-			// Retaining 8 MiB across 8 reachable tokenizers would hold >= 64 MiB.
-			if retained >= 16<<20 {
-				t.Fatalf("%s retained %d bytes across %d reachable tokenizers", mode, retained, count)
-			}
-			// Steady short OSC traffic on the same tokenizers must allocate 0 bytes.
-			short := []byte("\x1b]2;steady-title\a")
-			allocs := testing.AllocsPerRun(10, func() {
-				scanners[0].Feed(short, &got)
-			})
-			if allocs != 0 {
-				t.Fatalf("%s steady short OSC allocated %.2f times", mode, allocs)
-			}
-			runtime.KeepAlive(scanners)
+			checkOversizedOSCMode(t, block, mode)
 		})
 	}
 }
