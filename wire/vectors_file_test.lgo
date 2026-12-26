@@ -605,14 +605,10 @@ func checkRecordHeader(t *testing.T, name string, raw []byte, want verdict) {
 	if err != nil {
 		t.Fatalf("%s: header %v", name, err)
 	}
-	oracle := Header{binary.LittleEndian.Uint32(raw[0:4]), binary.LittleEndian.Uint16(raw[4:6]), opOf(raw), binary.LittleEndian.Uint64(raw[8:16]), requestOf(headOrRaw(raw))}
+	oracle := Header{binary.LittleEndian.Uint32(raw[0:4]), binary.LittleEndian.Uint16(raw[4:6]), opOf(raw), binary.LittleEndian.Uint64(raw[8:16]), requestOf(raw)}
 	if h != oracle || uint64(len(raw)) != uint64(h.Length) {
 		t.Fatalf("%s: header %+v, want %+v in %d bytes", name, h, oracle, len(raw))
 	}
-}
-
-func headOrRaw(raw []byte) []byte {
-	return raw
 }
 
 func checkAdmission(t *testing.T, name string, admit func() error, want verdict) {
