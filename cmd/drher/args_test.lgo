@@ -482,15 +482,25 @@ func verbOf(req Request) string {
 		return "restore"
 	case ReqStop:
 		return "stop"
+	case ReqMachines, ReqVersion, ReqServe, ReqConnect, ReqHelp, nil:
+		return metaVerbOf(req)
+	}
+	return ""
+}
+
+func metaVerbOf(req Request) string {
+	switch req.(type) {
 	case ReqMachines:
 		return "machines"
+	case ReqVersion:
+		return "version"
 	case ReqServe:
 		return "serve"
 	case ReqConnect:
 		return "connect"
 	case ReqHelp:
 		return "help"
-	case nil:
+	case ReqAttach, ReqOpen, ReqView, ReqSplit, ReqList, ReqSend, ReqClose, ReqRestore, ReqStop, nil:
 		return ""
 	}
 	return ""
