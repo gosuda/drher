@@ -1,0 +1,47 @@
+//go:build !linux
+
+package main
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+
+	"github.com/gosuda/drher/wire"
+)
+
+type termRawState struct{}
+
+func ignoreBrokenPipe() {}
+
+func notifyDaemonSignals(parent context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(parent, os.Interrupt)
+}
+
+func notifyWinch(_ chan<- os.Signal, _ bool) func() {
+	return func() {}
+}
+
+func asTerminalFile(_ any) (*os.File?, bool) {
+	return nil, false
+}
+
+func attachTermSize(_ *os.File?, _ bool) wire.Size {
+	return defaultPaneSize()
+}
+
+func enterAttachRaw(_ int) (termRawState, error) {
+	return termRawState{}, nil
+}
+
+func restoreAttachRaw(_ int, _ termRawState) {}
+
+func pumpAttachFileInput(ctx context.Context, stdin io.Reader, _ *os.File, out chan<- []byte) {
+	pumpGenericAttachReader(ctx, stdin, out)
+}
+
+func pumpConnectFileInput(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, stdin *os.File) {
+	pumpGenericConnectReader(ctx, conn, uconn, stdin)
+}

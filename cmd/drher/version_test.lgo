@@ -1,0 +1,35 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/wire"
+)
+
+func TestVersionMatchesRootFileAndRendersPlainAndJSON(t *testing.T) {
+	raw, err := os.ReadFile("../../VERSION")
+	if err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	fileVer := strings.TrimSpace(string(raw))
+	if fileVer == "" || fileVer != wire.ReleaseVersion {
+		t.Fatalf("VERSION=%q, wire.ReleaseVersion=%q", fileVer, wire.ReleaseVersion)
+	}
+
+	var out, errOut bytes.Buffer
+	code := run([]string{"version"}, &out, &errOut)
+	if code != 0 || errOut.String() != "" || out.String() != "drher "+wire.ReleaseVersion+"\n" {
+		t.Fatalf("version plain: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"version", "--json"}, &out, &errOut)
+	wantJSON := `{"version":"` + wire.ReleaseVersion + "\"}\n"
+	if code != 0 || errOut.String() != "" || out.String() != wantJSON {
+		t.Fatalf("version --json: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}

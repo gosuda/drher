@@ -86,6 +86,8 @@ var verbTable = [...]verbSpec{
 		func(f *flagSet) Request { return ReqStop{Target: f.target} }},
 	{"machines", []option{jsonFlag}, noOperand, "list tailnet machines", "", false,
 		func(*flagSet) Request { return ReqMachines{} }},
+	{"version", []option{jsonFlag}, noOperand, "print the drher version", "", false,
+		func(*flagSet) Request { return ReqVersion{} }},
 	{"serve", nil, noOperand, "run the daemon (hidden)", "", true,
 		func(*flagSet) Request { return ReqServe{} }},
 	{"connect", nil, noOperand, "bridge one SSH connection (hidden)", "", true,

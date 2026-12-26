@@ -1,0 +1,162 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/gosuda/drher/wire"
+)
+
+type termRawState = unix.Termios
+
+func ignoreBrokenPipe() {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+}
+
+func notifyDaemonSignals(parent context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(parent, syscall.SIGINT, syscall.SIGTERM)
+}
+
+func notifyWinch(winch chan<- os.Signal, enabled bool) func() {
+	if !enabled {
+		return func() {}
+	}
+	signal.Notify(winch, syscall.SIGWINCH)
+	return func() {
+		signal.Stop(winch)
+	}
+}
+
+func asTerminalFile(rw any) (*os.File?, bool) {
+	if rw == nil {
+		return nil, false
+	}
+	f, ok := rw.(*os.File)
+	if !ok {
+		return nil, false
+	}
+	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+	return f, err == nil
+}
+
+func attachTermSize(outFile *os.File?, isTTY bool) wire.Size {
+	if !isTTY || outFile == nil {
+		return defaultPaneSize()
+	}
+	ws, err := unix.IoctlGetWinsize(int(outFile.Fd()), unix.TIOCGWINSZ)
+	if err != nil || ws.Col == 0 || ws.Row == 0 {
+		return defaultPaneSize()
+	}
+	return wire.Size{Columns: ws.Col, Rows: ws.Row}
+}
+
+func enterAttachRaw(fd int) (termRawState, error) {
+	orig, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
+		return unix.Termios{}, err
+	}
+	raw := *orig
+	raw.Iflag &^= unix.BRKINT | unix.ICRNL | unix.INPCK | unix.ISTRIP | unix.IXON
+	raw.Oflag &^= unix.OPOST
+	raw.Cflag |= unix.CS8
+	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.IEXTEN | unix.ISIG
+	raw.Cc[unix.VMIN] = 1
+	raw.Cc[unix.VTIME] = 0
+	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
+		return unix.Termios{}, err
+	}
+	return *orig, nil
+}
+
+func restoreAttachRaw(fd int, orig termRawState) {
+	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &orig); err != nil {
+		return
+	}
+}
+
+func readAttachFDOnce(fd int, buf []byte) ([]byte, bool, bool) {
+	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(pfd, 20)
+	if err != nil {
+		return nil, false, !errors.Is(err, syscall.EINTR)
+	}
+	if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
+		return nil, false, false
+	}
+	nr, rerr := unix.Read(fd, buf)
+	if rerr != nil {
+		return nil, false, !errors.Is(rerr, syscall.EINTR)
+	}
+	if nr <= 0 {
+		return nil, false, true
+	}
+	cp := make([]byte, nr)
+	copy(cp, buf[:nr])
+	return cp, true, false
+}
+
+func pumpAttachFileInput(ctx context.Context, _ io.Reader, inFile *os.File, out chan<- []byte) {
+	fd := int(inFile.Fd())
+	var buf [256]byte
+	for ctx.Err() == nil {
+		cp, ready, done := readAttachFDOnce(fd, buf[:])
+		if done {
+			return
+		}
+		if !ready {
+			continue
+		}
+		if !sendAttachChunk(ctx, out, cp) || bytes.IndexByte(cp, 0x1d) >= 0 {
+			return
+		}
+	}
+}
+
+func readConnectFDOnce(fd int, buf []byte) (int, bool, bool) {
+	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(pfd, 20)
+	if err != nil {
+		return 0, false, !errors.Is(err, syscall.EINTR)
+	}
+	if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
+		return 0, false, false
+	}
+	nr, rerr := unix.Read(fd, buf)
+	if rerr != nil {
+		if errors.Is(rerr, syscall.EINTR) {
+			return 0, false, false
+		}
+		return 0, errors.Is(rerr, io.EOF), true
+	}
+	return nr, nr == 0, nr == 0
+}
+
+func pumpConnectFileInput(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, stdin *os.File) {
+	fd := int(stdin.Fd())
+	var buf [4096]byte
+	for ctx.Err() == nil {
+		nr, eof, done := readConnectFDOnce(fd, buf[:])
+		if nr > 0 {
+			if _, werr := conn.Write(buf[:nr]); werr != nil {
+				return
+			}
+		}
+		if eof {
+			closeUnixWrite(uconn)
+			return
+		}
+		if done {
+			return
+		}
+	}
+}

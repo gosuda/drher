@@ -6,11 +6,20 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/gosuda/drher/wire"
 )
 
 func TestGUICheckRenderAndUsage(t *testing.T) {
 	var out, errOut bytes.Buffer
-	code := runGUI([]string{"--check-render", "--width", "1024", "--height", "640"}, &out, &errOut)
+	code := runGUI([]string{"--version"}, &out, &errOut)
+	if code != 0 || errOut.String() != "" || out.String() != "drher-gui "+wire.ReleaseVersion+"\n" {
+		t.Fatalf("version: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = runGUI([]string{"--check-render", "--width", "1024", "--height", "640"}, &out, &errOut)
 	if code != 0 || errOut.String() != "" || !strings.Contains(out.String(), "1024x640") {
 		t.Fatalf("check-render: code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}

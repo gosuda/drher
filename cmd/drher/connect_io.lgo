@@ -7,11 +7,8 @@ import (
 	"net"
 	"os"
 	"strconv"
-	"syscall"
 	"time"
 	"unicode/utf8"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/gosuda/drher/screen"
 	"github.com/gosuda/drher/tui"
@@ -53,44 +50,6 @@ func closeUnixWrite(uconn *net.UnixConn?) {
 	}
 }
 
-func readConnectFDOnce(fd int, buf []byte) (int, bool, bool) {
-	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	n, err := unix.Poll(pfd, 20)
-	if err != nil {
-		return 0, false, !errors.Is(err, syscall.EINTR)
-	}
-	if n == 0 || pfd[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
-		return 0, false, false
-	}
-	nr, rerr := unix.Read(fd, buf)
-	if rerr != nil {
-		if errors.Is(rerr, syscall.EINTR) {
-			return 0, false, false
-		}
-		return 0, errors.Is(rerr, io.EOF), true
-	}
-	return nr, nr == 0, nr == 0
-}
-
-func pumpConnectFD(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, fd int) {
-	var buf [4096]byte
-	for ctx.Err() == nil {
-		nr, eof, done := readConnectFDOnce(fd, buf[:])
-		if nr > 0 {
-			if _, werr := conn.Write(buf[:nr]); werr != nil {
-				return
-			}
-		}
-		if eof {
-			closeUnixWrite(uconn)
-			return
-		}
-		if done {
-			return
-		}
-	}
-}
-
 func pumpConnectDeadliner(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, stdin io.Reader) {
 	dl, ok := stdin.(readDeadliner)
 	if !ok {
@@ -113,7 +72,7 @@ func pumpConnectStdin(ctx context.Context, conn net.Conn, uconn *net.UnixConn?, 
 		return
 	}
 	if f, ok := stdin.(*os.File); ok && f != nil {
-		pumpConnectFD(ctx, conn, uconn, int(f.Fd()))
+		pumpConnectFileInput(ctx, conn, uconn, f)
 		return
 	}
 	if _, ok := stdin.(readDeadliner); ok {

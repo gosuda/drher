@@ -39,6 +39,7 @@ var topics = []helpExample{
 	{"restore [-m T] PARK", "restore a parked subtree", "", "-m/--machine T, -h/--help", []string{"restore", testPark}},
 	{"stop [-m T]", "stop the local daemon", "", "-m/--machine T, -h/--help", []string{"stop"}},
 	{"machines [--json]", "list tailnet machines", "", "--json, -h/--help", []string{"machines", "--json"}},
+	{"version [--json]", "print the drher version", "", "--json, -h/--help", []string{"version", "--json"}},
 	{"serve", "run the daemon (hidden)", "", "-h/--help", []string{"serve"}},
 	{"connect", "bridge one SSH connection (hidden)", "", "-h/--help", []string{"connect"}},
 	{"help [VERB]", "show help", "", "-h/--help", []string{"help", "send"}},
@@ -73,7 +74,7 @@ func TestRunJSONTopicHelp(t *testing.T) {
 	for _, e := range topics {
 		verb := e.argv[0]
 		switch verb {
-		case "list", "send", "machines":
+		case "list", "send", "machines", "version":
 			want := `{"topic":"` + verb + `","help":` + strconv.Quote(e.plain()) + "}\n"
 			checkCLILiteral(t, []cliRow{
 				{[]string{verb, "--help", "--json"}, 0, want, ""},
@@ -99,7 +100,7 @@ func TestRunHidesBridge(t *testing.T) {
 			want.WriteString("      " + e.note + "\n")
 		}
 	}
-	want.WriteString("flags: -m/--machine T, --json (list, send, machines), --program P, --down (split),\n")
+	want.WriteString("flags: -m/--machine T, --json (list, send, machines, version), --program P, --down (split),\n")
 	want.WriteString("       --key KEY (repeatable), --paste (once), -h/--help\n")
 	for _, verb := range []string{"--help", "-h", "help"} {
 		checkCLILiteral(t, []cliRow{{[]string{verb}, 0, want.String(), ""}})
