@@ -1,14 +1,13 @@
+//go:build linux
+
 package machine
 
 import (
 	"context"
 	"errors"
-	"os"
 	"os/exec"
 	"strconv"
-	"strings"
 	"time"
-	"unicode"
 
 	"golang.org/x/sys/unix"
 )
@@ -151,14 +150,6 @@ func (e *exitStatusError) Error() string {
 	return "exit status " + strconv.Itoa(e.status.ExitStatus())
 }
 
-// startFailure maps a failure to start the child.
-func startFailure(err error) error {
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
-		return &ResolutionError{Kind: SSHAbsent, cause: err}
-	}
-	return &ResolutionError{Kind: SSHExited, cause: err}
-}
-
 // failureCause is the error a record's error number names.
 func failureCause(errno int32) error {
 	if errno == 0 {
@@ -167,12 +158,3 @@ func failureCause(errno int32) error {
 	return unix.Errno(errno)
 }
 
-func diagnostic(s string) string {
-	clean := strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) || r == unicode.ReplacementChar {
-			return ' '
-		}
-		return r
-	}, s)
-	return strings.TrimSpace(clean)
-}

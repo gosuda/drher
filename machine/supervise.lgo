@@ -1,3 +1,5 @@
+//go:build linux
+
 package machine
 
 import (
@@ -554,45 +556,4 @@ func readRecord(link int) (record, error) {
 		refusal: int32(binary.LittleEndian.Uint32(data[4:8])),
 		errno:   int32(binary.LittleEndian.Uint32(data[8:12])),
 	}, nil
-}
-
-func capability(refusal int32) string {
-	switch refusal {
-	case refuseSubreaper:
-		return "child subreaper"
-	case refuseDescriptorOpen:
-		return "process descriptor open"
-	case refuseTreeView:
-		return "the process list of this PID namespace"
-	case refuseWait:
-		return "waiting for ended children"
-	case refusePoll:
-		return "process descriptor polling"
-	}
-	return "SIGKILL through a descriptor"
-}
-
-func recordErrno(err error) int32 {
-	if err == nil {
-		return 0
-	}
-	if errno, ok := errors.AsType[unix.Errno](err); ok {
-		return int32(errno)
-	}
-	return int32(unix.EIO)
-}
-
-func awaitEnd() {
-	var buffer [1]byte
-	for {
-		_, err := unix.Read(0, buffer[:])
-		if !errors.Is(err, unix.EINTR) {
-			return
-		}
-	}
-}
-
-func isSocket(fd int) bool {
-	var stat unix.Stat_t
-	return unix.Fstat(fd, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFSOCK
 }

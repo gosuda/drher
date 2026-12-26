@@ -1,0 +1,56 @@
+package machine
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"net"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/crypto/ssh"
+)
+
+func TestPortableTargetParseAndTrustAcceptRoundTrip(t *testing.T) {
+	target, err := Parse("alice@Example.COM:2222")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if target.User != "alice" || target.Host != "example.com" || target.Port != 2222 || target.Address() != "example.com:2222" {
+		t.Fatalf("unexpected parsed target: %+v", target)
+	}
+
+	ownPath := filepath.Join(t.TempDir(), "drher", "known_hosts")
+	trust, err := target.OpenTrust(ownPath)
+	if err != nil {
+		t.Fatalf("OpenTrust: %v", err)
+	}
+	cb, algs, err := trust.HostKeys(target)
+	if err != nil {
+		t.Fatalf("HostKeys: %v", err)
+	}
+	if len(algs) == 0 {
+		t.Fatal("HostKeys returned zero algorithms")
+	}
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+
+	verifyErr := cb(target.Address(), &net.TCPAddr{}, sshPub)
+	unknown, ok := errors.AsType[*UnknownHost](verifyErr)
+	if !ok {
+		t.Fatalf("expected *UnknownHost on first sight, got %v", verifyErr)
+	}
+	if err := trust.Accept(unknown); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	if err := cb(target.Address(), &net.TCPAddr{}, sshPub); err != nil {
+		t.Fatalf("expected accepted host key to verify, got %v", err)
+	}
+}

@@ -324,13 +324,7 @@ func meetsRSA(key ssh.PublicKey, bits int) bool {
 type pathTokens map[byte]string
 
 func (t Target) pathTokens(release opensshRelease, printedHost string) (pathTokens, error) {
-	file, err := os.Open("/etc/passwd")
-	if err != nil {
-		return nil, &ResolutionError{Kind: SSHAccount, cause: err}
-	}
-	defer file.Close()?
-	uid := strconv.Itoa(os.Getuid())
-	login, home := accountByUID(file, uid)?
+	uid, login, home := localSSHAccount()?
 	local, err := os.Hostname()
 	if err != nil {
 		return nil, &ResolutionError{Kind: SSHAccount, cause: err}

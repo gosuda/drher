@@ -1,0 +1,212 @@
+//go:build linux
+
+package machine
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+	"golang.org/x/sys/unix"
+)
+
+var syncTrustDir = unix.Fsync
+
+func (t *Trust) Accept(offer const *UnknownHost) error {
+	target := Target{Name: offer.Target.Name, User: offer.Target.User, Host: offer.Target.Host, Port: offer.Target.Port}
+	if offer.origin != t.id || offer.address != target.Address() {
+		return &TrustError{errTrustOffer}
+	}
+	key := ssh.ParsePublicKey([]byte(offer.wireKey))?
+	if offer.Fingerprint != ssh.FingerprintSHA256(key) {
+		return &TrustError{errTrustOffer}
+	}
+	if err := os.MkdirAll(filepath.Dir(t.own), 0o700); err != nil {
+		return &TrustError{err}
+	}
+	dir := t.trustDirectory()?
+	defer unix.Close(dir)?
+	t.checkStoreAlias(dir)?
+	lock := openTrustFile(dir, filepath.Base(t.own)+".lock", unix.O_CREAT|unix.O_RDWR)?
+	defer lock.Close()?
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return &TrustError{err}
+	}
+	return t.acceptUnderLock(dir, target, key)
+}
+
+func (t *Trust) acceptUnderLock(dir int, target Target, key ssh.PublicKey) error {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+	defer cancel()
+	address := target.Address()
+	prior, ownStat := t.readOwn(dir)?
+	records := t.readRecords(ctx, address, prior, ownStat)?
+	if err := records.verify(t, target, key); err != nil {
+		if _, unknown := errors.AsType[*UnknownHost](err); !unknown {
+			return err
+		}
+		return replaceTrustFile(dir, t.own, prior, knownhosts.Line([]string{strings.ToLower(address)}, key))
+	}
+	if err := syncTrustDir(dir); err != nil {
+		return &TrustSyncError{Path: t.own, cause: &TrustError{err}}
+	}
+	return nil
+}
+
+func writeAndRenameTempTrust(dir int, baseName string, prior []byte, suffix string) error {
+	temp := ".known_hosts-" + rand.Text()
+	file := openTrustFile(dir, temp, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY)?
+	errdefer unix.Unlinkat(dir, temp, 0)?
+	writeErr := writeTrustSuffix(file, prior, suffix)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return &TrustError{err}
+	}
+	if err := unix.Renameat(dir, temp, dir, baseName); err != nil {
+		return &TrustError{err}
+	}
+	return nil
+}
+
+func replaceTrustFile(dir int, fullPath string, prior []byte, line string) error {
+	sep := trustSeparator(prior)
+	if len(prior)+len(sep)+len(line)+1 > maxKnownHosts {
+		return &TrustError{errTrustFile}
+	}
+	writeAndRenameTempTrust(dir, filepath.Base(fullPath), prior, sep+line+"\n")?
+	if err := syncTrustDir(dir); err != nil {
+		return &TrustSyncError{Path: fullPath, cause: &TrustError{err}}
+	}
+	return nil
+}
+
+func (t *Trust) trustDirectory() (int, error) {
+	fd, err := unix.Open(filepath.Dir(t.own), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, &TrustError{err}
+	}
+	errdefer unix.Close(fd)?
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return -1, &TrustError{err}
+	}
+	if int(stat.Uid) != os.Geteuid() || stat.Mode != unix.S_IFDIR|0o700 {
+		return -1, &TrustError{os.ErrPermission}
+	}
+	return fd, nil
+}
+
+func openTrustFile(dir int, name string, access int) (*os.File, error) {
+	fd := trustFileDescriptor(dir, name, access)?
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+func trustFileDescriptor(dir int, name string, access int) (int, error) {
+	fd, err := unix.Openat(dir, name, access|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
+	if err != nil {
+		return -1, &TrustError{err}
+	}
+	errdefer unix.Close(fd)?
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return -1, &TrustError{err}
+	}
+	if int(stat.Uid) != os.Geteuid() || stat.Mode != unix.S_IFREG|0o600 || stat.Nlink != 1 {
+		return -1, &TrustError{os.ErrPermission}
+	}
+	return fd, nil
+}
+
+func readOnlyPath(path string) (string, error) {
+	var entry unix.Stat_t
+	err := unix.Lstat(path, &entry)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", &TrustFileError{path, err}
+	}
+	if entry.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return path, nil
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", &TrustFileError{path, err}
+	}
+	return resolved, nil
+}
+
+func (t *Trust) checkStoreAlias(dir int) error {
+	var own unix.Stat_t
+	if err := unix.Fstat(dir, &own); err != nil {
+		return &TrustError{err}
+	}
+	for _, file := range t.user {
+		path := readOnlyPath(file)?
+		name := filepath.Base(path)
+		if name != filepath.Base(t.own) && name != filepath.Base(t.own)+".lock" {
+			continue
+		}
+		var user unix.Stat_t
+		err := unix.Stat(filepath.Dir(path), &user)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return &TrustError{err}
+		}
+		if own.Dev == user.Dev && own.Ino == user.Ino {
+			return &TrustError{errTrustAlias}
+		}
+	}
+	return nil
+}
+
+func (t *Trust) readOwn(dir int) ([]byte, os.FileInfo, error) {
+	file, err := openTrustFile(dir, filepath.Base(t.own), unix.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()?
+	return readKnownHosts(file)
+}
+
+func (t *Trust) hostRecords(ctx context.Context, address string) (hostRecords, error) {
+	dir, err := t.trustDirectory()
+	if errors.Is(err, os.ErrNotExist) {
+		return t.readRecords(ctx, address, nil, nil)
+	}
+	if err != nil {
+		return hostRecords{}, err
+	}
+	defer unix.Close(dir)?
+	prior, stat := t.readOwn(dir)?
+	return t.readRecords(ctx, address, prior, stat)
+}
+
+func readUserHosts(path string) ([]byte, os.FileInfo, error) {
+	file, err := os.OpenFile(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, &TrustFileError{path, err}
+	}
+	defer file.Close()?
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &stat); err != nil {
+		return nil, nil, &TrustFileError{path, err}
+	}
+	if stat.Mode&0o022 != 0 || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) {
+		return nil, nil, &TrustFileError{path, os.ErrPermission}
+	}
+	data, info, err := readKnownHosts(file)
+	if err != nil {
+		return nil, nil, &TrustFileError{path, err}
+	}
+	return data, info, nil
+}

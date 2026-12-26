@@ -5,13 +5,11 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
-	"golang.org/x/sys/unix"
 )
 
 func agentSession(ctx context.Context, socket string) (IdentitySet, error) {
@@ -19,7 +17,7 @@ func agentSession(ctx context.Context, socket string) (IdentitySet, error) {
 		return IdentitySet{}, nil
 	}
 	conn, err := connectAgent(ctx, socket)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ECONNREFUSED) {
+	if isAgentUnavailable(err) {
 		return IdentitySet{}, nil
 	}
 	if err != nil {

@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -333,7 +332,7 @@ func configuredSigner(path string, agents map[string]ssh.Signer) (ssh.Signer, bo
 	return signer, true, err
 }
 
-func matchingSigner(path string, public ssh.PublicKey, data []byte, stat unix.Stat_t) (ssh.Signer, error) {
+func matchingSigner(path string, public ssh.PublicKey, data []byte, stat identityStat) (ssh.Signer, error) {
 	signer, err := identitySigner(path, data, stat)
 	if locked, ok := errors.AsType[*KeyLocked](err); ok {
 		return lockedIdentity{public, locked}, nil
@@ -469,39 +468,7 @@ func (k *Keys) Unlock(path string, passphrase const []byte) error {
 	return nil
 }
 
-func readIdentityFile(path string) ([]byte, unix.Stat_t, error) {
-	var stat unix.Stat_t
-	file, err := os.OpenFile(path, unix.O_RDONLY | unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, stat, &IdentityError{path, err}
-	}
-	defer file.Close()?
-	if err := unix.Fstat(int(file.Fd()), &stat); err != nil {
-		return nil, stat, &IdentityError{path, err}
-	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size > maxIdentity {
-		return nil, stat, &IdentityError{path, errIdentity}
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxIdentity+1))
-	if err != nil {
-		clear(data)
-		return nil, stat, &IdentityError{path, err}
-	}
-	if len(data) > maxIdentity {
-		clear(data)
-		return nil, stat, &IdentityError{path, errIdentity}
-	}
-	return data, stat, nil
-}
-
-func ownerOnly(path string, stat unix.Stat_t) error {
-	if int(stat.Uid) != os.Getuid() || stat.Mode&0o077 != 0 {
-		return &IdentityError{path, os.ErrPermission}
-	}
-	return nil
-}
-
-func identitySigner(path string, data []byte, stat unix.Stat_t) (ssh.Signer, error) {
+func identitySigner(path string, data []byte, stat identityStat) (ssh.Signer, error) {
 	ownerOnly(path, stat)?
 	digest := sha256.Sum256(data)
 	unlockedSigners.RLock()
