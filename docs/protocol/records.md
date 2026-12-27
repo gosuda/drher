@@ -1,6 +1,6 @@
 # drher protocol: Records
 
-Maintain this catalog by hand. Keep the tables consistent with [Framing](framing.md) and the other protocol chapters; when one changes a field, limit, or code, update the others to match. A conforming implementation MUST generate its codecs from one closed declaration as [Framing](framing.md#record-notation) requires.
+This catalog is maintained by hand and is not generated, and is checked against the closed declaration in `internal/protospec/spec.lgo` over operations, field order, widths and bounds, while a prose-only edit does not change that check. Keep the tables consistent with [Framing](framing.md) and the other protocol chapters; when one changes a field, limit, or code, update the others to match. A conforming implementation MUST generate its codecs from one closed declaration as [Framing](framing.md#record-notation) requires.
 
 The [notation](#notation) defines the types. Read fields in table order without names or padding. All offsets start at zero.
 Only the header and operation tables use frame-relative offsets. Field types use type-relative offsets. Start again at each nested value, optional section, list or array element, and chosen record after its tag.
