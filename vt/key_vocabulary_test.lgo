@@ -1,0 +1,170 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+type w3cWireKeyCase struct {
+	name      string
+	modes     vt.InputModes
+	mods      vt.Mods
+	text      string
+	unshifted rune
+	want      string
+}
+
+var wireKeyVocabularyCases = []w3cWireKeyCase{
+	{"Backquote", vt.InputModes{Size: pane}, 0, "", 0, ""},
+	{"Unidentified", vt.InputModes{Size: pane}, 0, "x", 'x', "x"},
+	{"ArrowUp", vt.InputModes{Size: pane}, 0, "", 0, "\x1b[A"},
+	{"ArrowUp", vt.InputModes{Size: pane, ApplicationCursorKeys: true}, 0, "", 0, "\x1bOA"},
+	{"F1", vt.InputModes{Size: pane}, 0, "", 0, "\x1bOP"},
+	{"NumpadUp", vt.InputModes{Size: pane}, 0, "", 0, "\x1b[A"},
+	{"NumpadBegin", vt.InputModes{Size: pane}, 0, "", 0, "\x1b[E"},
+	{"NumpadEnd", vt.InputModes{Size: pane}, 0, "", 0, "\x1b[F"},
+	{"Numpad1", vt.InputModes{Size: pane}, 0, "1", '1', "1"},
+	{"Numpad1", vt.InputModes{Size: pane, ApplicationKeypad: true}, 0, "1", '1', "\x1bOq"},
+}
+
+// w3cKeyCatalog is the independent W3C name oracle: the Key.w3c column of
+// the Ghostty reference enumeration (src/input/key.zig, as transcribed in
+// cmd/drher/ghostty_test.lgo and checked against the reference probe in
+// vt/encode_parity_test.lgo), keyed by vt.Key constant. The parity file is
+// build-tagged, so it cannot be reused in a normal-build test. Keying by
+// constant pins Backquote at KeyBackquote (1) and Unidentified at
+// KeyUnidentified (0), not at their wire-table positions (0 and 175).
+var w3cKeyCatalog = [vt.KeyPaste + 1]string{
+	vt.KeyUnidentified: "Unidentified", vt.KeyBackquote: "Backquote", vt.KeyBackslash: "Backslash", vt.KeyBracketLeft: "BracketLeft",
+	vt.KeyBracketRight: "BracketRight", vt.KeyComma: "Comma", vt.KeyDigit0: "Digit0", vt.KeyDigit1: "Digit1",
+	vt.KeyDigit2: "Digit2", vt.KeyDigit3: "Digit3", vt.KeyDigit4: "Digit4", vt.KeyDigit5: "Digit5",
+	vt.KeyDigit6: "Digit6", vt.KeyDigit7: "Digit7", vt.KeyDigit8: "Digit8", vt.KeyDigit9: "Digit9",
+	vt.KeyEqual: "Equal", vt.KeyIntlBackslash: "IntlBackslash", vt.KeyIntlRo: "IntlRo", vt.KeyIntlYen: "IntlYen",
+	vt.KeyA: "KeyA", vt.KeyB: "KeyB", vt.KeyC: "KeyC", vt.KeyD: "KeyD",
+	vt.KeyE: "KeyE", vt.KeyF: "KeyF", vt.KeyG: "KeyG", vt.KeyH: "KeyH",
+	vt.KeyI: "KeyI", vt.KeyJ: "KeyJ", vt.KeyK: "KeyK", vt.KeyL: "KeyL",
+	vt.KeyM: "KeyM", vt.KeyN: "KeyN", vt.KeyO: "KeyO", vt.KeyP: "KeyP",
+	vt.KeyQ: "KeyQ", vt.KeyR: "KeyR", vt.KeyS: "KeyS", vt.KeyT: "KeyT",
+	vt.KeyU: "KeyU", vt.KeyV: "KeyV", vt.KeyW: "KeyW", vt.KeyX: "KeyX",
+	vt.KeyY: "KeyY", vt.KeyZ: "KeyZ", vt.KeyMinus: "Minus", vt.KeyPeriod: "Period",
+	vt.KeyQuote: "Quote", vt.KeySemicolon: "Semicolon", vt.KeySlash: "Slash", vt.KeyAltLeft: "AltLeft",
+	vt.KeyAltRight: "AltRight", vt.KeyBackspace: "Backspace", vt.KeyCapsLock: "CapsLock", vt.KeyContextMenu: "ContextMenu",
+	vt.KeyControlLeft: "ControlLeft", vt.KeyControlRight: "ControlRight", vt.KeyEnter: "Enter", vt.KeyMetaLeft: "MetaLeft",
+	vt.KeyMetaRight: "MetaRight", vt.KeyShiftLeft: "ShiftLeft", vt.KeyShiftRight: "ShiftRight", vt.KeySpace: "Space",
+	vt.KeyTab: "Tab", vt.KeyConvert: "Convert", vt.KeyKanaMode: "KanaMode", vt.KeyNonConvert: "NonConvert",
+	vt.KeyDelete: "Delete", vt.KeyEnd: "End", vt.KeyHelp: "Help", vt.KeyHome: "Home",
+	vt.KeyInsert: "Insert", vt.KeyPageDown: "PageDown", vt.KeyPageUp: "PageUp", vt.KeyArrowDown: "ArrowDown",
+	vt.KeyArrowLeft: "ArrowLeft", vt.KeyArrowRight: "ArrowRight", vt.KeyArrowUp: "ArrowUp", vt.KeyNumLock: "NumLock",
+	vt.KeyNumpad0: "Numpad0", vt.KeyNumpad1: "Numpad1", vt.KeyNumpad2: "Numpad2", vt.KeyNumpad3: "Numpad3",
+	vt.KeyNumpad4: "Numpad4", vt.KeyNumpad5: "Numpad5", vt.KeyNumpad6: "Numpad6", vt.KeyNumpad7: "Numpad7",
+	vt.KeyNumpad8: "Numpad8", vt.KeyNumpad9: "Numpad9", vt.KeyNumpadAdd: "NumpadAdd", vt.KeyNumpadBackspace: "NumpadBackspace",
+	vt.KeyNumpadClear: "NumpadClear", vt.KeyNumpadClearEntry: "NumpadClearEntry", vt.KeyNumpadComma: "NumpadComma", vt.KeyNumpadDecimal: "NumpadDecimal",
+	vt.KeyNumpadDivide: "NumpadDivide", vt.KeyNumpadEnter: "NumpadEnter", vt.KeyNumpadEqual: "NumpadEqual", vt.KeyNumpadMemoryAdd: "NumpadMemoryAdd",
+	vt.KeyNumpadMemoryClear: "NumpadMemoryClear", vt.KeyNumpadMemoryRecall: "NumpadMemoryRecall", vt.KeyNumpadMemoryStore: "NumpadMemoryStore", vt.KeyNumpadMemorySubtract: "NumpadMemorySubtract",
+	vt.KeyNumpadMultiply: "NumpadMultiply", vt.KeyNumpadParenLeft: "NumpadParenLeft", vt.KeyNumpadParenRight: "NumpadParenRight", vt.KeyNumpadSubtract: "NumpadSubtract",
+	vt.KeyNumpadSeparator: "NumpadSeparator", vt.KeyNumpadUp: "NumpadUp", vt.KeyNumpadDown: "NumpadDown", vt.KeyNumpadRight: "NumpadRight",
+	vt.KeyNumpadLeft: "NumpadLeft", vt.KeyNumpadBegin: "NumpadBegin", vt.KeyNumpadHome: "NumpadHome", vt.KeyNumpadEnd: "NumpadEnd",
+	vt.KeyNumpadInsert: "NumpadInsert", vt.KeyNumpadDelete: "NumpadDelete", vt.KeyNumpadPageUp: "NumpadPageUp", vt.KeyNumpadPageDown: "NumpadPageDown",
+	vt.KeyEscape: "Escape", vt.KeyF1: "F1", vt.KeyF2: "F2", vt.KeyF3: "F3",
+	vt.KeyF4: "F4", vt.KeyF5: "F5", vt.KeyF6: "F6", vt.KeyF7: "F7",
+	vt.KeyF8: "F8", vt.KeyF9: "F9", vt.KeyF10: "F10", vt.KeyF11: "F11",
+	vt.KeyF12: "F12", vt.KeyF13: "F13", vt.KeyF14: "F14", vt.KeyF15: "F15",
+	vt.KeyF16: "F16", vt.KeyF17: "F17", vt.KeyF18: "F18", vt.KeyF19: "F19",
+	vt.KeyF20: "F20", vt.KeyF21: "F21", vt.KeyF22: "F22", vt.KeyF23: "F23",
+	vt.KeyF24: "F24", vt.KeyF25: "F25", vt.KeyFn: "Fn", vt.KeyFnLock: "FnLock",
+	vt.KeyPrintScreen: "PrintScreen", vt.KeyScrollLock: "ScrollLock", vt.KeyPause: "Pause", vt.KeyBrowserBack: "BrowserBack",
+	vt.KeyBrowserFavorites: "BrowserFavorites", vt.KeyBrowserForward: "BrowserForward", vt.KeyBrowserHome: "BrowserHome", vt.KeyBrowserRefresh: "BrowserRefresh",
+	vt.KeyBrowserSearch: "BrowserSearch", vt.KeyBrowserStop: "BrowserStop", vt.KeyEject: "Eject", vt.KeyLaunchApp1: "LaunchApp1",
+	vt.KeyLaunchApp2: "LaunchApp2", vt.KeyLaunchMail: "LaunchMail", vt.KeyMediaPlayPause: "MediaPlayPause", vt.KeyMediaSelect: "MediaSelect",
+	vt.KeyMediaStop: "MediaStop", vt.KeyMediaTrackNext: "MediaTrackNext", vt.KeyMediaTrackPrevious: "MediaTrackPrevious", vt.KeyPower: "Power",
+	vt.KeySleep: "Sleep", vt.KeyAudioVolumeDown: "AudioVolumeDown", vt.KeyAudioVolumeMute: "AudioVolumeMute", vt.KeyAudioVolumeUp: "AudioVolumeUp",
+	vt.KeyWakeUp: "WakeUp", vt.KeyCopy: "Copy", vt.KeyCut: "Cut", vt.KeyPaste: "Paste",
+}
+
+func encodeWireKeyVocabularyKey(t *testing.T, sel wire.Selected, c w3cWireKeyCase) string {
+	t.Helper()
+	wk := wire.Key{Action: 1, Key: []byte(c.name), Mods: uint16(c.mods), Text: []byte(c.text), Unshifted: uint32(c.unshifted)}
+	frame, err := wire.AppendInput(nil, sel, 7, wire.Input{Pane: 1, Watch: 1, Event: wire.Event{Key: wk}})
+	if err != nil {
+		t.Fatalf("key %q wire encoding: %v", c.name, err)
+	}
+	got, _, err := wire.DecodeInput(frame, sel)
+	if err != nil {
+		t.Fatalf("key %q wire decoding: %v", c.name, err)
+	}
+	if string(got.Event.Key.Key) != c.name {
+		t.Fatalf("key %q decoded as %q", c.name, string(got.Event.Key.Key))
+	}
+	key, ok := vt.LookupW3CKey(string(got.Event.Key.Key))
+	if !ok {
+		t.Fatalf("key %q has no W3C lookup", c.name)
+	}
+	return encode(t, c.modes, press(key, c.mods, c.text, c.unshifted))
+}
+
+func TestW3CKeyCatalogAllNamesAdmitLookupAndEncode(t *testing.T) {
+	sel := wire.Selected{Version: 1, Limits: wire.MaxLimits, Epoch: 1}
+	seenNames := make(map[string]bool, len(w3cKeyCatalog))
+	seenKeys := make(map[vt.Key]bool, len(w3cKeyCatalog))
+	for wantKey, name := range w3cKeyCatalog {
+		if name == "" {
+			t.Fatalf("empty catalog name for key %d", wantKey)
+		}
+		if _, duplicate := seenNames[name]; duplicate {
+			t.Fatalf("duplicate catalog name %q", name)
+		}
+		seenNames[name] = true
+		gotKey, ok := vt.LookupW3CKey(name)
+		if !ok || gotKey != vt.Key(wantKey) {
+			t.Fatalf("LookupW3CKey(%q) = (%d, %t), want (%d, true)", name, gotKey, ok, wantKey)
+		}
+		if _, duplicate := seenKeys[gotKey]; duplicate {
+			t.Fatalf("catalog name %q resolves to already-seen key %d", name, gotKey)
+		}
+		seenKeys[gotKey] = true
+		if err := wire.CheckKeyArgs(wire.Key{Action: 1, Key: []byte(name)}); err != nil {
+			t.Fatalf("catalog key %q wire admission: %v", name, err)
+		}
+		modes := vt.InputModes{Size: pane}
+		got := encodeWireKeyVocabularyKey(t, sel, w3cWireKeyCase{name: name, modes: modes})
+		if want := encode(t, modes, press(vt.Key(wantKey), 0, "", 0)); got != want {
+			t.Fatalf("wire key %q sent %q, want canonical %q", name, got, want)
+		}
+	}
+	if len(seenNames) != 176 || len(seenKeys) != 176 {
+		t.Fatalf("catalog names = %d, keys = %d, want 176 each", len(seenNames), len(seenKeys))
+	}
+}
+
+func TestW3CKeyVocabularyNameThroughWireEncodesTerminalBytes(t *testing.T) {
+	sel := wire.Selected{Version: 1, Limits: wire.MaxLimits, Epoch: 1}
+	backquote, ok := vt.LookupW3CKey("Backquote")
+	if !ok || backquote == vt.KeyUnidentified {
+		t.Fatalf("Backquote lookup = %v, %v, want a distinct key", backquote, ok)
+	}
+	unidentified, ok := vt.LookupW3CKey("Unidentified")
+	if !ok || unidentified != vt.KeyUnidentified {
+		t.Fatalf("Unidentified lookup = %v, %v, want KeyUnidentified", unidentified, ok)
+	}
+	if backquote == unidentified {
+		t.Fatalf("Backquote and Unidentified both lookup to %v", backquote)
+	}
+	for _, c := range wireKeyVocabularyCases {
+		if got := encodeWireKeyVocabularyKey(t, sel, c); got != c.want {
+			t.Fatalf("key %q with modes %+v sent %q, want %q", c.name, c.modes, got, c.want)
+		}
+	}
+}
+
+func TestW3CKeyVocabularyRejectsCLISnakeAliases(t *testing.T) {
+	for _, alias := range []string{"backquote", "key_a", "page_up", "numpad_1", "BACKQUOTE", "F26", ""} {
+		if _, ok := vt.LookupW3CKey(alias); ok {
+			t.Fatalf("CLI alias %q unexpectedly accepted by W3C lookup", alias)
+		}
+		if err := wire.CheckKeyArgs(wire.Key{Action: 1, Key: []byte(alias)}); err != wire.Invalid {
+			t.Fatalf("CLI alias %q admission: %v, want Invalid", alias, err)
+		}
+	}
+}
