@@ -52,7 +52,7 @@ func TestParseVectorsDataRejectsMalformedFixtures(t *testing.T) {
 
 func TestSplitVectorLabelRoutesHistoryFamilies(t *testing.T) {
 	vecs := loadVectors(t)
-	for _, label := range []string{"HC1", "HC2", "HR1", "HR2", "HR3"} {
+	for _, label := range []string{"HC1", "HC2", "HC3", "HR1", "HR2", "HR3"} {
 		vec, ok := vecs[label]
 		if !ok {
 			t.Fatalf("missing %s", label)
