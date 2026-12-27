@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const probeTimeout = 10 * time.Second
+
 func probePath() (string, error) {
 	path := os.Getenv("DRHER_GHOSTTY_PROBE")
 	if path == "" {
@@ -31,9 +33,15 @@ func probeCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
 }
 
 func PageLayouts(ctx context.Context, input io.Reader) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
 	cmd := probeCommand(ctx, "--pages")?
 	cmd.Stdin = input
-	return cmd.Output()
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, errors.Join(err, context.Cause(ctx))
+	}
+	return out, nil
 }
 
 type ScriptProbe struct {
@@ -76,7 +84,10 @@ func startReading(cmd *exec.Cmd, reader *os.File) (io.ReadCloser, error) {
 
 func (p *ScriptProbe) Close() error {
 	defer p.cancel()
-	return errors.Join(p.input.Close(), p.cmd.Wait())
+	closeErr := p.input.Close()
+	timer := time.AfterFunc(probeTimeout, p.cancel)
+	defer timer.Stop()
+	return errors.Join(closeErr, p.cmd.Wait())
 }
 
 func (p *ScriptProbe) Send(frame []byte) error {
