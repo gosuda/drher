@@ -6,8 +6,10 @@ const (
 )
 
 type oscCommand struct {
-	bytes []byte
-	limit int
+	bytes   []byte
+	limit   int
+	head    [maxOSCHeader]byte
+	headLen uint8
 }
 
 func oscLimit(command []byte) int {
@@ -24,9 +26,14 @@ func oscLimit(command []byte) int {
 }
 
 func (osc *oscCommand) releaseOversized() {
+	osc.headLen = 0
 	if cap(osc.bytes) > MaxOSCBytes+maxOSCHeader {
 		osc.bytes = nil
 	}
+}
+
+func (osc *oscCommand) buffered() int {
+	return len(osc.bytes) + int(osc.headLen)
 }
 
 func (osc *oscCommand) consume(input []byte) int {
@@ -38,16 +45,21 @@ func (osc *oscCommand) consume(input []byte) int {
 	for n < len(input) && input[n] >= ' ' {
 		n++
 	}
-	if n > osc.limit-len(osc.bytes) {
+	if n > osc.limit-osc.buffered() {
 		osc.limit = -1
 		osc.releaseOversized()
 		return n
 	}
-	if len(osc.bytes)+n > cap(osc.bytes) {
-		size := min(MaxLargeOSCBytes+maxOSCHeader, max(len(osc.bytes)+n, 2*cap(osc.bytes)))
-		buf := make([]byte, len(osc.bytes), size)
+	if osc.buffered()+n > cap(osc.bytes) {
+		size := min(osc.limit, max(osc.buffered()+n, 2*cap(osc.bytes)))
+		buf := make([]byte, osc.buffered(), size)
 		copy(buf, osc.bytes)
+		copy(buf[len(osc.bytes):], osc.head[:osc.headLen])
+		osc.headLen = 0
 		osc.bytes = buf
+	} else if osc.headLen > 0 {
+		osc.bytes = append(osc.bytes[:0], osc.head[:osc.headLen]...)
+		osc.headLen = 0
 	}
 	osc.bytes = append(osc.bytes, input[:n]...)
 	return n
@@ -55,20 +67,31 @@ func (osc *oscCommand) consume(input []byte) int {
 
 func (osc *oscCommand) header(c byte) {
 	if c == ';' {
-		limit := oscLimit(osc.bytes)
+		limit := oscLimit(osc.head[:osc.headLen])
 		if limit == 0 {
 			osc.limit = -1
 			return
 		}
-		osc.limit = len(osc.bytes) + 1 + limit
-	} else if len(osc.bytes) == maxOSCHeader-1 {
+		osc.limit = int(osc.headLen) + 1 + limit
+		if limit == MaxOSCBytes {
+			if cap(osc.bytes) < MaxOSCBytes+maxOSCHeader {
+				osc.bytes = make([]byte, 0, MaxOSCBytes+maxOSCHeader)
+			}
+			osc.bytes = append(osc.bytes[:0], osc.head[:osc.headLen]...)
+			osc.bytes = append(osc.bytes, c)
+			osc.headLen = 0
+		} else {
+			osc.head[osc.headLen] = c
+			osc.headLen++
+		}
+		return
+	}
+	if osc.headLen == maxOSCHeader-1 {
 		osc.limit = -1
 		return
 	}
-	if cap(osc.bytes) == 0 {
-		osc.bytes = make([]byte, 0, MaxOSCBytes+maxOSCHeader)
-	}
-	osc.bytes = append(osc.bytes, c)
+	osc.head[osc.headLen] = c
+	osc.headLen++
 }
 
 func (osc *oscCommand) end(c byte, sink TokenSink) {
@@ -76,14 +99,23 @@ func (osc *oscCommand) end(c byte, sink TokenSink) {
 	if c != 0x1b && c != '\a' {
 		return
 	}
-	if osc.limit < 0 || osc.limit == 0 && oscLimit(osc.bytes) == 0 {
+	if osc.limit < 0 {
 		return
+	}
+	payload := osc.bytes
+	if osc.limit == 0 {
+		payload = osc.head[:osc.headLen]
+		if oscLimit(payload) == 0 {
+			return
+		}
+	} else if osc.headLen > 0 {
+		payload = osc.head[:osc.headLen]
 	}
 	end := ST
 	if c == '\a' {
 		end = BEL
 	}
-	sink.OSCBorrowed(osc.bytes, end)
+	sink.OSCBorrowed(payload, end)
 }
 
 type controlString struct {
