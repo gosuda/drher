@@ -223,15 +223,7 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 		t.Fatalf("ready handshake = (%q, %v)", ready, err)
 	}
 
-	sent, sawBlocked := floodUntilBlocked(t, sess, payload)
-	if !sawBlocked {
-		t.Fatalf("256 KiB payload accepted without blocking (%d bytes)", sent)
-	}
-	shortCtx, cancelShort := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancelShort()
-	if err := sess.WaitWritable(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("WaitWritable while held = %v, want DeadlineExceeded", err)
-	}
+	sent := fillHeldPTY(t, sess, payload)
 
 	if err := os.WriteFile(gatePath, []byte("go"), 0o600); err != nil {
 		t.Fatal(err)
@@ -254,7 +246,31 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 	}
 }
 
-func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) (int, bool) {
+func fillHeldPTY(t *testing.T, sess *Session, payload []byte) int {
+	t.Helper()
+	sent := floodUntilBlocked(t, sess, payload)
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancelShort()
+
+	// The line discipline can free space after EAGAIN even with the reader
+	// held. Refill that space without restarting the deadline.
+	for {
+		err := sess.WaitWritable(shortCtx)
+		if errors.Is(err, context.DeadlineExceeded) && shortCtx.Err() == context.DeadlineExceeded {
+			return sent
+		}
+		if err != nil {
+			t.Fatalf("WaitWritable while held = %v, context error = %v, want DeadlineExceeded", err, shortCtx.Err())
+		}
+		n := floodUntilBlocked(t, sess, payload[sent:])
+		if n == 0 {
+			t.Fatalf("WaitWritable reported readiness without write progress after %d bytes", sent)
+		}
+		sent += n
+	}
+}
+
+func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) int {
 	t.Helper()
 	sent := 0
 	for sent < len(payload) {
@@ -264,11 +280,15 @@ func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) (int, bool) 
 			t.Fatal(err)
 		}
 		sent += n
-		if blocked {
-			return sent, true
+		if blocked && sent < len(payload) {
+			return sent
+		}
+		if n == 0 {
+			t.Fatal("WriteOnce made zero progress without reporting blocked")
 		}
 	}
-	return sent, false
+	t.Fatal("256 KiB payload accepted while reader was held")
+	return sent
 }
 
 func flushRemaining(t *testing.T, sess *Session, rest []byte) {
