@@ -223,18 +223,15 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 		t.Fatalf("ready handshake = (%q, %v)", ready, err)
 	}
 
-	sent, sawBlocked := floodUntilBlocked(t, sess, payload)
-	if !sawBlocked {
-		t.Fatalf("256 KiB payload accepted without blocking (%d bytes)", sent)
-	}
-	shortCtx, cancelShort := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancelShort()
-	if err := sess.WaitWritable(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("WaitWritable while held = %v, want DeadlineExceeded", err)
-	}
+	sent := holdUntilWaitExpires(t, sess, payload)
 
 	if err := os.WriteFile(gatePath, []byte("go"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	readyCtx, cancelReady := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelReady()
+	if err := sess.WaitWritable(readyCtx); err != nil {
+		t.Fatalf("WaitWritable after release = %v, want nil", err)
 	}
 	flushRemaining(t, sess, payload[sent:])
 	code, werr := sess.Wait()
@@ -254,21 +251,50 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 	}
 }
 
-func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) (int, bool) {
+func holdUntilWaitExpires(t *testing.T, sess *Session, payload []byte) int {
 	t.Helper()
 	sent := 0
 	for sent < len(payload) {
-		step := min(4096, len(payload)-sent)
-		n, blocked, err := sess.WriteOnce(payload[sent : sent+step])
+		n, blocked, err := sess.WriteOnce(payload[sent : sent+min(4096, len(payload)-sent)])
 		if err != nil {
 			t.Fatal(err)
 		}
 		sent += n
-		if blocked {
-			return sent, true
+		if n > 0 {
+			continue
 		}
+		if !blocked {
+			t.Fatal("WriteOnce made zero progress without reporting blocked")
+		}
+		progress := probeHeldWrite(t, sess, payload[sent:sent+1])
+		if progress == 0 {
+			return sent
+		}
+		sent += progress
 	}
-	return sent, false
+	t.Fatalf("256 KiB payload accepted without sustained block (%d bytes)", sent)
+	return sent
+}
+
+func probeHeldWrite(t *testing.T, sess *Session, next []byte) int {
+	t.Helper()
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	waitErr := sess.WaitWritable(waitCtx)
+	cancelWait()
+	if waitErr != nil && !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("WaitWritable while held = %v, want DeadlineExceeded", waitErr)
+	}
+	probeN, probeBlocked, probeErr := sess.WriteOnce(next)
+	if probeErr != nil {
+		t.Fatal(probeErr)
+	}
+	if probeN > 0 {
+		return probeN
+	}
+	if !probeBlocked || !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("1-byte WriteOnce while held = (%d, blocked=%v) with WaitWritable err = %v, want blocked with DeadlineExceeded", probeN, probeBlocked, waitErr)
+	}
+	return 0
 }
 
 func flushRemaining(t *testing.T, sess *Session, rest []byte) {
