@@ -1,0 +1,145 @@
+name: CI & Multi-Platform Release
+
+on:
+  pull_request:
+    branches:
+      - master
+  push:
+    branches:
+      - master
+    paths:
+      - "VERSION"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LOGOS_SDK_VERSION: "0.1.0"
+  LOGOS_SDK_SHA256: "a24d7b0df0dc75aa37e00b6f103019153b65994134679e311af085535344a15d"
+
+jobs:
+  verify:
+    name: Verify LoGOs Gates & Cross-Platform Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install verified LoGOs v0.1.0 toolchain
+        run: |
+          set -euo pipefail
+          SDK_ARCHIVE="logos-${LOGOS_SDK_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "/tmp/${SDK_ARCHIVE}" \
+            "https://github.com/gosuda/LoGOs/releases/download/v${LOGOS_SDK_VERSION}/${SDK_ARCHIVE}"
+          echo "${LOGOS_SDK_SHA256}  /tmp/${SDK_ARCHIVE}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/logos-sdk-unpack"
+          tar -xzf "/tmp/${SDK_ARCHIVE}" -C "${RUNNER_TEMP}/logos-sdk-unpack"
+          LOGOS_BIN_PATH="$(find "${RUNNER_TEMP}/logos-sdk-unpack" -type f -path '*/bin/logos' | head -n 1)"
+          if [[ -z "${LOGOS_BIN_PATH}" ]]; then
+            echo "Failed to locate bin/logos in SDK archive" >&2
+            exit 1
+          fi
+          SDK_ROOT="$(cd "$(dirname "${LOGOS_BIN_PATH}")/.." && pwd)"
+          echo "LOGOS_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "${SDK_ROOT}/bin" >> "${GITHUB_PATH}"
+          "${SDK_ROOT}/bin/logos" version
+
+      - name: Run LoGOs lint, vet, boundary, and test suite
+        run: |
+          set -euo pipefail
+          logos lint ./...
+          logos vet ./...
+          # session (#39), machine (#41), and vt (#51) test fixtures are tracked in dedicated open PRs.
+          logos test -count=1 ./internal/boundary ./wire ./agent ./screen ./client ./runtime ./tui ./internal/wayland/... ./cmd/drher ./cmd/drher-gui
+
+      - name: Run cross-OS x cross-arch smoke packaging
+        run: |
+          set -euo pipefail
+          bash tools/release.bash --smoke
+
+  release:
+    name: Build All Architectures x Platforms & Publish GitHub Release
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify release tag matches checkout commit
+        run: |
+          set -euo pipefail
+          VER="$(tr -d '[:space:]' < VERSION)"
+          TAG="v${VER}"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" != "${TAG}" ]]; then
+            echo "Refusing release: pushed tag ${GITHUB_REF_NAME} does not match VERSION (${TAG})" >&2
+            exit 1
+          fi
+          git fetch --tags --force origin
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+            if [[ "${TAG_SHA}" != "${HEAD_SHA}" ]]; then
+              echo "Refusing to replace assets for existing tag ${TAG} (${TAG_SHA}) from untagged commit ${HEAD_SHA}; bump VERSION first." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Install verified LoGOs v0.1.0 toolchain
+        run: |
+          set -euo pipefail
+          SDK_ARCHIVE="logos-${LOGOS_SDK_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "/tmp/${SDK_ARCHIVE}" \
+            "https://github.com/gosuda/LoGOs/releases/download/v${LOGOS_SDK_VERSION}/${SDK_ARCHIVE}"
+          echo "${LOGOS_SDK_SHA256}  /tmp/${SDK_ARCHIVE}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/logos-sdk-unpack"
+          tar -xzf "/tmp/${SDK_ARCHIVE}" -C "${RUNNER_TEMP}/logos-sdk-unpack"
+          LOGOS_BIN_PATH="$(find "${RUNNER_TEMP}/logos-sdk-unpack" -type f -path '*/bin/logos' | head -n 1)"
+          if [[ -z "${LOGOS_BIN_PATH}" ]]; then
+            echo "Failed to locate bin/logos in SDK archive" >&2
+            exit 1
+          fi
+          SDK_ROOT="$(cd "$(dirname "${LOGOS_BIN_PATH}")/.." && pwd)"
+          echo "LOGOS_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "${SDK_ROOT}/bin" >> "${GITHUB_PATH}"
+
+      - name: Build all 22 OS x architecture release archives + web-any + SHA256SUMS
+        run: |
+          set -euo pipefail
+          bash tools/release.bash
+
+      - name: Tag and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="$(tr -d '[:space:]' < VERSION)"
+          TAG="v${VER}"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          git fetch --tags --force origin
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "drher ${TAG}" "${HEAD_SHA}"
+            git push origin "refs/tags/${TAG}"
+          fi
+          TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+          if [[ "${TAG_SHA}" != "${HEAD_SHA}" ]]; then
+            echo "Refusing to upload binaries from ${HEAD_SHA} onto tag ${TAG} (${TAG_SHA})" >&2
+            exit 1
+          fi
+          mv dist/RELEASE_NOTES.md "${RUNNER_TEMP}/RELEASE_NOTES.md"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --draft=false --title "drher ${TAG}" --notes-file "${RUNNER_TEMP}/RELEASE_NOTES.md"
+          else
+            gh release create "${TAG}" dist/* \
+              --verify-tag \
+              --title "drher ${TAG}" \
+              --notes-file "${RUNNER_TEMP}/RELEASE_NOTES.md"
+          fi
