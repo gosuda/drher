@@ -1,0 +1,157 @@
+package vt_test
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+type replyOwnershipFixture struct {
+	pane     *vt.PaneAdapter
+	sink     []byte
+	wantSeed []byte
+}
+
+func newReplyOwnershipFixture(t *testing.T) *replyOwnershipFixture {
+	t.Helper()
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 20, Rows: 4}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &replyOwnershipFixture{
+		pane:     pane,
+		wantSeed: append(bytes.Repeat([]byte("\x1b[0n"), 16383), 'Z'),
+	}
+}
+
+func (f *replyOwnershipFixture) writeN(limit int) vt.PaneWriteFunc {
+	left := limit
+	return func(b []byte) (int, bool, error) {
+		if left == 0 {
+			return 0, true, nil
+		}
+		n := min(left, len(b))
+		f.sink = append(f.sink, b[:n]...)
+		left -= n
+		return n, left == 0, nil
+	}
+}
+
+func mutateBorrowed(buf []byte, fill byte) {
+	for i := range buf {
+		buf[i] = fill
+	}
+}
+
+func (f *replyOwnershipFixture) enqueueMutated(text string, fill byte) {
+	buf := []byte(text)
+	f.pane.EnqueueReply(buf)
+	mutateBorrowed(buf, fill)
+}
+
+func (f *replyOwnershipFixture) seedDropThenExactFit(t *testing.T) {
+	t.Helper()
+	seedBuf := append(bytes.Repeat([]byte("\x1b[0n"), 16383), 'Z')
+	f.pane.EnqueueReply(seedBuf)
+	mutateBorrowed(seedBuf, '!')
+	if f.pane.PendingReplyBytes() != 65533 || f.pane.DroppedReplies() != 0 {
+		t.Fatalf("seeded pending = %d dropped = %d, want 65533 and 0", f.pane.PendingReplyBytes(), f.pane.DroppedReplies())
+	}
+	f.enqueueMutated("DROP", 'X')
+	f.enqueueMutated("FIT", 'Z')
+	if f.pane.DroppedReplies() != 1 || f.pane.PendingReplyBytes() != vt.MaxPaneReplyBytes {
+		t.Fatalf("after drop-then-exact-fit: dropped = %d pending = %d, want 1 and %d", f.pane.DroppedReplies(), f.pane.PendingReplyBytes(), vt.MaxPaneReplyBytes)
+	}
+}
+
+func (f *replyOwnershipFixture) shortWriteAndSecondPair(t *testing.T) {
+	t.Helper()
+	if err := f.pane.FlushWrites(f.writeN(2)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(f.sink, f.wantSeed[:2]) || f.pane.PendingReplyBytes() != vt.MaxPaneReplyBytes-2 {
+		t.Fatalf("after two-byte short write: delivered = %q pending = %d, want %q and %d", f.sink, f.pane.PendingReplyBytes(), f.wantSeed[:2], vt.MaxPaneReplyBytes-2)
+	}
+	f.enqueueMutated("NO!", 'X')
+	f.enqueueMutated("OK", 'Z')
+	if f.pane.DroppedReplies() != 2 || f.pane.PendingReplyBytes() != vt.MaxPaneReplyBytes {
+		t.Fatalf("after second pair: dropped = %d pending = %d, want 2 and %d", f.pane.DroppedReplies(), f.pane.PendingReplyBytes(), vt.MaxPaneReplyBytes)
+	}
+}
+
+func (f *replyOwnershipFixture) drainInOrder(t *testing.T) {
+	t.Helper()
+	if err := f.pane.FlushWrites(f.writeN(1 << 20)); err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, 0, len(f.wantSeed)+5)
+	want = append(want, f.wantSeed...)
+	want = append(want, "FIT"...)
+	want = append(want, "OK"...)
+	if !bytes.Equal(f.sink, want) {
+		at := 0
+		for at < len(f.sink) && at < len(want) && f.sink[at] == want[at] {
+			at++
+		}
+		t.Fatalf("delivered differs at %d: got %q want %q (lens %d/%d)", at, f.sink[at:min(at+8, len(f.sink))], want[at:min(at+8, len(want))], len(f.sink), len(want))
+	}
+	if f.pane.PendingReplyBytes() != 0 {
+		t.Fatalf("after drain: pending = %d, want 0", f.pane.PendingReplyBytes())
+	}
+}
+
+func (f *replyOwnershipFixture) checkOrderedInput(t *testing.T) {
+	t.Helper()
+	f.sink = nil
+	checkShortWriteInputBeforeReply(t, f.pane, f.writeN, &f.sink)
+	if f.pane.PendingReplyBytes() != 0 || f.pane.DroppedReplies() != 2 {
+		t.Fatalf("after ordered input: pending = %d dropped = %d, want 0 and 2", f.pane.PendingReplyBytes(), f.pane.DroppedReplies())
+	}
+}
+
+func (f *replyOwnershipFixture) failWriterWithQueuedReply(t *testing.T) {
+	t.Helper()
+	f.enqueueMutated("LAST", 'X')
+	if f.pane.PendingReplyBytes() != 4 {
+		t.Fatalf("queued LAST: pending = %d, want 4", f.pane.PendingReplyBytes())
+	}
+	werr := errors.New("epipe")
+	if ferr := f.pane.FlushWrites(func([]byte) (int, bool, error) { return 0, false, werr }); !errors.Is(ferr, werr) {
+		t.Fatalf("FlushWrites failure = %v, want %v", ferr, werr)
+	}
+	if string(f.sink) != "ABCDE\x1b[0n" || f.pane.PendingReplyBytes() != 0 || f.pane.DroppedReplies() != 2 {
+		t.Fatalf("writer failure: delivered = %q pending = %d dropped = %d, want ABCDE reply only, 0 and 2", f.sink, f.pane.PendingReplyBytes(), f.pane.DroppedReplies())
+	}
+}
+
+func (f *replyOwnershipFixture) checkPostCloseProgression(t *testing.T) {
+	t.Helper()
+	if ferr := f.pane.FlushWrites(f.writeN(1 << 20)); !errors.Is(ferr, vt.ErrPaneWriterClosed) {
+		t.Fatalf("FlushWrites after close = %v, want %v", ferr, vt.ErrPaneWriterClosed)
+	}
+	f.pane.EnqueueReply([]byte("LATE"))
+	f.pane.FeedOutput([]byte("F\x1b[5n"))
+	if f.pane.PendingReplyBytes() != 0 || f.pane.DroppedReplies() != 2 {
+		t.Fatalf("post-close offers: pending = %d dropped = %d, want 0 and 2", f.pane.PendingReplyBytes(), f.pane.DroppedReplies())
+	}
+	st, err := f.pane.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Row(0)[0].Cluster != "F" {
+		t.Fatalf("final screen update after writer failure missing: cell = %q", st.Row(0)[0].Cluster)
+	}
+}
+
+func TestPaneReplyOwnershipSurvivesBorrowedBufferMutation(t *testing.T) {
+	f := newReplyOwnershipFixture(t)
+	f.seedDropThenExactFit(t)
+	f.shortWriteAndSecondPair(t)
+	f.drainInOrder(t)
+	f.checkOrderedInput(t)
+	f.failWriterWithQueuedReply(t)
+	f.checkPostCloseProgression(t)
+}
