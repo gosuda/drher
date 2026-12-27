@@ -101,6 +101,107 @@ func TestCatalogRejectsChangedFieldBound(t *testing.T) {
 	t.Fatalf("changed Failure.code bound produced no record.field diagnostic naming 1..13: %v", errs)
 }
 
+type catalogCellChange struct {
+	target string
+	column int
+	value  string
+}
+
+const (
+	catalogBytesColumn     = 3
+	catalogWireColumn      = 4
+	catalogAdmissionColumn = 5
+)
+
+func catalogWithCell(t *testing.T, text string, change catalogCellChange) string {
+	t.Helper()
+	owner, field, _ := strings.Cut(change.target, ".")
+	lines := strings.Split(text, "\n")
+	inSection := false
+	for i, line := range lines {
+		if strings.HasPrefix(line, "#") {
+			inSection = strings.HasPrefix(line, "### ") && strings.HasSuffix(line, " `"+owner+"`")
+			continue
+		}
+		if !inSection || !strings.HasPrefix(line, "|") {
+			continue
+		}
+		cells := catalogTableCells(line)
+		if len(cells) != 6 || cells[1] != "`"+field+"`" {
+			continue
+		}
+		cells[change.column] = change.value
+		lines[i] = "| " + strings.Join(cells, " | ") + " |"
+		return strings.Join(lines, "\n")
+	}
+	t.Fatalf("%s not found in the live catalog", change.target)
+	return ""
+}
+
+func catalogRejectChanges(t *testing.T, changes []catalogCellChange) {
+	t.Helper()
+	text := liveCatalog(t)
+	for _, change := range changes {
+		changed := catalogWithCell(t, text, change)
+		if changed == text {
+			t.Fatalf("%s: mutation did not change %q", change.target, change.value)
+		}
+		errs := checkCatalog(changed)
+		found := false
+		for _, err := range errs {
+			if strings.HasPrefix(err, change.target+":") && strings.Contains(err, change.value) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%s: no diagnostic for changed cell %q: %v", change.target, change.value, errs)
+		}
+	}
+}
+
+func TestCatalogRejectsChangedVariableWidths(t *testing.T) {
+	catalogRejectChanges(t, []catalogCellChange{
+		{"Failure.message", catalogBytesColumn, "2 + length"},
+		{"Failure.message", catalogBytesColumn, "4 + count"},
+		{"Failure.message", catalogBytesColumn, "4 - length"},
+		{"Picture.moves", catalogBytesColumn, "4 + n x 6"},
+		{"Picture.moves", catalogBytesColumn, "2 + n x 5"},
+		{"Picture.moves", catalogBytesColumn, "2 + n + 6"},
+		{"Tree.scopes", catalogBytesColumn, "2 + sum of (20 + `scopes[i].parks` + `scopes[i].parks`)"},
+		{"Project.panes", catalogBytesColumn, "2 + sum of (62 + `panes[i].agent.name` + `panes[i].question`)"},
+		{"Span.cells", catalogBytesColumn, "2 + sum of (17 + `cells[i].cluster`)"},
+		{"Span.cells", catalogBytesColumn, "sum of (16 + `cells[i].cluster`)"},
+		{"Cell.cluster", catalogBytesColumn, "`length`"},
+		{"Input.event", catalogBytesColumn, "2 + chosen record"},
+		{"Input.event", catalogBytesColumn, "1 + length"},
+		{"Open.start", catalogBytesColumn, "4 + `program`"},
+		{"Pane.agent", catalogBytesColumn, "36 + `name` + `question`"},
+	})
+}
+
+func TestCatalogRejectsChangedCountsLimitsAndUnits(t *testing.T) {
+	catalogRejectChanges(t, []catalogCellChange{
+		{"Failure.message", catalogWireColumn, "a maximum of 63 bytes"},
+		{"Failure.message", catalogWireColumn, "at most 64 elements"},
+		{"Failure.message", catalogWireColumn, "at least 64 bytes"},
+		{"Failure.message", catalogWireColumn, "not at most 64 bytes"},
+		{"Failure.message", catalogWireColumn, "at most -64 bytes"},
+		{"Failure.message", catalogWireColumn, "at most 1.64 bytes"},
+		{"Failure.message", catalogWireColumn, "at most 18446744073709551680 bytes"},
+		{"Failure.code", catalogWireColumn, "-1..13"},
+		{"Failure.code", catalogWireColumn, "1..13.5"},
+		{"Tree.scopes", catalogWireColumn, "a maximum of 65 elements"},
+		{"Picture.title", catalogWireColumn, "a maximum of `input` bytes"},
+		{"Picture.moves", catalogWireColumn, "at most `rows` bytes"},
+		{"Picture.moves", catalogWireColumn, "a minimum of `rows` elements"},
+		{"Range.count", catalogAdmissionColumn, "0..`lines`"},
+		{"Range.count", catalogAdmissionColumn, "1..`rows`"},
+		{"Span.cells", catalogWireColumn, "as many as `column` states"},
+		{"Span.cells", catalogWireColumn, "as many bytes as `count` states"},
+	})
+}
+
 func TestCatalogAcceptsWordingOnlyChange(t *testing.T) {
 	text := liveCatalog(t)
 	changed := strings.Replace(text, "Read fields in table order without names or padding.", "Read the fields in table order, without names or padding.", 1)
@@ -109,6 +210,19 @@ func TestCatalogAcceptsWordingOnlyChange(t *testing.T) {
 	}
 	if errs := checkCatalog(changed); len(errs) > 0 {
 		t.Fatalf("wording-only catalog change was rejected: %v", errs)
+	}
+	for _, change := range []catalogCellChange{
+		{"Failure.message", catalogWireColumn, "a maximum of 64 bytes"},
+		{"Tree.scopes", catalogWireColumn, "a maximum of 64 elements"},
+		{"Picture.title", catalogWireColumn, "a maximum of `title` bytes"},
+		{"Picture.moves", catalogWireColumn, "a maximum of `rows` elements"},
+		{"Picture.moves", catalogWireColumn, "at most `rows` elements"},
+		{"Range.count", catalogAdmissionColumn, "1 .. `lines`"},
+		{"Pane.agent", catalogBytesColumn, "36+`prompt.question`+`name`"},
+	} {
+		if errs := checkCatalog(catalogWithCell(t, text, change)); len(errs) > 0 {
+			t.Errorf("%s: equivalent cell %q rejected: %v", change.target, change.value, errs)
+		}
 	}
 }
 
@@ -175,38 +289,25 @@ func catalogOffset(cell string) int {
 	return offset
 }
 
-func catalogBoundRange(cell string) (uint64, uint64, bool) {
-	for i := 0; i < len(cell); {
-		if cell[i] < '0' || cell[i] > '9' {
-			i++
-			continue
-		}
-		start := i
-		for i < len(cell) && cell[i] >= '0' && cell[i] <= '9' {
-			i++
-		}
-		if i+1 >= len(cell) || cell[i] != '.' || cell[i+1] != '.' {
-			continue
-		}
-		highStart := i + 2
-		if highStart >= len(cell) || cell[highStart] < '0' || cell[highStart] > '9' {
-			continue
-		}
-		end := highStart
-		for end < len(cell) && cell[end] >= '0' && cell[end] <= '9' {
-			end++
-		}
-		low, err := strconv.ParseUint(cell[start:i], 10, 64)
-		if err != nil {
-			return 0, 0, false
-		}
-		high, err := strconv.ParseUint(cell[highStart:end], 10, 64)
-		if err != nil {
-			return 0, 0, false
-		}
-		return low, high, true
+var catalogRange = regexp.MustCompile("^(?:[^:]+:\\s*)?([0-9]+)\\s*\\.\\.\\s*([0-9]+|`[A-Za-z][A-Za-z0-9]*`)$")
+
+func catalogDecimal(text string, want uint64) bool {
+	n, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return false
 	}
-	return 0, 0, false
+	return n == want
+}
+
+func catalogRangeMatches(cell string, min, max uint64, limit string) bool {
+	m := catalogRange.FindStringSubmatch(cell)
+	if m == nil || !catalogDecimal(m[1], min) {
+		return false
+	}
+	if limit != "" {
+		return m[2] == "`"+limit+"`"
+	}
+	return catalogDecimal(m[2], max)
 }
 
 func catalogIsRecordName(name string) bool {
@@ -507,15 +608,99 @@ func catalogCheckFieldType(errs *[]string, prefix string, field protospec.Field,
 }
 
 func catalogCheckFieldBytes(errs *[]string, prefix string, field protospec.Field, bytes string) {
-	if field.Kind.Width() > 0 {
-		catalogRequire(errs, bytes == strconv.Itoa(field.Kind.Width()), "%s: catalog width %q, declaration width is %d bytes", prefix, bytes, field.Kind.Width())
+	fixed, variable, err := protospec.Fixed([]protospec.Field{field})
+	if err != nil {
+		catalogErr(errs, "%s: declaration width: %v", prefix, err)
 		return
 	}
-	if field.Kind == protospec.Struct {
-		if width, variable, err := protospec.TypeFixed(field.Ref); err == nil && !variable {
-			catalogRequire(errs, bytes == strconv.Itoa(width), "%s: catalog width %q, declaration %s is %d bytes", prefix, bytes, field.Ref, width)
+	if !variable {
+		catalogRequire(errs, bytes == strconv.Itoa(fixed), "%s: catalog width %q, declaration width is %d bytes", prefix, bytes, fixed)
+		return
+	}
+	tail := bytes
+	if fixed != 0 {
+		head, rest, ok := strings.Cut(bytes, "+")
+		if !ok || !catalogDecimal(strings.TrimSpace(head), uint64(fixed)) {
+			catalogErr(errs, "%s: catalog width %q, declaration requires a %d-byte prefix plus variable terms", prefix, bytes, fixed)
+			return
+		}
+		tail = strings.TrimSpace(rest)
+	}
+	ok, err := catalogVariableWidth(field, tail)
+	if err != nil {
+		catalogErr(errs, "%s: declaration width: %v", prefix, err)
+		return
+	}
+	catalogRequire(errs, ok, "%s: catalog width %q, variable terms disagree with the declaration of %s", prefix, bytes, field.Name)
+}
+
+var (
+	catalogProduct = regexp.MustCompile(`^n\s*x\s*([0-9]+)$`)
+	catalogSum     = regexp.MustCompile(`^sum\s+of\s*\(\s*([0-9]+)\s*\+\s*([^()]+)\)$`)
+)
+
+func catalogVariableWidth(field protospec.Field, tail string) (bool, error) {
+	switch field.Kind {
+	case protospec.Text:
+		return tail == "length", nil
+	case protospec.Choice:
+		return strings.Join(strings.Fields(tail), " ") == "chosen record", nil
+	case protospec.Struct:
+		return catalogRecordTerms(field.Ref, "", tail)
+	case protospec.Array, protospec.List:
+		return catalogSequenceWidth(field, tail)
+	}
+	return false, fmt.Errorf("unexpected variable kind %d", field.Kind)
+}
+
+func catalogSequenceWidth(field protospec.Field, tail string) (bool, error) {
+	if scalar, ok := protospec.Scalar(field.Ref); ok {
+		if field.Kind == protospec.Array && scalar == protospec.U8 {
+			return tail == "`"+field.Name+"`", nil
+		}
+		return catalogProductMatches(tail, scalar.Width()), nil
+	}
+	fixed, variable := protospec.TypeFixed(field.Ref)?
+	if !variable {
+		return catalogProductMatches(tail, fixed), nil
+	}
+	m := catalogSum.FindStringSubmatch(tail)
+	if m == nil || !catalogDecimal(m[1], uint64(fixed)) {
+		return false, nil
+	}
+	return catalogRecordTerms(field.Ref, field.Name+"[i].", m[2])
+}
+
+func catalogProductMatches(tail string, width int) bool {
+	m := catalogProduct.FindStringSubmatch(tail)
+	return m != nil && catalogDecimal(m[1], uint64(width))
+}
+
+// Nested records contribute their leaf paths. A counted field or choice
+// contributes one term, not the fields of every element or alternative.
+func catalogCollectTerms(ref, path string, terms map[string]bool) error {
+	fields := protospec.FieldsOf(ref)?
+	for _, field := range fields {
+		if field.Kind == protospec.Struct {
+			catalogCollectTerms(field.Ref, path+field.Name+".", terms)?
+		} else if field.Kind.Width() == 0 {
+			terms["`"+path+field.Name+"`"] = true
 		}
 	}
+	return nil
+}
+
+func catalogRecordTerms(ref, path, expression string) (bool, error) {
+	terms := make(map[string]bool)
+	catalogCollectTerms(ref, path, terms)?
+	for term := range strings.SplitSeq(expression, "+") {
+		key := strings.TrimSpace(term)
+		if _, ok := terms[key]; !ok {
+			return false, nil
+		}
+		delete(terms, key)
+	}
+	return len(terms) == 0, nil
 }
 
 func catalogLimitName(limit protospec.Limit) (string, bool) {
@@ -571,8 +756,8 @@ func catalogCheckFieldBound(ctx catalogBoundContext) {
 		return
 	}
 	if ctx.owner == "Limits" && ctx.field.Limit != protospec.NoLimit {
-		lo, hi, ok := catalogBoundRange(ctx.admission)
-		catalogRequire(ctx.errs, ok && lo == ctx.field.Min && hi == ctx.field.Max, "%s: admission %q, declaration requires range %d..%d", ctx.prefix, ctx.admission, ctx.field.Min, ctx.field.Max)
+		ok := catalogRangeMatches(ctx.admission, ctx.field.Min, ctx.field.Max, "")
+		catalogRequire(ctx.errs, ok, "%s: admission %q, declaration requires range %d..%d", ctx.prefix, ctx.admission, ctx.field.Min, ctx.field.Max)
 		return
 	}
 	if ctx.field.Limit != protospec.NoLimit {
@@ -582,36 +767,68 @@ func catalogCheckFieldBound(ctx catalogBoundContext) {
 	catalogCheckPlainBound(ctx)
 }
 
+var (
+	catalogArrayCount = regexp.MustCompile("^(UTF-8,\\s*)?as many\\s+(?:(bytes|elements)\\s+)?as\\s+`([A-Za-z][A-Za-z0-9]*)`(?:\\s+states)?\\.?$")
+	catalogQuantity   = regexp.MustCompile("^([A-Za-z ]+|<=|≤)\\s+([0-9]+|`[A-Za-z][A-Za-z0-9]*`)\\s+([A-Za-z]+)\\.?$")
+	// Recognize the comparison separately from the quantity and its unit.
+	// The surrounding prose cannot negate or reverse the comparison.
+	catalogCeiling = regexp.MustCompile(`(?i)(?:\b(?:most|max|maximum|limit|cap|ceiling)(?:\s+of)?|\b(?:up|limited)\s+to|\b(?:no|not)\s+more\s+than|<=|≤)$`)
+	catalogConflict = regexp.MustCompile(`(?i)\b(?:no|not|never|least|min|minimum|exactly|over|above|below|less|more|greater|exceeding|minus|plus)\b`)
+)
+
 func catalogCheckArrayBound(ctx catalogBoundContext) {
-	want := "as many as `" + ctx.field.Count + "`"
-	catalogRequire(ctx.errs, strings.Contains(ctx.wire, want) || strings.Contains(ctx.wire, "as many bytes as `"+ctx.field.Count+"`"), "%s: wire bound %q, declaration count field is %s", ctx.prefix, ctx.wire, ctx.field.Count)
-	catalogRequire(ctx.errs, !ctx.field.UTF8 || strings.Contains(ctx.wire, "UTF-8"), "%s: wire bound %q, declaration requires UTF-8", ctx.prefix, ctx.wire)
+	m := catalogArrayCount.FindStringSubmatch(ctx.wire)
+	if m == nil {
+		catalogErr(ctx.errs, "%s: wire bound %q, declaration count field is %s", ctx.prefix, ctx.wire, ctx.field.Count)
+		return
+	}
+	catalogRequire(ctx.errs, m[3] == ctx.field.Count, "%s: wire bound %q, declaration count field is %s", ctx.prefix, ctx.wire, ctx.field.Count)
+	catalogRequire(ctx.errs, (m[1] != "") == ctx.field.UTF8, "%s: wire bound %q, declaration UTF-8 flag is %t", ctx.prefix, ctx.wire, ctx.field.UTF8)
+	catalogRequire(ctx.errs, m[2] != "bytes" || ctx.field.Ref == "u8", "%s: wire bound %q, declaration counts %s elements", ctx.prefix, ctx.wire, ctx.field.Ref)
 }
 
 func catalogCheckLimitBound(ctx catalogBoundContext) {
 	limitName, ok := catalogLimitName(ctx.field.Limit)
-	catalogRequire(ctx.errs, ok, "%s: declaration limit %d has no Limits field", ctx.prefix, uint8(ctx.field.Limit))
 	if !ok {
+		catalogErr(ctx.errs, "%s: declaration limit %d has no Limits field", ctx.prefix, uint8(ctx.field.Limit))
 		return
 	}
-	want := fmt.Sprintf("%d..`%s`", ctx.field.Min, limitName)
-	if ctx.field.Kind == protospec.Text {
-		want = "at most `" + limitName + "` bytes"
-	} else if ctx.field.Kind == protospec.List {
-		want = "at most `" + limitName + "` elements"
+	if ctx.field.Kind == protospec.Text || ctx.field.Kind == protospec.List {
+		catalogCheckQuantity(ctx, limitName)
+		return
 	}
-	catalogRequire(ctx.errs, ctx.bound == want, "%s: %s %q, declaration requires %q", ctx.prefix, ctx.boundName, ctx.bound, want)
+	ok = catalogRangeMatches(ctx.bound, ctx.field.Min, 0, limitName)
+	catalogRequire(ctx.errs, ok, "%s: %s %q, declaration requires range %d..`%s`", ctx.prefix, ctx.boundName, ctx.bound, ctx.field.Min, limitName)
+}
+
+func catalogIsCeiling(operator string) bool {
+	operator = strings.TrimSpace(operator)
+	match := catalogCeiling.FindStringIndex(operator)
+	return match != nil && !catalogConflict.MatchString(operator[:match[0]])
+}
+
+func catalogCheckQuantity(ctx catalogBoundContext, limit string) {
+	m := catalogQuantity.FindStringSubmatch(ctx.bound)
+	if m == nil || !catalogIsCeiling(m[1]) {
+		catalogErr(ctx.errs, "%s: %s %q, declaration requires an inclusive upper bound", ctx.prefix, ctx.boundName, ctx.bound)
+		return
+	}
+	unit := "bytes"
+	if ctx.field.Kind == protospec.List {
+		unit = "elements"
+	}
+	catalogRequire(ctx.errs, m[3] == unit, "%s: %s %q, declaration counts %s", ctx.prefix, ctx.boundName, ctx.bound, unit)
+	if limit != "" {
+		catalogRequire(ctx.errs, m[2] == "`"+limit+"`", "%s: %s %q, declaration requires limit `%s`", ctx.prefix, ctx.boundName, ctx.bound, limit)
+		return
+	}
+	catalogRequire(ctx.errs, catalogDecimal(m[2], ctx.field.Max), "%s: %s %q, declaration maximum is %d %s", ctx.prefix, ctx.boundName, ctx.bound, ctx.field.Max, unit)
 }
 
 func catalogCheckPlainBound(ctx catalogBoundContext) {
 	switch ctx.field.Kind {
-	case protospec.Text:
-		want := fmt.Sprintf("at most %d bytes", ctx.field.Max)
-		catalogRequire(ctx.errs, ctx.bound == want, "%s: %s %q, declaration requires %q", ctx.prefix, ctx.boundName, ctx.bound, want)
-		return
-	case protospec.List:
-		want := fmt.Sprintf("at most %d elements", ctx.field.Max)
-		catalogRequire(ctx.errs, ctx.bound == want, "%s: %s %q, declaration requires %q", ctx.prefix, ctx.boundName, ctx.bound, want)
+	case protospec.Text, protospec.List:
+		catalogCheckQuantity(ctx, "")
 		return
 	case protospec.Struct, protospec.Choice:
 		catalogRequire(ctx.errs, ctx.field.Note == "" || strings.Contains(ctx.wire, ctx.field.Note), "%s: wire bound %q, declaration note is %q", ctx.prefix, ctx.wire, ctx.field.Note)
@@ -628,6 +845,6 @@ func catalogCheckPlainBound(ctx catalogBoundContext) {
 	if maxBound == 0 {
 		maxBound = ctx.field.Kind.MaxUint()
 	}
-	lo, hi, ok := catalogBoundRange(ctx.bound)
-	catalogRequire(ctx.errs, ok && lo == ctx.field.Min && hi == maxBound, "%s: %s %q, declaration requires range %d..%d", ctx.prefix, ctx.boundName, ctx.bound, ctx.field.Min, maxBound)
+	ok := catalogRangeMatches(ctx.bound, ctx.field.Min, maxBound, "")
+	catalogRequire(ctx.errs, ok, "%s: %s %q, declaration requires range %d..%d", ctx.prefix, ctx.boundName, ctx.bound, ctx.field.Min, maxBound)
 }
