@@ -24,7 +24,7 @@ func TestResponseWindowFailureResultReleasesSlotAfterUnsolicitedTree(t *testing.
 	}
 }
 
-func TestResponseWindowRepeatedNumberedResultFailsPeerWithoutReleasingSlot(t *testing.T) {
+func TestResponseWindowRepeatedNumberedResultFailsPeer(t *testing.T) {
 	if err := runResponseWindowRepeatedResultTest(t); err != nil {
 		t.Fatal(err)
 	}
