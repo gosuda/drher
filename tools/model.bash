@@ -9,14 +9,14 @@ stop_active_job() {
     local sig="$1"
     if [ -n "$active_pid" ]; then
         local pgid="$active_pid"
-        kill -s "$sig" -- "-$pgid" 2>/dev/null || kill -s "$sig" "$pgid" 2>/dev/null || true
+        kill -s "$sig" -- "-$pgid" 2>/dev/null || true
         if [ "$sig" != TERM ]; then
-            kill -s TERM -- "-$pgid" 2>/dev/null || kill -s TERM "$pgid" 2>/dev/null || true
+            kill -s TERM -- "-$pgid" 2>/dev/null || true
         fi
         local step=0
-        while kill -0 -- "-$pgid" 2>/dev/null || kill -0 "$pgid" 2>/dev/null; do
+        while kill -0 -- "-$pgid" 2>/dev/null; do
             if ((step >= 20)); then
-                kill -s KILL -- "-$pgid" 2>/dev/null || kill -s KILL "$pgid" 2>/dev/null || true
+                kill -s KILL -- "-$pgid" 2>/dev/null || true
                 break
             fi
             sleep 0.05
@@ -66,23 +66,7 @@ run_job() {
     set +m
     local status=0
     wait "$active_pid" || status=$?
-    active_pid=""
-    return "$status"
-}
-
-run_logged_job() {
-    local log_file="$1"
-    shift
-    set -m
-    (
-        cd "$scratch"
-        exec "$@" </dev/null >"$log_file" 2>&1
-    ) &
-    active_pid=$!
-    set +m
-    local status=0
-    wait "$active_pid" || status=$?
-    active_pid=""
+    stop_active_job TERM
     return "$status"
 }
 
@@ -246,7 +230,7 @@ while IFS=$'\t' read -r cfg_index kind cname gen_rel; do
     meta="$scratch/wmeta-$run_count"
     log="$scratch/witness-$run_count.log"
     mkdir "$meta"
-    if run_logged_job "$log" timeout -k 5s --foreground "$WITNESS_TIMEOUT" tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$meta" -config "$scratch/$gen_rel" "$scratch/$module"; then
+    if run_job timeout -k 5s --foreground "$WITNESS_TIMEOUT" tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$meta" -config "$scratch/$gen_rel" "$scratch/$module" >"$log" 2>&1; then
         rc=0
     else
         rc=$?
