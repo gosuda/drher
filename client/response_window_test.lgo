@@ -1,0 +1,374 @@
+package client_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/client"
+	"github.com/gosuda/drher/wire"
+)
+
+func TestResponseWindowSlotHeldUntilNumberedResultFrameCompletes(t *testing.T) {
+	if err := runResponseWindowPartialResultTest(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResponseWindowFailureResultReleasesSlotAfterUnsolicitedTree(t *testing.T) {
+	if err := runResponseWindowFailureReleaseTest(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResponseWindowRepeatedNumberedResultFailsPeerWithoutReleasingSlot(t *testing.T) {
+	if err := runResponseWindowRepeatedResultTest(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type respWinWindow struct {
+	results chan error
+	done65  chan error
+}
+
+func respWinStartFullWindow(t *testing.T, env pipeTestEnv, ctx context.Context) (respWinWindow, error) {
+	t.Helper()
+	window := respWinWindow{
+		results: make(chan error, client.MaxWindow),
+		done65:  make(chan error, 1),
+	}
+	received64 := make(chan struct{}, 1)
+	time.AfterFunc(0, func() {
+		readInitial64Requests(t, env, received64)
+	})
+	for range client.MaxWindow {
+		time.AfterFunc(0, func() {
+			_, cerr := env.peer.Bounds(ctx, 3)
+			select {
+			case window.results <- cerr:
+			case <-ctx.Done():
+			}
+		})
+	}
+	if err := respWinAwaitSignal(received64, "timed out waiting for 64 window requests", ctx, 5*time.Second); err != nil {
+		return respWinWindow{}, err
+	}
+	started65 := make(chan struct{}, 1)
+	respWinLaunchBounds(env, ctx, started65, window.done65)
+	if err := respWinAwaitSignal(started65, "65th Bounds call did not start", ctx, 5*time.Second); err != nil {
+		return respWinWindow{}, err
+	}
+	return window, nil
+}
+
+func respWinAwaitSignal(ch <-chan struct{}, timeoutMsg string, ctx context.Context, timeout time.Duration) error {
+	select {
+	case <-ch:
+		return nil
+	case <-time.After(timeout):
+		return errors.New(timeoutMsg)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func respWinLaunchBounds(env pipeTestEnv, ctx context.Context, started chan struct{}, done chan error) {
+	time.AfterFunc(0, func() {
+		select {
+		case started <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		_, cerr := env.peer.Bounds(ctx, 3)
+		select {
+		case done <- cerr:
+		case <-ctx.Done():
+		}
+	})
+}
+
+func respWinBoundsFrame(env pipeTestEnv, req uint64) ([]byte, error) {
+	return wire.AppendHistoryBounds(nil, env.sel, req, wire.HistoryBoundsRes{
+		Pane: 3, Generation: 1, First: 0, End: 5,
+	})
+}
+
+func respWinWrite(t *testing.T, env pipeTestEnv, frame []byte) {
+	t.Helper()
+	if _, err := env.sConn.Write(frame); err != nil {
+		t.Fatalf("host write: %v", err)
+	}
+}
+
+func respWinAssertNoRequestSent(env pipeTestEnv, what string) error {
+	if err := env.sConn.SetReadDeadline(time.Now().Add(90 * time.Millisecond)); err != nil {
+		return err
+	}
+	var extra [1]byte
+	n, rerr := env.sConn.Read(extra[:])
+	if err := env.sConn.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
+	if n != 0 || rerr == nil {
+		return fmt.Errorf("request transmitted while client window full during %s", what)
+	}
+	return nil
+}
+
+func respWinReadRequest(env pipeTestEnv, want uint64) error {
+	if err := env.sConn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	hdr, _, err := env.rd.Next(env.sel, wire.Client)
+	clearErr := env.sConn.SetReadDeadline(time.Time{})
+	if err != nil {
+		return err
+	}
+	if clearErr != nil {
+		return clearErr
+	}
+	if hdr.Request != want {
+		return fmt.Errorf("next request number = %d, want %d", hdr.Request, want)
+	}
+	return nil
+}
+
+func respWinAwait(ch <-chan error, what string) (error, error) {
+	select {
+	case cerr := <-ch:
+		return cerr, nil
+	case <-time.After(3 * time.Second):
+		return nil, fmt.Errorf("timed out waiting for %s", what)
+	}
+}
+
+func respWinCollect(ch <-chan error, n int) ([]error, error) {
+	out := make([]error, 0, n)
+	for len(out) < n {
+		cerr, err := respWinAwait(ch, "command results")
+		if err != nil {
+			return out, err
+		}
+		out = append(out, cerr)
+	}
+	return out, nil
+}
+
+func respWinWriteBoundsReplies(t *testing.T, env pipeTestEnv, from, to uint64) {
+	t.Helper()
+	for req := from; req <= to; req++ {
+		writeBoundsReply(t, env, req)
+	}
+}
+
+func respWinCheckNilResults(results []error) error {
+	for _, cerr := range results {
+		if cerr != nil {
+			return fmt.Errorf("window result error = %w, want nil", cerr)
+		}
+	}
+	return nil
+}
+
+func respWinCheckFailureRelease(results []error) error {
+	denied := 0
+	for _, cerr := range results {
+		if cerr == nil {
+			continue
+		}
+		if !errors.Is(cerr, wire.Denied) {
+			return fmt.Errorf("window result error = %w, want nil or Denied", cerr)
+		}
+		denied++
+	}
+	if denied != 1 {
+		return fmt.Errorf("Denied results = %d, want exactly the request 1 failure", denied)
+	}
+	return nil
+}
+
+func respWinCollectFailureRelease(window respWinWindow) error {
+	results, err := respWinCollect(window.results, client.MaxWindow)
+	if err != nil {
+		return err
+	}
+	cerr65, err := respWinAwait(window.done65, "65th result")
+	if err != nil {
+		return err
+	}
+	return respWinCheckFailureRelease(append(results, cerr65))
+}
+
+func respWinCompleteFirstRequest(t *testing.T, env pipeTestEnv, window respWinWindow) ([]byte, error) {
+	t.Helper()
+	frame1, err := respWinBoundsFrame(env, 1)
+	if err != nil {
+		return nil, err
+	}
+	respWinWrite(t, env, frame1)
+	if err := respWinReadRequest(env, 65); err != nil {
+		return nil, err
+	}
+	cerr1, err := respWinAwait(window.results, "request 1 result")
+	if err != nil {
+		return nil, err
+	}
+	if cerr1 != nil {
+		return nil, fmt.Errorf("request 1 result error = %w, want nil", cerr1)
+	}
+	return frame1, nil
+}
+
+func respWinCheckAllFailed(results []error) error {
+	for _, cerr := range results {
+		if cerr == nil {
+			return errors.New("pending result succeeded after repeated numbered result, want protocol failure")
+		}
+	}
+	return nil
+}
+
+func respWinCollectPendingAfterFailure(window respWinWindow, done66 chan error) error {
+	pending, err := respWinCollect(window.results, client.MaxWindow-1)
+	if err != nil {
+		return err
+	}
+	cerr65, err := respWinAwait(window.done65, "65th result")
+	if err != nil {
+		return err
+	}
+	cerr66, err := respWinAwait(done66, "66th result")
+	if err != nil {
+		return err
+	}
+	return respWinCheckAllFailed(append(pending, cerr65, cerr66))
+}
+
+func runResponseWindowPartialResultTest(t *testing.T) error {
+	env, err := dialPipeTestEnv(t, client.ModeCommand, wire.Token{})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	window, err := respWinStartFullWindow(t, env, ctx)
+	if err != nil {
+		return err
+	}
+	frame1, err := respWinBoundsFrame(env, 1)
+	if err != nil {
+		return err
+	}
+	respWinWrite(t, env, frame1[:wire.HeaderSize])
+	if err := respWinAssertNoRequestSent(env, "partial numbered result header"); err != nil {
+		return err
+	}
+	respWinWrite(t, env, frame1[wire.HeaderSize:])
+	if err := respWinReadRequest(env, 65); err != nil {
+		return err
+	}
+	respWinWriteBoundsReplies(t, env, 2, 65)
+	results, err := respWinCollect(window.results, client.MaxWindow)
+	if err != nil {
+		return err
+	}
+	cerr65, err := respWinAwait(window.done65, "65th result")
+	if err != nil {
+		return err
+	}
+	if cerr65 != nil {
+		return fmt.Errorf("65th result error = %w, want nil", cerr65)
+	}
+	return respWinCheckNilResults(results)
+}
+
+func respWinTreeFrame(env pipeTestEnv) ([]byte, error) {
+	return wire.AppendTree(nil, env.sel, []wire.ScopeEnc{{
+		Layout: 1,
+		Limits: wire.Counts{Projects: 4, Views: 4, Panes: 8, Parks: 4},
+		Projects: []wire.ProjectEnc{{
+			ID:    1,
+			Name:  const []byte("/work"),
+			Views: []wire.ViewEnc{{ID: 2, Name: const []byte("main"), Root: wire.NodeEnc{Tag: 0, Pane: 3}}},
+			Panes: []wire.PaneEnc{{ID: 3, Watch: 0, Fits: true, Agent: wire.AgentEnc{Label: 4}}},
+		}},
+	}})
+}
+
+func runResponseWindowFailureReleaseTest(t *testing.T) error {
+	env, err := dialPipeTestEnv(t, client.ModeCommand, wire.Token{})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	window, err := respWinStartFullWindow(t, env, ctx)
+	if err != nil {
+		return err
+	}
+	upd := env.peer.Updates()
+	treeFrame, err := respWinTreeFrame(env)
+	if err != nil {
+		return err
+	}
+	respWinWrite(t, env, treeFrame)
+	if err := respWinAwaitSignal(upd, "timed out waiting for unsolicited tree", ctx, 3*time.Second); err != nil {
+		return err
+	}
+	if err := respWinAssertNoRequestSent(env, "unsolicited tree"); err != nil {
+		return err
+	}
+	failureFrame, err := wire.AppendFailure(nil, env.sel, 1, wire.Denied)
+	if err != nil {
+		return err
+	}
+	respWinWrite(t, env, failureFrame)
+	if err := respWinReadRequest(env, 65); err != nil {
+		return err
+	}
+	respWinWriteBoundsReplies(t, env, 2, 65)
+	return respWinCollectFailureRelease(window)
+}
+
+func runResponseWindowRepeatedResultTest(t *testing.T) error {
+	env, err := dialPipeTestEnv(t, client.ModeCommand, wire.Token{})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	window, err := respWinStartFullWindow(t, env, ctx)
+	if err != nil {
+		return err
+	}
+	frame1, err := respWinCompleteFirstRequest(t, env, window)
+	if err != nil {
+		return err
+	}
+	started66 := make(chan struct{}, 1)
+	done66 := make(chan error, 1)
+	respWinLaunchBounds(env, ctx, started66, done66)
+	if err := respWinAwaitSignal(started66, "66th Bounds call did not start", ctx, 3*time.Second); err != nil {
+		return err
+	}
+	if err := env.sConn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	respWinWrite(t, env, frame1)
+	if err := respWinAwaitSignal(env.peer.Done(), "peer survived repeated numbered result", ctx, 3*time.Second); err != nil {
+		return err
+	}
+	var extra [1]byte
+	n, readErr := env.sConn.Read(extra[:])
+	if n != 0 || readErr == nil {
+		return fmt.Errorf("received %d bytes after repeated result, want a closed stream", n)
+	}
+	if !errors.Is(readErr, io.EOF) {
+		return fmt.Errorf("after repeated result, want EOF: %w", readErr)
+	}
+	return respWinCollectPendingAfterFailure(window, done66)
+}
