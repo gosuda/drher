@@ -226,6 +226,12 @@ func (p *scripts) difference(s script) (string, error) {
 }
 
 func (p *scripts) checked(s script, checks []familyCheck) (string, error) {
+	p.reached, p.missed = 0, 0
+	for _, c := range checks {
+		if c.step < 0 || c.step >= len(s.steps) {
+			return "", fmt.Errorf("family check step %d outside %d steps", c.step, len(s.steps))
+		}
+	}
 	run, err := p.start(s)
 	if err != nil {
 		return "", err
@@ -268,7 +274,6 @@ func (p *scripts) final(s script) (Dump, Dump, error) {
 // compareSteps compares every checkpoint and decides each family check on the
 // probe's record of its step, before the comparison projects the record.
 func (p *scripts) compareSteps(run *playback, steps []step, checks []familyCheck) (string, error) {
-	p.reached, p.missed = 0, 0
 	var before Dump
 	for i, op := range steps {
 		want, got, err := p.both(run, op)
@@ -276,7 +281,12 @@ func (p *scripts) compareSteps(run *playback, steps []step, checks []familyCheck
 			return "", fmt.Errorf("step %d: %w", i+1, err)
 		}
 		for _, c := range checks {
-			if c.step == i && !c.reached(&before, &want) {
+			if c.step != i {
+				continue
+			}
+			if c.reached(&before, &want) {
+				p.reached |= c.family.set()
+			} else {
 				p.missed |= c.family.set()
 			}
 		}
@@ -284,9 +294,6 @@ func (p *scripts) compareSteps(run *playback, steps []step, checks []familyCheck
 			return fmt.Sprintf("step %d %s", i+1, diff), nil
 		}
 		before = want
-	}
-	for _, c := range checks {
-		p.reached |= c.family.set()
 	}
 	p.reached &^= p.missed
 	return "", nil

@@ -728,6 +728,60 @@ func TestFamilyCreditNeedsItsState(t *testing.T) {
 	if p.missed != familyFill.set() || p.reached != familyClear.set() {
 		t.Errorf("credit: missed %b reached %b, want missed %b reached %b", p.missed, p.reached, familyFill.set(), familyClear.set())
 	}
+	checkFamilyCreditReset(t, p)
+}
+
+func checkFamilyCreditReset(t *testing.T, p *scripts) {
+	t.Helper()
+	one := script{"family-credit-one", 4, 2, []step{feed("ab")}}
+	twoRows := func(_, at *Dump) bool { return len(at.Rows) == 2 }
+	valid := []familyCheck{{step: 0, family: familyFill, reached: twoRows}}
+	earn := func() {
+		t.Helper()
+		diff, err := p.checked(one, valid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff != "" {
+			t.Fatal(diff)
+		}
+		if p.reached != familyFill.set() || p.missed != 0 {
+			t.Errorf("valid credit: reached %b missed %b, want reached %b missed 0", p.reached, p.missed, familyFill.set())
+		}
+	}
+	earn()
+	empty := script{"family-credit-empty", 4, 2, nil}
+	if _, err := p.checked(empty, valid); err == nil {
+		t.Fatal("empty script accepted a step 0 check")
+	}
+	if p.reached != 0 || p.missed != 0 {
+		t.Errorf("empty check credit: reached %b missed %b, want 0 0", p.reached, p.missed)
+	}
+	earn()
+	diff, err := p.checked(empty, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff != "" {
+		t.Fatal(diff)
+	}
+	if p.reached != 0 || p.missed != 0 {
+		t.Errorf("empty credit: reached %b missed %b, want 0 0", p.reached, p.missed)
+	}
+	earn()
+	for _, bad := range []int{-1, 1, 99} {
+		checks := []familyCheck{
+			{step: 0, family: familyFill, reached: twoRows},
+			{step: bad, family: familyFill, reached: twoRows},
+		}
+		if _, err := p.checked(one, checks); err == nil {
+			t.Fatalf("step %d on a one-step script accepted", bad)
+		}
+		if p.reached != 0 || p.missed != 0 {
+			t.Errorf("step %d credit: reached %b missed %b, want 0 0", bad, p.reached, p.missed)
+		}
+		earn()
+	}
 }
 
 // The reviewed programs must stay independently replayable, including the
