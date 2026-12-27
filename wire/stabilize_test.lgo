@@ -26,9 +26,13 @@ func TestParseVectorsDataRejectsMalformedFixtures(t *testing.T) {
 		t.Fatalf("live vectors len=%d, want >= 66", len(live))
 	}
 
-	dupDoc := string(rawDoc) + "\n- O1: duplicate label with distinct valid body\n```text\n18 00 00 00 01 00 13 00 01 00 00 00 00 00 00 00 09 00 00 00 00 00 00 00\n```\n"
-	if _, err := parseVectorsData([]byte(dupDoc)); err == nil || !strings.Contains(err.Error(), "O1") {
-		t.Fatalf("duplicate O1 error = %v, want error naming O1", err)
+	const duplicate = "- O1: OK(id=1) Scope-0 handle 1 for Open (length=32, version=1, operation=4, epoch=1, request=1; Client in session accepts at byte 32).\n\n```text\n20 00 00 00 01 00 04 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00\n```\n"
+	if _, err := parseVectorsData([]byte(duplicate)); err != nil {
+		t.Fatalf("valid alternate O1: %v", err)
+	}
+	dupDoc := string(rawDoc) + "\n" + duplicate
+	if _, err := parseVectorsData([]byte(dupDoc)); err == nil || !strings.Contains(err.Error(), "O1") || !strings.Contains(err.Error(), "duplicate label") || !strings.Contains(err.Error(), "line ") {
+		t.Fatalf("duplicate O1 error = %v, want a duplicate-label error with a line", err)
 	}
 
 	cases := []struct {
