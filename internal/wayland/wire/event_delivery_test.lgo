@@ -1,0 +1,275 @@
+package wire
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+)
+
+func TestConnFinishDeliversCompleteEventsBeforeTrailingHalfHeader(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, seat, kb := setupKeyboardConn(t, log)
+	capsFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_seat", opcode: 0, obj: seat}, []Value{
+		{Kind: proto.TUint, Num: 3},
+	})
+	keymapFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_keyboard", opcode: 0, obj: kb}, []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TFd, Num: 501},
+		{Kind: proto.TUint, Num: 64},
+	})
+	halfHeader := capsFrame[:4]
+	stream := slices.Concat(capsFrame, keymapFrame, halfHeader)
+	if err := c.PushIn(stream, []int{501}, false); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	deliveredFd := -1
+	handler := func(ev ReceivedEvent) error {
+		order = append(order, ev.Interface+"."+ev.Name)
+		if ev.Name == "keymap" {
+			deliveredFd = ev.Args[1].Fd()
+		}
+		return nil
+	}
+	err := c.Finish(handler)
+	truncErr, ok := errors.AsType[*TruncatedError](err)
+	if !ok {
+		t.Fatalf("Finish = %v, want *TruncatedError", err)
+	}
+	if truncErr.Bytes != len(halfHeader) {
+		t.Fatalf("TruncatedError.Bytes = %d, want %d trailing bytes", truncErr.Bytes, len(halfHeader))
+	}
+	wantOrder := []string{"wl_seat.capabilities", "wl_keyboard.keymap"}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("delivered = %v, want %v", order, wantOrder)
+	}
+	if deliveredFd != 501 {
+		t.Fatalf("keymap fd delivered to handler = %d, want 501", deliveredFd)
+	}
+	if len(log.closed) != 0 {
+		t.Fatalf("closed fds = %v, want none: transferred fd stays with handler", log.closed)
+	}
+	if !c.Retired() {
+		t.Fatal("Conn should be retired after truncated Finish")
+	}
+}
+
+func TestConnFinishDeliversPrecedingEventAndCountsPendingFrameWithHalfHeader(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, seat, kb := setupKeyboardConn(t, log)
+	capsFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_seat", opcode: 0, obj: seat}, []Value{
+		{Kind: proto.TUint, Num: 3},
+	})
+	keymapFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_keyboard", opcode: 0, obj: kb}, []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TFd, Num: 601},
+		{Kind: proto.TUint, Num: 32},
+	})
+	halfHeader := capsFrame[:4]
+	stream := slices.Concat(capsFrame, keymapFrame, halfHeader)
+	if err := c.PushIn(stream, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	handler := func(ev ReceivedEvent) error {
+		order = append(order, ev.Interface+"."+ev.Name)
+		return nil
+	}
+	err := c.Finish(handler)
+	truncErr, ok := errors.AsType[*TruncatedError](err)
+	if !ok {
+		t.Fatalf("Finish = %v, want *TruncatedError", err)
+	}
+	wantBytes := len(keymapFrame) + len(halfHeader)
+	if truncErr.Bytes != wantBytes {
+		t.Fatalf("TruncatedError.Bytes = %d, want %d (pending frame + trailing bytes)", truncErr.Bytes, wantBytes)
+	}
+	wantOrder := []string{"wl_seat.capabilities"}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("delivered = %v, want %v: pending-descriptor frame must not be delivered or overtaken", order, wantOrder)
+	}
+	if len(log.closed) != 0 {
+		t.Fatalf("closed fds = %v, want none: no descriptor was supplied for the pending frame", log.closed)
+	}
+	if !c.Retired() {
+		t.Fatal("Conn should be retired after truncated Finish")
+	}
+}
+
+func setupDiscardedAndLiveKeyboards(t *testing.T, log *stabilizeFdLog) (*Conn, uint32, uint32) {
+	t.Helper()
+	c, seat, discarded := setupKeyboardConn(t, log)
+	live, err := c.NextClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(seat, 1, []Value{{Kind: proto.TNewID, Num: uint64(live)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(discarded, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	return c, discarded, live
+}
+
+func encodeDiscardedAndLiveKeymaps(t *testing.T, discarded uint32, live uint32) ([]byte, []byte) {
+	t.Helper()
+	discardedFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_keyboard", opcode: 0, obj: discarded}, []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TFd, Num: 701},
+		{Kind: proto.TUint, Num: 32},
+	})
+	liveFrame, _ := encodeTestEvent(t, testEventSpec{iface: "wl_keyboard", opcode: 0, obj: live}, []Value{
+		{Kind: proto.TUint, Num: 1},
+		{Kind: proto.TFd, Num: 702},
+		{Kind: proto.TUint, Num: 64},
+	})
+	return discardedFrame, liveFrame
+}
+
+func TestConnFinishDiscardedKeymapBeforeLiveKeymapWhenFdsArriveAfterFrames(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, discarded, live := setupDiscardedAndLiveKeyboards(t, log)
+	discardedFrame, liveFrame := encodeDiscardedAndLiveKeymaps(t, discarded, live)
+	var order []string
+	var deliveredFds []int
+	var deliveredSizes []uint32
+	handler := func(ev ReceivedEvent) error {
+		order = append(order, ev.Interface+"."+ev.Name)
+		if ev.Name == "keymap" {
+			deliveredFds = append(deliveredFds, ev.Args[1].Fd())
+			deliveredSizes = append(deliveredSizes, ev.Args[2].Uint())
+		}
+		return nil
+	}
+	chunks := [][]byte{discardedFrame[:3], discardedFrame[3:], liveFrame[:5], liveFrame[5:]}
+	for _, chunk := range chunks {
+		if err := c.PushIn(chunk, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Drain(handler); err != nil {
+		t.Fatalf("Drain before fd arrival: %v", err)
+	}
+	if len(order) != 0 || len(log.closed) != 0 {
+		t.Fatalf("delivered %v closed %v, want none before fd arrival", order, log.closed)
+	}
+	if err := c.PushIn(nil, []int{701}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Drain(handler); err != nil {
+		t.Fatalf("Drain after discarded fd arrival: %v", err)
+	}
+	if len(order) != 0 {
+		t.Fatalf("delivered %v, want none: live keymap must not overtake its pending descriptor", order)
+	}
+	log.requireClosedOnce(t, []int{701})
+	if err := c.PushIn(nil, []int{702}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Finish(handler); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if !slices.Equal(order, []string{"wl_keyboard.keymap"}) || !slices.Equal(deliveredFds, []int{702}) || !slices.Equal(deliveredSizes, []uint32{64}) {
+		t.Fatalf("delivered order=%v fds=%v sizes=%v, want only live keymap fd=702 size=64", order, deliveredFds, deliveredSizes)
+	}
+	log.requireClosedOnce(t, []int{701})
+	if c.Retired() {
+		t.Fatal("Conn should not be retired after clean Finish")
+	}
+}
+
+func TestConnFinishDiscardedKeymapBeforeLiveKeymapWhenFdsArriveBeforeFrames(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, discarded, live := setupDiscardedAndLiveKeyboards(t, log)
+	discardedFrame, liveFrame := encodeDiscardedAndLiveKeymaps(t, discarded, live)
+	var order []string
+	var deliveredFds []int
+	var deliveredSizes []uint32
+	handler := func(ev ReceivedEvent) error {
+		order = append(order, ev.Interface+"."+ev.Name)
+		if ev.Name == "keymap" {
+			deliveredFds = append(deliveredFds, ev.Args[1].Fd())
+			deliveredSizes = append(deliveredSizes, ev.Args[2].Uint())
+		}
+		return nil
+	}
+	if err := c.PushIn(nil, []int{701, 702}, false); err != nil {
+		t.Fatal(err)
+	}
+	discardedTail := len(discardedFrame) - 2
+	if err := c.PushIn(discardedFrame[:discardedTail], nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Drain(handler); err != nil {
+		t.Fatalf("Drain with partial discarded frame: %v", err)
+	}
+	if len(order) != 0 || len(log.closed) != 0 {
+		t.Fatalf("delivered %v closed %v, want none for partial discarded frame", order, log.closed)
+	}
+	if err := c.PushIn(discardedFrame[discardedTail:], nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PushIn(liveFrame[:4], nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Drain(handler); err != nil {
+		t.Fatalf("Drain at live header boundary: %v", err)
+	}
+	if len(order) != 0 {
+		t.Fatalf("delivered %v, want none before the live frame is complete", order)
+	}
+	log.requireClosedOnce(t, []int{701})
+	if err := c.PushIn(liveFrame[4:], nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Finish(handler); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if !slices.Equal(order, []string{"wl_keyboard.keymap"}) || !slices.Equal(deliveredFds, []int{702}) || !slices.Equal(deliveredSizes, []uint32{64}) {
+		t.Fatalf("delivered order=%v fds=%v sizes=%v, want only live keymap fd=702 size=64", order, deliveredFds, deliveredSizes)
+	}
+	log.requireClosedOnce(t, []int{701})
+	if c.Retired() {
+		t.Fatal("Conn should not be retired after clean Finish")
+	}
+}
+
+func TestConnFinishWithTruncatedHeaderAfterDiscardedAndLiveKeymaps(t *testing.T) {
+	log := newStabilizeFdLog()
+	c, discarded, live := setupDiscardedAndLiveKeyboards(t, log)
+	discardedFrame, liveFrame := encodeDiscardedAndLiveKeymaps(t, discarded, live)
+	var order []string
+	var deliveredFds []int
+	var deliveredSizes []uint32
+	handler := func(ev ReceivedEvent) error {
+		order = append(order, ev.Interface+"."+ev.Name)
+		if ev.Name == "keymap" {
+			deliveredFds = append(deliveredFds, ev.Args[1].Fd())
+			deliveredSizes = append(deliveredSizes, ev.Args[2].Uint())
+		}
+		return nil
+	}
+	halfHeader := liveFrame[:4]
+	stream := slices.Concat(discardedFrame, liveFrame, halfHeader)
+	if err := c.PushIn(stream, []int{701, 702}, false); err != nil {
+		t.Fatal(err)
+	}
+	err := c.Finish(handler)
+	truncErr, ok := errors.AsType[*TruncatedError](err)
+	if !ok {
+		t.Fatalf("Finish = %v, want *TruncatedError", err)
+	}
+	if truncErr.Bytes != len(halfHeader) {
+		t.Fatalf("TruncatedError.Bytes = %d, want %d trailing bytes", truncErr.Bytes, len(halfHeader))
+	}
+	if !slices.Equal(order, []string{"wl_keyboard.keymap"}) || !slices.Equal(deliveredFds, []int{702}) || !slices.Equal(deliveredSizes, []uint32{64}) {
+		t.Fatalf("delivered order=%v fds=%v sizes=%v, want only live keymap fd=702 size=64", order, deliveredFds, deliveredSizes)
+	}
+	log.requireClosedOnce(t, []int{701})
+	if !c.Retired() {
+		t.Fatal("Conn should be retired after truncated Finish")
+	}
+}
