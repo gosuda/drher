@@ -4,31 +4,83 @@ shopt -s globstar nullglob dotglob
 
 scratch=""
 active_pid=""
+drain_failed=0
+
+group_state() {
+    ps -eo pgid=,stat= | awk -v pgid="$1" '
+        NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[A-Za-z]/ { exit 1 }
+        $1 == pgid {
+            found = 1
+            if ($2 !~ /^[ZXx]/) live = 1
+        }
+        END {
+            if (!NR) exit 1
+            print live ? "live" : (found ? "dead" : "absent")
+        }
+    '
+}
 
 stop_active_job() {
     local sig="$1"
-    if [ -n "$active_pid" ]; then
-        local pgid="$active_pid"
-        kill -s "$sig" -- "-$pgid" 2>/dev/null || true
-        if [ "$sig" != TERM ]; then
-            kill -s TERM -- "-$pgid" 2>/dev/null || true
-        fi
-        local step=0
-        while kill -0 -- "-$pgid" 2>/dev/null; do
-            if ((step >= 20)); then
-                kill -s KILL -- "-$pgid" 2>/dev/null || true
+    if [ -z "$active_pid" ]; then
+        return 0
+    fi
+    local pgid="$active_pid"
+    local start_cs="" uptime elapsed_cs state error
+    kill -s "$sig" -- "-$pgid" 2>/dev/null || true
+    if [ "$sig" != TERM ]; then
+        kill -s TERM -- "-$pgid" 2>/dev/null || true
+    fi
+    while :; do
+        if ! kill -0 -- "-$pgid" 2>/dev/null; then
+            if ! error=$(LC_ALL=C kill -0 -- "-$pgid" 2>&1); then
+                if [[ $error == *"No such process" ]]; then
+                    active_pid=""
+                    return 0
+                fi
                 break
             fi
-            sleep 0.05
-            step=$((step + 1))
-        done
-        wait "$pgid" 2>/dev/null || true
-        active_pid=""
-    fi
+        fi
+        if ! read -r uptime _ </proc/uptime || [[ ! $uptime =~ ^[0-9]+\.[0-9]{2}$ ]]; then
+            kill -s KILL -- "-$pgid" 2>/dev/null || true
+            break
+        fi
+        uptime=$((10#${uptime/./}))
+        if [ -z "$start_cs" ]; then
+            start_cs="$uptime"
+        fi
+        elapsed_cs=$((uptime - start_cs))
+        if ((elapsed_cs >= 100)); then
+            kill -s KILL -- "-$pgid" 2>/dev/null || true
+            state=$(group_state "$pgid") || break
+            if [ "$state" = dead ]; then
+                active_pid=""
+                return 0
+            fi
+            if ((elapsed_cs >= 600)); then
+                drain_failed=1
+                printf 'model error: live process group %s did not drain after KILL\n' "$pgid" >&2
+                return 1
+            fi
+        fi
+        sleep 0.05
+    done
+    drain_failed=1
+    printf 'model error: cannot observe live members of process group %s in /proc\n' "$pgid" >&2
+    return 1
 }
 
 cleanup() {
-    stop_active_job TERM
+    trap '' INT TERM
+    if [ "$drain_failed" -eq 0 ]; then
+        stop_active_job TERM || drain_failed=1
+    fi
+    if [ "$drain_failed" -ne 0 ]; then
+        if [ -n "$scratch" ]; then
+            printf 'model error: retaining scratch %s\n' "$scratch" >&2
+        fi
+        exit 1
+    fi
     if [ -n "$scratch" ]; then
         chmod -R u+rwX -- "$scratch" || true
         rm -rf -- "${scratch:?}"
@@ -39,7 +91,9 @@ on_signal() {
     local sig="$1"
     local code="$2"
     trap '' INT TERM
-    stop_active_job "$sig"
+    if ! stop_active_job "$sig"; then
+        exit 1
+    fi
     exit "$code"
 }
 
@@ -66,7 +120,9 @@ run_job() {
     set +m
     local status=0
     wait "$active_pid" || status=$?
-    stop_active_job TERM
+    if ! stop_active_job TERM; then
+        return 1
+    fi
     return "$status"
 }
 
