@@ -8,22 +8,11 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strconv"
-	"syscall"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/gosuda/drher/wire"
 )
-
-const (
-	winEnableProcessedInput        = 0x0001
-	winEnableLineInput             = 0x0002
-	winEnableEchoInput             = 0x0004
-	winEnableVirtualTerminalInput  = 0x0200
-	winEnableProcessedOutput       = 0x0001
-	winEnableVirtualTerminalOutput = 0x0004
-)
-
-var procSetConsoleMode = syscall.NewLazyDLL("kernel32.dll").NewProc("SetConsoleMode")
 
 type termRawState struct {
 	mode uint32
@@ -39,17 +28,6 @@ func notifyWinch(_ chan<- os.Signal, _ bool) func() {
 	return func() {}
 }
 
-func setWindowsConsoleMode(h syscall.Handle, mode uint32) error {
-	r1, _, e1 := procSetConsoleMode.Call(uintptr(h), uintptr(mode))
-	if r1 == 0 {
-		if e1 != syscall.Errno(0) {
-			return e1
-		}
-		return syscall.EINVAL
-	}
-	return nil
-}
-
 func asTerminalFile(rw any) (*os.File?, bool) {
 	if rw == nil {
 		return nil, false
@@ -59,38 +37,41 @@ func asTerminalFile(rw any) (*os.File?, bool) {
 		return nil, false
 	}
 	var mode uint32
-	err := syscall.GetConsoleMode(syscall.Handle(f.Fd()), &mode)
+	err := windows.GetConsoleMode(windows.Handle(f.Fd()), &mode)
 	return f, err == nil
 }
 
-func attachTermSize(_ *os.File?, isTTY bool) wire.Size {
-	def := defaultPaneSize()
-	if !isTTY {
-		return def
+func attachTermSize(outFile *os.File?, isTTY bool) wire.Size {
+	if !isTTY || outFile == nil {
+		return defaultPaneSize()
 	}
-	cols, cErr := strconv.ParseUint(os.Getenv("COLUMNS"), 10, 16)
-	rows, rErr := strconv.ParseUint(os.Getenv("LINES"), 10, 16)
-	if cErr == nil && rErr == nil && cols > 0 && rows > 0 {
-		return wire.Size{Columns: uint16(cols), Rows: uint16(rows)}
+	var info windows.ConsoleScreenBufferInfo
+	if err := windows.GetConsoleScreenBufferInfo(windows.Handle(outFile.Fd()), &info); err != nil {
+		return defaultPaneSize()
 	}
-	return def
+	cols := int(info.Window.Right) - int(info.Window.Left) + 1
+	rows := int(info.Window.Bottom) - int(info.Window.Top) + 1
+	if cols <= 0 || rows <= 0 {
+		return defaultPaneSize()
+	}
+	return wire.Size{Columns: uint16(cols), Rows: uint16(rows)}
 }
 
 func enterAttachRaw(f *os.File) (termRawState, error) {
-	h := syscall.Handle(f.Fd())
+	h := windows.Handle(f.Fd())
 	var orig uint32
-	if err := syscall.GetConsoleMode(h, &orig); err != nil {
+	if err := windows.GetConsoleMode(h, &orig); err != nil {
 		return termRawState{}, err
 	}
-	raw := (orig &^ (winEnableEchoInput | winEnableLineInput | winEnableProcessedInput)) | winEnableVirtualTerminalInput
-	if err := setWindowsConsoleMode(h, raw); err != nil {
+	raw := (orig &^ (windows.ENABLE_ECHO_INPUT | windows.ENABLE_LINE_INPUT | windows.ENABLE_PROCESSED_INPUT)) | windows.ENABLE_VIRTUAL_TERMINAL_INPUT
+	if err := windows.SetConsoleMode(h, raw); err != nil {
 		return termRawState{}, err
 	}
 	return termRawState{mode: orig}, nil
 }
 
 func restoreAttachRaw(f *os.File, orig termRawState) {
-	if err := setWindowsConsoleMode(syscall.Handle(f.Fd()), orig.mode); err != nil {
+	if err := windows.SetConsoleMode(windows.Handle(f.Fd()), orig.mode); err != nil {
 		return
 	}
 }
@@ -99,17 +80,17 @@ func enterAttachOutput(outFile *os.File?, isTTY bool) func() {
 	if !isTTY || outFile == nil {
 		return func() {}
 	}
-	h := syscall.Handle(outFile.Fd())
+	h := windows.Handle(outFile.Fd())
 	var orig uint32
-	if err := syscall.GetConsoleMode(h, &orig); err != nil {
+	if err := windows.GetConsoleMode(h, &orig); err != nil {
 		return func() {}
 	}
-	vtMode := orig | winEnableProcessedOutput | winEnableVirtualTerminalOutput
-	if err := setWindowsConsoleMode(h, vtMode); err != nil {
+	vtMode := orig | windows.ENABLE_PROCESSED_OUTPUT | windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
+	if err := windows.SetConsoleMode(h, vtMode); err != nil {
 		return func() {}
 	}
 	return func() {
-		if err := setWindowsConsoleMode(h, orig); err != nil {
+		if err := windows.SetConsoleMode(h, orig); err != nil {
 			return
 		}
 	}
