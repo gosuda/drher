@@ -241,6 +241,7 @@ func (w *attachResizeWorker) syncSize() bool {
 		return true
 	}
 	if !w.apply(sz) {
+		w.haveApplied = false
 		return false
 	}
 	w.applied = sz

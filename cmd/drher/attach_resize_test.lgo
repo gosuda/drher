@@ -11,6 +11,36 @@ import (
 	"github.com/gosuda/drher/wire"
 )
 
+func TestAttachResizeReturnsToPreviousSizeAfterUncertainRelease(t *testing.T) {
+	initial := wire.Size{Columns: 80, Rows: 24}
+	wider := wire.Size{Columns: 120, Rows: 24}
+	current := initial
+	var pane wire.Size
+	var attempts []wire.Size
+	worker := attachResizeWorker{
+		sample: func() wire.Size { return current },
+		apply: func(sz wire.Size) bool {
+			pane = sz
+			attempts = append(attempts, sz)
+			return sz != wider
+		},
+	}
+	if !worker.syncSize() {
+		t.Fatal("initial resize must succeed")
+	}
+	current = wider
+	if worker.syncSize() || pane != wider {
+		t.Fatal("resize must change the pane before release fails")
+	}
+	current = initial
+	if !worker.syncSize() || pane != initial {
+		t.Fatal("failed release left the pane at the intermediate size")
+	}
+	if !worker.syncSize() || !slices.Equal(attempts, []wire.Size{initial, wider, initial}) {
+		t.Fatalf("resize attempts = %v", attempts)
+	}
+}
+
 func TestAttachResizeTracksAppliedSize(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		if err := checkAttachResize(t); err != nil {
