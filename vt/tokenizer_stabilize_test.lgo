@@ -91,17 +91,16 @@ func feedOversizedOSC(sc *vt.Tokenizer, block []byte, mode string, got *meter) {
 	switch mode {
 	case "delivered":
 		sc.Feed(block[:rem], got)
-		sc.Feed([]byte("\a\x1b]2;ok\a"), got)
+		sc.Feed([]byte("\a"), got)
 	case "cancelled":
 		sc.Feed(block[:rem], got)
-		sc.Feed([]byte("\x18\x1b]2;ok\a"), got)
+		sc.Feed([]byte("\x18"), got)
 	case "unfinished":
 		sc.Feed(block[:rem], got)
 		sc.Finish(got)
-		sc.Feed([]byte("\x1b]2;ok\a"), got)
 	case "overrun":
 		sc.Feed(block[:rem+1], got)
-		sc.Feed([]byte("\a\x1b]2;ok\a"), got)
+		sc.Feed([]byte("\a"), got)
 	}
 	sc.Finish(got)
 }
@@ -148,4 +147,89 @@ func TestOversizedOSCReleasesBufferAcrossAllExitPaths(t *testing.T) {
 			checkOversizedOSCMode(t, block, mode)
 		})
 	}
+}
+
+type oscVerifySink struct {
+	meter
+	intact bool
+	rawLen int
+}
+
+func (s *oscVerifySink) OSCBorrowed(raw const []byte, end vt.Terminator) {
+	const prefix = "5522;type=read;"
+	s.rawLen = len(raw)
+	if len(raw) != len(prefix)+(256<<10) {
+		return
+	}
+	for i := 0; i < len(prefix); i++ {
+		if raw[i] != prefix[i] {
+			return
+		}
+	}
+	for _, b := range raw[len(prefix):] {
+		if b != 'A' {
+			return
+		}
+	}
+	s.intact = true
+}
+
+func TestLargeOSCBytesSurviveHeadMaterializationAcrossFeeds(t *testing.T) {
+	input := []byte("\x1b]5522;type=read;")
+	input = append(input, bytes.Repeat([]byte{'A'}, 256<<10)...)
+	input = append(input, '\a')
+
+	var wholeScanner vt.Tokenizer
+	var wholeSink oscVerifySink
+	wholeScanner.Feed(input, &wholeSink)
+	wholeScanner.Finish(&wholeSink)
+	if !wholeSink.intact {
+		t.Fatalf("whole-input feed did not deliver intact large OSC bytes: rawLen=%d, want %d", wholeSink.rawLen, len("5522;type=read;")+(256<<10))
+	}
+
+	headerLen := len("\x1b]5522;type=read;")
+	var splitScanner vt.Tokenizer
+	var splitSink oscVerifySink
+	for i := 0; i < headerLen; i++ {
+		splitScanner.Feed(input[i:i+1], &splitSink)
+	}
+	payload := input[headerLen : headerLen+(256<<10)]
+	for offset := 0; offset < len(payload); offset += 64 << 10 {
+		next := offset + (64 << 10)
+		if next > len(payload) {
+			next = len(payload)
+		}
+		splitScanner.Feed(payload[offset:next], &splitSink)
+	}
+	splitScanner.Feed(input[len(input)-1:], &splitSink)
+	splitScanner.Finish(&splitSink)
+	if !splitSink.intact {
+		t.Fatalf("byte-by-byte header plus 64KiB-block payload feed did not deliver intact large OSC bytes: rawLen=%d, want %d", splitSink.rawLen, len("5522;type=read;")+(256<<10))
+	}
+}
+
+func TestRepeatedLargeOSCDeliveryAllocatesDirectBufferOnce(t *testing.T) {
+	input := []byte("\x1b]5522;type=read;")
+	input = append(input, bytes.Repeat([]byte{'A'}, 256<<10)...)
+	input = append(input, '\a')
+
+	var scanner vt.Tokenizer
+	var sink oscVerifySink
+	feed := func() {
+		sink.meter = meter{}
+		sink.intact = false
+		sink.rawLen = 0
+		scanner.Feed(input, &sink)
+		scanner.Finish(&sink)
+		if sink.rawLen != len("5522;type=read;")+(256<<10) {
+			t.Fatalf("large OSC delivered length %d, want %d", sink.rawLen, len("5522;type=read;")+(256<<10))
+		}
+		if !sink.intact {
+			t.Fatalf("large OSC bytes were not intact on repeated delivery")
+		}
+	}
+	if allocs := testing.AllocsPerRun(5, feed); allocs > 1 {
+		t.Fatalf("repeated large OSC delivery allocated %.2f times, want at most 1", allocs)
+	}
+	runtime.KeepAlive(&scanner)
 }
