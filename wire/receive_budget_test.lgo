@@ -1,0 +1,187 @@
+package wire
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestReaderDeadlineStartsAtFirstByteDespiteSlowPartialAdvance(t *testing.T) {
+	sel := sessionSel()
+	sel.Limits.Frame = 8192
+	frame, err := AppendDetach(nil, sel, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		end    time.Duration
+		wantOK bool
+	}{
+		{4999 * time.Millisecond, true},
+		{5000 * time.Millisecond, false},
+		{5001 * time.Millisecond, false},
+	} {
+		now := time.Unix(100, 0)
+		feed := &timedFeedReader{
+			now: &now,
+			steps: []struct {
+				at   time.Duration
+				data []byte
+			}{
+				{0, frame[:1]},
+				{2000 * time.Millisecond, frame[1:5]},
+				{4000 * time.Millisecond, frame[5:23]},
+				{tc.end, frame[23:]},
+			},
+		}
+		rd := NewTimedReader(feed, func() time.Time { return now })
+		h, got, rerr := rd.Next(sel, Client)
+		if tc.wantOK {
+			if rerr != nil {
+				t.Fatalf("last byte at %v: %v", tc.end, rerr)
+			}
+			if h.Request != 1 || !bytes.Equal(got, frame) {
+				t.Fatalf("last byte at %v: header=%+v frame=%x, want request 1 frame %x", tc.end, h, string(got), frame)
+			}
+			continue
+		}
+		if !errors.Is(rerr, ErrFrameTimeout) {
+			t.Fatalf("last byte at %v: got %v, want ErrFrameTimeout", tc.end, rerr)
+		}
+	}
+}
+
+func welcomeFrames(t *testing.T, sel Selected) ([]byte, []byte) {
+	t.Helper()
+	frame1, err := AppendDetach(nil, sel, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame2, err := AppendDetach(nil, sel, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return frame1, frame2
+}
+
+func requireFrameStart(t *testing.T, rd *Reader, want time.Time) {
+	t.Helper()
+	start, ok := rd.FrameStart()
+	if !ok || !start.Equal(want) {
+		t.Fatalf("frame start after SetWelcomeStart: %v %t, want %v", start, ok, want)
+	}
+}
+
+func TestReaderWelcomeStartReanchorsPreBufferedByte(t *testing.T) {
+	sel := sessionSel()
+	sel.Limits.Frame = 8192
+	frame1, frame2 := welcomeFrames(t, sel)
+	base := time.Unix(100, 0)
+	for _, tc := range []struct {
+		end    time.Duration
+		wantOK bool
+	}{
+		{8999 * time.Millisecond, true},
+		{9000 * time.Millisecond, false},
+	} {
+		now := base
+		combined := append(slices.Clone(frame1), frame2[0])
+		feed := &timedFeedReader{
+			now: &now,
+			steps: []struct {
+				at   time.Duration
+				data []byte
+			}{
+				{0, combined},
+				{tc.end, frame2[1:]},
+			},
+		}
+		rd := NewTimedReader(feed, func() time.Time { return now })
+		if _, _, err := rd.Next(sel, Client); err != nil {
+			t.Fatalf("first frame: %v", err)
+		}
+		rd.SetWelcomeStart(base.Add(4000 * time.Millisecond))
+		requireFrameStart(t, rd, base.Add(4000*time.Millisecond))
+		h, got, rerr := rd.Next(sel, Client)
+		if tc.wantOK {
+			if rerr != nil {
+				t.Fatalf("second frame ending at %v: %v", tc.end, rerr)
+			}
+			if h.Request != 2 || !bytes.Equal(got, frame2) {
+				t.Fatalf("second frame ending at %v: header=%+v frame=%x, want request 2 frame %x", tc.end, h, string(got), frame2)
+			}
+			continue
+		}
+		if !errors.Is(rerr, ErrFrameTimeout) {
+			t.Fatalf("second frame ending at %v: got %v, want ErrFrameTimeout", tc.end, rerr)
+		}
+	}
+}
+
+func detachSequence(t *testing.T, sel Selected) []byte {
+	t.Helper()
+	var stream []byte
+	for req := uint64(1); req <= 6000; req++ {
+		f, err := AppendDetach(stream, sel, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream = f
+	}
+	return stream
+}
+
+func TestReaderBufferedCapCountsPartialFrameAndResumesMidFrame(t *testing.T) {
+	sel := sessionSel()
+	sel.Limits.Frame = HeaderSize
+	stream := detachSequence(t, sel)
+	capSize := int(sel.frameLimit()) + ReadAheadOverhead
+	counted := &countedSliceReader{data: stream}
+	now := time.Unix(100, 0)
+	rd := NewTimedReader(counted, func() time.Time { return now })
+	n, err := rd.Fill(sel.frameLimit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != capSize || counted.readN != capSize || rd.Buffered() != capSize {
+		t.Fatalf("Fill to cap: n=%d read=%d buffered=%d, want %d", n, counted.readN, rd.Buffered(), capSize)
+	}
+	n2, err := rd.Fill(sel.frameLimit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 0 || counted.readN != capSize {
+		t.Fatalf("Fill at cap: n=%d err=%v read=%d, want 0 bytes read", n2, err, counted.readN)
+	}
+	whole := capSize / HeaderSize
+	for req := uint64(1); req <= uint64(whole); req++ {
+		h, _, err := rd.Next(sel, Client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Request != req {
+			t.Fatalf("buffered frame: request=%d, want %d", h.Request, req)
+		}
+	}
+	partial := capSize - whole*HeaderSize
+	if counted.readN != capSize || rd.Buffered() != partial {
+		t.Fatalf("at partial frame: read=%d buffered=%d, want read=%d buffered=%d", counted.readN, rd.Buffered(), capSize, partial)
+	}
+	h, _, err := rd.Next(sel, Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRead := capSize + capSize - partial
+	if h.Request != uint64(whole)+1 || counted.readN != wantRead || rd.Buffered() != capSize-HeaderSize {
+		t.Fatalf("straddling frame: request=%d read=%d buffered=%d, want request=%d read=%d buffered=%d", h.Request, counted.readN, rd.Buffered(), uint64(whole)+1, wantRead, capSize-HeaderSize)
+	}
+	h, _, err = rd.Next(sel, Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Request != uint64(whole)+2 || counted.readN != wantRead {
+		t.Fatalf("frame after refill: request=%d read=%d, want request=%d read=%d, want no new read", h.Request, counted.readN, uint64(whole)+2, wantRead)
+	}
+}
