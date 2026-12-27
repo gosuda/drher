@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"encoding/binary"
 	"errors"
 	"slices"
 	"testing"
@@ -81,23 +82,34 @@ func TestNextCheckedCoalescedSequenceStopsRepeatAtHeader(t *testing.T) {
 func TestNextCheckedWrongVersionStopsAtHeaderAndWritesInvalid(t *testing.T) {
 	sel := sessionSel()
 	vecs := loadVectors(t)
-	s5, ok := vecs["S5"]
-	if !ok {
-		t.Fatal("missing S5")
-	}
 	c1, ok := vecs["C1"]
 	if !ok {
 		t.Fatal("missing C1")
 	}
-	stream := slices.Clone(s5.raw)
+
+	controlSr := &countedSliceReader{data: slices.Clone(c1.raw)}
+	controlGate := &requestGate{}
+	controlRd := NewReader(controlSr)
+	controlHeader, controlFrame, err := controlRd.NextChecked(sel, Client, controlGate.check)
+	if err != nil {
+		t.Fatalf("C1 control: err=%v", err)
+	}
+	if len(controlFrame) != len(c1.raw) || controlSr.readN != len(c1.raw) || controlHeader.Version != sel.Version || controlHeader.Request != 1 || controlGate.last != controlHeader.Request {
+		t.Fatalf("C1 control: len=%d read=%d header=%+v last=%d", len(controlFrame), controlSr.readN, controlHeader, controlGate.last)
+	}
+
+	badVersion := slices.Clone(c1.raw)
+	binary.LittleEndian.PutUint16(badVersion[4:6], 2)
+	stream := slices.Clone(badVersion)
 	stream = append(stream, c1.raw...)
 	sr := &countedSliceReader{data: stream}
 	gate := &requestGate{}
 	rd := NewReader(sr)
 
-	_, _, err := rd.NextChecked(sel, Client, gate.check)
-	if !errors.Is(err, Invalid) || sr.readN != HeaderSize || gate.last != 0 || rd.Header().Version != 2 || rd.Header().Op != 30 {
-		t.Fatalf("wrong version: err=%v read=%d last=%d header=%+v", err, sr.readN, gate.last, rd.Header())
+	_, _, err = rd.NextChecked(sel, Client, gate.check)
+	header := rd.Header()
+	if !errors.Is(err, Invalid) || sr.readN != HeaderSize || gate.last != 0 || header.Version != 2 || header.Op != controlHeader.Op || header.Request != controlHeader.Request || header.Epoch != controlHeader.Epoch || header.Length != controlHeader.Length {
+		t.Fatalf("wrong version: err=%v read=%d last=%d header=%+v control=%+v", err, sr.readN, gate.last, header, controlHeader)
 	}
 	reply, sent := AppendFatalReply(nil, sel, Host, err)
 	written := len(reply)
