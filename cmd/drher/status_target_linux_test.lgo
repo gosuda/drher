@@ -1,0 +1,78 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/machine"
+	"github.com/gosuda/drher/tailnet"
+)
+
+func TestStatusDNSNameAtLimitRoundTripsThroughBothParsers(t *testing.T) {
+	domain := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	fqdn := domain + "."
+	name, err := discoveredName(t, fqdn)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if name != fqdn {
+		t.Fatalf("read DNSName: got %q, want %q", name, fqdn)
+	}
+	target := "alice@" + name + ":2222"
+	d, err := ParseDestination(target)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if d.Host != fqdn || d.User != "alice" || !d.HasPort || d.Port != 2222 {
+		t.Fatalf("ParseDestination: %+v", d)
+	}
+	m, err := machine.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if m.Host != fqdn || m.User != "alice" || m.Port != 2222 {
+		t.Fatalf("machine.Parse: %+v", m)
+	}
+	for _, host := range []string{domain + "c", domain + "c."} {
+		if _, err := machine.Parse("alice@" + host + ":2222"); err == nil {
+			t.Fatalf("machine.Parse accepted %q", host)
+		}
+	}
+}
+
+func discoveredName(t *testing.T, name string) (string, error) {
+	dir := os.MkdirTemp("", "dns-")?
+	defer os.RemoveAll(dir)?
+	path := filepath.Join(dir, "s")
+	listener := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})?
+	defer listener.Close()?
+	deadline := time.Now().Add(5 * time.Second)
+	listener.SetDeadline(deadline)?
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	payload := `{"BackendState":"Running","Peer":null,"Self":{"HostName":"workbox","DNSName":` + strconv.Quote(name) + `,"Online":true,"OS":"linux","TailscaleIPs":["100.64.0.1"],"InNetworkMap":true}}`
+	var status tailnet.Status
+	go group (ctx) {
+		go {
+			conn := listener.AcceptUnix()?
+			defer conn.Close()?
+			conn.SetDeadline(deadline)?
+			readDiscardOnce(conn)
+			io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(payload))+"\r\nConnection: close\r\n\r\n"+payload)?
+		}
+		status = tailnet.Read(ctx, path)?
+	}
+	return status.Self().DNSName(), nil
+}
