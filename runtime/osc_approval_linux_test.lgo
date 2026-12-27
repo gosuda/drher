@@ -1,0 +1,172 @@
+//go:build linux
+
+package runtime
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/agent"
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/vt"
+)
+
+func spawnOSCApprovalPane(t *testing.T) (*Host, *livePane) {
+	t.Helper()
+	host, err := NewHost(Config{RuntimeDir: t.TempDir(), DefaultShell: "/bin/sh"})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	lp, err := host.spawnLivePane(session.Launch{
+		Pane:   1,
+		Folder: t.TempDir(),
+		Start:  session.Start{Size: session.Size{Columns: 80, Rows: 24}},
+	})
+	if err != nil {
+		t.Fatalf("spawnLivePane: %v", err)
+	}
+	t.Cleanup(func() {
+		lp.closePTY()
+	})
+	return host, lp
+}
+
+func readOSCApprovalFixture(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", path, err)
+		return ""
+	}
+	var seqs []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		seqs = append(seqs, line)
+	}
+	if len(seqs) != 1 {
+		t.Fatalf("%s: %d sequences, want 1", path, len(seqs))
+		return ""
+	}
+	return seqs[0]
+}
+
+func flushOSCApprovalReplies(t *testing.T, lp *livePane) []byte {
+	t.Helper()
+	var replies []byte
+	err := lp.adapter.FlushWrites(func(b []byte) (int, bool, error) {
+		replies = append(replies, b...)
+		return len(b), false, nil
+	})
+	if err != nil {
+		t.Fatalf("FlushWrites: %v", err)
+		return nil
+	}
+	return replies
+}
+
+func TestOSC7501LongPiFixtureDispatchesOnceAtTerminator(t *testing.T) {
+	seq := readOSCApprovalFixture(t, "../agent/testdata/pi/edge_maxutf8.osc")
+	if len(seq) <= vt.MaxOSCBytes+5 {
+		t.Fatalf("fixture len %d does not exceed short OSC cutoff %d", len(seq), vt.MaxOSCBytes+5)
+	}
+	if !strings.HasSuffix(seq, "\x1b\\") {
+		t.Fatalf("fixture does not end with ESC backslash (ST)")
+	}
+	_, lp := spawnOSCApprovalPane(t)
+
+	prev := lp.tracker.View(0)
+	if prev.Label != agent.Unknown {
+		t.Fatalf("initial view = %+v, want Unknown", prev)
+	}
+	transitions := 0
+	transitionAt := -1
+	var got agent.View
+	for i := range len(seq) {
+		lp.ingestOutput([]byte{seq[i]})
+		v := lp.tracker.View(0)
+		if v != prev {
+			transitions++
+			transitionAt = i
+			got = v
+			prev = v
+		}
+	}
+	if transitions != 1 || transitionAt != len(seq)-len("\x1b\\") {
+		t.Fatalf("approval transitions = %d at byte %d, want exactly 1 at ESC terminator byte %d", transitions, transitionAt, len(seq)-len("\x1b\\"))
+	}
+	if got.Label != agent.Working || got.Name != "pi" || got.Run == 0 {
+		t.Fatalf("view after long fixture = %+v, want Working/pi with a run", got)
+	}
+	if got.Authenticated || got.Prompt.Serial != 0 {
+		t.Fatalf("view after long fixture = %+v, want display-only without prompt", got)
+	}
+	enc := lp.encodeAgentView(got)
+	if enc.Label != uint8(agent.Working) || string(enc.Name) != "pi" || enc.Authenticated || enc.Prompt.Serial != 0 {
+		t.Fatalf("encoded agent view = %+v, want Working/pi unauthenticated without prompt", enc)
+	}
+	if lp.adapter.HasPendingWrites() { t.Fatalf("pending writes after long report, want drained queue") }
+	if lp.adapter.DroppedReplies() != 0 {
+		t.Fatalf("dropped replies = %d, want 0", lp.adapter.DroppedReplies())
+	}
+
+	query := readOSCApprovalFixture(t, "../agent/testdata/pi/query.osc")
+	lp.adapter.FeedOutput([]byte(query + "\x1b[c"))
+	wantReply := "\x1b]7501;" + agent.QueryReply + "\x1b\\\x1b[?62;22c"
+	if replies := flushOSCApprovalReplies(t, lp); string(replies) != wantReply {
+		t.Fatalf("query replies = %q, want %q", replies, wantReply)
+	}
+}
+
+func TestOSC7501CannotUpdateAnUnapprovedPaneOrAcceptOversizedInput(t *testing.T) {
+	_, lp := spawnOSCApprovalPane(t)
+	seq := readOSCApprovalFixture(t, "../agent/testdata/pi/edge_maxutf8.osc")
+	if !strings.HasSuffix(seq, "\x1b\\") {
+		t.Fatalf("fixture does not end with ESC backslash (ST)")
+	}
+
+	lp.tracker = agent.NewTracker(agent.LaunchPlain)
+	before := lp.tracker.View(0)
+	lp.ingestOutput([]byte(seq))
+	if v := lp.tracker.View(0); v != before {
+		t.Fatalf("view after valid OSC 7501 on unapproved pane = %+v, want unchanged %+v", v, before)
+	}
+	if lp.adapter.HasPendingWrites() {
+		t.Fatalf("pending writes after OSC 7501 on unapproved pane, want drained queue")
+	}
+
+	lp.tracker = agent.NewTracker(agent.LaunchApproved)
+	before = lp.tracker.View(0)
+	oversized := seq[:len(seq)-len("\x1b\\")] + strings.Repeat("x", 4088) + "\x1b\\"
+	lp.ingestOutput([]byte(oversized))
+	if v := lp.tracker.View(0); v != before {
+		t.Fatalf("view after oversized OSC 7501 = %+v, want unchanged %+v", v, before)
+	}
+	if lp.adapter.HasPendingWrites() {
+		t.Fatalf("pending writes after oversized OSC 7501, want drained queue")
+	}
+}
+
+func TestOSC7501LongGenericOSCTitleStillCutOffAfterApprovalBoundary(t *testing.T) {
+	_, lp := spawnOSCApprovalPane(t)
+	before := lp.tracker.View(0)
+
+	longTitle := "\x1b]0;" + strings.Repeat("x", vt.MaxOSCBytes+100) + "\x07"
+	lp.ingestOutput([]byte(longTitle))
+
+	if v := lp.tracker.View(0); v != before {
+		t.Fatalf("view after long OSC 0 = %+v, want unchanged %+v", v, before)
+	}
+	snap, err := lp.adapter.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+		return
+	}
+	if title := snap.Metadata().Title; title != "" {
+		t.Fatalf("title after long OSC 0 = %q (%d bytes), want empty", title, len(title))
+	}
+	if lp.adapter.HasPendingWrites() { t.Fatalf("pending writes after long OSC 0, want drained queue") }
+}
