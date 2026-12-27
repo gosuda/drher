@@ -28,7 +28,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install verified LoGOs v0.1.0 toolchain
+      - name: Install verified LoGOs v0.1.0 dual-driver toolchain
         run: |
           set -euo pipefail
           SDK_ARCHIVE="logos-${LOGOS_SDK_VERSION}-linux-amd64.tar.gz"
@@ -43,17 +43,32 @@ jobs:
             exit 1
           fi
           SDK_ROOT="$(cd "$(dirname "${LOGOS_BIN_PATH}")/.." && pwd)"
+          for driver in "${SDK_ROOT}/bin/logos" "${SDK_ROOT}/bin/bootstrap/logos"; do
+            [[ -f "${driver}" && ! -L "${driver}" && -x "${driver}" ]]
+            [[ "$("${driver}" env GOROOT)" == "${SDK_ROOT}" ]]
+            "${driver}" version
+          done
+          status=0
+          cmp -s "${SDK_ROOT}/bin/logos" "${SDK_ROOT}/bin/bootstrap/logos" || status=$?
+          [[ "${status}" -eq 1 ]]
           echo "LOGOS_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
           echo "${SDK_ROOT}/bin" >> "${GITHUB_PATH}"
-          "${SDK_ROOT}/bin/logos" version
 
-      - name: Run LoGOs lint, vet, boundary, and test suite
+      - name: Run dual-driver LoGOs lint, vet, build, and signal-aware test gate
         run: |
           set -euo pipefail
-          logos lint ./...
-          logos vet ./...
           # session (#39), machine (#41), and vt (#51) test fixtures are tracked in dedicated open PRs.
-          logos test -count=1 ./internal/boundary ./wire ./agent ./screen ./client ./runtime ./tui ./internal/wayland/... ./cmd/drher ./cmd/drher-gui
+          PKGS=(
+            ./internal/boundary ./wire ./agent ./screen ./pty ./tailnet
+            ./client ./runtime ./tui ./internal/wayland/... ./cmd/drher ./cmd/drher-gui
+          )
+          for driver in "${LOGOS_ROOT}/bin/logos" "${LOGOS_ROOT}/bin/bootstrap/logos"; do
+            echo "==> Gate with ${driver}"
+            "${driver}" lint ./...
+            "${driver}" vet ./...
+            "${driver}" build ./...
+            bash internal/sigexec/test.bash "${driver}" test "${PKGS[@]}"
+          done
 
       - name: Run cross-OS x cross-arch smoke packaging
         run: |
@@ -63,6 +78,9 @@ jobs:
   release:
     name: Build All Architectures x Platforms & Publish GitHub Release
     needs: verify
+    concurrency:
+      group: github-release-publish
+      cancel-in-progress: false
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
     runs-on: ubuntu-latest
     steps:
