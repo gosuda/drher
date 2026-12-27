@@ -228,7 +228,7 @@ func start(name string, args []string, env []string, flag int) (*Session, error)
 		name:   name,
 		args:   args,
 		env:    env,
-		hasEnv: len(env) > 0,
+		hasEnv: env != nil,
 	}, flag)
 }
 
