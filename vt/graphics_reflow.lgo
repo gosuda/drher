@@ -28,6 +28,10 @@ func (l *layout) trackImages(p *page, cols int) {
 	l.imageRows = make(map[int][]imageAnchor)
 	if l.wrap {
 		l.imageMapped = make(map[uint32]image.Point)
+	} else {
+		// Fixed rows are cropped before height trimming. Only reflow
+		// can move an anchor beyond the new right edge back into view.
+		cols = min(cols, l.cols)
 	}
 	for _, pic := range p.graphics.placements {
 		if uint(pic.Row) < uint(len(p.rows)) && uint(pic.Column) < uint(cols) {

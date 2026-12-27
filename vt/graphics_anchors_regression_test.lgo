@@ -71,6 +71,48 @@ func TestGraphicsAnchorHeightShrinkPreservesBlankAndTextAnchors(t *testing.T) {
 	}
 }
 
+func TestGraphicsAnchorAlternateCropsBeforeHeightTrim(t *testing.T) {
+	const wideRedImage = "\x1b_Ga=T,i=33,s=1,v=1,c=2,r=1,C=1;/wAA/w==\x1b\\"
+	for _, tc := range []struct {
+		name    string
+		feed    string
+		col     int
+		visible bool
+	}{
+		{name: "outside new width", feed: "\x1b[3;4H" + anchorRedImage, col: 3},
+		{name: "last visible column", feed: "\x1b[3;3H" + anchorRedImage, col: 2, visible: true},
+		{name: "partially clipped", feed: "\x1b[3;3H" + wideRedImage, col: 2, visible: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := newTerm(t, 4, 3)
+			term.Feed([]byte("\x1b[?1049hA\r\nB" + tc.feed + "\x1b[H"))
+			before := term.Placements()
+			if len(before) != 1 {
+				t.Fatalf("want one initial placement, got %+v", before)
+			}
+			id := before[0].ID
+			requireAnchorAt(t, before, id, [2]int{tc.col, 2})
+			if err := term.Resize(screen.Size{Columns: 3, Rows: 2}); err != nil {
+				t.Fatal(err)
+			}
+			state := picture(t, term)
+			requireAnchorAt(t, before, id, [2]int{tc.col, 2})
+			if tc.visible {
+				expectRow(t, state, 0, "B  ")
+				expectRow(t, state, 1, "   ")
+				requireAnchorAt(t, term.Placements(), id, [2]int{2, 1})
+				requireRedAnchorCell(t, term, 2, 1)
+				return
+			}
+			expectRow(t, state, 0, "A  ")
+			expectRow(t, state, 1, "B  ")
+			if pics := term.Placements(); len(pics) != 0 {
+				t.Fatalf("want fully clipped image removed, got %+v", pics)
+			}
+		})
+	}
+}
+
 func TestGraphicsAnchorPromptNarrowClampsColumn(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
