@@ -640,14 +640,53 @@ func decodeAny(b []byte, sel Selected) error {
 	return err
 }
 
+func TestFuzzSeedsStartWithWholeFrameAndThenStrictPrefixes(t *testing.T) {
+	fixtures := 0
+	for name, vec := range loadVectors(t) {
+		fixtures++
+		checkFuzzSeeds(t, name, vec.raw)
+	}
+	if fixtures == 0 {
+		t.Fatal("no vectors")
+	}
+}
+
+func checkFuzzSeeds(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	var seeds [][]byte
+	enumerateFuzzSeeds(raw, func(seed []byte) { seeds = append(seeds, seed) })
+	if len(seeds) == 0 || !bytes.Equal(seeds[0], raw) {
+		t.Fatalf("%s: first seed is not the whole frame", name)
+	}
+	whole := 0
+	for i, seed := range seeds {
+		if bytes.Equal(seed, raw) {
+			whole++
+		}
+		if i == 0 {
+			continue
+		}
+		if len(seed) >= len(raw) || !bytes.Equal(seed, raw[:len(seed)]) {
+			t.Fatalf("%s: seed %d (%d bytes) is not a strict prefix of the %d-byte frame", name, i, len(seed), len(raw))
+		}
+	}
+	if whole != 1 {
+		t.Fatalf("%s: whole frame seeded %d times, want exactly once", name, whole)
+	}
+}
+
+func enumerateFuzzSeeds(raw []byte, add func([]byte)) {
+	add(raw)
+	step := max(len(raw)/7, 1)
+	for cut := 0; cut < len(raw); cut += step {
+		add(raw[:cut])
+	}
+}
+
 // FuzzDecode is I4 over arbitrary bytes, and I1 again for whatever decodes.
 func FuzzDecode(f *testing.F) {
 	for _, vec := range loadVectors(f) {
-		f.Add(vec.raw)
-		step := max(len(vec.raw)/7, 1)
-		for cut := 0; cut < len(vec.raw); cut += step {
-			f.Add(vec.raw[:cut])
-		}
+		enumerateFuzzSeeds(vec.raw, func(seed []byte) { f.Add(seed) })
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
 		sel := sessionSel()
