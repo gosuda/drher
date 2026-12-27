@@ -21,6 +21,7 @@ var wireKeyVocabularyCases = []w3cWireKeyCase{
 	{"Unidentified", vt.InputModes{Size: pane}, 0, "x", 'x', "x"},
 	{"ArrowUp", vt.InputModes{Size: pane}, 0, "", 0, "\x1b[A"},
 	{"ArrowUp", vt.InputModes{Size: pane, ApplicationCursorKeys: true}, 0, "", 0, "\x1bOA"},
+	{"ArrowUp", vt.InputModes{Size: pane}, vt.Shift, "", 0, "\x1b[1;2A"},
 	{"F1", vt.InputModes{Size: pane}, 0, "", 0, "\x1bOP"},
 	{"NumpadUp", vt.InputModes{Size: pane}, 0, "", 0, "\x1b[A"},
 	{"NumpadBegin", vt.InputModes{Size: pane}, 0, "", 0, "\x1b[E"},
@@ -101,7 +102,16 @@ func encodeWireKeyVocabularyKey(t *testing.T, sel wire.Selected, c w3cWireKeyCas
 	if !ok {
 		t.Fatalf("key %q has no W3C lookup", c.name)
 	}
-	return encode(t, c.modes, press(key, c.mods, c.text, c.unshifted))
+	if got.Event.Key.Mods != uint16(c.mods) {
+		t.Fatalf("key %q mods decoded as %#x, want %#x", c.name, got.Event.Key.Mods, uint16(c.mods))
+	}
+	if string(got.Event.Key.Text) != c.text {
+		t.Fatalf("key %q text decoded as %q, want %q", c.name, string(got.Event.Key.Text), c.text)
+	}
+	if got.Event.Key.Unshifted != uint32(c.unshifted) {
+		t.Fatalf("key %q unshifted decoded as %d, want %d", c.name, got.Event.Key.Unshifted, uint32(c.unshifted))
+	}
+	return encode(t, c.modes, press(key, vt.Mods(got.Event.Key.Mods), string(got.Event.Key.Text), rune(got.Event.Key.Unshifted)))
 }
 
 func TestW3CKeyCatalogAllNamesAdmitLookupAndEncode(t *testing.T) {
