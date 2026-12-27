@@ -7,8 +7,12 @@ active_pid=""
 drain_failed=0
 
 group_state() {
-    ps -eo pgid=,stat= | awk -v pgid="$1" '
-        NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[A-Za-z]/ { exit 1 }
+    ps -e -o pgid= -o stat= | awk -v pgid="$1" '
+        NF != 2 {
+            busybox_nice = NF == 3 && length($2) == 1 && $3 ~ /^[N<]$/
+            if (!busybox_nice) exit 1
+        }
+        $1 !~ /^[0-9]+$/ || $2 !~ /^[ADIKLOPRSTUWXZtx][A-Zjlps+<>-]*(\/[0-9]+)?$/ { exit 1 }
         $1 == pgid {
             found = 1
             if ($2 !~ /^[ZXx]/) live = 1
@@ -20,18 +24,34 @@ group_state() {
     '
 }
 
+wait_for_group_drain() (
+    export -f group_state
+    timeout -s KILL 5s bash -o pipefail -s -- "$1" <<'DRAIN'
+        pgid=$1
+        while :; do
+            if ! error=$(LC_ALL=C kill -0 -- "-$pgid" 2>&1); then
+                [[ $error == *"No such process" ]] && exit 0
+                exit 1
+            fi
+            state=$(group_state "$pgid") || exit 1
+            [[ $state == dead ]] && exit 0
+            sleep 0.05 || exit 1
+        done
+DRAIN
+)
+
 stop_active_job() {
     local sig="$1"
     if [ -z "$active_pid" ]; then
         return 0
     fi
     local pgid="$active_pid"
-    local start_cs="" uptime elapsed_cs state error
+    local term_grace_ticks=20 tick error status
     kill -s "$sig" -- "-$pgid" 2>/dev/null || true
     if [ "$sig" != TERM ]; then
         kill -s TERM -- "-$pgid" 2>/dev/null || true
     fi
-    while :; do
+    for ((tick = 0; tick <= term_grace_ticks; tick++)); do
         if ! kill -0 -- "-$pgid" 2>/dev/null; then
             if ! error=$(LC_ALL=C kill -0 -- "-$pgid" 2>&1); then
                 if [[ $error == *"No such process" ]]; then
@@ -41,32 +61,28 @@ stop_active_job() {
                 break
             fi
         fi
-        if ! read -r uptime _ </proc/uptime || [[ ! $uptime =~ ^[0-9]+\.[0-9]{2}$ ]]; then
+        if ((tick == term_grace_ticks)); then
+            kill -s KILL -- "-$pgid" 2>/dev/null || true
+            if wait_for_group_drain "$pgid"; then
+                active_pid=""
+                return 0
+            else
+                status=$?
+            fi
+            if ((status == 137)); then
+                drain_failed=1
+                printf 'model error: process group %s did not drain after KILL\n' "$pgid" >&2
+                return 1
+            fi
+            break
+        fi
+        if ! sleep 0.05; then
             kill -s KILL -- "-$pgid" 2>/dev/null || true
             break
         fi
-        uptime=$((10#${uptime/./}))
-        if [ -z "$start_cs" ]; then
-            start_cs="$uptime"
-        fi
-        elapsed_cs=$((uptime - start_cs))
-        if ((elapsed_cs >= 100)); then
-            kill -s KILL -- "-$pgid" 2>/dev/null || true
-            state=$(group_state "$pgid") || break
-            if [ "$state" = dead ]; then
-                active_pid=""
-                return 0
-            fi
-            if ((elapsed_cs >= 600)); then
-                drain_failed=1
-                printf 'model error: live process group %s did not drain after KILL\n' "$pgid" >&2
-                return 1
-            fi
-        fi
-        sleep 0.05
     done
     drain_failed=1
-    printf 'model error: cannot observe live members of process group %s in /proc\n' "$pgid" >&2
+    printf 'model error: cannot observe live members of process group %s\n' "$pgid" >&2
     return 1
 }
 
