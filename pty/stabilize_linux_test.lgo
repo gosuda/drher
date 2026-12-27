@@ -223,15 +223,7 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 		t.Fatalf("ready handshake = (%q, %v)", ready, err)
 	}
 
-	sent, sawBlocked := floodUntilBlocked(t, sess, payload)
-	if !sawBlocked {
-		t.Fatalf("256 KiB payload accepted without blocking (%d bytes)", sent)
-	}
-	shortCtx, cancelShort := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancelShort()
-	if err := sess.WaitWritable(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("WaitWritable while held = %v, want DeadlineExceeded", err)
-	}
+	sent := fillUntilStalled(t, sess, payload)
 
 	if err := os.WriteFile(gatePath, []byte("go"), 0o600); err != nil {
 		t.Fatal(err)
@@ -254,7 +246,38 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 	}
 }
 
-func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) (int, bool) {
+func fillUntilStalled(t *testing.T, sess *Session, payload []byte) int {
+	t.Helper()
+	watchdog, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sent := floodUntilBlocked(t, sess, payload)
+	for {
+		shortCtx, cancelShort := context.WithTimeout(watchdog, 20*time.Millisecond)
+		waitErr := sess.WaitWritable(shortCtx)
+		shortErr := shortCtx.Err()
+		cancelShort()
+		if err := watchdog.Err(); err != nil {
+			t.Fatalf("PTY did not stay blocked after %d bytes: %v", sent, err)
+		}
+		if waitErr != nil {
+			if !errors.Is(waitErr, context.DeadlineExceeded) || !errors.Is(shortErr, context.DeadlineExceeded) {
+				t.Fatalf("WaitWritable while held = %v, context = %v, want DeadlineExceeded", waitErr, shortErr)
+			}
+			return sent
+		}
+
+		// Linux can move buffered data to the slave after EAGAIN, even while
+		// the child is held. Readiness must let this sole writer refill it.
+		n := floodUntilBlocked(t, sess, payload[sent:])
+		if n == 0 {
+			t.Fatalf("WaitWritable reported ready but WriteOnce blocked without progress after %d bytes", sent)
+		}
+		sent += n
+	}
+}
+
+func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) int {
 	t.Helper()
 	sent := 0
 	for sent < len(payload) {
@@ -265,10 +288,14 @@ func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) (int, bool) 
 		}
 		sent += n
 		if blocked {
-			return sent, true
+			return sent
+		}
+		if n == 0 {
+			t.Fatal("WriteOnce made zero progress without reporting blocked")
 		}
 	}
-	return sent, false
+	t.Fatal("256 KiB payload accepted without sustained backpressure")
+	return sent
 }
 
 func flushRemaining(t *testing.T, sess *Session, rest []byte) {
