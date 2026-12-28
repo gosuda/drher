@@ -1,0 +1,142 @@
+package vt_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gosuda/drher/vt"
+)
+
+type pixelRoundingCase struct {
+	name                             string
+	termColumns, termRows            int
+	width, height                    int
+	request                          string
+	wantColumns, wantRows            int
+	wantCursorColumn, wantCursorRow  int
+}
+
+func checkPixelRounding(t testing.TB, tc pixelRoundingCase) {
+	t.Helper()
+	term := newTerm(t, tc.termColumns, tc.termRows)
+	header := $"\x1b_Ga=T,i=59,f=24,s={tc.width},v={tc.height}{tc.request},"
+	data := strings.Repeat("AAAA", tc.width*tc.height)
+	for len(data) > vt.MaxTextBytes {
+		if reply := term.Feed([]byte(header + "m=1;" + data[:vt.MaxTextBytes] + "\x1b\\")); len(reply) != 0 {
+			t.Fatalf("%s: intermediate reply %q", tc.name, reply)
+		}
+		header, data = "\x1b_G", data[vt.MaxTextBytes:]
+	}
+	reply := term.Feed([]byte(header + "m=0;" + data + "\x1b\\"))
+	if string(reply) != "\x1b_Gi=59;OK\x1b\\" {
+		t.Fatalf("%s: reply %q", tc.name, reply)
+	}
+	if cursor := picture(t, term).Metadata().Cursor; cursor.Column != tc.wantCursorColumn || cursor.Row != tc.wantCursorRow {
+		t.Fatalf("%s: cursor %+v, want column %d row %d", tc.name, cursor, tc.wantCursorColumn, tc.wantCursorRow)
+	}
+	cols, rows := tc.wantColumns, tc.wantRows
+	if cols == 0 || rows == 0 {
+		if pics := term.Placements(); len(pics) != 0 {
+			t.Fatalf("%s: empty grid displayed %d placements", tc.name, len(pics))
+		}
+		// An empty projection must not discard the named image.
+		reply = term.Feed([]byte("\x1b[H\x1b_Ga=p,i=59,c=1,r=1,C=1;\x1b\\"))
+		if string(reply) != "\x1b_Gi=59;OK\x1b\\" {
+			t.Fatalf("%s: placing retained image: %q", tc.name, reply)
+		}
+		cols, rows = 1, 1
+	}
+	pics := term.Placements()
+	if len(pics) != 1 {
+		t.Fatalf("%s: %d placements, want 1", tc.name, len(pics))
+	}
+	p := pics[0]
+	if p.Image.Width != tc.width || p.Image.Height != tc.height || p.Column != 0 || p.Row != 0 || p.Columns != cols || p.Rows != rows {
+		t.Fatalf("%s: placement at %d,%d grid %dx%d from %dx%d, want %dx%d at 0,0 from %dx%d", tc.name, p.Column, p.Row, p.Columns, p.Rows, p.Image.Width, p.Image.Height, cols, rows, tc.width, tc.height)
+	}
+}
+
+func TestGraphicsRowOnlyRoundsMissingWidthInPixelsBeforeCells(t *testing.T) {
+	for _, tc := range []pixelRoundingCase{
+		{name: "9x17 r=1 rounds 144/17 to 8 pixels and one column without wrapping at home", termColumns: 2, termRows: 3, width: 9, height: 17, request: ",r=1", wantColumns: 1, wantRows: 1, wantCursorColumn: 1, wantCursorRow: 0},
+		{name: "17x33 r=2 rounds 544/33 to 16 pixels, exactly two columns", termColumns: 6, termRows: 4, width: 17, height: 33, request: ",r=2", wantColumns: 2, wantRows: 2, wantCursorColumn: 2, wantCursorRow: 1},
+		{name: "7x13 r=1 rounds 112/13 up to 9 pixels and two columns", termColumns: 5, termRows: 3, width: 7, height: 13, request: ",r=1", wantColumns: 2, wantRows: 1, wantCursorColumn: 2, wantCursorRow: 0},
+		{name: "8x16 r=1 is exactly 8 pixels and one column", termColumns: 2, termRows: 3, width: 8, height: 16, request: ",r=1", wantColumns: 1, wantRows: 1, wantCursorColumn: 1, wantCursorRow: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkPixelRounding(t, tc)
+		})
+	}
+}
+
+func TestGraphicsColumnOnlyRoundsMissingHeightInPixelsBeforeCells(t *testing.T) {
+	for _, tc := range []pixelRoundingCase{
+		{name: "17x35 c=1 rounds 280/17 to 16 pixels and one row", termColumns: 4, termRows: 3, width: 17, height: 35, request: ",c=1", wantColumns: 1, wantRows: 1, wantCursorColumn: 1, wantCursorRow: 0},
+		{name: "13x27 c=1 rounds 216/13 up to 17 pixels and two rows", termColumns: 4, termRows: 4, width: 13, height: 27, request: ",c=1", wantColumns: 1, wantRows: 2, wantCursorColumn: 1, wantCursorRow: 1},
+		{name: "16x32 c=1 is exactly 16 pixels and one row", termColumns: 4, termRows: 3, width: 16, height: 32, request: ",c=1", wantColumns: 1, wantRows: 1, wantCursorColumn: 1, wantCursorRow: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkPixelRounding(t, tc)
+		})
+	}
+}
+
+func TestGraphicsTwoAxisRequestsKeepExplicitCells(t *testing.T) {
+	for _, tc := range []pixelRoundingCase{
+		{name: "9x17 c=2 r=1 keeps two explicit columns", termColumns: 5, termRows: 3, width: 9, height: 17, request: ",c=2,r=1", wantColumns: 2, wantRows: 1, wantCursorColumn: 2, wantCursorRow: 0},
+		{name: "17x35 c=1 r=2 keeps two explicit rows", termColumns: 4, termRows: 4, width: 17, height: 35, request: ",c=1,r=2", wantColumns: 1, wantRows: 2, wantCursorColumn: 1, wantCursorRow: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkPixelRounding(t, tc)
+		})
+	}
+}
+
+func TestGraphicsHalfPixelTiesRoundUp(t *testing.T) {
+	for _, tc := range []pixelRoundingCase{
+		{name: "8.5 pixels wide", termColumns: 4, termRows: 3, width: 17, height: 32, request: ",r=1", wantColumns: 2, wantRows: 1, wantCursorColumn: 2},
+		{name: "16.5 pixels high", termColumns: 4, termRows: 3, width: 16, height: 33, request: ",c=1", wantColumns: 1, wantRows: 2, wantCursorColumn: 1, wantCursorRow: 1},
+		{name: "half a pixel wide", termColumns: 4, termRows: 3, width: 1, height: 32, request: ",r=1", wantColumns: 1, wantRows: 1, wantCursorColumn: 1},
+		{name: "half a pixel high", termColumns: 4, termRows: 3, width: 16, height: 1, request: ",c=1", wantColumns: 1, wantRows: 1, wantCursorColumn: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkPixelRounding(t, tc)
+		})
+	}
+}
+
+func TestGraphicsZeroPixelGridRetainsAssetAndMovesCursorIndependently(t *testing.T) {
+	for _, tc := range []pixelRoundingCase{
+		{name: "zero width", termColumns: 4, termRows: 3, width: 1, height: 100, request: ",r=1", wantRows: 1},
+		{name: "zero height", termColumns: 4, termRows: 3, width: 100, height: 1, request: ",c=1", wantColumns: 1, wantCursorColumn: 1},
+		{name: "zero width advances rows", termColumns: 4, termRows: 3, width: 1, height: 200, request: ",r=2", wantRows: 2, wantCursorRow: 1},
+		{name: "one column wraps", termColumns: 1, termRows: 3, width: 100, height: 1, request: ",c=1", wantColumns: 1, wantCursorRow: 1},
+		{name: "two columns wrap", termColumns: 2, termRows: 3, width: 100, height: 1, request: ",c=2", wantColumns: 2, wantCursorRow: 1},
+		{name: "six columns wrap", termColumns: 6, termRows: 4, width: 4096, height: 1, request: ",c=6", wantColumns: 6, wantCursorRow: 1},
+		{name: "keep cursor with zero height", termColumns: 4, termRows: 3, width: 32, height: 1, request: ",c=1,C=1", wantColumns: 1},
+		{name: "keep cursor with zero width", termColumns: 4, termRows: 3, width: 1, height: 64, request: ",r=1,C=1", wantRows: 1},
+		{name: "keep cursor at right edge", termColumns: 1, termRows: 3, width: 100, height: 1, request: ",c=1,C=1", wantColumns: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkPixelRounding(t, tc)
+		})
+	}
+}
+
+func TestGraphicsZeroHeightWrapScrollsMarkerAndCropsExistingImageOnce(t *testing.T) {
+	term := newTerm(t, 3, 2)
+	term.Feed([]byte(scrollVerticalPair + "\x1b[2;2HM"))
+	before := term.Placements()
+	expectScrollPairAt(t, before, 0, 0)
+	term.Feed([]byte("\x1b_Ga=T,i=59,f=24,s=100,v=1,c=1;" + strings.Repeat("AAAA", 100) + "\x1b\\"))
+	state := picture(t, term)
+	expectRow(t, state, 0, " M ")
+	if cursor := state.Metadata().Cursor; cursor.Row != 1 || cursor.Column != 0 {
+		t.Fatalf("bottom wrap: cursor %+v, want row 1 column 0", cursor)
+	}
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].ID != before[0].ID || pics[0].Column != 0 || pics[0].Row != 0 {
+		t.Fatalf("bottom wrap lost the original placement or displayed an empty grid: %+v", pics)
+	}
+	expectScrollPixel(t, pics[0], scrollBluePixel)
+}
