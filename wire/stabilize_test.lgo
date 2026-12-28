@@ -129,6 +129,9 @@ func checkNextCheckedF3(t *testing.T, vecs map[string]vector, sel Selected) {
 		t.Fatal("missing F3")
 	}
 	f3 := f3Vec.raw
+	if len(f3) != 53 {
+		t.Fatalf("F3 length = %d, want 53", len(f3))
+	}
 	srF3Reject := &countedSliceReader{data: f3}
 	_, _, err := NewReader(srF3Reject).NextChecked(sel, Host, func(h Header) error {
 		if h.Request != 5 {
@@ -177,22 +180,13 @@ func checkFatalReplyClassification(t *testing.T, vecs map[string]vector, sel Sel
 	if !okP1 {
 		t.Fatal("missing P1")
 	}
-	p1Bad := slices.Clone(p1Vec.raw)
-	enc1, err := AppendPicture(nil, sel, PictureEnc{
-		Head: PictureHead{
-			Pane: 1, Watch: 1, Target: 1, To: Size{Columns: 1, Rows: 1},
-			Cursor: Cursor{Visible: true},
-			Modes:  Modes{Encoding: 3},
-		},
-		Spans: []SpanEnc{{Row: 0, Cells: []CellEnc{{}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := DecodePicture(p1Vec.raw, sel); err != nil {
+		t.Fatalf("P1 precondition: %v", err)
 	}
-	_ = p1Bad
-	offModes := HeaderSize + 8 + 8 + 8 + 8 + 4 + 4 + 6
-	enc1[offModes+2] = 4
-	_, pErr := DecodePicture(enc1, sel)
+	p1Bad := slices.Clone(p1Vec.raw)
+	const encodingOffset = HeaderSize + 4*8 + 2*4 + 6 + 2
+	p1Bad[encodingOffset] = 4
+	_, pErr := DecodePicture(p1Bad, sel)
 	clientOut, clientSent := AppendFatalReply(nil, sel, Client, pErr)
 	if !errors.Is(pErr, Invalid) || clientSent || len(clientOut) != 0 {
 		t.Fatalf("P1 encoding 4 client close: err=%v sent=%v bytes=%d", pErr, clientSent, len(clientOut))
