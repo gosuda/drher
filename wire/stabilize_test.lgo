@@ -52,7 +52,7 @@ func TestParseVectorsDataRejectsMalformedFixtures(t *testing.T) {
 
 func TestSplitVectorLabelRoutesHistoryFamilies(t *testing.T) {
 	vecs := loadVectors(t)
-	for _, label := range []string{"HC1", "HC2", "HR1", "HR2", "HR3"} {
+	for _, label := range []string{"HC1", "HC2", "HC3", "HR1", "HR2", "HR3"} {
 		vec, ok := vecs[label]
 		if !ok {
 			t.Fatalf("missing %s", label)
@@ -323,6 +323,9 @@ func checkOversizeAppendLinesNoAlloc(t *testing.T) {
 	allocs := testing.AllocsPerRun(8, func() {
 		if _, lerr := AppendLines(prefix, tight, 1, req26); !errors.Is(lerr, Limit) {
 			t.Fatalf("26-line Lines err=%v, want Limit", lerr)
+		}
+		if !bytes.Equal(prefix, []byte("keep")) {
+			t.Fatalf("oversize AppendLines changed destination prefix to %q", prefix)
 		}
 	})
 	if allocs != 0 {

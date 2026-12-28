@@ -59,6 +59,13 @@ func TestOrdinaryCSIAndDCSLimitsAt24SeparatorsWhilePlainSGRExtendsTo29(t *testin
 				t.Fatalf("private ?..m seps=%d: csi=%d, want %d", seps, got.csi, wantOrdinary)
 			}
 		})
+
+		intermediateSGR := []byte("\x1b[" + strings.Repeat("1;", seps) + "31 mZ")
+		feedEverySplit(t, intermediateSGR, func(got meter) {
+			if got.csi != wantOrdinary || got.printed != 1 {
+				t.Fatalf("intermediate SGR seps=%d: csi=%d printed=%d, want %d/1", seps, got.csi, got.printed, wantOrdinary)
+			}
+		})
 	}
 }
 
