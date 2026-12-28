@@ -1,12 +1,11 @@
 // Package protospec declares the byte layout of every record of protocol
-// version 1. It is the one closed declaration of the protocol. tools/protogen
-// renders docs/protocol/records.md from it and recomputes the record vectors
-// of docs/protocol/vectors.md with it.
+// version 1. This package is the one closed declaration of the protocol.
+// docs/protocol/records.md is hand-maintained and checked against this declaration by the catalog tests.
+// docs/protocol/vectors.md examples are independently authored and not generated from this declaration.
 //
 // Every layout and every rule beyond a layout cites the approved sentence that
-// states it. Validate refuses a rule without a citation; the tests find each
-// layout and each quote in the approved copy of the protocol under
-// testdata/baseline.
+// states it. Validate refuses a rule without a citation; the citation tests
+// separately use the historical approved copy under testdata/baseline.
 package protospec
 
 // Frame limits that no single field holds.
