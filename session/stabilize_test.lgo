@@ -148,6 +148,33 @@ func openDividedScope(h stabilizeHarness, scope int, folder string) (session.ID,
 	return first, d[0].Pane
 }
 
+func scannedNextExpiry(inst session.Instance) time.Duration? {
+	tree := inst.Tree()
+	found := false
+	var earliest time.Duration
+	for n := 0; n < session.Scopes; n++ {
+		for _, park := range tree.AppendParks(nil, n) {
+			if !found || park.Deadline < earliest {
+				found = true
+				earliest = park.Deadline
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	return earliest
+}
+
+func checkNextExpiry(t *testing.T, h stabilizeHarness, stage string) {
+	t.Helper()
+	got := h.inst.NextExpiry()
+	want := scannedNextExpiry(h.inst)
+	if !sameExpiry(got, want) {
+		t.Fatalf("%s: NextExpiry = %v, live-park scan = %v", stage, got, want)
+	}
+}
+
 func TestNextExpiryTracksTiesRestoreRefusalExpiryAndMaxInt64(t *testing.T) {
 	var zero session.Instance
 	if zero.NextExpiry() != nil {
@@ -157,8 +184,9 @@ func TestNextExpiryTracksTiesRestoreRefusalExpiryAndMaxInt64(t *testing.T) {
 	if h.inst.NextExpiry() != nil {
 		t.Fatalf("empty Instance NextExpiry = %v, want nil", h.inst.NextExpiry())
 	}
+	checkNextExpiry(t, h, "empty Instance")
 	pane0a, pane0b := openDividedScope(h, 0, "/s0/a")
-	pane1a, pane1b := openDividedScope(h, 1, "/s1/b")
+	_, pane1b := openDividedScope(h, 1, "/s1/b")
 
 	c0, _ := h.mustCommit(session.Close{
 		Layout: h.inst.Tree().Serial(0), Kind: session.PaneKind, Target: pane0b,
@@ -166,19 +194,25 @@ func TestNextExpiryTracksTiesRestoreRefusalExpiryAndMaxInt64(t *testing.T) {
 	c1, _ := h.mustCommit(session.Close{
 		Layout: h.inst.Tree().Serial(1), Kind: session.PaneKind, Target: pane1b,
 	}, 100*time.Millisecond)
-	_, _ = h.mustCommit(session.Close{
-		Layout: h.inst.Tree().Serial(1), Kind: session.PaneKind, Target: pane1a,
+	_, laterLaunches := h.mustCommit(session.Open{
+		Folder: "/s0/later", Resolved: "/s0/later",
+		Start: session.Start{Size: session.Size{Columns: 80, Rows: 24}},
+	}, 500*time.Millisecond)
+	h.mustCommit(session.Close{
+		Layout: h.inst.Tree().Serial(0), Kind: session.PaneKind, Target: laterLaunches[0].Pane,
 	}, 500*time.Millisecond)
 
 	wantTie := 8*time.Second + 100*time.Millisecond
 	if !sameExpiry(h.inst.NextExpiry(), wantTie) {
 		t.Fatalf("NextExpiry with cross-scope tie = %v, want %v", h.inst.NextExpiry(), wantTie)
 	}
-	h.mustCommit(session.Restore{Layout: h.inst.Tree().Serial(0), Park: c0.Result}, 200*time.Millisecond)
+	checkNextExpiry(t, h, "cross-scope tie with independent later park")
+	h.mustCommit(session.Restore{Layout: h.inst.Tree().Serial(0), Park: c0.Result}, 600*time.Millisecond)
 	if !sameExpiry(h.inst.NextExpiry(), wantTie) {
 		t.Fatalf("NextExpiry after restoring one tie member = %v, want %v", h.inst.NextExpiry(), wantTie)
 	}
-	h.mustCommit(session.Restore{Layout: h.inst.Tree().Serial(1), Park: c1.Result}, 200*time.Millisecond)
+	checkNextExpiry(t, h, "after restoring one tie member")
+	h.mustCommit(session.Restore{Layout: h.inst.Tree().Serial(1), Park: c1.Result}, 600*time.Millisecond)
 	checkExpiryRefusalAndMaxInt64(t, h, pane0a)
 }
 
@@ -188,12 +222,14 @@ func checkExpiryRefusalAndMaxInt64(t *testing.T, h stabilizeHarness, pane0a sess
 	if !sameExpiry(h.inst.NextExpiry(), wantLater) {
 		t.Fatalf("NextExpiry after restoring earliest group = %v, want %v", h.inst.NextExpiry(), wantLater)
 	}
+	checkNextExpiry(t, h, "after restoring earliest group")
 	refused, _ := h.ep.Prepare(session.Close{
 		Layout: 999999, Kind: session.PaneKind, Target: pane0a,
 	}, wantLater)
 	if refused.Refusal != session.Conflict || h.inst.NextExpiry() != nil {
 		t.Fatalf("after refused command at deadline: refusal=%v next=%v", refused.Refusal, h.inst.NextExpiry())
 	}
+	checkNextExpiry(t, h, "after refused command at deadline")
 	maxDeadline := time.Duration(math.MaxInt64)
 	h.mustCommit(session.Close{
 		Layout: h.inst.Tree().Serial(0), Kind: session.PaneKind, Target: pane0a,
@@ -201,6 +237,7 @@ func checkExpiryRefusalAndMaxInt64(t *testing.T, h stabilizeHarness, pane0a sess
 	if !sameExpiry(h.inst.NextExpiry(), maxDeadline) {
 		t.Fatalf("NextExpiry at MaxInt64 = %v, want %v", h.inst.NextExpiry(), maxDeadline)
 	}
+	checkNextExpiry(t, h, "at MaxInt64")
 	if allocs := testing.AllocsPerRun(16, func() { _ = h.inst.NextExpiry() }); allocs != 0 {
 		t.Fatalf("NextExpiry allocated %g objects", allocs)
 	}
