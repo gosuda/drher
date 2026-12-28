@@ -324,6 +324,9 @@ func checkOversizeAppendLinesNoAlloc(t *testing.T) {
 		if _, lerr := AppendLines(prefix, tight, 1, req26); !errors.Is(lerr, Limit) {
 			t.Fatalf("26-line Lines err=%v, want Limit", lerr)
 		}
+		if !bytes.Equal(prefix, []byte("keep")) {
+			t.Fatalf("oversize AppendLines changed destination prefix to %q", prefix)
+		}
 	})
 	if allocs != 0 {
 		t.Fatalf("oversize AppendLines allocated %g objects before returning Limit", allocs)
