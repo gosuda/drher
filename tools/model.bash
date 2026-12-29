@@ -40,34 +40,46 @@ wait_for_group_drain() (
 DRAIN
 )
 
+process_group_state() {
+    local pgid="$1" error
+    if kill -0 -- "-$pgid" 2>/dev/null; then
+        return 0
+    fi
+    error=$(LC_ALL=C kill -0 -- "-$pgid" 2>&1) || true
+    if [[ $error == *"No such process"* ]]; then
+        return 1
+    fi
+    return 2
+}
+
 stop_active_job() {
     local sig="$1"
     if [ -z "$active_pid" ]; then
         return 0
     fi
     local pgid="$active_pid"
-    local term_grace_ticks=20 tick error status
+    local term_grace_ticks=20 tick state status
     kill -s "$sig" -- "-$pgid" 2>/dev/null || true
     if [ "$sig" != TERM ]; then
         kill -s TERM -- "-$pgid" 2>/dev/null || true
     fi
     for ((tick = 0; tick <= term_grace_ticks; tick++)); do
-        if ! kill -0 -- "-$pgid" 2>/dev/null; then
-            if ! error=$(LC_ALL=C kill -0 -- "-$pgid" 2>&1); then
-                if [[ $error == *"No such process" ]]; then
-                    active_pid=""
-                    return 0
-                fi
-                break
-            fi
+        process_group_state "$pgid"
+        state=$?
+        if ((state == 2)); then
+            break
+        fi
+        if ((state == 1)); then
+            active_pid=""
+            return 0
         fi
         if ((tick == term_grace_ticks)); then
             kill -s KILL -- "-$pgid" 2>/dev/null || true
-            if wait_for_group_drain "$pgid"; then
+            wait_for_group_drain "$pgid"
+            status=$?
+            if ((status == 0)); then
                 active_pid=""
                 return 0
-            else
-                status=$?
             fi
             if ((status == 137)); then
                 drain_failed=1
