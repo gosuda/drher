@@ -1,0 +1,103 @@
+package main
+
+import (
+	"context"
+	"os"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/gosuda/drher/wire"
+)
+
+func TestAttachResizeReturnsToPreviousSizeAfterUncertainRelease(t *testing.T) {
+	initial := wire.Size{Columns: 80, Rows: 24}
+	wider := wire.Size{Columns: 120, Rows: 24}
+	current := initial
+	var pane wire.Size
+	var attempts []wire.Size
+	worker := attachResizeWorker{
+		sample: func() wire.Size { return current },
+		apply: func(sz wire.Size) bool {
+			pane = sz
+			attempts = append(attempts, sz)
+			return sz != wider
+		},
+	}
+	if !worker.syncSize() {
+		t.Fatal("initial resize must succeed")
+	}
+	current = wider
+	if worker.syncSize() || pane != wider {
+		t.Fatal("resize must change the pane before release fails")
+	}
+	current = initial
+	if !worker.syncSize() || pane != initial {
+		t.Fatal("failed release left the pane at the intermediate size")
+	}
+	if !worker.syncSize() || !slices.Equal(attempts, []wire.Size{initial, wider, initial}) {
+		t.Fatalf("resize attempts = %v", attempts)
+	}
+}
+
+func TestAttachResizeTracksAppliedSize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		if err := checkAttachResize(t); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func checkAttachResize(t *testing.T) error {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	initial := wire.Size{Columns: 80, Rows: 24}
+	wider := wire.Size{Columns: 120, Rows: 24}
+	taller := wire.Size{Columns: 120, Rows: 40}
+	current := initial
+	winch := make(chan os.Signal, 1)
+	poll := make(chan time.Time, 4)
+	var attempts []wire.Size
+	failOnce := true
+	worker := attachResizeWorker{
+		winch: winch,
+		poll:  poll,
+		sample: func() wire.Size { return current },
+		apply: func(sz wire.Size) bool {
+			attempts = append(attempts, sz)
+			if sz == wider && failOnce {
+				failOnce = false
+				return false
+			}
+			return true
+		},
+	}
+	go group (ctx) {
+		go { worker.run(ctx) }
+		synctest.Wait()
+		poll <- time.Now()
+		synctest.Wait()
+		current = wider
+		poll <- time.Now()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !slices.Equal(attempts, []wire.Size{initial, wider, wider}) {
+			t.Errorf("attempts after failed resize and retry = %v", attempts)
+		}
+		poll <- time.Now()
+		synctest.Wait()
+		current = taller
+		winch <- os.Interrupt
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		current = initial
+		poll <- time.Now()
+	}
+	if !slices.Equal(attempts, []wire.Size{initial, wider, wider, taller}) {
+		t.Errorf("expected one resize per change except the retried failure, got %v", attempts)
+	}
+	return nil
+}

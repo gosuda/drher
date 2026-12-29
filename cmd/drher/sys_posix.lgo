@@ -27,13 +27,19 @@ func notifyDaemonSignals(parent context.Context) (context.Context, context.Cance
 	return signal.NotifyContext(parent, syscall.SIGINT, syscall.SIGTERM)
 }
 
-func notifyWinch(winch chan<- os.Signal, enabled bool) func() {
+func newAttachResizeSources(enabled bool) attachResizeSources {
 	if !enabled {
-		return func() {}
+		return attachResizeSources{
+			stop: func() {},
+		}
 	}
+	winch := make(chan os.Signal, 1)
 	signal.Notify(winch, syscall.SIGWINCH)
-	return func() {
-		signal.Stop(winch)
+	return attachResizeSources{
+		winch: winch,
+		stop: func() {
+			signal.Stop(winch)
+		},
 	}
 }
 

@@ -8,11 +8,14 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"time"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/gosuda/drher/wire"
 )
+
+const attachResizePollInterval = 250 * time.Millisecond
 
 type termRawState struct {
 	mode uint32
@@ -24,8 +27,12 @@ func notifyDaemonSignals(parent context.Context) (context.Context, context.Cance
 	return signal.NotifyContext(parent, os.Interrupt)
 }
 
-func notifyWinch(_ chan<- os.Signal, _ bool) func() {
-	return func() {}
+func newAttachResizeSources(enabled bool) attachResizeSources {
+	if !enabled {
+		return attachResizeSources{stop: func() {}}
+	}
+	ticker := time.NewTicker(attachResizePollInterval)
+	return attachResizeSources{poll: ticker.C, stop: ticker.Stop}
 }
 
 func asTerminalFile(rw any) (*os.File?, bool) {

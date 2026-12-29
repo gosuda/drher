@@ -87,7 +87,6 @@ func defaultAttachRunner(peer *client.Peer, spec attachSessionSpec) diagnostic {
 func runStreamedAttachSession(peer *client.Peer, spec attachSessionSpec, paneID, watchID uint64) diagnostic {
 	inFile, isInTTY := asTerminalFile(spec.stdin)
 	outFile, isOutTTY := asTerminalFile(spec.out.stdout)
-	sz := attachTermSize(outFile, isOutTTY)
 
 	if isInTTY && inFile != nil {
 		orig, rerr := enterAttachRaw(inFile)
@@ -103,9 +102,6 @@ func runStreamedAttachSession(peer *client.Peer, spec attachSessionSpec, paneID,
 		defer writeStringQuiet(spec.out.stdout, "\x1b[0m\x1b[?25h\x1b[?1049l")
 	}
 
-	time.AfterFunc(0, func() {
-		resizeAttachPane(peer, paneID, sz)
-	})
 	sess := attachedPaneSession{
 		peer:     peer,
 		paneID:   paneID,
@@ -210,21 +206,65 @@ func firstExistingPane(ts client.TreeState, projID uint64) uint64 {
 	return 0
 }
 
-func resizeAttachPane(peer *client.Peer, paneID uint64, sz wire.Size) {
+func resizeAttachPane(peer *client.Peer, paneID uint64, sz wire.Size) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	grant, err := peer.Acquire(ctx, paneID)
 	if err != nil {
-		return
+		return false
 	}
-	if rerr := peer.Resize(ctx, paneID, grant.Lease, sz); rerr != nil {
-		if uerr := peer.Release(ctx, paneID, grant.Lease); uerr != nil {
-			return
+	resizeErr := peer.Resize(ctx, paneID, grant.Lease, sz)
+	releaseErr := peer.Release(ctx, paneID, grant.Lease)
+	return resizeErr == nil && releaseErr == nil
+}
+
+const attachResizeRetryInterval = 500 * time.Millisecond
+
+type attachResizeSources struct {
+	winch <-chan os.Signal
+	poll  <-chan time.Time
+	stop  func()
+}
+
+type attachResizeWorker struct {
+	winch       <-chan os.Signal
+	poll        <-chan time.Time
+	sample      func() wire.Size
+	apply       func(wire.Size) bool
+	applied     wire.Size
+	haveApplied bool
+}
+
+func (w *attachResizeWorker) syncSize() bool {
+	sz := w.sample()
+	if w.haveApplied && sz == w.applied {
+		return true
+	}
+	if !w.apply(sz) {
+		w.haveApplied = false
+		return false
+	}
+	w.applied = sz
+	w.haveApplied = true
+	return true
+}
+
+func (w *attachResizeWorker) run(ctx context.Context) {
+	retry := time.NewTimer(attachResizeRetryInterval)
+	defer retry.Stop()
+	for ctx.Err() == nil {
+		if w.syncSize() {
+			retry.Stop()
+		} else {
+			retry.Reset(attachResizeRetryInterval)
 		}
-		return
-	}
-	if uerr := peer.Release(ctx, paneID, grant.Lease); uerr != nil {
-		return
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.winch:
+		case <-w.poll:
+		case <-retry.C:
+		}
 	}
 }
 
@@ -245,11 +285,26 @@ type attachedPaneSession struct {
 func (s *attachedPaneSession) run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sources := newAttachResizeSources(s.isOutTTY)
+	defer sources.stop()
+	worker := &attachResizeWorker{
+		winch:  sources.winch,
+		poll:   sources.poll,
+		sample: func() wire.Size {
+			return attachTermSize(s.outFile, s.isOutTTY)
+		},
+		apply:  func(sz wire.Size) bool {
+			return resizeAttachPane(s.peer, s.paneID, sz)
+		},
+	}
 
 	inCh := make(chan []byte, 16)
 	go group (ctx) {
 		go {
 			pumpAttachInput(ctx, s.stdin, s.inFile, inCh)
+		}
+		go {
+			worker.run(ctx)
 		}
 		s.driveLoop(ctx, cancel, inCh)
 	}
@@ -392,17 +447,12 @@ func (s *attachedPaneSession) handleChunk(ctx context.Context, chunk []byte, ok 
 	return detach
 }
 
-func (s *attachedPaneSession) stepDriveLoop(ctx context.Context, winch <-chan os.Signal, inCh <-chan []byte) bool {
+func (s *attachedPaneSession) stepDriveLoop(ctx context.Context, inCh <-chan []byte) bool {
 	select {
 	case <-ctx.Done():
 		return true
 	case <-s.peer.Done():
 		return true
-	case <-winch:
-		sz := attachTermSize(s.outFile, s.isOutTTY)
-		time.AfterFunc(0, func() {
-			resizeAttachPane(s.peer, s.paneID, sz)
-		})
 	case <-s.updates:
 		s.paintIfNewer()
 		return s.paneHasExited()
@@ -414,11 +464,8 @@ func (s *attachedPaneSession) stepDriveLoop(ctx context.Context, winch <-chan os
 
 func (s *attachedPaneSession) driveLoop(ctx context.Context, cancel context.CancelFunc, inCh <-chan []byte) {
 	defer cancel()
-	winch := make(chan os.Signal, 1)
-	stopWinch := notifyWinch(winch, s.isOutTTY)
-	defer stopWinch()
 	s.paintIfNewer()
-	for !s.stepDriveLoop(ctx, winch, inCh) {
+	for !s.stepDriveLoop(ctx, inCh) {
 	}
 }
 

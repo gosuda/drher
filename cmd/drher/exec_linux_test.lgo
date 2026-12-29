@@ -274,7 +274,7 @@ func TestAttachPaintsOutputAlreadyReceivedDuringInput(t *testing.T) {
 	}
 	stepCtx, stop := context.WithTimeout(ctx, time.Second)
 	defer stop()
-	if s.stepDriveLoop(stepCtx, make(chan os.Signal), make(chan []byte)) {
+	if s.stepDriveLoop(stepCtx, make(chan []byte)) {
 		t.Fatal("stepDriveLoop detached")
 		return
 	}
