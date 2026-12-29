@@ -1,0 +1,153 @@
+package vt_test
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+type peerFocusStep struct {
+	exit   uint64
+	peer   uint64
+	gained bool
+	stage  string
+}
+
+type peerFocusSink struct {
+	data []byte
+}
+
+func (s *peerFocusSink) accept(b []byte) (int, bool, error) {
+	s.data = append(s.data, b...)
+	return len(b), false, nil
+}
+
+func peerFocusPane(t *testing.T) (*vt.PaneAdapter, *peerFocusSink) {
+	t.Helper()
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 80, Rows: 24}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pane, &peerFocusSink{}
+}
+
+func checkPaneFocusBit(t *testing.T, pane *vt.PaneAdapter, want bool, stage string) {
+	t.Helper()
+	st, err := pane.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Metadata().Modes.FocusReporting; got != want {
+		t.Fatalf("%s: picture focus bit=%t, want %t", stage, got, want)
+	}
+}
+
+func rejectPaneFocus(t *testing.T, pane *vt.PaneAdapter, sink *peerFocusSink, step peerFocusStep) {
+	t.Helper()
+	before := len(sink.data)
+	_, err := pane.TryInput(step.peer, vt.Focus(step.gained), sink.accept)
+	if err == nil {
+		t.Fatalf("%s: TryInput(%d, Focus(%t)) accepted, child=%q, want rejected with no new bytes", step.stage, step.peer, step.gained, sink.data[before:])
+	}
+	if !errors.Is(err, vt.ErrInputEvent) {
+		t.Fatalf("%s: TryInput(%d, Focus(%t)) err=%v, child=%q, want %v with no new bytes", step.stage, step.peer, step.gained, err, sink.data[before:], vt.ErrInputEvent)
+	}
+	if len(sink.data) != before {
+		t.Fatalf("%s: TryInput(%d, Focus(%t)) err=%v, child=%q, want rejected with no new bytes", step.stage, step.peer, step.gained, err, sink.data[before:])
+	}
+}
+
+func runPaneFocusSteps(t *testing.T, pane *vt.PaneAdapter, sink *peerFocusSink, steps []peerFocusStep) {
+	t.Helper()
+	for _, step := range steps {
+		if step.exit != 0 {
+			before := len(sink.data)
+			pane.EndWatch(step.exit)
+			if len(sink.data) != before {
+				t.Fatalf("%s: EndWatch(%d) emitted %q", step.stage, step.exit, sink.data[before:])
+			}
+			continue
+		}
+		rejectPaneFocus(t, pane, sink, step)
+	}
+}
+
+func TestPaneFocusStaysLocalAcrossPeerLifecycle(t *testing.T) {
+	pane, sink := peerFocusPane(t)
+	pane.FeedOutput([]byte("\x1b[?1004h"))
+	checkPaneFocusBit(t, pane, true, "1004 enabled")
+	runPaneFocusSteps(t, pane, sink, []peerFocusStep{
+		{peer: 1, gained: true, stage: "first peer attach"},
+		{peer: 2, gained: true, stage: "second peer attach"},
+		{peer: 1, gained: false, stage: "focus switch away from first peer"},
+		{peer: 2, gained: false, stage: "focus switch away from second peer"},
+		{exit: 1, stage: "first peer exit"},
+		{peer: 2, gained: true, stage: "surviving peer after first peer exit"},
+		{exit: 2, stage: "second peer exit"},
+		{peer: 3, gained: true, stage: "reconnected peer attach"},
+		{peer: 3, gained: false, stage: "reconnected peer focus loss"},
+	})
+	checkPaneFocusBit(t, pane, true, "after peer lifecycle")
+	if len(sink.data) != 0 {
+		t.Fatalf("child saw %q across peer lifecycle, want zero focus bytes", sink.data)
+	}
+	ok, err := pane.TryInput(3, vt.Paste("x"), sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "x" {
+		t.Fatalf("non-focus input after focus rejections = (%t, %q), want (true, \"x\")", ok, sink.data)
+	}
+}
+
+func TestPaneFocusBitTracksMode1004ToggleWhileChildSeesNoFocusBytes(t *testing.T) {
+	pane, sink := peerFocusPane(t)
+	pane.FeedOutput([]byte("\x1b[?1004h"))
+	checkPaneFocusBit(t, pane, true, "1004 enabled")
+	rejectPaneFocus(t, pane, sink, peerFocusStep{peer: 1, gained: true, stage: "focus gained with 1004 enabled"})
+	rejectPaneFocus(t, pane, sink, peerFocusStep{peer: 1, gained: false, stage: "focus lost with 1004 enabled"})
+	pane.FeedOutput([]byte("\x1b[?1004l"))
+	checkPaneFocusBit(t, pane, false, "1004 disabled")
+	rejectPaneFocus(t, pane, sink, peerFocusStep{peer: 1, gained: true, stage: "focus gained with 1004 disabled"})
+	rejectPaneFocus(t, pane, sink, peerFocusStep{peer: 1, gained: false, stage: "focus lost with 1004 disabled"})
+	ok, err := pane.TryInput(1, vt.Paste("x"), sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "x" {
+		t.Fatalf("non-focus input with 1004 disabled = (%t, %q), want (true, \"x\")", ok, sink.data)
+	}
+	pane.FeedOutput([]byte("\x1b[?1004h"))
+	checkPaneFocusBit(t, pane, true, "1004 re-enabled")
+	rejectPaneFocus(t, pane, sink, peerFocusStep{peer: 1, gained: false, stage: "focus lost with 1004 re-enabled"})
+}
+
+func TestPaneFocusAtSeqStaysLocalAndLeavesQueuedReplyIntact(t *testing.T) {
+	pane, sink := peerFocusPane(t)
+	pane.FeedOutput([]byte("\x1b[?1004h"))
+	pane.FeedOutput([]byte("\x1b[5n"))
+	if pane.PendingReplyBytes() != 4 || !pane.HasPendingWrites() {
+		t.Fatalf("seeded reply pending=%d queued=%t, want 4 queued reply bytes", pane.PendingReplyBytes(), pane.HasPendingWrites())
+	}
+	_, err := pane.TryInputAtSeq(2, pane.ReserveSeq(), vt.Focus(true), sink.accept)
+	if err == nil {
+		t.Fatalf("TryInputAtSeq Focus(true) accepted, child=%q, want rejected with no bytes", sink.data)
+	}
+	if !errors.Is(err, vt.ErrInputEvent) {
+		t.Fatalf("TryInputAtSeq Focus(true) err=%v, child=%q, want %v with no bytes", err, sink.data, vt.ErrInputEvent)
+	}
+	if len(sink.data) != 0 {
+		t.Fatalf("TryInputAtSeq Focus(true) err=%v, child=%q, want rejected with no bytes", err, sink.data)
+	}
+	if pane.PendingReplyBytes() != 4 {
+		t.Fatalf("rejected focus left pending=%d, want queued reply intact at 4", pane.PendingReplyBytes())
+	}
+	if err := pane.FlushWrites(sink.accept); err != nil {
+		t.Fatal(err)
+	}
+	if string(sink.data) != "\x1b[0n" {
+		t.Fatalf("flushed child bytes=%q, want queued reply %q with zero focus bytes", sink.data, "\x1b[0n")
+	}
+}

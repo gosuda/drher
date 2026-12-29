@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -283,5 +284,137 @@ func TestLayoutFolderOversizeRejected(t *testing.T) {
 	}
 	if err := CheckOpenArgs(over, sel.Limits); !errors.Is(err, Invalid) {
 		t.Fatalf("4097 byte folder admission: %v, want Invalid", err)
+	}
+}
+
+func layoutOpenFrameBytes(o OpenReq, req uint64, sel Selected) []byte {
+	b := binary.LittleEndian.AppendUint64(nil, o.Layout)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(o.Folder)))
+	for _, b0 := range o.Folder {
+		b = append(b, b0)
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(o.Program)))
+	for _, b0 := range o.Program {
+		b = append(b, b0)
+	}
+	b = binary.LittleEndian.AppendUint16(b, o.Size.Columns)
+	b = binary.LittleEndian.AppendUint16(b, o.Size.Rows)
+	frame := make([]byte, HeaderSize, HeaderSize+len(b))
+	frame = append(frame, b...)
+	binary.LittleEndian.PutUint32(frame[0:], uint32(len(frame)))
+	binary.LittleEndian.PutUint16(frame[4:], sel.Version)
+	binary.LittleEndian.PutUint16(frame[6:], 10)
+	binary.LittleEndian.PutUint64(frame[8:], sel.Epoch)
+	binary.LittleEndian.PutUint64(frame[16:], req)
+	return frame
+}
+
+func TestOpenLayoutIndependentBytes(t *testing.T) {
+	sel := sessionSel()
+	layout := uint64(1<<58) | 9
+	folder := []byte("/work-alpha")
+	program := []byte("zsh-beta")
+	req := OpenReq{Layout: layout, Folder: folder, Program: program, Size: layoutTestSize}
+	want := layoutOpenFrameBytes(req, 41, sel)
+	got, err := AppendOpen(nil, sel, 41, req)
+	if err != nil {
+		t.Fatalf("independent Open encode: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("independent Open bytes:\n got %x\nwant %x", got, want)
+	}
+	dec, q, err := DecodeOpen(want, sel)
+	if err != nil {
+		t.Fatalf("independent Open decode: %v", err)
+	}
+	if q != 41 || dec.Layout != layout || string(dec.Folder) != string(folder) || string(dec.Program) != string(program) || dec.Size != layoutTestSize {
+		t.Fatalf("independent Open decode: request %d layout %d folder %q program %q size %v", q, dec.Layout, string(dec.Folder), string(dec.Program), dec.Size)
+	}
+	want[HeaderSize+8+4] = 'X'
+	if string(dec.Folder) != "Xwork-alpha" {
+		t.Fatalf("decoded folder is not borrowed from frame: %q", string(dec.Folder))
+	}
+	want[HeaderSize+8+4+len(folder)+4] = 'Y'
+	if string(dec.Program) != "Ysh-beta" {
+		t.Fatalf("decoded program is not borrowed from frame: %q", string(dec.Program))
+	}
+}
+
+func TestOpenLayoutAppendPrefixPreserved(t *testing.T) {
+	sel := sessionSel()
+	prefix := []byte("KEEP")
+	valid := OpenReq{Folder: []byte("/work-alpha"), Program: []byte("zsh-beta"), Size: layoutTestSize}
+	bad := []struct {
+		name string
+		req  OpenReq
+	}{
+		{"layout", OpenReq{Layout: 1 << 58, Folder: valid.Folder, Program: valid.Program, Size: valid.Size}},
+		{"folder NUL", OpenReq{Folder: []byte("/wo\x00rk"), Program: valid.Program, Size: valid.Size}},
+		{"program long", OpenReq{Folder: valid.Folder, Program: bytes.Repeat([]byte("a"), 256), Size: valid.Size}},
+		{"size zero", OpenReq{Folder: valid.Folder, Program: valid.Program}},
+	}
+	for _, tc := range bad {
+		dst := append(make([]byte, 0, 128), prefix...)
+		_, err := AppendOpen(dst, sel, 41, tc.req)
+		if !errors.Is(err, Invalid) {
+			t.Fatalf("%s append: %v, want Invalid", tc.name, err)
+		}
+		if !bytes.Equal(dst, prefix) {
+			t.Fatalf("%s append prefix: %q, want %q", tc.name, dst, prefix)
+		}
+	}
+	out, err := AppendOpen(append([]byte(nil), prefix...), sel, 41, valid)
+	if err != nil {
+		t.Fatalf("valid append with prefix: %v", err)
+	}
+	frame := layoutOpenFrameBytes(valid, 41, sel)
+	if !bytes.Equal(out, append(append([]byte(nil), prefix...), frame...)) {
+		t.Fatalf("valid append with prefix: %x", out)
+	}
+	tight := sessionSel()
+	tight.Limits.Frame = 48
+	dst := append(make([]byte, 0, 128), prefix...)
+	_, err = AppendOpen(dst, tight, 41, valid)
+	if !errors.Is(err, Limit) {
+		t.Fatalf("tight frame append: %v, want Limit", err)
+	}
+	if !bytes.Equal(dst, prefix) {
+		t.Fatalf("tight frame append prefix: %q, want %q", dst, prefix)
+	}
+}
+
+func TestOpenLayoutTruncationPrecedence(t *testing.T) {
+	sel := sessionSel()
+	frame := layoutOpenFrameBytes(OpenReq{Layout: 1<<58 | 9, Folder: []byte("/work-alpha"), Program: []byte("zsh-beta"), Size: layoutTestSize}, 41, sel)
+	for cut := 0; cut < len(frame); cut++ {
+		if _, _, err := DecodeOpen(frame[:cut], sel); !errors.Is(err, ErrLength) {
+			t.Fatalf("raw cut %d: %v, want ErrLength", cut, err)
+		}
+	}
+	for cut := HeaderSize; cut < len(frame); cut++ {
+		trunc := append([]byte(nil), frame[:cut]...)
+		binary.LittleEndian.PutUint32(trunc[0:], uint32(cut))
+		if _, _, err := DecodeOpen(trunc, sel); !errors.Is(err, Invalid) {
+			t.Fatalf("body cut %d: %v, want Invalid", cut, err)
+		}
+	}
+	badLayout := append([]byte(nil), frame[:HeaderSize+8]...)
+	binary.LittleEndian.PutUint32(badLayout[0:], uint32(len(badLayout)))
+	binary.LittleEndian.PutUint64(badLayout[24:32], 1<<58)
+	if _, _, err := DecodeOpen(badLayout, sel); !errors.Is(err, Invalid) {
+		t.Fatalf("bad layout at body end: %v, want Invalid", err)
+	}
+}
+
+func TestOpenLayoutDecodeZeroAlloc(t *testing.T) {
+	sel := sessionSel()
+	frame := layoutOpenFrameBytes(OpenReq{Layout: 1<<58 | 9, Folder: []byte("/work-alpha"), Program: []byte("zsh-beta"), Size: layoutTestSize}, 41, sel)
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, _, err := DecodeOpen(frame, sel); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("%g allocations per Open decode, want 0", allocs)
 	}
 }

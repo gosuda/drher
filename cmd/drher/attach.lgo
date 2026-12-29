@@ -278,6 +278,7 @@ type attachedPaneSession struct {
 	isOutTTY bool
 	stdout   io.Writer
 	lastRev  uint64
+	updates  <-chan struct{}
 	pending  []byte
 }
 
@@ -413,6 +414,7 @@ func pumpGenericAttachReader(ctx context.Context, stdin io.Reader, out chan<- []
 }
 
 func (s *attachedPaneSession) paintIfNewer() {
+	s.updates = s.peer.Updates()
 	wp, ok := s.peer.Screen(s.paneID)
 	if !ok || !wp.Ready || wp.Revision == s.lastRev {
 		return
@@ -451,7 +453,7 @@ func (s *attachedPaneSession) stepDriveLoop(ctx context.Context, inCh <-chan []b
 		return true
 	case <-s.peer.Done():
 		return true
-	case <-s.peer.Updates():
+	case <-s.updates:
 		s.paintIfNewer()
 		return s.paneHasExited()
 	case chunk, ok := <-inCh:

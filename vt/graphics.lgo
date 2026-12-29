@@ -218,17 +218,18 @@ func (e *emulator) installImage(c imageCommand, img screen.Image) string {
 	return "OK"
 }
 
-// An 8 by 16 cell is twice as tall as it is wide. With one dimension
-// specified, preserve the pixel aspect ratio and round up to a whole cell.
+// Round the missing dimension to the nearest pixel before covering it with 8 by 16 cells.
 func imageGrid(c imageCommand, img screen.Image) (int, int) {
 	cols, rows := c.Columns, c.Rows
 	switch {
 	case cols == 0 && rows == 0:
 		return (img.Width+7)/8, (img.Height+15)/16
 	case cols == 0:
-		cols = (2*rows*img.Width + img.Height - 1) / img.Height
+		pixels := (int64(rows)*16*int64(img.Width) + int64(img.Height)/2) / int64(img.Height)
+		cols = int((pixels + 7) / 8)
 	case rows == 0:
-		rows = (cols*img.Height + 2*img.Width - 1) / (2*img.Width)
+		pixels := (int64(cols)*8*int64(img.Height) + int64(img.Width)/2) / int64(img.Width)
+		rows = int((pixels + 15) / 16)
 	}
 	return cols, rows
 }
@@ -258,7 +259,8 @@ func (e *emulator) planImage(c imageCommand, img screen.Image) imagePlan {
 }
 
 func (e *emulator) planImageCursor(plan *imagePlan, cols, rows int) {
-	steps := rows-1
+	// A zero-row view has no vertical advance, but its columns can still wrap.
+	steps := max(rows-1, 0)
 	plan.x = e.x+cols
 	if plan.x >= e.cols {
 		plan.x, steps = 0, steps+1

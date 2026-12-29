@@ -1,0 +1,127 @@
+//go:build linux
+
+package pty
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const waitFallbackHelperEnv = "DRHER_PTY_WAIT_FALLBACK_HELPER"
+
+const waitFallbackPassMarker = "wait-fallback-pass"
+
+func TestWaitIDEPERMFailedWaitFallbackReapsChildAndReleasesHandle(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "enosys", "-s", "waitid:EPERM", "--", exe, "-test.run=^TestWaitFallbackHelperProcess$")
+	cmd.Env = append(os.Environ(), waitFallbackHelperEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("wait fallback helper: %v\n%s", err, out)
+	}
+	text := string(out)
+	if !strings.Contains(text, waitFallbackPassMarker) {
+		t.Fatalf("wait fallback helper output has no pass marker:\n%s", text)
+	}
+}
+
+func TestWaitFallbackHelperProcess(t *testing.T) {
+	if os.Getenv(waitFallbackHelperEnv) == "" {
+		return
+	}
+	sess, err := Start("/bin/sh", []string{"-c", "printf 'ready\\n'; exit 7"}, []string{
+		$"PATH={os.Getenv("PATH")}",
+		"TERM=dumb",
+		"PS1=",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if closeErr := sess.Close(); !errors.Is(closeErr, unix.EPERM) || !errors.Is(closeErr, unix.EACCES) {
+			t.Errorf("Close lost the wait errors: %v", closeErr)
+		}
+	}()
+	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
+		t.Fatalf("readUntil(ready): %v", err)
+	}
+	waitChild = func(_ *exec.Cmd) error {
+		return unix.EACCES
+	}
+	_, err = sess.Wait()
+	if !errors.Is(err, unix.EPERM) {
+		t.Fatalf("Wait() err = %v, want waitid EPERM preserved", err)
+	}
+	if !errors.Is(err, unix.EACCES) {
+		t.Fatalf("Wait() err = %v, want final-wait EACCES preserved", err)
+	}
+	if sess.waitCode != -1 {
+		t.Fatalf("Wait() code = %d, want -1", sess.waitCode)
+	}
+	if err := checkReaped(sess.Pid()); err != nil {
+		t.Fatalf("checkReaped(%d): %v", sess.Pid(), err)
+	}
+	checkMasterFD(t, sess)
+	checkNoPidfdOpen(t)
+	runtime.KeepAlive(sess)
+	fmt.Println(waitFallbackPassMarker)
+}
+
+func TestFailedWaitReleasesOpenCommandHandle(t *testing.T) {
+	origWaitChild := waitChild
+	defer func() { waitChild = origWaitChild }()
+
+	sess, err := Start("/bin/sh", []string{"-c", "printf 'ready\\n'; exit 7"}, []string{
+		$"PATH={os.Getenv("PATH")}",
+		"TERM=dumb",
+		"PS1=",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	finalWaitInjected := false
+	defer func() {
+		closeErr := sess.Close()
+		if finalWaitInjected && !errors.Is(closeErr, unix.EACCES) {
+			t.Errorf("Close() err = %v, want EACCES preserved", closeErr)
+		}
+	}()
+	if err := readUntil(sess, "ready\r\n", 5*time.Second); err != nil {
+		t.Fatalf("readUntil(ready): %v", err)
+	}
+	proc := sess.cmd.Process
+	distinct := false
+	if err := proc.WithHandle(func(fd uintptr) { distinct = int(fd) != sess.pidfd }); err != nil || !distinct {
+		t.Fatalf("proc.WithHandle: err = %v, distinct = %v, want open command handle distinct from pidfd %d with no error", err, distinct, sess.pidfd)
+	}
+	finalWaitInjected = true
+	waitChild = func(_ *exec.Cmd) error {
+		return unix.EACCES
+	}
+	_, err = sess.Wait()
+	if !errors.Is(err, unix.EACCES) {
+		t.Fatalf("Wait() err = %v, want final-wait EACCES preserved", err)
+	}
+	if err := checkReaped(sess.Pid()); err != nil {
+		t.Fatalf("checkReaped(%d): %v", sess.Pid(), err)
+	}
+	if proc.Pid != -1 {
+		t.Fatalf("proc.Pid = %d, want -1 after failed Wait released the command handle", proc.Pid)
+	}
+	checkNoPidfdOpen(t)
+	runtime.KeepAlive(sess)
+}

@@ -1,0 +1,58 @@
+package vt_test
+
+import (
+	"runtime"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func TestHistoryByteBudgetAfterResizeBeforeFirstScroll(t *testing.T) {
+	measureFirstScrollAlloc := func(fromCols, toCols int, opts ...vt.Option) (uint64, *vt.Terminal) {
+		term, err := vt.NewTerminal(screen.Size{Columns: fromCols, Rows: 1}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := term.Resize(screen.Size{Columns: toCols, Rows: 1}); err != nil {
+			t.Fatal(err)
+		}
+		var m1, m2 runtime.MemStats
+		runtime.ReadMemStats(&m1)
+		term.Feed([]byte("\r\n"))
+		runtime.ReadMemStats(&m2)
+		runtime.KeepAlive(term)
+		return m2.TotalAlloc - m1.TotalAlloc, term
+	}
+
+	const budgetWide = 40 * (3 + 17*120)
+	disabled, _ := measureFirstScrollAlloc(1, 120, vt.WithHistory(0, 0))
+	scrolled, term := measureFirstScrollAlloc(1, 120, vt.WithHistoryBytes(budgetWide))
+	if scrolled > disabled+65536 {
+		t.Fatalf("first scroll after resize 1->120 before any scroll allocated too much: disabled=%d budget=%d", disabled, scrolled)
+	}
+	if _, first, end := term.HistoryBounds(); end-first != 1 {
+		t.Fatalf("after resize 1->120 budget=%d empty row retained %d rows, want 1", budgetWide, end-first)
+	}
+
+	const budgetNarrow = 3 + 17*4
+	term2, err := vt.NewTerminal(screen.Size{Columns: 120, Rows: 1}, vt.WithHistoryBytes(budgetNarrow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := term2.Resize(screen.Size{Columns: 4, Rows: 1}); err != nil {
+		t.Fatal(err)
+	}
+	term2.Feed([]byte("\r\n"))
+	gen, first, end := term2.HistoryBounds()
+	if end-first != 1 {
+		t.Fatalf("after resize 120->4 before any scroll budget=%d empty row retained %d rows, want 1", budgetNarrow, end-first)
+	}
+	if rows, ok := term2.HistoryRange(gen, first, 1); !ok || len(rows) != 1 || len(rows[0].Cells) != 4 {
+		t.Fatalf("after resize 120->4 HistoryRange = (%+v, %t), want one 4-cell row", rows, ok)
+	}
+	term2.Feed([]byte("x\r\n"))
+	if _, first, end := term2.HistoryBounds(); end-first != 0 {
+		t.Fatalf("after resize 120->4 budget=%d one-char row retained %d rows, want 0", budgetNarrow, end-first)
+	}
+}

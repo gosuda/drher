@@ -1,0 +1,44 @@
+package wire
+
+import "comptime"
+
+const (
+	openFolderLimit = 4096
+	openProgramLimit = 255
+)
+
+func appendOpenFields(dst []byte, o OpenReq) ([]byte, error) {
+	const for _, field := range comptime.Fields[OpenReq]() {
+		const if field.Name == "Folder" {
+			dst = appendText(dst, o.[field], openFolderLimit)?
+		} else {
+			const if field.Name == "Program" {
+				dst = appendText(dst, o.[field], openProgramLimit)?
+			} else {
+				dst = appendFixed[field.Type](dst, o.[field])
+			}
+		}
+	}
+	return dst, nil
+}
+
+func readOpenFields(f *fields) (OpenReq, error) {
+	var o OpenReq
+	const for _, field := range comptime.Fields[OpenReq]() {
+		const if field.Name == "Folder" {
+			o.[field] = f.text(openFolderLimit)?
+		} else {
+			const if field.Name == "Program" {
+				o.[field] = f.text(openProgramLimit)?
+			} else {
+				readFixed[field.Type](f, &o.[field])?
+			}
+		}
+		const if field.Name == "Layout" {
+			if o.Layout != 0 && !validHandle(o.Layout) {
+				return OpenReq{}, Invalid
+			}
+		}
+	}
+	return o, nil
+}

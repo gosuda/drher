@@ -236,7 +236,55 @@ func (s *safeBuffer) awaitContains(t *testing.T, pw io.Closer, want string) {
 	}
 }
 
+func TestAttachPaintsOutputAlreadyReceivedDuringInput(t *testing.T) {
+	_ = startCLITestDaemon(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	peer, diag := dialTargetPeer(ctx, Destination{}, client.ModePersistent)
+	if diag.name != "" || peer == nil {
+		t.Fatalf("attach peer: %+v", diag)
+		return
+	}
+	defer closeCloserQuiet(peer)
+	pane, watch, err := bootstrapAttachPane(ctx, peer, attachBootSpec{folder: t.TempDir(), size: defaultPaneSize()})
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	var rendered bytes.Buffer
+	s := attachedPaneSession{peer: peer, paneID: pane, watchID: watch, stdout: &rendered, stdin: strings.NewReader("")}
+	s.paintIfNewer()
+	if s.handleChunk(ctx, []byte("printf 'FINAL-%s\\n' PAINT; exec cat\r"), true) {
+		t.Fatal("handleChunk detached")
+		return
+	}
+	for {
+		updated := peer.Updates()
+		pic, ok := peer.Screen(pane)
+		if ok && pic.Ready && bytes.Contains(renderAttachedScreen(pic.Screen), []byte("FINAL-PAINT")) {
+			break
+		}
+		select {
+		case <-updated:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for FINAL-PAINT on peer screen")
+			return
+		}
+	}
+	stepCtx, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	if s.stepDriveLoop(stepCtx, make(chan []byte)) {
+		t.Fatal("stepDriveLoop detached")
+		return
+	}
+	if !strings.Contains(rendered.String(), "FINAL-PAINT") {
+		t.Fatalf("attach did not paint already-received FINAL-PAINT output: %q", rendered.String())
+	}
+}
+
 func TestCLIAttachStreamsScreenAndForwardsInputUntilDetach(t *testing.T) {
+	t.Setenv("PS1", "DRHER-ATTACH-READY> ")
 	_ = startCLITestDaemon(t)
 	workDir := filepath.Join(t.TempDir(), "attach-proj")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
@@ -257,6 +305,7 @@ func TestCLIAttachStreamsScreenAndForwardsInputUntilDetach(t *testing.T) {
 	})
 
 	out.awaitContains(t, pw, "\x1b[H")
+	out.awaitContains(t, pw, "DRHER-ATTACH-READY>")
 	writeStringQuiet(pw, "printf 'ATTACH-%s\\n' STREAM-OK\r")
 	out.awaitContains(t, pw, "ATTACH-STREAM-OK")
 	writeBytesQuiet(pw, []byte{0x1d})
