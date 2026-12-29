@@ -1,0 +1,159 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+const anchorRedImage = "\x1b_Ga=T,i=33,s=1,v=1,c=1,r=1,C=1;/wAA/w==\x1b\\"
+
+func requireAnchorAt(t *testing.T, pics []screen.Placement, id uint32, at [2]int) {
+	t.Helper()
+	col, row := at[0], at[1]
+	if len(pics) != 1 || pics[0].ID != id || pics[0].Column != col || pics[0].Row != row {
+		t.Fatalf("want placement ID %d at (%d,%d), got %+v", id, col, row, pics)
+	}
+}
+
+func requireRedAnchorCell(t *testing.T, term *vt.Terminal, col, row int) {
+	t.Helper()
+	red := screen.Color{Kind: screen.RGB, RedOrIndex: 255}
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Image.RGBA != scrollRedPixel {
+		t.Fatalf("want one placement with RGBA %q, got %+v", scrollRedPixel, pics)
+	}
+	cell := compositeScrollImage(t, picture(t, term), term.Placements()).Row(row)[col]
+	if cell.Cluster != "▀" || cell.Style.Foreground != red || cell.Style.Background != red {
+		t.Fatalf("cell (%d,%d): want solid red upper block, got %+v", col, row, cell)
+	}
+}
+
+func TestGraphicsAnchorHeightShrinkPreservesBlankAndTextAnchors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		text      bool
+		to        screen.Size
+		afterText string
+	}{
+		{name: "height only blank", to: screen.Size{Columns: 4, Rows: 2}},
+		{name: "height only text beside", text: true, to: screen.Size{Columns: 4, Rows: 2}, afterText: " X  "},
+		{name: "widen and shrink blank", to: screen.Size{Columns: 8, Rows: 2}},
+		{name: "widen and shrink text beside", text: true, to: screen.Size{Columns: 8, Rows: 2}, afterText: " X      "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := newTerm(t, 4, 3)
+			feed := "\x1b[3;1H" + anchorRedImage
+			if tc.text {
+				feed += "\x1b[3;2HX"
+			}
+			term.Feed([]byte(feed + "\x1b[H"))
+			before := term.Placements()
+			if len(before) != 1 {
+				t.Fatalf("want one initial placement, got %+v", before)
+			}
+			id := before[0].ID
+			requireAnchorAt(t, before, id, [2]int{0, 2})
+			if tc.text && picture(t, term).Row(2)[1].Cluster != "X" {
+				t.Fatalf("initial placement lost its marker: %q", picture(t, term).Row(2)[1].Cluster)
+			}
+			if err := term.Resize(tc.to); err != nil {
+				t.Fatal(err)
+			}
+			requireAnchorAt(t, term.Placements(), id, [2]int{0, 1})
+			requireAnchorAt(t, before, id, [2]int{0, 2})
+			requireRedAnchorCell(t, term, 0, 1)
+			if tc.text {
+				expectRow(t, picture(t, term), 1, tc.afterText)
+			}
+		})
+	}
+}
+
+func TestGraphicsAnchorAlternateCropsBeforeHeightTrim(t *testing.T) {
+	const wideRedImage = "\x1b_Ga=T,i=33,s=1,v=1,c=2,r=1,C=1;/wAA/w==\x1b\\"
+	for _, tc := range []struct {
+		name    string
+		feed    string
+		col     int
+		visible bool
+	}{
+		{name: "outside new width", feed: "\x1b[3;4H" + anchorRedImage, col: 3},
+		{name: "last visible column", feed: "\x1b[3;3H" + anchorRedImage, col: 2, visible: true},
+		{name: "partially clipped", feed: "\x1b[3;3H" + wideRedImage, col: 2, visible: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := newTerm(t, 4, 3)
+			term.Feed([]byte("\x1b[?1049hA\r\nB" + tc.feed + "\x1b[H"))
+			before := term.Placements()
+			if len(before) != 1 {
+				t.Fatalf("want one initial placement, got %+v", before)
+			}
+			id := before[0].ID
+			requireAnchorAt(t, before, id, [2]int{tc.col, 2})
+			if err := term.Resize(screen.Size{Columns: 3, Rows: 2}); err != nil {
+				t.Fatal(err)
+			}
+			state := picture(t, term)
+			requireAnchorAt(t, before, id, [2]int{tc.col, 2})
+			if tc.visible {
+				expectRow(t, state, 0, "B  ")
+				expectRow(t, state, 1, "   ")
+				requireAnchorAt(t, term.Placements(), id, [2]int{2, 1})
+				requireRedAnchorCell(t, term, 2, 1)
+				return
+			}
+			expectRow(t, state, 0, "A  ")
+			expectRow(t, state, 1, "B  ")
+			if pics := term.Placements(); len(pics) != 0 {
+				t.Fatalf("want fully clipped image removed, got %+v", pics)
+			}
+		})
+	}
+}
+
+func TestGraphicsAnchorPromptNarrowClampsColumn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		feed      string
+		initCol   int
+		initRow   int
+		wantCol   int
+		wantRow   int
+		leading   bool
+	}{
+		{
+			name:    "prompt row clamped to last column",
+			feed:    "\x1b]133;A;redraw=1\a\x1b[1;7H" + anchorRedImage,
+			initCol: 6, initRow: 0, wantCol: 3, wantRow: 0,
+		},
+		{
+			name:    "leading wrapped line moves prompt down",
+			feed:    "abcdef\r\n\x1b]133;A;redraw=1\a\x1b[2;7H" + anchorRedImage,
+			initCol: 6, initRow: 1, wantCol: 3, wantRow: 2, leading: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := newTerm(t, 8, 3)
+			term.Feed([]byte(tc.feed))
+			before := term.Placements()
+			if len(before) != 1 {
+				t.Fatalf("want one initial placement, got %+v", before)
+			}
+			id := before[0].ID
+			requireAnchorAt(t, before, id, [2]int{tc.initCol, tc.initRow})
+			if err := term.Resize(screen.Size{Columns: 4, Rows: 3}); err != nil {
+				t.Fatal(err)
+			}
+			requireAnchorAt(t, term.Placements(), id, [2]int{tc.wantCol, tc.wantRow})
+			requireAnchorAt(t, before, id, [2]int{tc.initCol, tc.initRow})
+			requireRedAnchorCell(t, term, tc.wantCol, tc.wantRow)
+			if tc.leading {
+				state := picture(t, term)
+				expectRow(t, state, 0, "abcd")
+				expectRow(t, state, 1, "ef  ")
+			}
+		})
+	}
+}

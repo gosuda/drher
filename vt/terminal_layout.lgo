@@ -96,7 +96,7 @@ func (l *layout) resizePage(p *page, base screen.State, history *scrollback) {
 		}
 		p.backing.grow(added, oldCols)
 	}
-	if l.wrap {
+	if len(p.graphics.placements) != 0 {
 		l.trackImages(p, oldCols)
 	}
 	l.source = make([]*span, 0, len(p.backing.spans))
@@ -225,7 +225,13 @@ func (p *page) screenRow(y int) *line {
 func (l *layout) trimReflow(p *page, offset, height int) int {
 	p.linearize()
 	p.y, p.saved.y = l.cursor.y-offset, l.saved.y-offset
-	end := p.trimBottom(height, l.cols)
+	keep := height
+	for _, pin := range l.imageMapped {
+		if y := l.imageBase + pin.Y - offset; y >= 0 && y < len(p.rows) {
+			keep = max(keep, y+1)
+		}
+	}
+	end := p.trimBottom(keep, l.cols)
 	start := end - height
 	for y := range start {
 		p.rows[y].page = nil

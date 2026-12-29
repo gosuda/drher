@@ -227,6 +227,7 @@ func (l *layout) blankPrompt(r *line, row int, p *page) {
 	}
 	l.x, l.started = 0, false
 	l.rows[l.y%len(l.rows)].prompt = r.prompt
+	l.markBlankImages(row)
 	if row == p.y {
 		l.cursor.y = l.y
 	}
