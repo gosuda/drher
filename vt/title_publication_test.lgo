@@ -1,0 +1,174 @@
+package vt_test
+
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+func paneTitleSnapshot(t *testing.T, adapter *vt.PaneAdapter) screen.State {
+	t.Helper()
+	snap, err := adapter.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+func applyTitlePicture(t *testing.T, sel wire.Selected, enc wire.PictureEnc, prev *screen.State?) (wire.PictureHead, screen.State) {
+	t.Helper()
+	frame, err := wire.AppendPicture(nil, sel, enc)
+	if err != nil {
+		t.Fatalf("AppendPicture: %v", err)
+	}
+	head, err := wire.DecodePicture(frame, sel)
+	if err != nil {
+		t.Fatalf("DecodePicture: %v", err)
+	}
+	applied, err := wire.ApplyPicture(prev, head)
+	if err != nil {
+		t.Fatalf("ApplyPicture: %v", err)
+	}
+	return head, applied
+}
+
+func checkTitleValue(t *testing.T, label, got, want string) {
+	t.Helper()
+	if got != want || !utf8.ValidString(got) {
+		t.Fatalf("%s title len=%d valid=%v, want len=%d valid bytes %q",
+			label, len(got), utf8.ValidString(got), len(want), want[:min(16, len(want))])
+	}
+}
+
+func checkPlainTerminalTitlePrefix(t *testing.T, osc string) {
+	t.Helper()
+	rocket := "\U0001f680"
+	a1023 := strings.Repeat("a", 1023)
+	a1020 := strings.Repeat("a", 1020)
+	rawCut := (a1023 + rocket)[:1024]
+	wantFit := a1020 + rocket
+	seqCut := "\x1b]" + osc + ";" + a1023 + rocket + "\x07"
+	seqFit := "\x1b]" + osc + ";" + wantFit + "\x07"
+	plain := newTerm(t, 4, 2)
+	plain.Feed([]byte(seqCut))
+	if got := picture(t, plain).Metadata().Title; got != rawCut {
+		t.Fatalf("plain terminal cut title len=%d, want raw prefix len=%d", len(got), len(rawCut))
+	}
+	plain.Feed([]byte(seqFit))
+	if got := picture(t, plain).Metadata().Title; got != wantFit {
+		t.Fatalf("plain terminal fit title len=%d, want %d", len(got), len(wantFit))
+	}
+}
+
+func TestPaneAdapterPublishesCanonicalTitlesThroughFullAndDeltaPictures(t *testing.T) {
+	for _, osc := range []string{"0", "2"} {
+		runTitlePublicationSequence(t, osc)
+	}
+}
+
+type titlePublicationFlow struct {
+	adapter *vt.PaneAdapter
+	sel     wire.Selected
+	seqCut  string
+	seqFit  string
+	wantCut string
+	wantFit string
+	a1020   string
+	snapCut screen.State
+}
+
+func runTitlePublicationSequence(t *testing.T, osc string) {
+	t.Helper()
+	rocket := "\U0001f680"
+	a1023 := strings.Repeat("a", 1023)
+	a1020 := strings.Repeat("a", 1020)
+	wantCut := a1023
+	wantFit := a1020 + rocket
+	checkPlainTerminalTitlePrefix(t, osc)
+	adapter, err := vt.NewPaneAdapter(screen.Size{Columns: 4, Rows: 2}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := &titlePublicationFlow{
+		adapter: adapter,
+		sel:     wire.Selected{Version: 1, Epoch: 1, Limits: wire.MaxLimits},
+		seqCut:  "\x1b]" + osc + ";" + a1023 + rocket + "\x07",
+		seqFit:  "\x1b]" + osc + ";" + wantFit + "\x07",
+		wantCut: wantCut,
+		wantFit: wantFit,
+		a1020:   a1020,
+	}
+	snapCut, appliedCut := flow.publishCutTitle(t)
+	snapFit, appliedFit := flow.publishFitTitle(t, snapCut, appliedCut)
+	flow.checkUnchangedFitTitle(t, snapFit, appliedFit)
+	flow.checkSmallPeerTitle(t, snapFit, appliedCut)
+}
+
+func (f *titlePublicationFlow) publishCutTitle(t *testing.T) (screen.State, screen.State) {
+	t.Helper()
+	ref := wire.PictureRef{Pane: 7, Watch: 1}
+	f.adapter.FeedOutput([]byte(f.seqCut))
+	snapCut := paneTitleSnapshot(t, f.adapter)
+	f.snapCut = snapCut
+	checkTitleValue(t, "pane cut", snapCut.Metadata().Title, f.wantCut)
+	f.adapter.FeedOutput([]byte(f.seqCut))
+	if again := paneTitleSnapshot(t, f.adapter); !screen.Equal(snapCut, again) {
+		t.Fatal("republished cut title churned pane revision")
+	}
+	ref.Target = 1
+	head, appliedCut := applyTitlePicture(t, f.sel, wire.FullPicture(ref, snapCut, f.sel.Limits), nil)
+	checkTitleValue(t, "full cut", string(head.Title), f.wantCut)
+	checkTitleValue(t, "applied full cut", appliedCut.Metadata().Title, f.wantCut)
+	if !screen.Equal(appliedCut, snapCut) {
+		t.Fatal("full picture applied state != pane snapshot for cut title")
+	}
+	return snapCut, appliedCut
+}
+
+func (f *titlePublicationFlow) publishFitTitle(t *testing.T, snapCut, appliedCut screen.State) (screen.State, screen.State) {
+	t.Helper()
+	ref := wire.PictureRef{Pane: 7, Watch: 1}
+	f.adapter.FeedOutput([]byte(f.seqFit))
+	snapFit := paneTitleSnapshot(t, f.adapter)
+	checkTitleValue(t, "pane fit", snapFit.Metadata().Title, f.wantFit)
+	ref.Base, ref.Target = 1, 2
+	head, appliedFit := applyTitlePicture(t, f.sel, wire.DiffPicture(ref, snapCut, snapFit, f.sel.Limits), &appliedCut)
+	checkTitleValue(t, "delta fit", string(head.Title), f.wantFit)
+	checkTitleValue(t, "applied delta fit", appliedFit.Metadata().Title, f.wantFit)
+	if !screen.Equal(appliedFit, snapFit) {
+		t.Fatal("delta picture applied state != pane snapshot for fit title")
+	}
+	return snapFit, appliedFit
+}
+
+func (f *titlePublicationFlow) checkUnchangedFitTitle(t *testing.T, snapFit, appliedFit screen.State) {
+	t.Helper()
+	ref := wire.PictureRef{Pane: 7, Watch: 1}
+	f.adapter.FeedOutput([]byte(f.seqFit))
+	snapAgain := paneTitleSnapshot(t, f.adapter)
+	if !screen.Equal(snapFit, snapAgain) {
+		t.Fatal("republished fit title churned pane revision")
+	}
+	ref.Base, ref.Target = 2, 3
+	head, appliedAgain := applyTitlePicture(t, f.sel, wire.DiffPicture(ref, snapFit, snapAgain, f.sel.Limits), &appliedFit)
+	checkTitleValue(t, "delta unchanged", string(head.Title), f.wantFit)
+	if !screen.Equal(appliedAgain, appliedFit) {
+		t.Fatal("unchanged-title delta applied state != peer state")
+	}
+}
+
+func (f *titlePublicationFlow) checkSmallPeerTitle(t *testing.T, snapFit, appliedCut screen.State) {
+	t.Helper()
+	ref := wire.PictureRef{Pane: 7, Watch: 1}
+	small := f.sel
+	small.Limits.Title = 1022
+	ref.Base, ref.Target = 1, 4
+	head, appliedSmall := applyTitlePicture(t, small, wire.DiffPicture(ref, f.snapCut, snapFit, small.Limits), &appliedCut)
+	checkTitleValue(t, "small-peer delta", string(head.Title), f.a1020)
+	checkTitleValue(t, "applied small-peer delta", appliedSmall.Metadata().Title, f.a1020)
+	checkTitleValue(t, "shared pane fit", paneTitleSnapshot(t, f.adapter).Metadata().Title, f.wantFit)
+}
