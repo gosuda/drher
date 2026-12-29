@@ -13,9 +13,16 @@ import (
 )
 
 type vector struct {
-	name string
-	note string
-	raw  []byte
+	name        string
+	note        string
+	raw         []byte
+	hexBlock    bool
+	line        int
+	decision    int
+	hasDecision bool
+	after       string
+	contZeros   int
+	hasCont     bool
 }
 
 type outcome int
@@ -70,6 +77,25 @@ func loadVectors(t testing.TB) map[string]vector {
 	return out
 }
 
+func loadVectorDoc(t testing.TB) (map[string]vector, map[string]vector) {
+	t.Helper()
+	data, err := os.ReadFile("../docs/protocol/vectors.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, hexes, err := parseVectorsDoc(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(text) < 66 {
+		t.Fatalf("parsed %d text vectors, want at least 66", len(text))
+	}
+	if len(hexes) != 2 {
+		t.Fatalf("parsed %d hex prefixes, want exactly 2", len(hexes))
+	}
+	return text, hexes
+}
+
 type vectorDocParser struct {
 	out         map[string]vector
 	pending     vector
@@ -78,6 +104,10 @@ type vectorDocParser struct {
 	inSkipBlock bool
 	blockLine   int
 	toks        []string
+	hexOut      map[string]vector
+	blockHex    bool
+	lastName    string
+	lastHex     bool
 }
 
 func (vp *vectorDocParser) onCaption(item, note string, lineno int) error {
@@ -90,13 +120,17 @@ func (vp *vectorDocParser) onCaption(item, note string, lineno int) error {
 	if _, exists := vp.out[item]; exists {
 		return fmt.Errorf("vector %s line %d: duplicate label", item, lineno)
 	}
-	vp.pending = vector{name: item, note: note}
+	if _, exists := vp.hexOut[item]; exists {
+		return fmt.Errorf("vector %s line %d: duplicate label", item, lineno)
+	}
+	decision, hasDecision := captionDecision(note)
+	vp.pending = vector{name: item, note: note, line: lineno, decision: decision, hasDecision: hasDecision, after: captionAfter(note)}
 	vp.pendingLine = lineno
 	vp.toks = nil
 	return nil
 }
 
-func (vp *vectorDocParser) onOpenFence(lineno int) error {
+func (vp *vectorDocParser) onOpenFence(lineno int, hexBlock bool) error {
 	if vp.inBlock {
 		return fmt.Errorf("vector %s line %d: nested fence", vp.pending.name, lineno)
 	}
@@ -104,6 +138,7 @@ func (vp *vectorDocParser) onOpenFence(lineno int) error {
 		return fmt.Errorf("line %d: extra block without caption", lineno)
 	}
 	vp.inBlock = true
+	vp.blockHex = hexBlock
 	vp.blockLine = lineno
 	return nil
 }
@@ -117,28 +152,39 @@ func (vp *vectorDocParser) onCloseFence(lineno int) error {
 	}
 	raw := hex.DecodeString(strings.Join(vp.toks, ""))?
 	vp.pending.raw = raw
-	vp.out[vp.pending.name] = vp.pending
+	vp.pending.hexBlock = vp.blockHex
+	if vp.blockHex {
+		vp.hexOut[vp.pending.name] = vp.pending
+	} else {
+		vp.out[vp.pending.name] = vp.pending
+	}
+	vp.lastName = vp.pending.name
+	vp.lastHex = vp.blockHex
 	vp.pending = vector{}
 	vp.pendingLine = 0
 	vp.inBlock = false
+	vp.blockHex = false
 	vp.blockLine = 0
 	vp.toks = nil
 	return nil
 }
 
 func (vp *vectorDocParser) onOtherFence(lineno int) error {
+	if vp.pending.name != "" {
+		return fmt.Errorf("vector %s line %d: unknown fence at line %d", vp.pending.name, vp.pendingLine, lineno)
+	}
 	if vp.inBlock || vp.inSkipBlock {
 		return fmt.Errorf("line %d: nested fence", lineno)
 	}
 	vp.inSkipBlock = true
-	vp.pending = vector{}
-	vp.pendingLine = 0
+	vp.blockLine = lineno
 	return nil
 }
 
 func (vp *vectorDocParser) handleCloseFence(lineno int) error {
 	if vp.inSkipBlock {
 		vp.inSkipBlock = false
+		vp.blockLine = 0
 		return nil
 	}
 	if err := vp.onCloseFence(lineno); err != nil {
@@ -151,36 +197,203 @@ func (vp *vectorDocParser) handleCloseFence(lineno int) error {
 }
 
 func (vp *vectorDocParser) feedLine(line string, lineno int) error {
-	if item, note, ok := vectorItem(line); ok && !vp.inSkipBlock {
-		return vp.onCaption(item, note, lineno)
-	}
-	if line == "```text" {
-		return vp.onOpenFence(lineno)
-	}
 	if line == "```" {
 		return vp.handleCloseFence(lineno)
+	}
+	if vp.inSkipBlock {
+		if strings.HasPrefix(line, "```") {
+			return fmt.Errorf("line %d: nested fence", lineno)
+		}
+		return nil
+	}
+	if item, note, ok := vectorItem(line); ok {
+		return vp.onCaption(item, note, lineno)
+	}
+	if line == "```text" || line == "```hex" {
+		return vp.onOpenFence(lineno, line == "```hex")
 	}
 	if strings.HasPrefix(line, "```") {
 		return vp.onOtherFence(lineno)
 	}
 	if vp.inBlock {
 		vp.toks = append(vp.toks, strings.Fields(line)...)
+		return nil
+	}
+	if zeros, ok := continuationZeros(line); ok {
+		return vp.onContinuation(zeros, lineno)
 	}
 	return nil
 }
 
+func (vp *vectorDocParser) onContinuation(zeros int, lineno int) error {
+	if vp.lastName == "" {
+		return fmt.Errorf("line %d: continuation without vector", lineno)
+	}
+	dest := vp.out
+	if vp.lastHex {
+		dest = vp.hexOut
+	}
+	vec := dest[vp.lastName] ?? vector{}
+	if vec.hasCont {
+		return fmt.Errorf("vector %s line %d: duplicate continuation at line %d", vec.name, vec.line, lineno)
+	}
+	vec.contZeros = zeros
+	vec.hasCont = true
+	dest[vp.lastName] = vec
+	return nil
+}
+
+func continuationZeros(line string) (int, bool) {
+	i := strings.Index(line, "continuation:")
+	if i < 0 {
+		return 0, false
+	}
+	rest := line[i+len("continuation:"):]
+	j := strings.Index(rest, "00x")
+	if j < 0 {
+		return 0, false
+	}
+	rest = rest[j+len("00x"):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	return parseDecimal(rest[:end])
+}
+
+func parseDecimal(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+		if n > 1000000000 {
+			return 0, false
+		}
+	}
+	return n, true
+}
+
 func parseVectorsData(data []byte) (map[string]vector, error) {
-	vp := vectorDocParser{out: map[string]vector{}}
+	text, _, err := parseVectorsDoc(data)
+	return text, err
+}
+
+func parseVectorsDoc(data []byte) (map[string]vector, map[string]vector, error) {
+	vp := vectorDocParser{out: map[string]vector{}, hexOut: map[string]vector{}}
 	for idx, line := range strings.Split(string(data), "\n") {
-		vp.feedLine(line, idx+1)?
+		err := vp.feedLine(line, idx+1)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if vp.inSkipBlock {
+		return nil, nil, fmt.Errorf("line %d: unterminated non-vector fence", vp.blockLine)
 	}
 	if vp.inBlock {
-		return nil, fmt.Errorf("vector %s line %d: unterminated block", vp.pending.name, vp.blockLine)
+		return nil, nil, fmt.Errorf("vector %s line %d: unterminated block", vp.pending.name, vp.blockLine)
 	}
 	if vp.pending.name != "" {
-		return nil, fmt.Errorf("vector %s line %d: missing block", vp.pending.name, vp.pendingLine)
+		return nil, nil, fmt.Errorf("vector %s line %d: missing block", vp.pending.name, vp.pendingLine)
 	}
-	return vp.out, nil
+	if err := validateVectorDecisions(vp.out, vp.hexOut); err != nil {
+		return nil, nil, err
+	}
+	return vp.out, vp.hexOut, nil
+}
+
+func captionDecision(note string) (int, bool) {
+	i := strings.Index(note, "(length=")
+	if i < 0 {
+		return 0, false
+	}
+	rest := note[i+len("(length="):]
+	j := strings.Index(rest, " at byte ")
+	if j < 0 {
+		return 0, false
+	}
+	rest = rest[j+len(" at byte "):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	return parseDecimal(rest[:end])
+}
+
+func captionAfter(note string) string {
+	i := strings.Index(note, "(length=")
+	if i < 0 {
+		return ""
+	}
+	rest := note[i+len("(length="):]
+	j := strings.Index(rest, ";")
+	if j < 0 {
+		return ""
+	}
+	rest = strings.TrimSpace(rest[j+1:])
+	if !strings.HasPrefix(rest, "after ") {
+		return ""
+	}
+	rest = rest[len("after "):]
+	if k := strings.IndexAny(rest, ", "); k >= 0 {
+		rest = rest[:k]
+	}
+	return rest
+}
+
+func logicalInputLen(vec vector, texts map[string]vector) (int, error) {
+	n := len(vec.raw)
+	if vec.after != "" {
+		pred, ok := texts[vec.after]
+		if !ok {
+			return 0, fmt.Errorf("vector %s line %d: after %s missing predecessor", vec.name, vec.line, vec.after)
+		}
+		if len(vec.raw) < len(pred.raw) || !bytes.Equal(vec.raw[:len(pred.raw)], pred.raw) {
+			return 0, fmt.Errorf("vector %s line %d: after %s prefix mismatch", vec.name, vec.line, vec.after)
+		}
+		n -= len(pred.raw)
+	}
+	if vec.hasCont {
+		n += vec.contZeros
+	}
+	return n, nil
+}
+
+func sortedVectorNames(m map[string]vector) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func validateDecisionsIn(m map[string]vector, texts map[string]vector) error {
+	for _, name := range sortedVectorNames(m) {
+		vec := m[name] ?? vector{}
+		if !vec.hasDecision {
+			return fmt.Errorf("vector %s line %d: missing decision byte", vec.name, vec.line)
+		}
+		logical, err := logicalInputLen(vec, texts)
+		if err != nil {
+			return err
+		}
+		if vec.decision != logical {
+			return fmt.Errorf("vector %s line %d: decision at byte %d, logical input %d bytes", vec.name, vec.line, vec.decision, logical)
+		}
+	}
+	return nil
+}
+
+func validateVectorDecisions(texts map[string]vector, hexes map[string]vector) error {
+	if err := validateDecisionsIn(texts, texts); err != nil {
+		return err
+	}
+	return validateDecisionsIn(hexes, texts)
 }
 
 func vectorItem(line string) (string, string, bool) {
@@ -248,8 +461,12 @@ func directionOf(op Op) Sender {
 // A vector outside every group, or one that fails where no outcome is listed,
 // fails the test.
 func TestVectorsFileEveryVector(t *testing.T) {
-	for name, vec := range loadVectors(t) {
+	texts, hexes := loadVectorDoc(t)
+	for name, vec := range texts {
 		t.Run(name, func(t *testing.T) { checkVector(t, name, vec.raw) })
+	}
+	for name, vec := range hexes {
+		t.Run(name, func(t *testing.T) { checkTailVector(t, name, vec) })
 	}
 }
 
@@ -313,7 +530,11 @@ func checkN1Vector(t *testing.T, name string, raw []byte) {
 	if len(o1.raw) == 0 {
 		t.Fatal("missing vector O1")
 	}
-	full := append(append(append([]byte(nil), raw...), make([]byte, 4090)...), o1.raw...)
+	n1 := vecs["N1"] ?? vector{}
+	if !n1.hasCont {
+		t.Fatalf("%s: missing declared continuation", name)
+	}
+	full := append(append(append([]byte(nil), raw...), make([]byte, n1.contZeros)...), o1.raw...)
 	r := NewReader(bytes.NewReader(full))
 	_, frame, err := r.Next(sessionSel(), Client)
 	if err != nil {
@@ -358,6 +579,33 @@ func checkN2Vector(t *testing.T, name string, raw []byte) {
 	full := append(append([]byte(nil), raw...), make([]byte, 4167-len(raw))...)
 	if _, err := DecodeHello(full, hostOffer()); err != Invalid {
 		t.Fatalf("%s: full: %v, want Invalid", name, err)
+	}
+}
+
+func checkTailVector(t *testing.T, name string, vec vector) {
+	t.Helper()
+	if name != "TAIL1" && name != "TAIL2" {
+		t.Fatalf("cannot classify hex prefix %s", name)
+	}
+	if !vec.hasDecision {
+		t.Fatalf("%s: missing decision byte", name)
+	}
+	if vec.decision > len(vec.raw) {
+		t.Fatalf("%s: decision byte %d beyond %d printed bytes", name, vec.decision, len(vec.raw))
+	}
+	input := &stopReader{data: vec.raw, barrier: vec.decision}
+	r := NewReader(input)
+	if _, err := r.NextHello(hostOffer()); err != Invalid {
+		t.Fatalf("%s: NextHello at decision byte %d: %v, want Invalid", name, vec.decision, err)
+	}
+	if input.off != vec.decision {
+		t.Fatalf("%s: NextHello stopped at %d bytes, want decision byte %d", name, input.off, vec.decision)
+	}
+	if _, err := r.NextHello(hostOffer()); err != Invalid {
+		t.Fatalf("%s: latched NextHello at decision byte %d: %v, want Invalid", name, vec.decision, err)
+	}
+	if input.off != vec.decision {
+		t.Fatalf("%s: latched NextHello stopped at %d bytes, want decision byte %d", name, input.off, vec.decision)
 	}
 }
 

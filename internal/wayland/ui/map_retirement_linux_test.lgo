@@ -1,0 +1,386 @@
+//go:build linux
+
+package ui
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/gosuda/drher/internal/wayland/proto"
+	wlwire "github.com/gosuda/drher/internal/wayland/wire"
+	"golang.org/x/sys/unix"
+)
+
+type socketFdLog struct {
+	closed []int
+	errs   []error
+}
+
+func (l *socketFdLog) closer() wlwire.FdCloser {
+	return func(fd int) {
+		l.closed = append(l.closed, fd)
+		if err := unix.Close(fd); err != nil {
+			l.errs = append(l.errs, err)
+		}
+	}
+}
+
+func (l *socketFdLog) requireClosed(t *testing.T, want []int) {
+	t.Helper()
+	if len(l.errs) != 0 {
+		t.Fatalf("descriptor close errors: %v (all closes %v)", l.errs, l.closed)
+	}
+	if !slices.Equal(l.closed, want) {
+		t.Fatalf("descriptor closes = %v, want %v", l.closed, want)
+	}
+}
+
+func retirementCloseFD(t *testing.T, fd int) {
+	t.Helper()
+	if err := unix.Close(fd); err != nil {
+		t.Fatalf("close fd %d: %v", fd, err)
+	}
+}
+
+func retirementOwnedFD(t *testing.T) int {
+	t.Helper()
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retirementCloseFD(t, pair[1])
+	return pair[0]
+}
+
+func retirementSocketpair(t *testing.T) (int, int) {
+	t.Helper()
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeout := &unix.Timeval{Sec: 2}
+	for _, fd := range pair {
+		if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, timeout); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, timeout); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return pair[0], pair[1]
+}
+
+func retirementBindShm(t *testing.T, c *wlwire.Conn, reg uint32, shm uint32) {
+	t.Helper()
+	if err := c.Request(wlwire.DisplayID, 1, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(reg)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Request(reg, 0, []wlwire.Value{{Kind: proto.TUint, Num: 2}, {Kind: proto.TNewID, Bytes: []byte("wl_shm"), Ver: 2, Num: uint64(shm)}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type retirementPoolCreate struct {
+	shm uint32
+	id  uint32
+	fd  int
+}
+
+func retirementCreatePool(t *testing.T, c *wlwire.Conn, create retirementPoolCreate) {
+	t.Helper()
+	if err := c.Request(create.shm, 0, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(create.id)}, {Kind: proto.TFd, Num:uint64(create.fd)}, {Kind: proto.TInt, Num:4096}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func retirementBoundConn(t *testing.T, log *socketFdLog, lim wlwire.ConnLimits) (*wlwire.Conn, uint32, uint32, int) {
+	t.Helper()
+	c := wlwire.NewConn(lim, log.closer())
+	reg := wlwire.ClientIDMin
+	shm := wlwire.ClientIDMin + 1
+	pool := wlwire.ClientIDMin + 2
+	retirementBindShm(t, c, reg, shm)
+	poolFD := retirementOwnedFD(t)
+	retirementCreatePool(t, c, retirementPoolCreate{shm: shm, id: pool, fd: poolFD})
+	return c, shm, pool, poolFD
+}
+
+func retirementFreshConnPools(t *testing.T, log *socketFdLog, pools int) (*wlwire.Conn, uint32, []int) {
+	t.Helper()
+	c := wlwire.NewConn(wlwire.ConnLimits{}, log.closer())
+	reg := wlwire.ClientIDMin
+	shm := wlwire.ClientIDMin + 1
+	next := wlwire.ClientIDMin + 2
+	retirementBindShm(t, c, reg, shm)
+	var fds []int
+	for range pools {
+		fd := retirementOwnedFD(t)
+		retirementCreatePool(t, c, retirementPoolCreate{shm: shm, id: next, fd: fd})
+		fds = append(fds, fd)
+		next++
+	}
+	return c, next - 1, fds
+}
+
+type retirementSender struct {
+	sendFD int
+	log    *socketFdLog
+}
+
+func retirementSend(t *testing.T, sender retirementSender, data []byte, fds []int) int {
+	t.Helper()
+	var oob []byte
+	if len(fds) > 0 {
+		oob = unix.UnixRights(fds...)
+	}
+	n, err := unix.SendmsgN(sender.sendFD, data, oob, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n > 0 {
+		for _, fd := range fds {
+			sender.log.closer()(fd)
+		}
+	}
+	return n
+}
+
+func retirementFlushAll(t *testing.T, c *wlwire.Conn, sendFD int, log *socketFdLog) {
+	t.Helper()
+	if err := c.Flush(func(data []byte, fds []int) (int, bool, error) {
+		return retirementSend(t, retirementSender{sendFD: sendFD, log: log}, data, fds), false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func retirementRecv(t *testing.T, recvFD int, size int) ([]byte, []int) {
+	t.Helper()
+	data := make([]byte, size)
+	var oob [256]byte
+	n, oobn, flags, _, err := unix.Recvmsg(recvFD, data, oob[:], unix.MSG_CMSG_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags&unix.MSG_CTRUNC != 0 {
+		t.Fatal("ancillary data truncated")
+	}
+	var fds []int
+	if oobn > 0 {
+		msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range msgs {
+			got, err := unix.ParseUnixRights(&msgs[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			fds = append(fds, got...)
+		}
+	}
+	return data[:n], fds
+}
+
+func retirementRequirePool(t *testing.T, c *wlwire.Conn, pool uint32) {
+	t.Helper()
+	obj, ok := c.Lookup(pool)
+	if !ok || obj.Interface != "wl_shm_pool" {
+		t.Fatalf("pool %d = %+v, %t", pool, obj, ok)
+	}
+}
+
+func TestConnOverflowPushFailureDiscardsPoolIDAndFreshConnRebindsSameID(t *testing.T) {
+	log := &socketFdLog{}
+	c, shm, pool, poolFD := retirementBoundConn(t, log, wlwire.ConnLimits{MaxOutFds: 1})
+	failedID := pool + 1
+	failedFD := retirementOwnedFD(t)
+	err := c.Request(shm, 0, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(failedID)}, {Kind: proto.TFd, Num:uint64(failedFD)}, {Kind: proto.TInt, Num:4096}})
+	if _, ok := errors.AsType[*wlwire.OverflowError](err); !ok {
+		t.Fatalf("second pool push = %v, want *OverflowError", err)
+	}
+	if !c.Retired() {
+		t.Fatal("Conn not retired after terminal queue push failure")
+	}
+	if _, ok := c.Lookup(pool); ok {
+		t.Fatal("retired Conn still exposes committed pool")
+	}
+	if _, ok := c.Lookup(failedID); ok {
+		t.Fatal("retired Conn still exposes overflowed pool")
+	}
+	if again := c.Request(wlwire.DisplayID, 1, []wlwire.Value{{Kind: proto.TNewID, Num: uint64(failedID + 1)}}); again != err {
+		t.Fatalf("Request on retired Conn = %v, want latched %v", again, err)
+	}
+	log.requireClosed(t, []int{failedFD, poolFD})
+
+	sendFD, recvFD := retirementSocketpair(t)
+	defer retirementCloseFD(t, sendFD)
+	defer retirementCloseFD(t, recvFD)
+	fresh, lastPool, freshFDs := retirementFreshConnPools(t, log, 2)
+	if lastPool != failedID {
+		t.Fatalf("fresh last pool = %d, want reused failed ID %d", lastPool, failedID)
+	}
+	retirementFlushAll(t, fresh, sendFD, log)
+	data, gotFDs := retirementRecv(t, recvFD, 4096)
+	if len(data) == 0 || len(gotFDs) != 2 {
+		t.Fatalf("fresh flush delivered %d bytes, %d fds", len(data), len(gotFDs))
+	}
+	for _, fd := range gotFDs {
+		retirementCloseFD(t, fd)
+	}
+	retirementRequirePool(t, fresh, failedID)
+	log.requireClosed(t, append([]int{failedFD, poolFD}, freshFDs...))
+}
+
+func TestConnSendFailureDiscardsCommittedPoolIDAndFreshConnReusesSameID(t *testing.T) {
+	log := &socketFdLog{}
+	c, _, pool, poolFD := retirementBoundConn(t, log, wlwire.ConnLimits{})
+	boom := errors.New("socketpair send failure")
+	attempts := 0
+	err := c.Flush(func(data []byte, fds []int) (int, bool, error) {
+		attempts++
+		return 0, false, boom
+	})
+	if !errors.Is(err, boom) || attempts != 1 {
+		t.Fatalf("Flush = %v after %d attempts, want %v once", err, attempts, boom)
+	}
+	if !c.Retired() {
+		t.Fatal("Conn not retired after actual send failure")
+	}
+	if _, ok := c.Lookup(pool); ok {
+		t.Fatal("retired Conn still exposes pool committed before send failure")
+	}
+	log.requireClosed(t, []int{poolFD})
+
+	sendFD, recvFD := retirementSocketpair(t)
+	defer retirementCloseFD(t, sendFD)
+	defer retirementCloseFD(t, recvFD)
+	fresh, lastPool, freshFDs := retirementFreshConnPools(t, log, 1)
+	if lastPool != pool {
+		t.Fatalf("fresh pool = %d, want reused ID %d", lastPool, pool)
+	}
+	retirementFlushAll(t, fresh, sendFD, log)
+	data, gotFDs := retirementRecv(t, recvFD, 4096)
+	if len(data) == 0 || len(gotFDs) != 1 {
+		t.Fatalf("fresh flush delivered %d bytes, %d fds", len(data), len(gotFDs))
+	}
+	retirementCloseFD(t, gotFDs[0])
+	retirementRequirePool(t, fresh, pool)
+	log.requireClosed(t, append([]int{poolFD}, freshFDs...))
+}
+
+type retirementPartialProbe struct {
+	t              *testing.T
+	sender         retirementSender
+	failAfterShort bool
+	boom           error
+	pool           uint32
+	poolFD         int
+	calls          int
+	flushErr       error
+	firstOffer     []int
+	firstBytes     []byte
+	secondFDs      []int
+	secondData     []byte
+}
+
+func (p *retirementPartialProbe) flush(data []byte, fds []int) (int, bool, error) {
+	p.calls++
+	if p.calls == 1 {
+		p.firstOffer = append([]int(nil), fds...)
+		p.firstBytes = append([]byte(nil), data...)
+		n := retirementSend(p.t, p.sender, data[:4], fds)
+		if p.failAfterShort {
+			return n, false, p.boom
+		}
+		return n, false, nil
+	}
+	p.secondFDs = append([]int(nil), fds...)
+	p.secondData = append([]byte(nil), data...)
+	return retirementSend(p.t, p.sender, data, fds), false, nil
+}
+
+func retirementRequirePartialHead(t *testing.T, probe *retirementPartialProbe, recvFD int) {
+	t.Helper()
+	if !slices.Equal(probe.firstOffer, []int{probe.poolFD}) {
+		t.Fatalf("first offer fds = %v, want [%d]", probe.firstOffer, probe.poolFD)
+	}
+	head, headFDs := retirementRecv(t, recvFD, 4)
+	if !bytes.Equal(head, probe.firstBytes[:4]) || len(headFDs) != 1 {
+		t.Fatalf("short send delivered %d bytes, %d fds", len(head), len(headFDs))
+	}
+	retirementCloseFD(t, headFDs[0])
+	probe.sender.log.requireClosed(t, []int{probe.poolFD})
+}
+
+func retirementRequirePartialFailure(t *testing.T, c *wlwire.Conn, probe *retirementPartialProbe) {
+	t.Helper()
+	if !errors.Is(probe.flushErr, probe.boom) || probe.calls != 1 {
+		t.Fatalf("Flush = %v after %d calls, want %v once", probe.flushErr, probe.calls, probe.boom)
+	}
+	if !c.Retired() {
+		t.Fatal("Conn not retired after failure following short send")
+	}
+	if _, ok := c.Lookup(probe.pool); ok {
+		t.Fatal("retired Conn still exposes pool after short-send failure")
+	}
+}
+
+func retirementRequirePartialSuffix(t *testing.T, c *wlwire.Conn, probe *retirementPartialProbe, recvFD int) {
+	t.Helper()
+	if probe.flushErr != nil || probe.calls != 2 {
+		t.Fatalf("Flush = %v after %d calls, want nil after 2", probe.flushErr, probe.calls)
+	}
+	if len(probe.secondFDs) != 0 || !bytes.Equal(probe.secondData, probe.firstBytes[4:]) {
+		t.Fatalf("suffix offer = %d bytes, fds %v", len(probe.secondData), probe.secondFDs)
+	}
+	tail, tailFDs := retirementRecv(t, recvFD, 4096)
+	if !bytes.Equal(tail, probe.firstBytes[4:]) || len(tailFDs) != 0 {
+		t.Fatalf("suffix delivered %d bytes, %d fds", len(tail), len(tailFDs))
+	}
+	if c.Retired() || !c.OutEmpty() {
+		t.Fatalf("Conn after suffix: retired=%t empty=%t", c.Retired(), c.OutEmpty())
+	}
+	retirementRequirePool(t, c, probe.pool)
+	probe.sender.log.requireClosed(t, []int{probe.poolFD})
+}
+
+func retirementRunPartialSend(t *testing.T, failAfterShort bool) {
+	t.Helper()
+	log := &socketFdLog{}
+	c, _, pool, poolFD := retirementBoundConn(t, log, wlwire.ConnLimits{})
+	sendFD, recvFD := retirementSocketpair(t)
+	defer retirementCloseFD(t, sendFD)
+	defer retirementCloseFD(t, recvFD)
+	probe := &retirementPartialProbe{
+		t:              t,
+		sender:         retirementSender{sendFD: sendFD, log: log},
+		failAfterShort: failAfterShort,
+		boom:           errors.New("send failure after short send"),
+		pool:           pool,
+		poolFD:         poolFD,
+	}
+	probe.flushErr = c.Flush(func(data []byte, fds []int) (int, bool, error) { return probe.flush(data, fds) })
+	retirementRequirePartialHead(t, probe, recvFD)
+	if failAfterShort {
+		retirementRequirePartialFailure(t, c, probe)
+		return
+	}
+	retirementRequirePartialSuffix(t, c, probe, recvFD)
+}
+
+func TestConnPartialSocketpairSendHandsOffRightsOnceAndSuffixCarriesNone(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		failAfterShort bool
+	}{
+		{"suffix succeeds without rights", false},
+		{"failure after short send", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retirementRunPartialSend(t, tc.failAfterShort)
+		})
+	}
+}

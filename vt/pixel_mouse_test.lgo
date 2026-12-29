@@ -1,0 +1,135 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func v1PixelPane(t *testing.T) *vt.PaneAdapter {
+	t.Helper()
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 80, Rows: 24}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pane
+}
+
+func v1PixelFeed(t *testing.T, pane *vt.PaneAdapter, stream, want string) {
+	t.Helper()
+	pane.FeedOutput([]byte(stream))
+	var replies []byte
+	err := pane.FlushWrites(func(b []byte) (int, bool, error) {
+		replies = append(replies, b...)
+		return len(b), false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(replies) != want {
+		t.Fatalf("feed %q replies = %q, want %q", stream, replies, want)
+	}
+}
+
+func v1PixelModes(t *testing.T, pane *vt.PaneAdapter, want screen.Modes) {
+	t.Helper()
+	st, err := pane.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := st.Metadata().Modes
+	if m.MouseReporting != want.MouseReporting || m.MouseEncoding != want.MouseEncoding || m.BracketedPaste != want.BracketedPaste {
+		t.Fatalf("modes = %+v, want reporting=%v encoding=%v bracketedPaste=%t", m, want.MouseReporting, want.MouseEncoding, want.BracketedPaste)
+	}
+}
+
+func v1PixelPointer(t *testing.T, pane *vt.PaneAdapter, p vt.Pointer, want string) {
+	t.Helper()
+	var got []byte
+	ok, err := pane.TryInput(1, p, func(b []byte) (int, bool, error) {
+		got = append(got, b...)
+		return len(b), false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(got) != want {
+		t.Fatalf("pointer %+v = (%t, %q), want (true, %q)", p, ok, got, want)
+	}
+}
+
+func TestV1PanePixelMouseSetReportsUnknownAndEncodesSGRCells(t *testing.T) {
+	pane := v1PixelPane(t)
+	v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004h\x1b[?1016$p\x1b[?1003$p\x1b[?1006$p\x1b[?2004$p",
+		"\x1b[?1016;0$y\x1b[?1003;1$y\x1b[?1006;1$y\x1b[?2004;1$y")
+	v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseAnyMotion, MouseEncoding: screen.EncodingSGR, BracketedPaste: true})
+	v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 7.4, Y: 5.6}, "\x1b[<0;8;6M")
+	v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 7.9, Y: 5.9}, "")
+	v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 8, Y: 5}, "\x1b[<35;9;6M")
+	v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonLeft, X: 8, Y: 5}, "\x1b[<0;9;6m")
+}
+
+func TestV1PanePixelMouseOnlyAndClearLeaveSelectedEncodingIntact(t *testing.T) {
+	pane := v1PixelPane(t)
+	v1PixelFeed(t, pane, "\x1b[?1003;1016h\x1b[?1016$p", "\x1b[?1016;0$y")
+	v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseAnyMotion, MouseEncoding: screen.EncodingX10})
+	v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5}, "\x1b[M &&")
+	v1PixelFeed(t, pane, "\x1b[?1006;1016h\x1b[?1016$p\x1b[?1006$p", "\x1b[?1016;0$y\x1b[?1006;1$y")
+	v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseAnyMotion, MouseEncoding: screen.EncodingSGR})
+	v1PixelFeed(t, pane, "\x1b[?1016l\x1b[?1016$p", "\x1b[?1016;0$y")
+	v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseAnyMotion, MouseEncoding: screen.EncodingSGR})
+	v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 7.4, Y: 5.6}, "\x1b[<0;8;6M")
+	v1PixelFeed(t, pane, "\x1b[?1016h\x1b[?1016$p", "\x1b[?1016;0$y")
+	v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 8, Y: 5}, "\x1b[<35;9;6M")
+}
+
+func TestV1PanePixelMouseSaveAndRestoreKeep1016Unknown(t *testing.T) {
+	t.Run("SavedSetRestoredAfterClear", func(t *testing.T) {
+		pane := v1PixelPane(t)
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004h\x1b[?1003;1006;1016;2004s", "")
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004l\x1b[?1016$p\x1b[?1006$p\x1b[?2004$p",
+			"\x1b[?1016;0$y\x1b[?1006;2$y\x1b[?2004;2$y")
+		v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseOff, MouseEncoding: screen.EncodingX10})
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 5, Y: 5}, "")
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004r\x1b[?1016$p\x1b[?1006$p\x1b[?2004$p",
+			"\x1b[?1016;0$y\x1b[?1006;1$y\x1b[?2004;1$y")
+		v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseAnyMotion, MouseEncoding: screen.EncodingSGR, BracketedPaste: true})
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 7.4, Y: 5.6}, "\x1b[<0;8;6M")
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 7.9, Y: 5.9}, "")
+	})
+	t.Run("SavedDefaultsRestoredAfterSet", func(t *testing.T) {
+		pane := v1PixelPane(t)
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004s", "")
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004h", "")
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004r\x1b[?1016$p\x1b[?1006$p\x1b[?2004$p",
+			"\x1b[?1016;0$y\x1b[?1006;2$y\x1b[?2004;2$y")
+		v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseOff, MouseEncoding: screen.EncodingX10})
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 7.4, Y: 5.6}, "")
+	})
+}
+
+func TestV1PanePixelMouseSuppressionSurvivesResets(t *testing.T) {
+	t.Run("RISRestoresDefaultsThenSetStillSuppressed", func(t *testing.T) {
+		pane := v1PixelPane(t)
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004h\x1b[?1016$p", "\x1b[?1016;0$y")
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 7.4, Y: 5.6}, "\x1b[<0;8;6M")
+		v1PixelFeed(t, pane, "\x1bc", "")
+		v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseOff, MouseEncoding: screen.EncodingX10})
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004h\x1b[?1016$p\x1b[?1006$p\x1b[?2004$p",
+			"\x1b[?1016;0$y\x1b[?1006;1$y\x1b[?2004;1$y")
+		v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseAnyMotion, MouseEncoding: screen.EncodingSGR, BracketedPaste: true})
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 7.4, Y: 5.6}, "\x1b[<0;8;6M")
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 7.9, Y: 5.9}, "")
+	})
+	t.Run("DECSTRSoftResetKeepsModesAndSuppression", func(t *testing.T) {
+		pane := v1PixelPane(t)
+		v1PixelFeed(t, pane, "\x1b[?1003;1006;1016;2004h", "")
+		v1PixelFeed(t, pane, "\x1b[!p", "")
+		v1PixelModes(t, pane, screen.Modes{MouseReporting: screen.MouseAnyMotion, MouseEncoding: screen.EncodingSGR, BracketedPaste: true})
+		v1PixelFeed(t, pane, "\x1b[?1016h\x1b[?1016$p", "\x1b[?1016;0$y")
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 7.4, Y: 5.6}, "\x1b[<0;8;6M")
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 7.9, Y: 5.9}, "")
+		v1PixelPointer(t, pane, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 8, Y: 5}, "\x1b[<35;9;6M")
+	})
+}

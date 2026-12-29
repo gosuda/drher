@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -22,8 +23,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var ptyStabilizeInspect = flag.Bool("drher-pty-inspect", false, "report PTY child state and exit")
+
 func TestPTYStabilizeHelper(t *testing.T) {
 	mode := os.Getenv("DRHER_PTY_STABILIZE_HELPER")
+	if mode == "" && *ptyStabilizeInspect {
+		mode = "inspect"
+	}
 	if mode == "" {
 		return
 	}
@@ -140,6 +146,72 @@ func TestStartConfigAppliesDirSizeAndEnv(t *testing.T) {
 	checkInspectOutput(t, outB, [3]string{dirB, "91x29", ""})
 }
 
+func TestStartConfigEmptyEnvAppliesDirAndSizeWithoutInheriting(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRHER_PARENT_MARKER", "inherited-marker")
+
+	dir := t.TempDir()
+	sess, err := StartConfig(Config{
+		Name: exe,
+		Args: []string{"-test.run=^TestPTYStabilizeHelper$", "-drher-pty-inspect"},
+		Dir:  dir,
+		Env:  []string{},
+		Cols: 77,
+		Rows: 21,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestPTY(t, sess)
+
+	out := readAllPTY(t, sess)
+	checkInspectOutput(t, out, [3]string{dir, "77x21", ""})
+}
+
+func TestStartDistinguishesNilFromEmptyEnv(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRHER_PARENT_MARKER", "inherited-marker")
+	args := []string{"-test.run=^TestPTYStabilizeHelper$", "-drher-pty-inspect"}
+
+	sessNil, err := Start(exe, args, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestPTY(t, sessNil)
+
+	sessEmpty, err := Start(exe, args, []string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestPTY(t, sessEmpty)
+
+	outNil := readAllPTY(t, sessNil)
+	outEmpty := readAllPTY(t, sessEmpty)
+	checkLegacyInspect(t, outNil, wd, "inherited-marker")
+	checkLegacyInspect(t, outEmpty, wd, "")
+}
+
+func checkLegacyInspect(t *testing.T, got string, wantWD string, wantMarker string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("short legacy inspect output %q", got)
+	}
+	if lines[0] != wantWD || lines[2] != wantMarker {
+		t.Fatalf("legacy inspect output = %q, want wd %q marker %q", lines, wantWD, wantMarker)
+	}
+}
+
 func TestStartConfigRejectsInvalidBounds(t *testing.T) {
 	for _, tc := range [][2]uint16{{0, 24}, {80, 0}, {MaxCols + 1, 24}, {80, MaxRows + 1}} {
 		_, err := StartConfig(Config{Name: "/bin/true", Cols: tc[0], Rows: tc[1]})
@@ -223,15 +295,10 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 		t.Fatalf("ready handshake = (%q, %v)", ready, err)
 	}
 
-	sent := holdUntilWaitExpires(t, sess, payload)
+	sent := fillUntilStalled(t, sess, payload)
 
 	if err := os.WriteFile(gatePath, []byte("go"), 0o600); err != nil {
 		t.Fatal(err)
-	}
-	readyCtx, cancelReady := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancelReady()
-	if err := sess.WaitWritable(readyCtx); err != nil {
-		t.Fatalf("WaitWritable after release = %v, want nil", err)
 	}
 	flushRemaining(t, sess, payload[sent:])
 	code, werr := sess.Wait()
@@ -251,50 +318,56 @@ func TestWriteOnceAndWaitWritable(t *testing.T) {
 	}
 }
 
-func holdUntilWaitExpires(t *testing.T, sess *Session, payload []byte) int {
+func fillUntilStalled(t *testing.T, sess *Session, payload []byte) int {
+	t.Helper()
+	watchdog, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sent := floodUntilBlocked(t, sess, payload)
+	for {
+		shortCtx, cancelShort := context.WithTimeout(watchdog, 20*time.Millisecond)
+		waitErr := sess.WaitWritable(shortCtx)
+		shortErr := shortCtx.Err()
+		cancelShort()
+		if err := watchdog.Err(); err != nil {
+			t.Fatalf("PTY did not stay blocked after %d bytes: %v", sent, err)
+		}
+		if waitErr != nil {
+			if !errors.Is(waitErr, context.DeadlineExceeded) || !errors.Is(shortErr, context.DeadlineExceeded) {
+				t.Fatalf("WaitWritable while held = %v, context = %v, want DeadlineExceeded", waitErr, shortErr)
+			}
+			return sent
+		}
+
+		// Linux can move buffered data to the slave after EAGAIN, even while
+		// the child is held. Readiness must let this sole writer refill it.
+		n := floodUntilBlocked(t, sess, payload[sent:])
+		if n == 0 {
+			t.Fatalf("WaitWritable reported ready but WriteOnce blocked without progress after %d bytes", sent)
+		}
+		sent += n
+	}
+}
+
+func floodUntilBlocked(t *testing.T, sess *Session, payload []byte) int {
 	t.Helper()
 	sent := 0
 	for sent < len(payload) {
-		n, blocked, err := sess.WriteOnce(payload[sent : sent+min(4096, len(payload)-sent)])
+		step := min(4096, len(payload)-sent)
+		n, blocked, err := sess.WriteOnce(payload[sent : sent+step])
 		if err != nil {
 			t.Fatal(err)
 		}
 		sent += n
-		if n > 0 {
-			continue
-		}
-		if !blocked {
-			t.Fatal("WriteOnce made zero progress without reporting blocked")
-		}
-		progress := probeHeldWrite(t, sess, payload[sent:sent+1])
-		if progress == 0 {
+		if blocked {
 			return sent
 		}
-		sent += progress
+		if n == 0 {
+			t.Fatal("WriteOnce made zero progress without reporting blocked")
+		}
 	}
-	t.Fatalf("256 KiB payload accepted without sustained block (%d bytes)", sent)
+	t.Fatal("256 KiB payload accepted without sustained backpressure")
 	return sent
-}
-
-func probeHeldWrite(t *testing.T, sess *Session, next []byte) int {
-	t.Helper()
-	waitCtx, cancelWait := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	waitErr := sess.WaitWritable(waitCtx)
-	cancelWait()
-	if waitErr != nil && !errors.Is(waitErr, context.DeadlineExceeded) {
-		t.Fatalf("WaitWritable while held = %v, want DeadlineExceeded", waitErr)
-	}
-	probeN, probeBlocked, probeErr := sess.WriteOnce(next)
-	if probeErr != nil {
-		t.Fatal(probeErr)
-	}
-	if probeN > 0 {
-		return probeN
-	}
-	if !probeBlocked || !errors.Is(waitErr, context.DeadlineExceeded) {
-		t.Fatalf("1-byte WriteOnce while held = (%d, blocked=%v) with WaitWritable err = %v, want blocked with DeadlineExceeded", probeN, probeBlocked, waitErr)
-	}
-	return 0
 }
 
 func flushRemaining(t *testing.T, sess *Session, rest []byte) {

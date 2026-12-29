@@ -1,0 +1,214 @@
+package vt_test
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+type pointerCommitSink struct {
+	data []byte
+}
+
+func (s *pointerCommitSink) accept(b []byte) (int, bool, error) {
+	s.data = append(s.data, b...)
+	return len(b), false, nil
+}
+
+func (s *pointerCommitSink) blocked(b []byte) (int, bool, error) {
+	return 0, true, nil
+}
+
+func pointerCommitPane(t *testing.T) (*vt.PaneAdapter, *pointerCommitSink) {
+	t.Helper()
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 80, Rows: 24}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane.FeedOutput([]byte("\x1b[?1003;1006h"))
+	return pane, &pointerCommitSink{}
+}
+
+func TestPanePointerBlockedMotionResamplesUnionAfterHolderEndsWatch(t *testing.T) {
+	pane, sink := pointerCommitPane(t)
+	ok, err := pane.TryInput(1, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonUnknown, X: 5, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(sink.data) != 0 {
+		t.Fatalf("peer A unencodable press = (%t, %q), want (true, empty)", ok, sink.data)
+	}
+	prev := pane.PointerState()
+	motion := vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 5}
+	ok, err = pane.TryInput(2, motion, sink.blocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok || len(sink.data) != 0 {
+		t.Fatalf("blocked motion = (%t, %q), want (false, empty)", ok, sink.data)
+	}
+	if pane.PointerState() != prev {
+		t.Fatal("blocked motion mutated last-cell pointer state before retry")
+	}
+	if pane.HeldButtons(1) != vt.HeldUnknown {
+		t.Fatalf("blocked motion changed peer A hold to %v", pane.HeldButtons(1))
+	}
+	pane.EndWatch(1)
+	if len(sink.data) != 0 || pane.UnionHeldButtons() != 0 {
+		t.Fatalf("EndWatch emitted %q or left union %v", sink.data, pane.UnionHeldButtons())
+	}
+	ok, err = pane.TryInput(2, motion, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(sink.data) != 0 {
+		t.Fatalf("retry after EndWatch = (%t, %q), want (true, empty)", ok, sink.data)
+	}
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 79, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "\x1b[<35;80;6M" {
+		t.Fatalf("inside motion at clamped cell = (%t, %q), want (true, \\x1b[<35;80;6M)", ok, sink.data)
+	}
+}
+
+func TestPanePointerShortWriteCommitsOnceAndFlushesSuffixOnce(t *testing.T) {
+	pane, sink := pointerCommitPane(t)
+	ok, err := pane.TryInput(1, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonUnknown, X: 5, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(sink.data) != 0 {
+		t.Fatalf("peer A unencodable press = (%t, %q), want (true, empty)", ok, sink.data)
+	}
+	short := func(b []byte) (int, bool, error) {
+		n := min(2, len(b))
+		sink.data = append(sink.data, b[:n]...)
+		return n, false, nil
+	}
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 5}, short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "\x1b[" {
+		t.Fatalf("short-written motion = (%t, %q), want (true, \\x1b[)", ok, sink.data)
+	}
+	if !pane.HasPendingWrites() {
+		t.Fatal("short write left no queued suffix")
+	}
+	if pane.HeldButtons(1) != vt.HeldUnknown {
+		t.Fatalf("short write changed peer A hold to %v", pane.HeldButtons(1))
+	}
+	if err := pane.FlushWrites(sink.blocked); err != nil {
+		t.Fatal(err)
+	}
+	if !pane.HasPendingWrites() || string(sink.data) != "\x1b[" {
+		t.Fatalf("blocked flush left pending=%t bytes=%q, want suffix retained", pane.HasPendingWrites(), sink.data)
+	}
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 79, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "\x1b[<35;80;6M" {
+		t.Fatalf("motion at committed cell after short write = (%t, %q), want one full report", ok, sink.data)
+	}
+	if pane.HasPendingWrites() {
+		t.Fatal("queued suffix remained after probe input flushed it")
+	}
+}
+
+func TestPanePointerRejectedEventWritesNothingAndCommitsNothing(t *testing.T) {
+	pane, sink := pointerCommitPane(t)
+	prev := pane.PointerState()
+	_, err := pane.TryInput(1, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 70000, Y: 5}, sink.accept)
+	if !errors.Is(err, vt.ErrInputPoint) {
+		t.Fatalf("out-of-range pointer press error = %v, want %v", err, vt.ErrInputPoint)
+	}
+	if len(sink.data) != 0 {
+		t.Fatalf("rejected event wrote %q, want empty", sink.data)
+	}
+	if pane.PointerState() != prev {
+		t.Fatal("rejected event mutated last-cell pointer state")
+	}
+	if pane.HeldButtons(1) != 0 || pane.UnionHeldButtons() != 0 {
+		t.Fatalf("rejected event left holds %v/%v", pane.HeldButtons(1), pane.UnionHeldButtons())
+	}
+	ok, err := pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 79, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "\x1b[<35;80;6M" {
+		t.Fatalf("motion after rejection = (%t, %q), want (true, \\x1b[<35;80;6M)", ok, sink.data)
+	}
+}
+
+func TestPanePointerUnknownReleaseIsSilentClearsHoldAndAdvancesCell(t *testing.T) {
+	pane, sink := pointerCommitPane(t)
+	ok, err := pane.TryInput(1, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonUnknown, X: 5, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(sink.data) != 0 {
+		t.Fatalf("peer A unencodable press = (%t, %q), want (true, empty)", ok, sink.data)
+	}
+	ok, err = pane.TryInput(1, vt.Pointer{Action: vt.PointerRelease, Button: vt.ButtonUnknown, X: 6, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(sink.data) != 0 {
+		t.Fatalf("peer A unencodable release = (%t, %q), want (true, empty)", ok, sink.data)
+	}
+	if pane.HeldButtons(1) != 0 {
+		t.Fatalf("silent release left peer A hold %v", pane.HeldButtons(1))
+	}
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 6, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(sink.data) != 0 {
+		t.Fatalf("motion to release cell = (%t, %q), want silent", ok, sink.data)
+	}
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.NoButton, X: 90, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(sink.data) != 0 {
+		t.Fatalf("outside motion after silent release = (%t, %q), want silent", ok, sink.data)
+	}
+}
+
+func TestPanePointerEndWatchPreservesOtherPeerHoldWithoutReleaseBytes(t *testing.T) {
+	pane, sink := pointerCommitPane(t)
+	ok, err := pane.TryInput(1, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonUnknown, X: 5, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || len(sink.data) != 0 {
+		t.Fatalf("peer A unencodable press = (%t, %q), want (true, empty)", ok, sink.data)
+	}
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerPress, Button: vt.ButtonLeft, X: 6, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "\x1b[<0;7;6M" {
+		t.Fatalf("peer B left press = (%t, %q), want (true, \\x1b[<0;7;6M)", ok, sink.data)
+	}
+	sink.data = nil
+	pane.EndWatch(1)
+	if len(sink.data) != 0 {
+		t.Fatalf("EndWatch emitted %q, want no synthetic release", sink.data)
+	}
+	if pane.HeldButtons(1) != 0 || pane.HeldButtons(2) != vt.HeldLeft {
+		t.Fatalf("EndWatch holds = %v/%v, want 0/%v", pane.HeldButtons(1), pane.HeldButtons(2), vt.HeldLeft)
+	}
+	ok, err = pane.TryInput(2, vt.Pointer{Action: vt.PointerMotion, Button: vt.ButtonLeft, X: 90, Y: 5}, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "\x1b[<32;80;6M" {
+		t.Fatalf("peer B outside drag after EndWatch = (%t, %q), want (true, \\x1b[<32;80;6M)", ok, sink.data)
+	}
+}
