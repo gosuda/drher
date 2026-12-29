@@ -1,0 +1,188 @@
+package wire
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"slices"
+	"testing"
+)
+
+type completionFeed struct {
+	data    []byte
+	off     int
+	calls   int
+	perRead int
+	errAt   int
+	shot    error
+}
+
+func (r *completionFeed) Read(p []byte) (int, error) {
+	call := r.calls
+	r.calls++
+	if r.off >= len(r.data) {
+		return 0, io.EOF
+	}
+	limit := len(p)
+	if r.perRead > 0 && limit > r.perRead {
+		limit = r.perRead
+	}
+	n := copy(p[:limit], r.data[r.off:])
+	r.off += n
+	if call == r.errAt {
+		return n, r.shot
+	}
+	return n, nil
+}
+
+func completionWatchFrames(t *testing.T, sel Selected) ([]byte, []byte) {
+	t.Helper()
+	first, err := AppendWatch(nil, sel, 1, 1)
+	if err != nil {
+		t.Fatalf("AppendWatch request 1: %v", err)
+	}
+	second, err := AppendWatch(nil, sel, 2, 1)
+	if err != nil {
+		t.Fatalf("AppendWatch request 2: %v", err)
+	}
+	if len(first) != 32 || len(second) != 32 {
+		t.Fatalf("Watch lengths = %d and %d, want 32 each", len(first), len(second))
+	}
+	return first, second
+}
+
+type completionOutcome struct {
+	frames [][]byte
+	err    error
+	reply  []byte
+	sent   bool
+}
+
+func driveCompletionLoop(rd *Reader, sel Selected) completionOutcome {
+	var frames [][]byte
+	var lastReq uint64
+	for {
+		_, frame, err := rd.NextChecked(sel, Client, func(h Header) error {
+			if err := CheckRequestOrder(lastReq, h.Request); err != nil {
+				return err
+			}
+			lastReq = h.Request
+			return nil
+		})
+		if errors.Is(err, ErrEpoch) {
+			continue
+		}
+		if err != nil {
+			reply, sent := AppendFatalReply(nil, sel, Host, err)
+			return completionOutcome{frames: frames, err: err, reply: reply, sent: sent}
+		}
+		frames = append(frames, append([]byte(nil), frame...))
+	}
+}
+
+func assertCompletionShutdown(t *testing.T, outcome completionOutcome, want [][]byte, wantErr error) {
+	t.Helper()
+	if !errors.Is(outcome.err, wantErr) {
+		t.Fatalf("caller stop error = %v, want %v", outcome.err, wantErr)
+	}
+	if outcome.sent || len(outcome.reply) != 0 {
+		t.Fatalf("caller sent %d reply bytes after transport end, want none", len(outcome.reply))
+	}
+	if len(outcome.frames) != len(want) {
+		t.Fatalf("caller dispatched %d frames, want %d", len(outcome.frames), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(outcome.frames[i], want[i]) {
+			t.Fatalf("dispatched frame %d mismatch", i)
+		}
+	}
+}
+
+func TestCompletionControlTwoRequestsEndCleanlyAtEOF(t *testing.T) {
+	sel := sessionSel()
+	first, second := completionWatchFrames(t, sel)
+	feed := &completionFeed{data: append(slices.Clone(first), second...), errAt: -1}
+	outcome := driveCompletionLoop(NewReader(feed), sel)
+	assertCompletionShutdown(t, outcome, [][]byte{first, second}, io.EOF)
+	if feed.calls != 7 {
+		t.Fatalf("clean control reads = %d, want 7", feed.calls)
+	}
+}
+
+func TestDeferredErrorWithFinalByteOfSecondFrameStopsCallerWithoutReply(t *testing.T) {
+	sel := sessionSel()
+	first, second := completionWatchFrames(t, sel)
+	boom := errors.New("transport reset")
+	feed := &completionFeed{data: append(slices.Clone(first), second...), errAt: 5, shot: boom}
+	rd := NewReader(feed)
+	outcome := driveCompletionLoop(rd, sel)
+	assertCompletionShutdown(t, outcome, [][]byte{first, second}, boom)
+	if !errors.Is(rd.PendingErr(), boom) {
+		t.Fatalf("PendingErr() = %v, want boom", rd.PendingErr())
+	}
+	if feed.calls != 6 {
+		t.Fatalf("reads after final-byte error = %d, want 6 without a seventh read", feed.calls)
+	}
+}
+
+func TestDeferredErrorBeforeFinalByteOfSecondFrameYieldsNoFrame(t *testing.T) {
+	sel := sessionSel()
+	first, second := completionWatchFrames(t, sel)
+	boom := errors.New("transport reset")
+	for _, errAt := range []int{3, 4} {
+		feed := &completionFeed{data: append(slices.Clone(first), second...), errAt: errAt, shot: boom}
+		rd := NewReader(feed)
+		outcome := driveCompletionLoop(rd, sel)
+		assertCompletionShutdown(t, outcome, [][]byte{first}, boom)
+		if feed.calls != errAt+1 {
+			t.Fatalf("errAt=%d: reads = %d, want %d", errAt, feed.calls, errAt+1)
+		}
+	}
+}
+
+func TestCoalescedFramesYieldBeforeDeferredErrorInOneRead(t *testing.T) {
+	sel := sessionSel()
+	first, second := completionWatchFrames(t, sel)
+	boom := errors.New("transport reset")
+	feed := &completionFeed{data: append(slices.Clone(first), second...), errAt: 0, shot: boom}
+	rd := NewReader(feed)
+	rd.EnableReadAhead()
+	outcome := driveCompletionLoop(rd, sel)
+	assertCompletionShutdown(t, outcome, [][]byte{first, second}, boom)
+	if !errors.Is(rd.PendingErr(), boom) {
+		t.Fatalf("PendingErr() = %v, want boom", rd.PendingErr())
+	}
+	if feed.calls != 1 {
+		t.Fatalf("coalesced reads = %d, want 1", feed.calls)
+	}
+}
+
+func TestCoalescedFramesYieldBeforeDeferredEOFInOneRead(t *testing.T) {
+	sel := sessionSel()
+	first, second := completionWatchFrames(t, sel)
+	feed := &completionFeed{data: append(slices.Clone(first), second...), errAt: 0, shot: io.EOF}
+	rd := NewReader(feed)
+	rd.EnableReadAhead()
+	outcome := driveCompletionLoop(rd, sel)
+	assertCompletionShutdown(t, outcome, [][]byte{first, second}, io.EOF)
+	if feed.calls != 1 {
+		t.Fatalf("coalesced reads = %d, want 1", feed.calls)
+	}
+}
+
+func TestDeferredErrorMidSecondFrameAfterFirstInReadAhead(t *testing.T) {
+	sel := sessionSel()
+	first, second := completionWatchFrames(t, sel)
+	boom := errors.New("transport reset")
+	feed := &completionFeed{data: append(slices.Clone(first), second...), perRead: 20, errAt: 1, shot: boom}
+	rd := NewReader(feed)
+	rd.EnableReadAhead()
+	outcome := driveCompletionLoop(rd, sel)
+	assertCompletionShutdown(t, outcome, [][]byte{first}, boom)
+	if !errors.Is(rd.PendingErr(), boom) {
+		t.Fatalf("PendingErr() = %v, want boom", rd.PendingErr())
+	}
+	if feed.calls != 2 {
+		t.Fatalf("reads = %d, want 2", feed.calls)
+	}
+}

@@ -1,0 +1,159 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+func TestPaneHistoryByteBudgetSurvivesReflow(t *testing.T) {
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 80, Rows: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := newTerm(t, 80, 1)
+	feedNumberedLines(pane, plain, vt.MaxHistoryRows+1)
+	paneRows := inspect(t, pane.Terminal()).History
+	plainRows := inspect(t, plain).History
+	checkBudgetSuffix(t, paneRows, plainRows)
+	checkHistoryBounds(t, pane.Terminal(), 1, vt.MaxHistoryRows+1)
+	if len(paneRows) != vt.MaxHistoryRows {
+		t.Fatalf("80-column pane history = %d rows, want row limit %d", len(paneRows), vt.MaxHistoryRows)
+	}
+	if got := historyLineText(paneRows[0]); got != "00001" {
+		t.Fatalf("80-column pane first history row = %q, want %q", got, "00001")
+	}
+	if got := historyLineText(paneRows[len(paneRows)-1]); got != "10000" {
+		t.Fatalf("80-column pane last history row = %q, want %q", got, "10000")
+	}
+	resizePaneAndPlain(t, pane, plain, screen.Size{Columns: 200, Rows: 1})
+	paneRows = inspect(t, pane.Terminal()).History
+	plainRows = inspect(t, plain).History
+	checkBudgetSuffix(t, paneRows, plainRows)
+	wantWide := vt.PaneHistoryBytes / (3 + 17*200 + 5)
+	if len(paneRows) != wantWide {
+		t.Fatalf("200-column pane history after reflow = %d rows, want %d", len(paneRows), wantWide)
+	}
+	checkHistoryBounds(t, pane.Terminal(), 0, uint64(len(paneRows)))
+	if got := historyLineText(paneRows[0]); got != "05079" {
+		t.Fatalf("200-column pane first history row after reflow = %q, want %q", got, "05079")
+	}
+	if got := historyLineText(paneRows[len(paneRows)-1]); got != "10000" {
+		t.Fatalf("200-column pane last history row after reflow = %q, want %q", got, "10000")
+	}
+	if len(plainRows) != vt.MaxHistoryRows {
+		t.Fatalf("standalone history after reflow = %d rows, want %d", len(plainRows), vt.MaxHistoryRows)
+	}
+	if historyCost(plainRows) <= vt.PaneHistoryBytes {
+		t.Fatalf("standalone history after reflow costs %d, want over the pane byte budget %d", historyCost(plainRows), vt.PaneHistoryBytes)
+	}
+	resizePaneAndPlain(t, pane, plain, screen.Size{Columns: 80, Rows: 1})
+	paneRows = inspect(t, pane.Terminal()).History
+	plainRows = inspect(t, plain).History
+	if !sameHistory(paneRows, plainRows[len(plainRows)-wantWide:]) {
+		t.Fatalf("pane history after narrowing = %d rows, want newest %d standalone rows", len(paneRows), wantWide)
+	}
+	checkHistoryBounds(t, pane.Terminal(), 0, uint64(len(paneRows)))
+	if got := historyLineText(paneRows[0]); got != "05079" {
+		t.Fatalf("pane first history row after narrowing = %q, want %q", got, "05079")
+	}
+	if got := historyLineText(paneRows[len(paneRows)-1]); got != "10000" {
+		t.Fatalf("pane last history row after narrowing = %q, want %q", got, "10000")
+	}
+	if historyCost(paneRows) > vt.PaneHistoryBytes {
+		t.Fatalf("pane history after narrowing costs %d, want at most %d", historyCost(paneRows), vt.PaneHistoryBytes)
+	}
+}
+
+func feedNumberedLines(pane *vt.PaneAdapter, plain *vt.Terminal, lines int) {
+	var buf [7]byte
+	buf[5] = '\r'
+	buf[6] = '\n'
+	digits := "0123456789"
+	for line := range lines {
+		n := line
+		for d := 4; d >= 0; d-- {
+			buf[d] = digits[n%10]
+			n /= 10
+		}
+		pane.FeedOutput(buf[:])
+		plain.Feed(buf[:])
+	}
+}
+
+func resizePaneAndPlain(t *testing.T, pane *vt.PaneAdapter, plain *vt.Terminal, size screen.Size) {
+	t.Helper()
+	if err := pane.Terminal().Resize(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.Resize(size); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkHistoryBounds(t *testing.T, term *vt.Terminal, wantFirst, wantEnd uint64) {
+	t.Helper()
+	_, first, end := term.HistoryBounds()
+	if first != wantFirst || end != wantEnd {
+		t.Fatalf("history bounds = [%d, %d), want [%d, %d)", first, end, wantFirst, wantEnd)
+	}
+}
+
+func historyCost(rows []vt.HistoryRow) int {
+	total := 0
+	for _, row := range rows {
+		total += 3
+		for _, cell := range row.Cells {
+			total += 17 + len(cell.Cluster)
+		}
+	}
+	return total
+}
+
+func budgetSuffixRows(rows []vt.HistoryRow, budget int) []vt.HistoryRow {
+	first := len(rows)
+	cost := 0
+	cells := 0
+	for i := len(rows) - 1; i >= 0; i-- {
+		rowCost := historyCost(rows[i : i+1])
+		if len(rows)-i > vt.MaxHistoryRows || cells+len(rows[i].Cells) > vt.MaxHistoryCells || cost+rowCost > budget {
+			break
+		}
+		cost += rowCost
+		cells += len(rows[i].Cells)
+		first = i
+	}
+	return rows[first:]
+}
+
+func checkBudgetSuffix(t *testing.T, paneRows []vt.HistoryRow, plainRows []vt.HistoryRow) {
+	t.Helper()
+	want := budgetSuffixRows(plainRows, vt.PaneHistoryBytes)
+	if !sameHistory(paneRows, want) {
+		t.Fatalf("pane history = %d rows costing %d, want newest %d rows costing %d", len(paneRows), historyCost(paneRows), len(want), historyCost(want))
+	}
+	cost := historyCost(want)
+	if len(want) < len(plainRows) && len(want) < vt.MaxHistoryRows {
+		older := plainRows[len(plainRows)-len(want)-1]
+		if cost+historyCost([]vt.HistoryRow{older}) <= vt.PaneHistoryBytes {
+			t.Fatalf("pane history stopped at %d bytes, want the older row costing %d included", cost, historyCost([]vt.HistoryRow{older}))
+		}
+	}
+}
+
+func historyLineText(row vt.HistoryRow) string {
+	text := ""
+	for _, cell := range row.Cells {
+		if cell.Cluster == "" {
+			text += " "
+		} else {
+			text += cell.Cluster
+		}
+	}
+	end := len(text)
+	for end > 0 && text[end-1] == ' ' {
+		end--
+	}
+	return text[:end]
+}

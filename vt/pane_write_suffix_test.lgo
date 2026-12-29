@@ -1,0 +1,110 @@
+package vt_test
+
+import (
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+type paneSuffixSink struct {
+	data []byte
+}
+
+func (s *paneSuffixSink) accept(b []byte) (int, bool, error) {
+	s.data = append(s.data, b...)
+	return len(b), false, nil
+}
+
+func (s *paneSuffixSink) blocked(b []byte) (int, bool, error) {
+	return 0, true, nil
+}
+
+func (s *paneSuffixSink) writeOneByte(b []byte) (int, bool, error) {
+	n := min(1, len(b))
+	s.data = append(s.data, b[:n]...)
+	return n, false, nil
+}
+
+func newPaneSuffixPane(t *testing.T) (*vt.PaneAdapter, *paneSuffixSink) {
+	t.Helper()
+	pane, err := vt.NewPaneAdapter(screen.Size{Columns: 80, Rows: 24}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pane, &paneSuffixSink{}
+}
+
+func TestPanePartialArrowSuffixFrozenAcrossCursorModeChange(t *testing.T) {
+	pane, sink := newPaneSuffixPane(t)
+	pane.FeedOutput([]byte("\x1b[?1h"))
+	arrowUp := vt.KeyEvent{Key: vt.KeyArrowUp, Action: vt.KeyPress}
+	ok, err := pane.TryInput(1, arrowUp, sink.writeOneByte)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "\x1b" {
+		t.Fatalf("short-written arrow = (%t, %q), want (true, \\x1b)", ok, sink.data)
+	}
+	if !pane.HasPendingWrites() {
+		t.Fatal("short write left no queued suffix")
+	}
+	if err := pane.FlushWrites(sink.blocked); err != nil {
+		t.Fatal(err)
+	}
+	if !pane.HasPendingWrites() || string(sink.data) != "\x1b" {
+		t.Fatalf("blocked flush left pending=%t bytes=%q, want suffix retained", pane.HasPendingWrites(), sink.data)
+	}
+	pane.FeedOutput([]byte("\x1b[5n"))
+	if pane.PendingReplyBytes() != 4 {
+		t.Fatalf("queued reply pending = %d, want 4", pane.PendingReplyBytes())
+	}
+	pane.FeedOutput([]byte("\x1b[?1l"))
+	ok, err = pane.TryInput(1, arrowUp, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "\x1bOA\x1b[0n\x1b[A"
+	if !ok || string(sink.data) != want {
+		t.Fatalf("arrow after mode change = (%t, %q), want (true, %q)", ok, sink.data, want)
+	}
+	if pane.HasPendingWrites() {
+		t.Fatal("queued suffix or reply remained after mode-change probe input")
+	}
+	if err := pane.FlushWrites(sink.accept); err != nil {
+		t.Fatal(err)
+	}
+	if string(sink.data) != want {
+		t.Fatalf("extra flush changed delivered bytes to %q, want %q", sink.data, want)
+	}
+}
+
+func TestPaneZeroProgressArrowReencodesUnderNewCursorModeOnRetry(t *testing.T) {
+	pane, sink := newPaneSuffixPane(t)
+	pane.FeedOutput([]byte("\x1b[?1h"))
+	arrowUp := vt.KeyEvent{Key: vt.KeyArrowUp, Action: vt.KeyPress}
+	ok, err := pane.TryInput(1, arrowUp, sink.blocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok || len(sink.data) != 0 || pane.HasPendingWrites() {
+		t.Fatalf("zero-progress arrow = (%t, %q, pending=%t), want (false, empty, false)", ok, sink.data, pane.HasPendingWrites())
+	}
+	pane.FeedOutput([]byte("\x1b[?1l"))
+	ok, err = pane.TryInput(1, arrowUp, sink.accept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || string(sink.data) != "\x1b[A" {
+		t.Fatalf("retry arrow after mode change = (%t, %q), want (true, \\x1b[A)", ok, sink.data)
+	}
+	if pane.HasPendingWrites() {
+		t.Fatal("zero-progress retry left queued writes")
+	}
+	if err := pane.FlushWrites(sink.accept); err != nil {
+		t.Fatal(err)
+	}
+	if string(sink.data) != "\x1b[A" {
+		t.Fatalf("extra flush changed delivered bytes to %q, want %q", sink.data, "\x1b[A")
+	}
+}

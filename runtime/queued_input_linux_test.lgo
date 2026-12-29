@@ -1,0 +1,518 @@
+//go:build linux
+
+package runtime
+
+import (
+	"bytes"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/vt"
+	"github.com/gosuda/drher/wire"
+)
+
+type queuedPaneFixture struct {
+	t       *testing.T
+	host    *Host
+	lp      *livePane
+	conn    *connEpoch
+	sel     wire.Selected
+	watchID uint64
+}
+
+func queuedUnixConn(t *testing.T) *net.UnixConn {
+	t.Helper()
+	addr := &net.UnixAddr{Net: "unix", Name: ""}
+	ln, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("close listener: %v", err)
+		}
+	})
+	peer, err := net.DialUnix("unix", nil, ln.Addr().(*net.UnixAddr))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := peer.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("close peer: %v", err)
+		}
+	})
+	conn, err := ln.AcceptUnix()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("close connection: %v", err)
+		}
+	})
+	return conn
+}
+
+func setupQueuedPane(t *testing.T) *queuedPaneFixture {
+	t.Helper()
+	dir := t.TempDir()
+	host, err := NewHost(Config{RuntimeDir: dir, DefaultShell: "/bin/sh"})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	size := session.Size{Columns: 80, Rows: 24}
+	epoch, err := host.inst.Epoch(size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prep, plan := epoch.Prepare(session.Open{Layout: 1, Folder: dir, Resolved: dir, Start: session.Start{Size: size}}, 0)
+	if prep.Refusal != 0 || len(plan.Launches) != 1 {
+		t.Fatalf("prepare: refusal=%v launches=%d", prep.Refusal, len(plan.Launches))
+	}
+	lp, err := host.spawnLivePane(plan.Launches[0])
+	if err != nil {
+		t.Fatalf("spawnLivePane: %v", err)
+	}
+	t.Cleanup(func() {
+		lp.closePTY()
+	})
+	if step := host.inst.Commit(plan, 0); step.Refusal != 0 {
+		t.Fatalf("commit: %v", step.Refusal)
+	}
+	sel := wire.Selected{Version: 1, Limits: wire.MaxLimits, Epoch: 1}
+	outMu := &sync.Mutex{}
+	c := &connEpoch{
+		host:      host,
+		conn:      queuedUnixConn(t),
+		peerID:    1,
+		selected:  sel,
+		leaseBusy: make(map[session.ID]bool),
+		outMu:     outMu,
+		outCond:   sync.NewCond(outMu),
+	}
+	f := &queuedPaneFixture{t: t, host: host, lp: lp, conn: c, sel: sel, watchID: 7}
+	host.mu.Lock()
+	host.panes[lp.id] = lp
+	lp.watches[c] = &watchSub{conn: c, watchID: f.watchID, hasAck: true}
+	host.mu.Unlock()
+	f.drainEcho()
+	return f
+}
+
+func (f *queuedPaneFixture) readAvailable(wait time.Duration) string {
+	if err := f.lp.pty.SetReadDeadline(time.Now().Add(wait)); err != nil {
+		f.t.Fatalf("SetReadDeadline: %v", err)
+	}
+	var acc []byte
+	buf := make([]byte, 4096)
+	for {
+		n, err := f.lp.pty.Read(buf)
+		if err != nil {
+			break
+		}
+		acc = append(acc, buf[:n]...)
+	}
+	if err := f.lp.pty.SetReadDeadline(time.Time{}); err != nil {
+		f.t.Fatalf("clear read deadline: %v", err)
+	}
+	return string(acc)
+}
+
+func (f *queuedPaneFixture) drainEcho() string {
+	var acc []byte
+	quiet := 0
+	for range 100 {
+		chunk := f.readAvailable(100 * time.Millisecond)
+		acc = append(acc, chunk...)
+		if chunk == "" {
+			quiet++
+			if quiet >= 2 {
+				break
+			}
+			continue
+		}
+		quiet = 0
+	}
+	return string(acc)
+}
+
+func (f *queuedPaneFixture) collectEcho(want string) string {
+	var acc []byte
+	for range 50 {
+		acc = append(acc, f.readAvailable(100*time.Millisecond)...)
+		if strings.Contains(string(acc), want) {
+			acc = append(acc, f.drainEcho()...)
+			return string(acc)
+		}
+	}
+	return string(acc)
+}
+
+// A PTY with ECHOCTL echoes ESC as "^[". The payloads in this file contain
+// no "^[", so unfolding that notation recovers the exact bytes the pane
+// received whether or not the line discipline has ECHOCTL set.
+func (f *queuedPaneFixture) collectEchoExpanded(want string) string {
+	f.t.Helper()
+	var acc []byte
+	for range 50 {
+		acc = append(acc, f.readAvailable(100*time.Millisecond)...)
+		if strings.Contains(expandEchoCtl(string(acc)), want) {
+			acc = append(acc, f.drainEcho()...)
+			return expandEchoCtl(string(acc))
+		}
+	}
+	return expandEchoCtl(string(acc))
+}
+
+func expandEchoCtl(s string) string {
+	return strings.ReplaceAll(s, "^[", "\x1b")
+}
+
+func (f *queuedPaneFixture) seedBlocker(payload string) {
+	f.t.Helper()
+	f.host.mu.Lock()
+	defer f.host.mu.Unlock()
+	f.lp.inputQ = append(f.lp.inputQ, pendingInput{
+		conn:    f.conn,
+		peerID:  f.conn.peerID,
+		watchID: f.watchID,
+		req:     9001,
+		seq:     f.lp.adapter.ReserveSeq(),
+		ev:      vt.Paste(payload),
+	})
+}
+
+func (f *queuedPaneFixture) admitFrame(frame const []byte) wire.Input {
+	f.t.Helper()
+	rawIn, _, err := wire.DecodeInput(frame, f.sel)
+	if err != nil {
+		f.t.Fatalf("decode borrowed frame: %v", err)
+	}
+	if err := f.conn.handleInput(frame); err != nil {
+		f.t.Fatalf("handleInput: %v", err)
+	}
+	return rawIn
+}
+
+func (f *queuedPaneFixture) queueLen() int {
+	f.host.mu.Lock()
+	defer f.host.mu.Unlock()
+	return len(f.lp.inputQ)
+}
+
+func (f *queuedPaneFixture) drainQueue() {
+	f.host.mu.Lock()
+	f.lp.drainWriteQueueLocked()
+	f.host.mu.Unlock()
+}
+
+func (f *queuedPaneFixture) drainOneQueuedInput() {
+	f.t.Helper()
+	f.host.mu.Lock()
+	if len(f.lp.inputQ) == 0 {
+		f.host.mu.Unlock()
+		f.t.Fatal("drain one queued input: input queue is empty")
+	}
+	if !f.lp.drainFrontQueuedInputLocked(f.lp.inputQ[0]) {
+		f.host.mu.Unlock()
+		f.t.Fatal("drain one queued input: front input did not commit")
+	}
+	f.host.mu.Unlock()
+}
+
+func (f *queuedPaneFixture) setBracketedPaste(enabled bool) {
+	f.t.Helper()
+	setting := "\x1b[?2004l"
+	if enabled {
+		setting = "\x1b[?2004h"
+	}
+	f.host.mu.Lock()
+	f.lp.adapter.FeedOutput([]byte(setting))
+	f.host.mu.Unlock()
+	if got := f.lp.adapter.Terminal().InputModes().BracketedPaste; got != enabled {
+		f.t.Fatalf("bracketed paste after feeding %q = %v, want %v", setting, got, enabled)
+	}
+}
+
+func appendInputFrame(t *testing.T, sel wire.Selected, req uint64, in wire.Input) []byte {
+	t.Helper()
+	frame, err := wire.AppendInput(nil, sel, req, in)
+	if err != nil {
+		t.Fatalf("AppendInput(req=%d): %v", req, err)
+	}
+	return frame
+}
+
+func nextClientFrame(t *testing.T, rd *wire.Reader, sel wire.Selected) (const []byte) {
+	t.Helper()
+	_, frame, err := rd.Next(sel, wire.Client)
+	if err != nil {
+		t.Fatalf("Reader.Next: %v", err)
+	}
+	return frame
+}
+
+func TestQueuedPasteSurvivesReaderReuseUntilPaneDrain(t *testing.T) {
+	f := setupQueuedPane(t)
+	seed := "seed-paste-blocker-00"
+	first := "alpha-queued-payload-01"
+	second := "omega-queued-payload-02"
+	frame1 := appendInputFrame(t, f.sel, 1, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 2, Paste: []byte(first)},
+	})
+	frame2 := appendInputFrame(t, f.sel, 2, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 2, Paste: []byte(second)},
+	})
+	rd := wire.NewReader(bytes.NewReader(append(append([]byte{}, frame1...), frame2...)))
+
+	f.seedBlocker(seed)
+	raw1 := f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if got := f.queueLen(); got != 2 {
+		t.Fatalf("queue len after first paste = %d, want 2 (seed + first)", got)
+	}
+	if echoed := f.drainEcho(); strings.Contains(echoed, first) {
+		t.Fatalf("queued first paste reached pane before drain: %q", echoed)
+	}
+
+	raw2 := f.admitFrame(nextClientFrame(t, rd, f.sel))
+	_ = raw2
+	if string(raw1.Event.Paste) != second {
+		t.Fatalf("reader reuse witness failed: borrowed first paste = %q, want %q", string(raw1.Event.Paste), second)
+	}
+	if got := f.queueLen(); got != 3 {
+		t.Fatalf("queue len after second paste = %d, want 3 (seed + first + second)", got)
+	}
+
+	f.drainQueue()
+	want := seed + first + second
+	if got := f.collectEcho(want); !strings.Contains(got, want) {
+		t.Fatalf("pane output after drain = %q, want %q", got, want)
+	}
+	if got := f.queueLen(); got != 0 {
+		t.Fatalf("queue len after drain = %d, want 0", got)
+	}
+}
+
+func TestQueuedKeyTextSurvivesReaderReuseUntilPaneDrain(t *testing.T) {
+	f := setupQueuedPane(t)
+	seed := "seed-key-blocker-0000"
+	text1 := "key-first-text-01"
+	text2 := "key-secnd-text-02"
+	frame1 := appendInputFrame(t, f.sel, 1, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 0, Key: wire.Key{Action: 1, Key: []byte("KeyA"), Text: []byte(text1)}},
+	})
+	frame2 := appendInputFrame(t, f.sel, 2, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 0, Key: wire.Key{Action: 1, Key: []byte("KeyB"), Text: []byte(text2)}},
+	})
+	rd := wire.NewReader(bytes.NewReader(append(append([]byte{}, frame1...), frame2...)))
+
+	f.seedBlocker(seed)
+	raw1 := f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if got := f.queueLen(); got != 2 {
+		t.Fatalf("queue len after first key = %d, want 2 (seed + first)", got)
+	}
+
+	f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if string(raw1.Event.Key.Key) != "KeyB" || string(raw1.Event.Key.Text) != text2 {
+		t.Fatalf("reader reuse witness failed: borrowed first key = %q/%q, want KeyB/%q",
+			string(raw1.Event.Key.Key), string(raw1.Event.Key.Text), text2)
+	}
+
+	f.drainQueue()
+	want := seed + text1 + text2
+	if got := f.collectEcho(want); !strings.Contains(got, want) {
+		t.Fatalf("pane output after drain = %q, want %q", got, want)
+	}
+}
+
+func TestQueuedCommitSurvivesReaderReuseUntilPaneDrain(t *testing.T) {
+	f := setupQueuedPane(t)
+	seed := "seed-commit-blocker0"
+	commit1 := "commit-alpha-payload-01"
+	commit2 := "commit-omega-payload-02"
+	frame1 := appendInputFrame(t, f.sel, 1, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 3, Commit: []byte(commit1)},
+	})
+	frame2 := appendInputFrame(t, f.sel, 2, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 3, Commit: []byte(commit2)},
+	})
+	rd := wire.NewReader(bytes.NewReader(append(append([]byte{}, frame1...), frame2...)))
+
+	f.seedBlocker(seed)
+	raw1 := f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if got := f.queueLen(); got != 2 {
+		t.Fatalf("queue len after first commit = %d, want 2 (seed + first)", got)
+	}
+
+	f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if string(raw1.Event.Commit) != commit2 {
+		t.Fatalf("reader reuse witness failed: borrowed first commit = %q, want %q", string(raw1.Event.Commit), commit2)
+	}
+
+	f.drainQueue()
+	want := seed + commit1 + commit2
+	if got := f.collectEcho(want); !strings.Contains(got, want) {
+		t.Fatalf("pane output after drain = %q, want %q", got, want)
+	}
+}
+
+func TestQueuedPasteCancelledBeforeCommitNeverReachesPane(t *testing.T) {
+	f := setupQueuedPane(t)
+	seed := "seed-cancel-blocker-"
+	cancelled := "cancelled-payload-001"
+	surviving := "surviving-payload-002"
+	frame1 := appendInputFrame(t, f.sel, 1, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 2, Paste: []byte(cancelled)},
+	})
+	frame2 := appendInputFrame(t, f.sel, 2, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 2, Paste: []byte(surviving)},
+	})
+	rd := wire.NewReader(bytes.NewReader(append(append([]byte{}, frame1...), frame2...)))
+
+	f.seedBlocker(seed)
+	f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if got := f.queueLen(); got != 2 {
+		t.Fatalf("queue len after cancelled paste = %d, want 2 (seed + cancelled)", got)
+	}
+
+	f.host.mu.Lock()
+	f.conn.closed = true
+	f.host.mu.Unlock()
+	f.drainQueue()
+	if echoed := f.drainEcho(); strings.Contains(echoed, cancelled) || strings.Contains(echoed, seed) {
+		t.Fatalf("cancelled queued bytes reached pane: %q", echoed)
+	}
+	if got := f.queueLen(); got != 0 {
+		t.Fatalf("queue len after cancelled drain = %d, want 0", got)
+	}
+
+	f.host.mu.Lock()
+	f.conn.closed = false
+	f.host.mu.Unlock()
+	f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if got := f.collectEcho(surviving); !strings.Contains(got, surviving) {
+		t.Fatalf("pane output after surviving paste = %q, want %q", got, surviving)
+	}
+}
+
+func TestShortPaneWriteRemainderCompletesBeforeLaterQueuedPaste(t *testing.T) {
+	f := setupQueuedPane(t)
+	first := "partial-first-payload-01"
+	second := "partial-other-payload-02"
+	frame1 := appendInputFrame(t, f.sel, 1, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 2, Paste: []byte(first)},
+	})
+	frame2 := appendInputFrame(t, f.sel, 2, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 2, Paste: []byte(second)},
+	})
+	rd := wire.NewReader(bytes.NewReader(append(append([]byte{}, frame1...), frame2...)))
+
+	raw1, _, err := wire.DecodeInput(nextClientFrame(t, rd, f.sel), f.sel)
+	if err != nil {
+		t.Fatalf("DecodeInput(first): %v", err)
+	}
+	in1 := wire.CloneInput(raw1)
+	vtEv1, code := convertWireInputEvent(in1.Event, f.sel.Limits.Input)
+	if code != 0 {
+		t.Fatalf("convertWireInputEvent(first) code = %v, want 0", code)
+	}
+	var shortAccepted []byte
+	writeShort := func(data []byte) (int, bool, error) {
+		n := 5
+		if len(data) < n {
+			n = len(data)
+		}
+		shortAccepted = append(shortAccepted, data[:n]...)
+		return n, true, nil
+	}
+	f.host.mu.Lock()
+	seq1 := f.lp.adapter.ReserveSeq()
+	committed, terr := f.lp.adapter.TryInputAtSeq(f.conn.peerID, seq1, vtEv1, writeShort)
+	f.host.mu.Unlock()
+	if terr != nil {
+		t.Fatalf("TryInputAtSeq(first): %v", terr)
+	}
+	if !committed {
+		t.Fatal("short-write first paste reported not committed, want committed with remainder queued")
+	}
+	if string(shortAccepted) != first[:5] {
+		t.Fatalf("short write accepted = %q, want %q", string(shortAccepted), first[:5])
+	}
+
+	frame2Bytes := nextClientFrame(t, rd, f.sel)
+	if string(raw1.Event.Paste) != second {
+		t.Fatalf("reader reuse witness failed: borrowed first paste = %q, want %q", string(raw1.Event.Paste), second)
+	}
+	f.admitFrame(frame2Bytes)
+
+	wantRemainder := first[5:] + second
+	if got := f.collectEcho(wantRemainder); !strings.Contains(got, wantRemainder) {
+		t.Fatalf("pane output for remainder + second = %q, want %q (short-accepted %q)", got, wantRemainder, string(shortAccepted))
+	}
+	if string(shortAccepted)+first[5:] != first {
+		t.Fatalf("short-accepted %q + remainder does not reassemble %q", string(shortAccepted), first)
+	}
+}
+
+func TestQueuedPastesCommitUnderSeparatelySampledPasteModes(t *testing.T) {
+	f := setupQueuedPane(t)
+	seed := "seed-mode-blocker-00"
+	first := "alpha-mode-payload-01"
+	second := "omega-mode-payload-02"
+	if len(first) != len(second) {
+		t.Fatalf("paste lengths differ: first %d, second %d (reader reuse witness needs equal lengths)", len(first), len(second))
+	}
+	frame1 := appendInputFrame(t, f.sel, 1, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 2, Paste: []byte(first)},
+	})
+	frame2 := appendInputFrame(t, f.sel, 2, wire.Input{
+		Pane: uint64(f.lp.id), Watch: f.watchID,
+		Event: wire.Event{Tag: 2, Paste: []byte(second)},
+	})
+	rd := wire.NewReader(bytes.NewReader(append(append([]byte{}, frame1...), frame2...)))
+	f.setBracketedPaste(false)
+	f.seedBlocker(seed)
+	raw1 := f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if got := f.queueLen(); got != 2 {
+		t.Fatalf("queue len after first paste admitted with paste mode off = %d, want 2 (seed + first)", got)
+	}
+	f.drainOneQueuedInput()
+	f.setBracketedPaste(true)
+	f.admitFrame(nextClientFrame(t, rd, f.sel))
+	if string(raw1.Event.Paste) != second {
+		t.Fatalf("reader reuse witness failed: borrowed first paste = %q, want %q", string(raw1.Event.Paste), second)
+	}
+	if got := f.queueLen(); got != 2 {
+		t.Fatalf("queue len after second paste = %d, want 2 (first + second)", got)
+	}
+	f.drainOneQueuedInput()
+	wrappedFirst := "\x1b[200~" + first + "\x1b[201~"
+	if got := f.collectEchoExpanded(wrappedFirst); !strings.Contains(got, wrappedFirst) {
+		t.Fatalf("pane output for first paste committed with paste mode on = %q, want %q", got, wrappedFirst)
+	}
+	f.setBracketedPaste(false)
+	f.drainOneQueuedInput()
+	gotSecond := f.collectEchoExpanded(second)
+	if !strings.Contains(gotSecond, second) || strings.Contains(gotSecond, "\x1b[200~"+second+"\x1b[201~") {
+		t.Fatalf("pane output for second paste committed with paste mode off = %q, want raw %q without paste markers", gotSecond, second)
+	}
+	if got := f.queueLen(); got != 0 {
+		t.Fatalf("queue len after both pastes drained = %d, want 0", got)
+	}
+}

@@ -1,0 +1,113 @@
+//go:build parity && unix
+
+package parity
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const probeChild = `#!/bin/sh
+case "$1" in
+--script) printf 'record\000' ;;
+--pages) printf 'pages\n' ;;
+*) exit 2 ;;
+esac
+cat >/dev/null
+if test "$DRHER_STALL_AFTER_EOF" = yes; then exec sleep 60; fi
+`
+
+func installProbeChild(t *testing.T) context.Context {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(path, []byte(probeChild), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRHER_GHOSTTY_PROBE", path)
+	t.Setenv("DRHER_STALL_AFTER_EOF", "yes")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func scriptRoundTrip(t *testing.T, ctx context.Context) *ScriptProbe {
+	t.Helper()
+	probe, err := OpenScript(ctx, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := probe.Send([]byte("frame")); err != nil {
+		t.Fatalf("send: %v, close: %v", err, probe.Close())
+	}
+	record, err := probe.Record()
+	if err != nil {
+		t.Fatalf("error = %v, close: %v", err, probe.Close())
+	}
+	if record != "record" {
+		t.Fatalf("record = %q, close: %v", record, probe.Close())
+	}
+	return probe
+}
+
+func requireReaped(t *testing.T, err error) {
+	t.Helper()
+	exit, ok := errors.AsType[*exec.ExitError](err)
+	if !ok || exit.ExitCode() != -1 {
+		t.Fatalf("expected a reaped child after cancellation, got %v", err)
+	}
+}
+
+func TestScriptProbeCloseReapsStallingChildAfterEOF(t *testing.T) {
+	ctx := installProbeChild(t)
+	probe := scriptRoundTrip(t, ctx)
+	err := probe.Close()
+	requireReaped(t, err)
+	if ctx.Err() != nil {
+		t.Fatalf("Close needed the outer watchdog: %v", ctx.Err())
+	}
+	t.Setenv("DRHER_STALL_AFTER_EOF", "no")
+	if err := scriptRoundTrip(t, ctx).Close(); err != nil {
+		t.Fatalf("healthy child after stalled probe: %v", err)
+	}
+}
+
+func TestScriptProbeCloseGracefulEOF(t *testing.T) {
+	ctx := installProbeChild(t)
+	t.Setenv("DRHER_STALL_AFTER_EOF", "no")
+	if err := scriptRoundTrip(t, ctx).Close(); err != nil {
+		t.Fatalf("graceful EOF: %v", err)
+	}
+}
+
+func TestScriptProbeCloseParentCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(installProbeChild(t))
+	defer cancel()
+	probe := scriptRoundTrip(t, ctx)
+	cancel()
+	err := probe.Close()
+	requireReaped(t, err)
+}
+
+func TestPageLayoutsLocalDeadline(t *testing.T) {
+	ctx := installProbeChild(t)
+	const query = "7 3 0 0 0 0 0\n"
+	_, err := PageLayouts(ctx, strings.NewReader(query))
+	requireReaped(t, err)
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("local deadline not enforced: child error %v, watchdog %v", err, ctx.Err())
+	}
+	t.Setenv("DRHER_STALL_AFTER_EOF", "no")
+	out, err := PageLayouts(ctx, strings.NewReader(query))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "pages\n" {
+		t.Fatalf("healthy child after page timeout: output %q", out)
+	}
+}

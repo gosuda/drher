@@ -1,0 +1,162 @@
+//go:build linux
+
+package machine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type bareDeadlineSetup struct {
+	program   string
+	modePath  string
+	callsPath string
+	key       ssh.PublicKey
+	ownPath   string
+	userPath  string
+}
+
+func (s *bareDeadlineSetup) writeMode(t *testing.T, mode string) {
+	t.Helper()
+	if err := os.WriteFile(s.modePath, []byte(mode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setupBareDeadline(t *testing.T) *bareDeadlineSetup {
+	t.Helper()
+	dir := t.TempDir()
+	userPath := filepath.Join(dir, "user_known_hosts")
+	if err := os.WriteFile(userPath, []byte("# empty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key := makeTestSSHKey(t, 11)
+	recordPath := filepath.Join(dir, "record")
+	ordinary := "# Host box.example found: line 1\nbox.example " +
+		strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))) + "\n"
+	if err := os.WriteFile(recordPath, []byte(ordinary), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &bareDeadlineSetup{
+		modePath:  filepath.Join(dir, "mode"),
+		callsPath: filepath.Join(dir, "calls"),
+		key:       key,
+		ownPath:   filepath.Join(dir, "own", "known_hosts"),
+		userPath:  userPath,
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$2" >> '%s'
+mode=$(cat '%s')
+case "$2" in
+*":"*)
+	if [ "$mode" = slow ]; then sleep 0.3; fi
+	exit 1
+	;;
+*)
+	if [ "$mode" = slow ]; then sleep 5; fi
+	cat '%s'
+	;;
+esac
+`, s.callsPath, s.modePath, recordPath)
+	s.program = fixture(t, "ssh-keygen", script, 0o700)
+	s.writeMode(t, "miss")
+	return s
+}
+
+type bareBudget struct {
+	origTimeout    time.Duration
+	origLookup     func(ctx context.Context, prog, name string, data []byte) (string, error)
+	calls          int
+	firstRemaining time.Duration
+	freshRemaining time.Duration
+}
+
+func (b *bareBudget) restore() {
+	lookupTimeout = b.origTimeout
+	runHostLookup = b.origLookup
+}
+
+func installBareBudget(t *testing.T) *bareBudget {
+	t.Helper()
+	b := &bareBudget{origTimeout: lookupTimeout, origLookup: runHostLookup}
+	lookupTimeout = 500 * time.Millisecond
+	runHostLookup = func(ctx context.Context, prog, name string, data []byte) (string, error) {
+		if !strings.Contains(name, ":") {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("lookup context missing deadline")
+			}
+			b.calls++
+			if b.calls == 1 {
+				b.firstRemaining = time.Until(deadline)
+			} else {
+				b.freshRemaining = time.Until(deadline)
+			}
+		}
+		return b.origLookup(ctx, prog, name, data)
+	}
+	return b
+}
+
+func assertFirstSharedTimeout(t *testing.T, b *bareBudget, verr error, elapsed time.Duration) {
+	t.Helper()
+	if !errors.Is(verr, context.DeadlineExceeded) {
+		t.Fatalf("first verify err = %v, want DeadlineExceeded", verr)
+	}
+	if b.firstRemaining <= 0 || b.firstRemaining >= 250*time.Millisecond {
+		t.Fatalf("first bare lookup remaining budget = %v, want < 250ms of 500ms", b.firstRemaining)
+	}
+	if elapsed < 400*time.Millisecond || elapsed >= 1000*time.Millisecond {
+		t.Fatalf("first verify elapsed = %v, want one shared 500ms budget", elapsed)
+	}
+	assertNoOpenPidfd(t)
+}
+
+func assertFreshBareBudget(t *testing.T, b *bareBudget) {
+	t.Helper()
+	if b.freshRemaining <= 350*time.Millisecond {
+		t.Fatalf("fresh bare lookup remaining budget = %v, want > 350ms of 500ms", b.freshRemaining)
+	}
+}
+
+func TestVerifyOrdinaryBareRecordAfterSharedTimeoutGetsFreshBudget(t *testing.T) {
+	setup := setupBareDeadline(t)
+	budget := installBareBudget(t)
+	defer budget.restore()
+
+	trust := &Trust{own: setup.ownPath, user: []string{setup.userPath}, keygen: setup.program, id: "test-id"}
+	target := Target{Name: "box.example", User: "alice", Host: "box.example", Port: 2222}
+	verify, _, err := trust.HostKeys(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setup.writeMode(t, "slow")
+	start := time.Now()
+	verr := verify(target.Address(), &net.TCPAddr{}, setup.key)
+	elapsed := time.Since(start)
+	assertFirstSharedTimeout(t, budget, verr, elapsed)
+
+	setup.writeMode(t, "fresh")
+	if err := verify(target.Address(), &net.TCPAddr{}, setup.key); err != nil {
+		t.Fatalf("fresh verify with ordinary bare record err = %v, want nil", err)
+	}
+	assertFreshBareBudget(t, budget)
+	assertNoOpenPidfd(t)
+	calls, err := os.ReadFile(setup.callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "box.example\n") {
+		t.Fatalf("bare lookup never ran, calls = %q", calls)
+	}
+}

@@ -1,0 +1,61 @@
+package client
+
+import (
+	"bytes"
+	"errors"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/wire"
+)
+
+func TestResponseSlotCountUnchangedAcrossRepeatedHeaderRejection(t *testing.T) {
+	clientConn, hostConn := net.Pipe()
+	transport := &timedPeerReader{conn: clientConn, clock: time.Now}
+	frames := wire.NewTimedReader(transport, time.Now)
+	transport.rd = frames
+	welcome := wire.Welcome{Peer: 17, Epoch: 1, Version: 1, Limits: wire.MaxLimits, PeerMode: ModeCommand}
+	peer := startPeer(transport, frames, welcome, Config{Mode: ModeCommand, Clock: time.Now})
+	t.Cleanup(func() {
+		if err := errors.Join(peer.Close(), hostConn.Close()); err != nil {
+			t.Errorf("close slot test peer: %v", err)
+		}
+	})
+	sel := peer.Selected()
+	admit := func(req uint64) {
+		select {
+		case peer.slots <- struct{}{}:
+		default:
+			t.Fatalf("request %d arrived without a free slot", req)
+		}
+		peer.mu.Lock()
+		peer.pending[req] = &pendingCall{op: 23, wantReply: 33, pane: 3, done: make(chan callOutcome, 1)}
+		peer.mu.Unlock()
+	}
+	for req := uint64(1); req <= MaxWindow; req++ {
+		admit(req)
+	}
+	frame, err := wire.AppendHistoryBounds(nil, sel, 1, wire.HistoryBoundsRes{Pane: 3, Generation: 1, End: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := wire.NewReader(bytes.NewReader(bytes.Repeat(frame, 2)))
+	h, first, err := reader.NextChecked(sel, wire.Host, peer.checkIncomingHeader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.dispatchFrame(h, first); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(peer.slots); got != MaxWindow-1 {
+		t.Fatalf("occupied slots after request 1 = %d, want %d", got, MaxWindow-1)
+	}
+	admit(MaxWindow + 1)
+	if _, _, err := reader.NextChecked(sel, wire.Host, peer.checkIncomingHeader); !errors.Is(err, wire.Invalid) {
+		t.Fatalf("repeated reply: %v, want Invalid", err)
+	}
+	if got := len(peer.slots); got != MaxWindow {
+		t.Fatalf("occupied slots after repeated reply = %d, want %d", got, MaxWindow)
+	}
+}

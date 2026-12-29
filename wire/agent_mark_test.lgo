@@ -1,0 +1,145 @@
+package wire
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/gosuda/drher/agent"
+)
+
+func markTreeScopes(ag AgentEnc) []ScopeEnc {
+	return []ScopeEnc{{
+		Layout: 1,
+		Limits: Counts{Projects: 1, Views: 1, Panes: 1},
+		Projects: []ProjectEnc{{
+			ID:    1,
+			Name:  []byte("p"),
+			Views: []ViewEnc{{ID: 2, Name: []byte("v"), Root: NodeEnc{Pane: 3}}},
+			Panes: []PaneEnc{{ID: 3, Status: 0, Fits: true, Agent: ag}},
+		}},
+	}}
+}
+
+func markTreeParse(t *testing.T, body string) agent.Report {
+	t.Helper()
+	rep, err := agent.ParseOSC7501(body)
+	if err != nil {
+		t.Fatalf("ParseOSC7501(%q): %v", body, err)
+		return agent.Report{}
+	}
+	return rep
+}
+
+func markTreeCheckAgent(t *testing.T, got AgentEnc, want AgentEnc) {
+	t.Helper()
+	if got.Run != want.Run || got.Label != want.Label || got.Completion != want.Completion || got.Authenticated != want.Authenticated || string(got.Name) != string(want.Name) || got.Prompt.Serial != want.Prompt.Serial || got.Prompt.Kind != want.Prompt.Kind || got.Prompt.Actions != want.Prompt.Actions || string(got.Prompt.Question) != string(want.Prompt.Question) {
+		t.Fatalf("decoded agent = %+v, want %+v", got, want)
+	}
+}
+
+func markTreeEncodeAgent(t *testing.T, tr *agent.Tracker, now time.Duration) AgentEnc {
+	t.Helper()
+	av, _ := tr.StartTree(now, true, 0)
+	ag := AgentEnc{
+		Run:           av.Run,
+		Name:          const []byte(av.Name),
+		Label:         uint8(av.Label),
+		Completion:    av.Completion,
+		Authenticated: av.Authenticated,
+	}
+	if av.Prompt.Serial != 0 {
+		ag.Prompt = PromptEnc{Serial: av.Prompt.Serial, Question: const []byte(av.Prompt.Question)}
+	}
+	frame, err := AppendTree(nil, sessionSel(), markTreeScopes(ag))
+	if err != nil {
+		t.Fatalf("AppendTree(StartTree view %+v at %v): %v", av, now, err)
+	}
+	tv, err := DecodeTree(frame, sessionSel())
+	if err != nil {
+		t.Fatalf("DecodeTree(StartTree view %+v at %v): %v", av, now, err)
+	}
+	panes := treePanes(tv)
+	if len(panes) != 1 || panes[0].ID != 3 || panes[0].Status != 0 {
+		t.Fatalf("decoded panes = %+v, want one live pane 3", panes)
+	}
+	return panes[0].Agent
+}
+
+type markTreeCase struct {
+	initial      string
+	next         string
+	initialLabel agent.Label
+	nextLabel    agent.Label
+	markAt       time.Duration
+	early        bool
+}
+
+func checkMarkTreeCase(t *testing.T, tc markTreeCase) {
+	t.Helper()
+	tr := agent.NewTracker(agent.LaunchApproved)
+	if !tr.ObserveTerminal(markTreeParse(t, tc.initial), 7, 0) {
+		t.Fatalf("%s at %v: initial report did not publish", tc.initial, tc.markAt)
+	}
+	initial := AgentEnc{Run: 1, Name: []byte("pi"), Label: uint8(tc.initialLabel)}
+	markTreeCheckAgent(t, markTreeEncodeAgent(t, &tr, 0), initial)
+	if tc.early {
+		if tr.ObserveMark(tc.markAt) {
+			t.Fatalf("%s: ObserveMark at %v settled before Dwell", tc.initial, tc.markAt)
+		}
+		markTreeCheckAgent(t, markTreeEncodeAgent(t, &tr, tc.markAt), initial)
+		if !tr.Tick(agent.Dwell) {
+			t.Fatalf("%s: Tick at Dwell did not settle the mark", tc.initial)
+		}
+	} else if !tr.ObserveMark(tc.markAt) {
+		t.Fatalf("%s: ObserveMark at Dwell did not settle", tc.initial)
+	}
+	markTreeCheckAgent(t, markTreeEncodeAgent(t, &tr, agent.Dwell), AgentEnc{Label: uint8(agent.Unknown)})
+	if !tr.ObserveTerminal(markTreeParse(t, tc.next), 7, 2*agent.Dwell) {
+		t.Fatalf("%s: next report after the mark did not publish", tc.next)
+	}
+	markTreeCheckAgent(t, markTreeEncodeAgent(t, &tr, 2*agent.Dwell), AgentEnc{Run: 2, Name: []byte("pi"), Label: uint8(tc.nextLabel)})
+}
+
+func TestMarkSettlesCleanEncodableUnknownOnLivePane(t *testing.T) {
+	stale := AgentEnc{Run: 1, Name: []byte("pi"), Label: uint8(agent.Unknown)}
+	if _, err := AppendTree(nil, sessionSel(), markTreeScopes(stale)); !errors.Is(err, Invalid) {
+		t.Fatalf("AppendTree(stale %+v on a live pane) = %v, want Invalid", stale, err)
+	}
+	cases := []markTreeCase{
+		{initial: "state=working:app=pi", next: "state=blocked:app=pi", initialLabel: agent.Working, nextLabel: agent.NeedsYou, markAt: agent.Dwell - time.Millisecond, early: true},
+		{initial: "state=working:app=pi", next: "state=blocked:app=pi", initialLabel: agent.Working, nextLabel: agent.NeedsYou, markAt: agent.Dwell},
+		{initial: "state=blocked:app=pi", next: "state=working:app=pi", initialLabel: agent.NeedsYou, nextLabel: agent.Working, markAt: agent.Dwell - time.Millisecond, early: true},
+		{initial: "state=blocked:app=pi", next: "state=working:app=pi", initialLabel: agent.NeedsYou, nextLabel: agent.Working, markAt: agent.Dwell},
+	}
+	for _, tc := range cases {
+		checkMarkTreeCase(t, tc)
+	}
+}
+
+func TestMarkLeavesAuthenticatedAndCompletedRunsEncodableOnLivePane(t *testing.T) {
+	tr := agent.NewTracker(agent.LaunchChannel)
+	run, _, err := tr.ChannelStart("pi", 0)
+	if err != nil {
+		t.Fatalf("ChannelStart: %v", err)
+	}
+	if run != 1 {
+		t.Fatalf("ChannelStart run = %d, want 1", run)
+	}
+	if tr.ObserveMark(agent.Dwell) {
+		t.Fatal("ObserveMark cleared an authenticated channel run")
+	}
+	markTreeCheckAgent(t, markTreeEncodeAgent(t, &tr, agent.Dwell), AgentEnc{Run: 1, Name: []byte("pi"), Label: uint8(agent.Working), Authenticated: true})
+
+	done := agent.NewTracker(agent.LaunchApproved)
+	if !done.ObserveTerminal(markTreeParse(t, "state=working:app=pi"), 7, 0) {
+		t.Fatal("completed case: initial report did not publish")
+	}
+	if !done.ObserveTerminal(markTreeParse(t, "state=done:app=pi"), 7, agent.Dwell) {
+		t.Fatal("completed case: Done report did not publish")
+	}
+	if done.ObserveMark(2 * agent.Dwell) {
+		t.Fatal("ObserveMark cleared a completed run")
+	}
+	markTreeCheckAgent(t, markTreeEncodeAgent(t, &done, 2*agent.Dwell), AgentEnc{Run: 1, Name: []byte("pi"), Label: uint8(agent.Done)})
+}

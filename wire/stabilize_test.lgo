@@ -26,9 +26,13 @@ func TestParseVectorsDataRejectsMalformedFixtures(t *testing.T) {
 		t.Fatalf("live vectors len=%d, want >= 66", len(live))
 	}
 
-	dupDoc := string(rawDoc) + "\n- O1: duplicate label with distinct valid body\n```text\n18 00 00 00 01 00 13 00 01 00 00 00 00 00 00 00 09 00 00 00 00 00 00 00\n```\n"
-	if _, err := parseVectorsData([]byte(dupDoc)); err == nil || !strings.Contains(err.Error(), "O1") {
-		t.Fatalf("duplicate O1 error = %v, want error naming O1", err)
+	const duplicate = "- O1: OK(id=1) Scope-0 handle 1 for Open (length=32, version=1, operation=4, epoch=1, request=1; Client in session accepts at byte 32).\n\n```text\n20 00 00 00 01 00 04 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00\n```\n"
+	if _, err := parseVectorsData([]byte(duplicate)); err != nil {
+		t.Fatalf("valid alternate O1: %v", err)
+	}
+	dupDoc := string(rawDoc) + "\n" + duplicate
+	if _, err := parseVectorsData([]byte(dupDoc)); err == nil || !strings.Contains(err.Error(), "O1") || !strings.Contains(err.Error(), "duplicate label") || !strings.Contains(err.Error(), "line ") {
+		t.Fatalf("duplicate O1 error = %v, want a duplicate-label error with a line", err)
 	}
 
 	cases := []struct {
@@ -52,7 +56,7 @@ func TestParseVectorsDataRejectsMalformedFixtures(t *testing.T) {
 
 func TestSplitVectorLabelRoutesHistoryFamilies(t *testing.T) {
 	vecs := loadVectors(t)
-	for _, label := range []string{"HC1", "HC2", "HR1", "HR2", "HR3"} {
+	for _, label := range []string{"HC1", "HC2", "HC3", "HR1", "HR2", "HR3"} {
 		vec, ok := vecs[label]
 		if !ok {
 			t.Fatalf("missing %s", label)
@@ -125,6 +129,9 @@ func checkNextCheckedF3(t *testing.T, vecs map[string]vector, sel Selected) {
 		t.Fatal("missing F3")
 	}
 	f3 := f3Vec.raw
+	if len(f3) != 53 {
+		t.Fatalf("F3 length = %d, want 53", len(f3))
+	}
 	srF3Reject := &countedSliceReader{data: f3}
 	_, _, err := NewReader(srF3Reject).NextChecked(sel, Host, func(h Header) error {
 		if h.Request != 5 {
@@ -173,22 +180,13 @@ func checkFatalReplyClassification(t *testing.T, vecs map[string]vector, sel Sel
 	if !okP1 {
 		t.Fatal("missing P1")
 	}
-	p1Bad := slices.Clone(p1Vec.raw)
-	enc1, err := AppendPicture(nil, sel, PictureEnc{
-		Head: PictureHead{
-			Pane: 1, Watch: 1, Target: 1, To: Size{Columns: 1, Rows: 1},
-			Cursor: Cursor{Visible: true},
-			Modes:  Modes{Encoding: 3},
-		},
-		Spans: []SpanEnc{{Row: 0, Cells: []CellEnc{{}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := DecodePicture(p1Vec.raw, sel); err != nil {
+		t.Fatalf("P1 precondition: %v", err)
 	}
-	_ = p1Bad
-	offModes := HeaderSize + 8 + 8 + 8 + 8 + 4 + 4 + 6
-	enc1[offModes+2] = 4
-	_, pErr := DecodePicture(enc1, sel)
+	p1Bad := slices.Clone(p1Vec.raw)
+	const encodingOffset = HeaderSize + 4*8 + 2*4 + 6 + 2
+	p1Bad[encodingOffset] = 4
+	_, pErr := DecodePicture(p1Bad, sel)
 	clientOut, clientSent := AppendFatalReply(nil, sel, Client, pErr)
 	if !errors.Is(pErr, Invalid) || clientSent || len(clientOut) != 0 {
 		t.Fatalf("P1 encoding 4 client close: err=%v sent=%v bytes=%d", pErr, clientSent, len(clientOut))
@@ -323,6 +321,9 @@ func checkOversizeAppendLinesNoAlloc(t *testing.T) {
 	allocs := testing.AllocsPerRun(8, func() {
 		if _, lerr := AppendLines(prefix, tight, 1, req26); !errors.Is(lerr, Limit) {
 			t.Fatalf("26-line Lines err=%v, want Limit", lerr)
+		}
+		if !bytes.Equal(prefix, []byte("keep")) {
+			t.Fatalf("oversize AppendLines changed destination prefix to %q", prefix)
 		}
 	})
 	if allocs != 0 {

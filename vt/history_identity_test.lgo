@@ -1,0 +1,378 @@
+package vt_test
+
+import (
+	"math"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+	"github.com/gosuda/drher/vt"
+)
+
+type histModel struct {
+	gen   uint64
+	width int
+	limit int
+	fed   []string
+}
+
+func (m *histModel) retained() []string {
+	first := max(0, len(m.fed)-m.limit)
+	return m.fed[first:]
+}
+
+func (m *histModel) feed(term *vt.Terminal, line string) {
+	term.Feed([]byte(line + "\r\n"))
+	m.fed = append(m.fed, line)
+}
+
+func (m *histModel) check(t *testing.T, term *vt.Terminal) {
+	t.Helper()
+	want := m.retained()
+	wantFirst := uint64(len(m.fed) - len(want))
+	gen, first, end := term.HistoryBounds()
+	if gen != m.gen || first != wantFirst || end != wantFirst+uint64(len(want)) {
+		t.Fatalf("bounds = (%d, [%d,%d)), want (%d, [%d,%d))", gen, first, end, m.gen, wantFirst, wantFirst+uint64(len(want)))
+	}
+	if len(want) == 0 {
+		return
+	}
+	rows, ok := term.HistoryRange(m.gen, wantFirst, uint16(len(want)))
+	if !ok || len(rows) != len(want) {
+		t.Fatalf("HistoryRange(%d, %d, %d) = (%d rows, %t), want %d rows", m.gen, wantFirst, len(want), len(rows), ok, len(want))
+	}
+	for i, wantText := range want {
+		if len(rows[i].Cells) != m.width || rows[i].Wrapped || rows[i].Cells[0].Cluster != wantText {
+			t.Fatalf("line %d = %+v wrapped=%t, want first cell %q at width %d", wantFirst+uint64(i), rows[i], rows[i].Wrapped, wantText, m.width)
+		}
+	}
+}
+
+type histBounds struct {
+	generation, first, end uint64
+}
+
+type histSpan struct {
+	generation, first uint64
+	count             uint16
+}
+
+func expectHistBounds(t *testing.T, term *vt.Terminal, want histBounds) {
+	t.Helper()
+	gen, first, end := term.HistoryBounds()
+	if gen != want.generation || first != want.first || end != want.end {
+		t.Fatalf("bounds = (%d, [%d,%d)), want (%d, [%d,%d))", gen, first, end, want.generation, want.first, want.end)
+	}
+}
+
+func expectClearedHistory(t *testing.T, term *vt.Terminal, prevGen uint64) uint64 {
+	t.Helper()
+	gen, first, end := term.HistoryBounds()
+	if gen <= prevGen || first != 0 || end != 0 {
+		t.Fatalf("cleared bounds = (%d, [%d,%d)), want generation > %d with empty interval [0,0)", gen, first, end, prevGen)
+	}
+	if _, ok := term.HistoryRange(gen, 0, 1); ok {
+		t.Fatal("empty epoch served a line at 0")
+	}
+	if _, ok := term.HistoryRange(prevGen, 0, 1); ok {
+		t.Fatal("previous epoch served a line after clear")
+	}
+	return gen
+}
+
+type histRow struct {
+	text    string
+	wrapped bool
+}
+
+type histWant struct {
+	gen, first uint64
+	width      int
+	rows       []histRow
+}
+
+func histRowText(row vt.HistoryLine) string {
+	var text string
+	for _, cell := range row.Cells {
+		if cell.Cluster == "" && cell.Width != screen.WideTail {
+			text += " "
+		} else {
+			text += cell.Cluster
+		}
+	}
+	return text
+}
+
+func checkHistRows(t *testing.T, rows []vt.HistoryLine, want []histRow, width int) {
+	t.Helper()
+	if len(rows) != len(want) {
+		t.Fatalf("saved %d rows, want %d rows", len(rows), len(want))
+	}
+	for i, wantRow := range want {
+		if len(rows[i].Cells) != width || rows[i].Wrapped != wantRow.wrapped || histRowText(rows[i]) != wantRow.text {
+			t.Fatalf("row %d = %q wrapped=%t (%d cells), want %q wrapped=%t width=%d", i, histRowText(rows[i]), rows[i].Wrapped, len(rows[i].Cells), wantRow.text, wantRow.wrapped, width)
+		}
+	}
+}
+
+func expectHistRows(t *testing.T, term *vt.Terminal, want histWant) {
+	t.Helper()
+	expectHistBounds(t, term, histBounds{generation: want.gen, first: want.first, end: want.first + uint64(len(want.rows))})
+	rows, ok := term.HistoryRange(want.gen, want.first, uint16(len(want.rows)))
+	if !ok || len(rows) != len(want.rows) {
+		t.Fatalf("HistoryRange(%d, %d, %d) = (%d rows, %t), want %d rows", want.gen, want.first, len(want.rows), len(rows), ok, len(want.rows))
+	}
+	checkHistRows(t, rows, want.rows, want.width)
+}
+
+func TestHistoryIdentityModelEvictionAcrossTwoWidths(t *testing.T) {
+	for _, width := range []int{2, 8} {
+		term, err := vt.NewTerminal(screen.Size{Columns: width, Rows: 1}, vt.WithHistory(2, 4096))
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectHistBounds(t, term, histBounds{generation: 1, first: 0, end: 0})
+		m := &histModel{gen: 1, width: width, limit: 2}
+		m.check(t, term)
+		for _, line := range []string{"a", "b", "c", "d"} {
+			m.feed(term, line)
+			m.check(t, term)
+		}
+	}
+}
+
+func TestHistoryIdentityAcrossClearResetAndRefillEpochs(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 4, Rows: 1}, vt.WithHistory(3, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &histModel{gen: 1, width: 4, limit: 3}
+	m.feed(term, "a")
+	m.check(t, term)
+	m.feed(term, "b")
+	m.check(t, term)
+
+	term.Feed([]byte("\x1b[3J"))
+	gen := expectClearedHistory(t, term, m.gen)
+	term.Feed([]byte("\x1b[3J"))
+	gen = expectClearedHistory(t, term, gen)
+
+	m = &histModel{gen: gen, width: 4, limit: 3}
+	m.feed(term, "c")
+	m.check(t, term)
+	m.feed(term, "d")
+	m.check(t, term)
+	if _, ok := term.HistoryRange(1, 0, 2); ok {
+		t.Fatal("epoch before clear served refilled lines")
+	}
+
+	prevGen := gen
+	term.Feed([]byte("\x1bc"))
+	gen = expectClearedHistory(t, term, gen)
+	m = &histModel{gen: gen, width: 4, limit: 3}
+	for _, line := range []string{"e", "f", "g", "h"} {
+		m.feed(term, line)
+		m.check(t, term)
+	}
+	if _, ok := term.HistoryRange(prevGen, 1, 2); ok {
+		t.Fatal("epoch before reset served refilled lines at the same interval")
+	}
+}
+
+func TestHistoryIdentityCappedAndOversizeByteBudgets(t *testing.T) {
+	zero, err := vt.NewTerminal(screen.Size{Columns: 4, Rows: 1}, vt.WithHistory(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero.Feed([]byte("a\r\nb\r\nc\r\n"))
+	expectHistBounds(t, zero, histBounds{generation: 1, first: 3, end: 3})
+	for _, reject := range []histSpan{{generation: 1, first: 3, count: 1}, {generation: 1, first: 0, count: 1}, {generation: 0, first: 0, count: 1}} {
+		if _, ok := zero.HistoryRange(reject.generation, reject.first, reject.count); ok {
+			t.Fatalf("zero-budget HistoryRange(%d, %d, %d) served a line", reject.generation, reject.first, reject.count)
+		}
+	}
+	if _, ok := zero.HistoryRange(1, 3, 0); ok {
+		t.Fatal("zero-budget HistoryRange served a zero-count range")
+	}
+
+	term, err := vt.NewTerminal(screen.Size{Columns: 4, Rows: 1}, vt.WithHistoryBytes(71))
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("\r\n"))
+	expectHistBounds(t, term, histBounds{generation: 1, first: 0, end: 1})
+	if rows, ok := term.HistoryRange(1, 0, 1); !ok || len(rows) != 1 || len(rows[0].Cells) != 4 || rows[0].Cells[0].Cluster != "" {
+		t.Fatalf("blank line at budget 71 = (%+v, %t)", rows, ok)
+	}
+	term.Feed([]byte("x\r\n"))
+	expectHistBounds(t, term, histBounds{generation: 1, first: 2, end: 2})
+	term.Feed([]byte("\r\n"))
+	expectHistBounds(t, term, histBounds{generation: 1, first: 2, end: 3})
+	if rows, ok := term.HistoryRange(1, 2, 1); !ok || len(rows) != 1 || rows[0].Cells[0].Cluster != "" {
+		t.Fatalf("blank line after oversize row = (%+v, %t)", rows, ok)
+	}
+	term.Feed([]byte("y\r\n"))
+	expectHistBounds(t, term, histBounds{generation: 1, first: 4, end: 4})
+	term.Feed([]byte("\r\n"))
+	expectHistBounds(t, term, histBounds{generation: 1, first: 4, end: 5})
+	for _, reject := range []histSpan{{generation: 1, first: 3, count: 1}, {generation: 1, first: 2, count: 1}, {generation: 1, first: 4, count: 2}} {
+		if _, ok := term.HistoryRange(reject.generation, reject.first, reject.count); ok {
+			t.Fatalf("HistoryRange(%d, %d, %d) served an unavailable line", reject.generation, reject.first, reject.count)
+		}
+	}
+}
+
+func TestHistoryRangeRejectsSpansOutsideRetainedInterval(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 4, Rows: 1}, vt.WithHistory(3, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &histModel{gen: 1, width: 4, limit: 3}
+	for _, line := range []string{"a", "b", "c", "d", "e"} {
+		m.feed(term, line)
+		m.check(t, term)
+	}
+	expectHistBounds(t, term, histBounds{generation: 1, first: 2, end: 5})
+
+	for _, valid := range []struct {
+		first uint64
+		count uint16
+		want  []string
+	}{
+		{first: 2, count: 3, want: []string{"c", "d", "e"}},
+		{first: 4, count: 1, want: []string{"e"}},
+		{first: 3, count: 2, want: []string{"d", "e"}},
+		{first: 2, count: 1, want: []string{"c"}},
+	} {
+		rows, ok := term.HistoryRange(1, valid.first, valid.count)
+		if !ok || len(rows) != len(valid.want) {
+			t.Fatalf("HistoryRange(1, %d, %d) = (%d rows, %t)", valid.first, valid.count, len(rows), ok)
+		}
+		for i, wantText := range valid.want {
+			if rows[i].Cells[0].Cluster != wantText {
+				t.Fatalf("HistoryRange(1, %d, %d) line %d = %q, want %q", valid.first, valid.count, valid.first+uint64(i), rows[i].Cells[0].Cluster, wantText)
+			}
+		}
+	}
+
+	for _, reject := range []histSpan{
+		{generation: 1, first: 2, count: 0},
+		{generation: 1, first: 5, count: 0},
+		{generation: 1, first: 5, count: 1},
+		{generation: 1, first: 4, count: 2},
+		{generation: 1, first: 2, count: 4},
+		{generation: 1, first: 1, count: 2},
+		{generation: 1, first: 0, count: 1},
+		{generation: 2, first: 2, count: 1},
+		{generation: 0, first: 2, count: 1},
+		{generation: 1, first: math.MaxUint64, count: 2},
+	} {
+		if _, ok := term.HistoryRange(reject.generation, reject.first, reject.count); ok {
+			t.Fatalf("HistoryRange(%d, %d, %d) served an unavailable span", reject.generation, reject.first, reject.count)
+		}
+	}
+}
+
+func TestHistoryIdentityRenumberedAfterResizeToSecondWidth(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 8, Rows: 1}, vt.WithHistory(2, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := &histModel{gen: 1, width: 8, limit: 2}
+	for _, line := range []string{"a", "b", "c"} {
+		before.feed(term, line)
+		before.check(t, term)
+	}
+
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 1}); err != nil {
+		t.Fatal(err)
+	}
+	gen, first, end := term.HistoryBounds()
+	if gen <= before.gen || first != 0 || end != 2 {
+		t.Fatalf("bounds after resize = (%d, [%d,%d)), want generation > %d with [0,2)", gen, first, end, before.gen)
+	}
+	after := &histModel{gen: gen, width: 4, limit: 2, fed: []string{"b", "c"}}
+	after.check(t, term)
+	if _, ok := term.HistoryRange(before.gen, 1, 2); ok {
+		t.Fatal("pre-resize epoch served lines after resize")
+	}
+	if _, ok := term.HistoryRange(before.gen, 0, 2); ok {
+		t.Fatal("pre-resize epoch served renumbered lines after resize")
+	}
+
+	after.feed(term, "d")
+	after.check(t, term)
+	after.feed(term, "e")
+	after.check(t, term)
+
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 1}); err != nil {
+		t.Fatal(err)
+	}
+	after.check(t, term)
+}
+
+func TestHistoryWrappedLineReflowsFromWidth8ToWidth4(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 8, Rows: 1}, vt.WithHistory(8, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("abcdefghij\r\nk\r\n"))
+	expectHistRows(t, term, histWant{gen: 1, first: 0, width: 8, rows: []histRow{{text: "abcdefgh", wrapped: true}, {text: "ij      "}, {text: "k       "}}})
+
+	if err := term.Resize(screen.Size{Columns: 4, Rows: 1}); err != nil {
+		t.Fatal(err)
+	}
+	gen, _, _ := term.HistoryBounds()
+	if gen <= 1 {
+		t.Fatalf("generation after resize = %d, want > 1", gen)
+	}
+	expectHistRows(t, term, histWant{gen: gen, first: 0, width: 4, rows: []histRow{{text: "abcd", wrapped: true}, {text: "efgh", wrapped: true}, {text: "ij  "}, {text: "k   "}}})
+	if _, ok := term.HistoryRange(1, 0, 2); ok {
+		t.Fatal("pre-resize generation served reflowed lines")
+	}
+}
+
+func TestHistorySavedRowsKeepIdentityAcrossEvictionAndClear(t *testing.T) {
+	term, err := vt.NewTerminal(screen.Size{Columns: 4, Rows: 1}, vt.WithHistory(2, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	term.Feed([]byte("x\r\nx\r\n"))
+	expectHistBounds(t, term, histBounds{generation: 1, first: 0, end: 2})
+	saved, ok := term.HistoryRange(1, 0, 2)
+	if !ok || len(saved) != 2 {
+		t.Fatalf("HistoryRange(1, 0, 2) = (%d rows, %t), want 2 rows", len(saved), ok)
+	}
+	wantSaved := []histRow{{text: "x   "}, {text: "x   "}}
+	checkHistRows(t, saved, wantSaved, 4)
+
+	saved[0].Cells[0].Cluster = "z"
+	fresh, ok := term.HistoryRange(1, 0, 2)
+	if !ok {
+		t.Fatalf("HistoryRange(1, 0, 2) after saved mutation = (%d rows, %t)", len(fresh), ok)
+	}
+	checkHistRows(t, fresh, wantSaved, 4)
+	saved[0].Cells[0].Cluster = "x"
+
+	term.Feed([]byte("x\r\n"))
+	expectHistBounds(t, term, histBounds{generation: 1, first: 1, end: 3})
+	checkHistRows(t, saved, wantSaved, 4)
+
+	term.Feed([]byte("\x1b[3J"))
+	gen := expectClearedHistory(t, term, 1)
+	checkHistRows(t, saved, wantSaved, 4)
+
+	term.Feed([]byte("x\r\nx\r\n"))
+	expectHistBounds(t, term, histBounds{generation: gen, first: 0, end: 2})
+	checkHistRows(t, saved, wantSaved, 4)
+	if _, ok := term.HistoryRange(1, 0, 2); ok {
+		t.Fatal("saved pre-clear request served identical rows under new generation")
+	}
+	if _, ok := term.HistoryRange(1, 1, 2); ok {
+		t.Fatal("pre-clear interval [1,3) served refilled rows")
+	}
+	current, ok := term.HistoryRange(gen, 0, 2)
+	if !ok || len(current) != 2 {
+		t.Fatalf("HistoryRange(%d, 0, 2) = (%d rows, %t), want 2 rows", gen, len(current), ok)
+	}
+	checkHistRows(t, current, wantSaved, 4)
+}
