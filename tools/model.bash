@@ -4,31 +4,111 @@ shopt -s globstar nullglob dotglob
 
 scratch=""
 active_pid=""
+drain_failed=0
+
+group_state() {
+    ps -e -o pgid= -o stat= | awk -v pgid="$1" '
+        NF != 2 {
+            busybox_nice = NF == 3 && length($2) == 1 && $3 ~ /^[N<]$/
+            if (!busybox_nice) exit 1
+        }
+        $1 !~ /^[0-9]+$/ || $2 !~ /^[ADIKLOPRSTUWXZtx][A-Zjlps+<>-]*(\/[0-9]+)?$/ { exit 1 }
+        $1 == pgid {
+            found = 1
+            if ($2 !~ /^[ZXx]/) live = 1
+        }
+        END {
+            if (!NR) exit 1
+            print live ? "live" : (found ? "dead" : "absent")
+        }
+    '
+}
+
+wait_for_group_drain() (
+    export -f group_state
+    timeout -s KILL 5s bash -o pipefail -s -- "$1" <<'DRAIN'
+        pgid=$1
+        while :; do
+            if ! error=$(LC_ALL=C kill -0 -- "-$pgid" 2>&1); then
+                [[ $error == *"No such process" ]] && exit 0
+                exit 1
+            fi
+            state=$(group_state "$pgid") || exit 1
+            [[ $state == dead ]] && exit 0
+            sleep 0.05 || exit 1
+        done
+DRAIN
+)
+
+process_group_state() {
+    local pgid="$1" error
+    if kill -0 -- "-$pgid" 2>/dev/null; then
+        return 0
+    fi
+    error=$(LC_ALL=C kill -0 -- "-$pgid" 2>&1) || true
+    if [[ $error == *"No such process"* ]]; then
+        return 1
+    fi
+    return 2
+}
 
 stop_active_job() {
     local sig="$1"
-    if [ -n "$active_pid" ]; then
-        local pgid="$active_pid"
-        kill -s "$sig" -- "-$pgid" 2>/dev/null || kill -s "$sig" "$pgid" 2>/dev/null || true
-        if [ "$sig" != TERM ]; then
-            kill -s TERM -- "-$pgid" 2>/dev/null || kill -s TERM "$pgid" 2>/dev/null || true
-        fi
-        local step=0
-        while kill -0 -- "-$pgid" 2>/dev/null || kill -0 "$pgid" 2>/dev/null; do
-            if ((step >= 20)); then
-                kill -s KILL -- "-$pgid" 2>/dev/null || kill -s KILL "$pgid" 2>/dev/null || true
-                break
-            fi
-            sleep 0.05
-            step=$((step + 1))
-        done
-        wait "$pgid" 2>/dev/null || true
-        active_pid=""
+    if [ -z "$active_pid" ]; then
+        return 0
     fi
+    local pgid="$active_pid"
+    local term_grace_ticks=20 tick state status
+    kill -s "$sig" -- "-$pgid" 2>/dev/null || true
+    if [ "$sig" != TERM ]; then
+        kill -s TERM -- "-$pgid" 2>/dev/null || true
+    fi
+    for ((tick = 0; tick <= term_grace_ticks; tick++)); do
+        process_group_state "$pgid"
+        state=$?
+        if ((state == 2)); then
+            break
+        fi
+        if ((state == 1)); then
+            active_pid=""
+            return 0
+        fi
+        if ((tick == term_grace_ticks)); then
+            kill -s KILL -- "-$pgid" 2>/dev/null || true
+            wait_for_group_drain "$pgid"
+            status=$?
+            if ((status == 0)); then
+                active_pid=""
+                return 0
+            fi
+            if ((status == 137)); then
+                drain_failed=1
+                printf 'model error: process group %s did not drain after KILL\n' "$pgid" >&2
+                return 1
+            fi
+            break
+        fi
+        if ! sleep 0.05; then
+            kill -s KILL -- "-$pgid" 2>/dev/null || true
+            break
+        fi
+    done
+    drain_failed=1
+    printf 'model error: cannot observe live members of process group %s\n' "$pgid" >&2
+    return 1
 }
 
 cleanup() {
-    stop_active_job TERM
+    trap '' INT TERM
+    if [ "$drain_failed" -eq 0 ]; then
+        stop_active_job TERM || drain_failed=1
+    fi
+    if [ "$drain_failed" -ne 0 ]; then
+        if [ -n "$scratch" ]; then
+            printf 'model error: retaining scratch %s\n' "$scratch" >&2
+        fi
+        exit 1
+    fi
     if [ -n "$scratch" ]; then
         chmod -R u+rwX -- "$scratch" || true
         rm -rf -- "${scratch:?}"
@@ -39,7 +119,9 @@ on_signal() {
     local sig="$1"
     local code="$2"
     trap '' INT TERM
-    stop_active_job "$sig"
+    if ! stop_active_job "$sig"; then
+        exit 1
+    fi
     exit "$code"
 }
 
@@ -66,23 +148,9 @@ run_job() {
     set +m
     local status=0
     wait "$active_pid" || status=$?
-    active_pid=""
-    return "$status"
-}
-
-run_logged_job() {
-    local log_file="$1"
-    shift
-    set -m
-    (
-        cd "$scratch"
-        exec "$@" </dev/null >"$log_file" 2>&1
-    ) &
-    active_pid=$!
-    set +m
-    local status=0
-    wait "$active_pid" || status=$?
-    active_pid=""
+    if ! stop_active_job TERM; then
+        return 1
+    fi
     return "$status"
 }
 
@@ -246,7 +314,7 @@ while IFS=$'\t' read -r cfg_index kind cname gen_rel; do
     meta="$scratch/wmeta-$run_count"
     log="$scratch/witness-$run_count.log"
     mkdir "$meta"
-    if run_logged_job "$log" timeout -k 5s --foreground "$WITNESS_TIMEOUT" tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$meta" -config "$scratch/$gen_rel" "$scratch/$module"; then
+    if run_job timeout -k 5s --foreground "$WITNESS_TIMEOUT" tlc -workers 2 -fpmem 0.5 -checkpoint 0 -metadir "$meta" -config "$scratch/$gen_rel" "$scratch/$module" >"$log" 2>&1; then
         rc=0
     else
         rc=$?

@@ -1,0 +1,141 @@
+package wire
+
+import (
+	"errors"
+	"testing"
+)
+
+func historyCacheFromHRFixtures(t *testing.T, sel Selected) (HistoryCache, uint64) {
+	t.Helper()
+	vecs := loadVectors(t)
+	boundsVec, ok := vecs["HR2"]
+	if !ok {
+		t.Fatal("missing vector HR2")
+	}
+	bounds, boundsReq, err := DecodeHistoryBounds(boundsVec.raw, sel)
+	if err != nil {
+		t.Fatalf("DecodeHistoryBounds(HR2): %v", err)
+	}
+	if boundsReq != 8 || bounds.Pane != 3 || bounds.Generation != 1 || bounds.First != 0 || bounds.End != 10 {
+		t.Fatalf("HR2 decoded = %+v request %d, want pane 3 generation 1 first 0 end 10 request 8", bounds, boundsReq)
+	}
+	linesVec, ok := vecs["HR3"]
+	if !ok {
+		t.Fatal("missing vector HR3")
+	}
+	head, linesReq, err := DecodeLines(linesVec.raw, sel)
+	if err != nil {
+		t.Fatalf("DecodeLines(HR3): %v", err)
+	}
+	if linesReq != 9 || head.Pane != 3 || head.Generation != 1 || head.First != 0 || head.Count != 1 {
+		t.Fatalf("HR3 decoded = pane %d generation %d first %d count %d request %d, want 3/1/0/1 request 9", head.Pane, head.Generation, head.First, head.Count, linesReq)
+	}
+	var cache HistoryCache
+	if err := cache.ApplyBounds(bounds.Pane, bounds); err != nil {
+		t.Fatalf("ApplyBounds(HR2): %v", err)
+	}
+	rangeFrame, err := AppendRange(nil, sel, linesReq, RangeReq{Pane: bounds.Pane, Generation: bounds.Generation, First: bounds.First, Count: head.Count})
+	if err != nil {
+		t.Fatalf("AppendRange(outstanding): %v", err)
+	}
+	req, rangeReqNo, err := DecodeRange(rangeFrame, sel)
+	if err != nil {
+		t.Fatalf("DecodeRange(outstanding): %v", err)
+	}
+	if rangeReqNo != linesReq {
+		t.Fatalf("outstanding Range request = %d, want HR3 request %d", rangeReqNo, linesReq)
+	}
+	if err := cache.ApplyLines(req, head); err != nil {
+		t.Fatalf("ApplyLines(HR3): %v", err)
+	}
+	assertCoherentHRHistoryCache(t, &cache)
+	return cache, linesReq
+}
+
+func assertCoherentHRHistoryCache(t *testing.T, cache *HistoryCache) {
+	t.Helper()
+	if !cache.Valid || cache.Pane != 3 || cache.Generation != 1 || cache.First != 0 || cache.End != 10 {
+		t.Fatalf("cache = pane %d generation %d first %d end %d valid %v, want 3/1/0/10 valid", cache.Pane, cache.Generation, cache.First, cache.End, cache.Valid)
+	}
+	ln, ok := cache.Line(0)
+	if !ok || len(ln.Cells) != 1 || string(ln.Cells[0].Cluster) != "a" {
+		t.Fatalf("cached line 0 = %+v ok %v, want single cell cluster \"a\"", ln, ok)
+	}
+	if extra, ok := cache.Line(1); ok {
+		t.Fatalf("unexpected cached line 1: %+v", extra)
+	}
+}
+
+func assertHistoryCacheRejectsMismatchedOutstanding(t *testing.T, sel Selected, name string, outstanding RangeReq) {
+	t.Helper()
+	cache, linesReqNo := historyCacheFromHRFixtures(t, sel)
+	frame, err := AppendLines(nil, sel, linesReqNo, LinesReq{
+		Pane: 3, Generation: 1, First: 0,
+		Lines: []LineEnc{{Cells: []CellEnc{{Cluster: []byte("z")}}}},
+	})
+	if err != nil {
+		t.Fatalf("AppendLines(reply): %v", err)
+	}
+	head, headReqNo, err := DecodeLines(frame, sel)
+	if err != nil {
+		t.Fatalf("DecodeLines(reply): %v", err)
+	}
+	if headReqNo != linesReqNo || head.Pane != 3 || head.Generation != 1 || head.First != 0 || head.Count != 1 {
+		t.Fatalf("reply decoded = pane %d generation %d first %d count %d request %d, want 3/1/0/1 request %d", head.Pane, head.Generation, head.First, head.Count, headReqNo, linesReqNo)
+	}
+	rangeFrame, err := AppendRange(nil, sel, linesReqNo, outstanding)
+	if err != nil {
+		t.Fatalf("AppendRange(outstanding): %v", err)
+	}
+	req, rangeReqNo, err := DecodeRange(rangeFrame, sel)
+	if err != nil {
+		t.Fatalf("DecodeRange(outstanding): %v", err)
+	}
+	if rangeReqNo != linesReqNo || req != outstanding {
+		t.Fatalf("outstanding decoded = %+v request %d, want %+v request %d", req, rangeReqNo, outstanding, linesReqNo)
+	}
+	if err := cache.ApplyLines(req, head); !errors.Is(err, Invalid) {
+		t.Fatalf("ApplyLines(mismatched %s) = %v, want Invalid", name, err)
+	}
+	assertCoherentHRHistoryCache(t, &cache)
+}
+
+func assertHistoryCacheRejectsInvertedBounds(t *testing.T, sel Selected) {
+	t.Helper()
+	cache, _ := historyCacheFromHRFixtures(t, sel)
+	inverted := HistoryBoundsRes{Pane: 3, Generation: 1, First: 11, End: 10}
+	frame, err := AppendHistoryBounds(nil, sel, 8, inverted)
+	if err != nil {
+		t.Fatalf("AppendHistoryBounds(inverted HR2): %v", err)
+	}
+	decoded, decodedReqNo, err := DecodeHistoryBounds(frame, sel)
+	if err != nil {
+		t.Fatalf("DecodeHistoryBounds(inverted HR2): %v", err)
+	}
+	if decodedReqNo != 8 || decoded != inverted {
+		t.Fatalf("inverted bounds decoded = %+v request %d, want %+v request 8", decoded, decodedReqNo, inverted)
+	}
+	if err := cache.ApplyBounds(3, decoded); !errors.Is(err, Invalid) {
+		t.Fatalf("ApplyBounds(inverted) = %v, want Invalid", err)
+	}
+	assertCoherentHRHistoryCache(t, &cache)
+}
+
+func TestHistoryCacheRejectsReplyDisagreeingWithOutstandingRange(t *testing.T) {
+	sel := sessionSel()
+	cases := []struct {
+		name        string
+		outstanding RangeReq
+	}{
+		{name: "generation", outstanding: RangeReq{Pane: 3, Generation: 2, First: 0, Count: 1}},
+		{name: "pane", outstanding: RangeReq{Pane: 4, Generation: 1, First: 0, Count: 1}},
+		{name: "count", outstanding: RangeReq{Pane: 3, Generation: 1, First: 0, Count: 2}},
+		{name: "start", outstanding: RangeReq{Pane: 3, Generation: 1, First: 1, Count: 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertHistoryCacheRejectsMismatchedOutstanding(t, sel, tc.name, tc.outstanding)
+		})
+	}
+	assertHistoryCacheRejectsInvertedBounds(t, sel)
+}

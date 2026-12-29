@@ -1,0 +1,153 @@
+package wire
+
+import (
+	"encoding/binary"
+	"errors"
+	"slices"
+	"testing"
+)
+
+type requestGate struct {
+	last uint64
+}
+
+func (g *requestGate) check(h Header) error {
+	CheckRequestOrder(g.last, h.Request)?
+	g.last = h.Request
+	return nil
+}
+
+func coalescedCommands(t *testing.T) ([]byte, []byte, []byte) {
+	t.Helper()
+	vecs := loadVectors(t)
+	c1, ok := vecs["C1"]
+	if !ok {
+		t.Fatal("missing C1")
+	}
+	c2, ok := vecs["C2"]
+	if !ok {
+		t.Fatal("missing C2")
+	}
+	stream := slices.Clone(c1.raw)
+	stream = append(stream, c2.raw...)
+	stream = append(stream, c1.raw...)
+	stream = append(stream, c2.raw...)
+	return stream, c1.raw, c2.raw
+}
+
+func TestNextCheckedCoalescedSequenceStopsRepeatAtHeader(t *testing.T) {
+	sel := sessionSel()
+	stream, c1, c2 := coalescedCommands(t)
+	sr := &countedSliceReader{data: stream}
+	gate := &requestGate{}
+	rd := NewReader(sr)
+
+	_, frame, err := rd.NextChecked(sel, Client, gate.check)
+	if err != nil {
+		t.Fatalf("first coalesced command: err=%v", err)
+	}
+	if len(frame) != len(c1) || sr.readN != len(c1) || gate.last != 1 {
+		t.Fatalf("first coalesced command: len=%d read=%d last=%d", len(frame), sr.readN, gate.last)
+	}
+	_, frame, err = rd.NextChecked(sel, Client, gate.check)
+	if err != nil {
+		t.Fatalf("second coalesced command: err=%v", err)
+	}
+	if len(frame) != len(c2) || sr.readN != len(c1)+len(c2) || gate.last != 2 {
+		t.Fatalf("second coalesced command: len=%d read=%d last=%d", len(frame), sr.readN, gate.last)
+	}
+
+	_, _, err = rd.NextChecked(sel, Client, gate.check)
+	wantRead := len(c1) + len(c2) + HeaderSize
+	if !errors.Is(err, Invalid) || sr.readN != wantRead || gate.last != 2 || rd.Header().Request != 1 {
+		t.Fatalf("repeated request: err=%v read=%d last=%d header=%+v", err, sr.readN, gate.last, rd.Header())
+	}
+	reply, sent := AppendFatalReply(nil, sel, Host, err)
+	written := len(reply)
+	wantWritten := HeaderSize + 6 + len("The message is invalid.")
+	req, code, derr := DecodeFailure(reply, sel, Host)
+	if derr != nil {
+		t.Fatalf("fatal reply decode: err=%v", derr)
+	}
+	if !sent || written != wantWritten || req != 0 || code != Invalid || sr.readN != wantRead {
+		t.Fatalf("fatal reply: sent=%v written=%d len=%d decode=(%d,%v,%v) read=%d", sent, written, len(reply), req, code, derr, sr.readN)
+	}
+
+	_, _, err = rd.NextChecked(sel, Client, gate.check)
+	if !errors.Is(err, Invalid) || sr.readN != wantRead || gate.last != 2 {
+		t.Fatalf("latched repeat: err=%v read=%d last=%d", err, sr.readN, gate.last)
+	}
+}
+
+func TestNextCheckedWrongVersionStopsAtHeaderAndWritesInvalid(t *testing.T) {
+	sel := sessionSel()
+	vecs := loadVectors(t)
+	c1, ok := vecs["C1"]
+	if !ok {
+		t.Fatal("missing C1")
+	}
+
+	controlSr := &countedSliceReader{data: slices.Clone(c1.raw)}
+	controlGate := &requestGate{}
+	controlRd := NewReader(controlSr)
+	controlHeader, controlFrame, err := controlRd.NextChecked(sel, Client, controlGate.check)
+	if err != nil {
+		t.Fatalf("C1 control: err=%v", err)
+	}
+	if len(controlFrame) != len(c1.raw) || controlSr.readN != len(c1.raw) || controlHeader.Version != sel.Version || controlHeader.Request != 1 || controlGate.last != controlHeader.Request {
+		t.Fatalf("C1 control: len=%d read=%d header=%+v last=%d", len(controlFrame), controlSr.readN, controlHeader, controlGate.last)
+	}
+
+	badVersion := slices.Clone(c1.raw)
+	binary.LittleEndian.PutUint16(badVersion[4:6], 2)
+	stream := slices.Clone(badVersion)
+	stream = append(stream, c1.raw...)
+	sr := &countedSliceReader{data: stream}
+	gate := &requestGate{}
+	rd := NewReader(sr)
+
+	_, _, err = rd.NextChecked(sel, Client, gate.check)
+	header := rd.Header()
+	if !errors.Is(err, Invalid) || sr.readN != HeaderSize || gate.last != 0 || header.Version != 2 || header.Op != controlHeader.Op || header.Request != controlHeader.Request || header.Epoch != controlHeader.Epoch || header.Length != controlHeader.Length {
+		t.Fatalf("wrong version: err=%v read=%d last=%d header=%+v control=%+v", err, sr.readN, gate.last, header, controlHeader)
+	}
+	reply, sent := AppendFatalReply(nil, sel, Host, err)
+	written := len(reply)
+	wantWritten := HeaderSize + 6 + len("The message is invalid.")
+	req, code, derr := DecodeFailure(reply, sel, Host)
+	if derr != nil {
+		t.Fatalf("wrong version reply decode: err=%v", derr)
+	}
+	if !sent || written != wantWritten || req != 0 || code != Invalid || sr.readN != HeaderSize {
+		t.Fatalf("wrong version reply: sent=%v written=%d len=%d decode=(%d,%v,%v) read=%d", sent, written, len(reply), req, code, derr, sr.readN)
+	}
+}
+
+func TestNextCheckedUnexpectedV1ResultStopsAtHeaderAndClosesSilently(t *testing.T) {
+	sel := sessionSel()
+	vecs := loadVectors(t)
+	f3, ok := vecs["F3"]
+	if !ok {
+		t.Fatal("missing F3")
+	}
+	stream := slices.Clone(f3.raw)
+	stream = append(stream, f3.raw...)
+	sr := &countedSliceReader{data: stream}
+	rd := NewReader(sr)
+	check := func(h Header) error {
+		if h.Request == 5 {
+			return Invalid
+		}
+		return nil
+	}
+
+	_, _, err := rd.NextChecked(sel, Host, check)
+	if !errors.Is(err, Invalid) || sr.readN != HeaderSize || rd.Header().Request != 5 || rd.Header().Version != 1 {
+		t.Fatalf("unexpected v1 result: err=%v read=%d header=%+v", err, sr.readN, rd.Header())
+	}
+	reply, sent := AppendFatalReply(nil, sel, Client, err)
+	written := len(reply)
+	if sent || written != 0 || sr.readN != HeaderSize {
+		t.Fatalf("v1 client close: sent=%v written=%d len=%d read=%d", sent, written, len(reply), sr.readN)
+	}
+}
