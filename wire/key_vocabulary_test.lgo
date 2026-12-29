@@ -1,0 +1,93 @@
+package wire
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+func TestKeyVocabularySparseW3CNamesAdmitAndRoundTrip(t *testing.T) {
+	sel := sessionSel()
+	for _, name := range []string{
+		"ArrowUp",
+		"F1",
+		"F25",
+		"IntlRo",
+		"IntlYen",
+		"Numpad1",
+		"NumpadUp",
+		"NumpadDown",
+		"NumpadBegin",
+		"NumpadPageDown",
+		"Paste",
+	} {
+		checkValidKeyName(t, sel, name)
+	}
+}
+
+func TestKeyVocabularyAllNamesDistinctAndAdmit(t *testing.T) {
+	sel := sessionSel()
+	if len(keyNames) != 176 {
+		t.Fatalf("len(keyNames) %d, want 176", len(keyNames))
+	}
+	if keyNames[0] != "Backquote" {
+		t.Fatalf("keyNames[0] %q, want %q", keyNames[0], "Backquote")
+	}
+	if last := keyNames[len(keyNames)-1]; last != "Unidentified" {
+		t.Fatalf("keyNames last %q, want %q", last, "Unidentified")
+	}
+	seen := make(map[string]bool, len(keyNames))
+	for _, name := range keyNames {
+		if _, duplicate := seen[name]; duplicate {
+			t.Fatalf("duplicate key name %q", name)
+		}
+		seen[name] = true
+		checkValidKeyName(t, sel, name)
+	}
+	if len(seen) != 176 {
+		t.Fatalf("distinct key names %d, want 176", len(seen))
+	}
+}
+
+func TestKeyVocabularyCLISnakeAliasDecodesThenFailsAdmission(t *testing.T) {
+	sel := sessionSel()
+	control := findingVector(t, "I1")
+	in, req, err := DecodeInput(control, sel)
+	if err != nil {
+		t.Fatalf("I1 control decode: %v", err)
+	}
+	if string(in.Event.Key.Key) != "KeyA" {
+		t.Fatalf("I1 control key %q, want KeyA", string(in.Event.Key.Key))
+	}
+	keyLenAt := HeaderSize + 18
+	keyAt := keyLenAt + 4
+	raw := append([]byte(nil), control...)
+	if len(raw) < keyAt+4 || string(raw[keyAt:keyAt+4]) != "KeyA" {
+		t.Fatalf("I1 fixture does not carry KeyA at offset %d", keyAt)
+	}
+	const alias = "arrow_up"
+	mutated := make([]byte, 0, len(raw)-4+len(alias))
+	mutated = append(mutated, raw[:keyAt]...)
+	mutated = append(mutated, alias...)
+	mutated = append(mutated, raw[keyAt+4:]...)
+	binary.LittleEndian.PutUint32(mutated, uint32(len(mutated)))
+	binary.LittleEndian.PutUint32(mutated[keyLenAt:], binary.LittleEndian.Uint32(mutated[keyLenAt:])+uint32(len(alias)-4))
+	in, req, err = DecodeInput(mutated, sel)
+	if err != nil {
+		t.Fatalf("arrow_up decode: %v", err)
+	}
+	if req != 4 {
+		t.Fatalf("arrow_up request %d, want 4", req)
+	}
+	if string(in.Event.Key.Key) != alias {
+		t.Fatalf("decoded key %q, want %q", string(in.Event.Key.Key), alias)
+	}
+	if err := CheckInputArgs(in, sel.Limits.Input); err != Invalid {
+		t.Fatalf("arrow_up admission: %v, want Invalid", err)
+	}
+	if _, err := AppendInput(nil, sel, req, in); err != Invalid {
+		t.Fatalf("arrow_up encoding: %v, want Invalid", err)
+	}
+	for _, name := range []string{"key_a", "backquote", "page_up", "numpad_1"} {
+		checkInvalidKeyName(t, sel, name)
+	}
+}
