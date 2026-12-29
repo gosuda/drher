@@ -1,0 +1,187 @@
+package wire
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+)
+
+func liveVectorDoc(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile("../docs/protocol/vectors.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func captionLine(doc string, label string) int {
+	for i, line := range strings.Split(doc, "\n") {
+		if strings.HasPrefix(line, "- "+label+":") {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func mutatedVectorDoc(t *testing.T, doc string, oldText string, newText string) string {
+	t.Helper()
+	if !strings.Contains(doc, oldText) {
+		t.Fatalf("fixture text %q not found", oldText)
+	}
+	return strings.Replace(doc, oldText, newText, 1)
+}
+
+func expectVectorError(t *testing.T, doc string, wants ...string) {
+	t.Helper()
+	_, err := parseVectorsData([]byte(doc))
+	if err == nil {
+		t.Fatal("parseVectorsData succeeded, want error")
+	}
+	for _, want := range wants {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: parse error %q, want %q", t.Name(), err.Error(), want)
+		}
+	}
+}
+
+func dropLineContaining(doc string, substr string) string {
+	var kept []string
+	for _, line := range strings.Split(doc, "\n") {
+		if !strings.Contains(line, substr) {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+func requireDecisionsMarked(t *testing.T, vecs map[string]vector, wantHex bool) {
+	t.Helper()
+	for name, vec := range vecs {
+		if !vec.hasDecision {
+			t.Fatalf("%s: caption states no decision byte", name)
+		}
+		if vec.hexBlock != wantHex {
+			if wantHex {
+				t.Fatalf("%s: hex prefix not marked hex", name)
+			}
+			t.Fatalf("%s: text vector marked hex", name)
+		}
+	}
+}
+
+func TestVectorDecisionsMatchLogicalInput(t *testing.T) {
+	texts, hexes, err := parseVectorsDoc([]byte(liveVectorDoc(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(texts) != 66 {
+		t.Fatalf("text vectors = %d, want 66", len(texts))
+	}
+	if len(hexes) != 2 {
+		t.Fatalf("hex prefixes = %d, want 2", len(hexes))
+	}
+	requireDecisionsMarked(t, texts, false)
+	requireDecisionsMarked(t, hexes, true)
+	tail1 := hexes["TAIL1"] ?? vector{}
+	if tail1.decision != 44 || len(tail1.raw) != 44 {
+		t.Fatalf("TAIL1 decision %d in %d bytes, want 44 in 44", tail1.decision, len(tail1.raw))
+	}
+	tail2 := hexes["TAIL2"] ?? vector{}
+	if tail2.decision != 76 || len(tail2.raw) != 76 {
+		t.Fatalf("TAIL2 decision %d in %d bytes, want 76 in 76", tail2.decision, len(tail2.raw))
+	}
+	f2 := texts["F2"] ?? vector{}
+	if f2.decision != 24 || len(f2.raw) != 24 {
+		t.Fatalf("F2 decision %d in %d bytes, want truncated at 24", f2.decision, len(f2.raw))
+	}
+	h1 := texts["H1"] ?? vector{}
+	s4 := texts["S4"] ?? vector{}
+	if s4.after != "H1" {
+		t.Fatalf("S4 after = %q, want H1", s4.after)
+	}
+	if len(s4.raw) != len(h1.raw)+4 || string(s4.raw[:len(h1.raw)]) != string(h1.raw) {
+		t.Fatalf("S4 holds %d bytes, want the %d H1 bytes plus 4", len(s4.raw), len(h1.raw))
+	}
+	n1 := texts["N1"] ?? vector{}
+	if !n1.hasCont || n1.contZeros != 4090 {
+		t.Fatalf("N1 continuation %d present=%v, want declared 4090", n1.contZeros, n1.hasCont)
+	}
+}
+
+func TestParseVectorsDataRejectsInvalidDecisionOffset(t *testing.T) {
+	doc := liveVectorDoc(t)
+	cases := []struct {
+		name    string
+		oldText string
+		newText string
+		label   string
+	}{
+		{"plain", "Client in session accepts at byte 32", "Client in session accepts at byte 33", "O1"},
+		{"missing_clause", "Client in session accepts at byte 32", "Client in session accepts", "O1"},
+		{"after_h1", "after H1, Host in session closes at byte 4 by wire", "after H1, Host in session closes at byte 5 by wire", "S4"},
+		{"hex_prefix", "fails with Invalid at byte 76 by wire", "fails with Invalid at byte 77 by wire", "TAIL2"},
+	}
+	for _, tc := range cases {
+		mutated := mutatedVectorDoc(t, doc, tc.oldText, tc.newText)
+		line := captionLine(mutated, tc.label)
+		if line == 0 {
+			t.Fatalf("%s: missing caption %s", tc.name, tc.label)
+		}
+		expectVectorError(t, mutated, tc.label, fmt.Sprintf("line %d", line))
+	}
+}
+
+func TestParseVectorsDataRejectsMissingContinuation(t *testing.T) {
+	doc := liveVectorDoc(t)
+	removed := dropLineContaining(doc, "Client-to-Host continuation:")
+	expectVectorError(t, removed, "N1", fmt.Sprintf("line %d", captionLine(removed, "N1")))
+	altered := mutatedVectorDoc(t, doc, "`00x4090`", "`00x4089`")
+	expectVectorError(t, altered, "N1", fmt.Sprintf("line %d", captionLine(altered, "N1")))
+}
+
+func TestVectorCaptionsIgnoreUnrelatedExamples(t *testing.T) {
+	doc := liveVectorDoc(t)
+	texts, hexes, err := parseVectorsDoc([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exampleLines := "- H1: Client in session accepts at byte 32\ncontinuation: 00x9\n"
+	prefixed := "```go\n" + exampleLines + "```\n" + doc
+	prefixedTexts, prefixedHexes, err := parseVectorsDoc([]byte(prefixed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prefixedTexts) != len(texts) {
+		t.Fatalf("text vectors = %d, want %d", len(prefixedTexts), len(texts))
+	}
+	if len(prefixedHexes) != len(hexes) {
+		t.Fatalf("hex prefixes = %d, want %d", len(prefixedHexes), len(hexes))
+	}
+	h1 := texts["H1"] ?? vector{}
+	prefixedH1 := prefixedTexts["H1"] ?? vector{}
+	if string(prefixedH1.raw) != string(h1.raw) {
+		t.Fatalf("H1 bytes changed: got %q, want %q", string(prefixedH1.raw), string(h1.raw))
+	}
+	unclosed := "```go\n" + exampleLines
+	expectVectorError(t, unclosed, "line 1")
+}
+
+func TestParseVectorsDataRejectsMismatchedFence(t *testing.T) {
+	doc := liveVectorDoc(t)
+	start := strings.Index(doc, "- TAIL1:")
+	if start < 0 {
+		t.Fatal("missing TAIL1 caption")
+	}
+	closeRel := strings.Index(doc[start:], "\n```\n")
+	if closeRel < 0 {
+		t.Fatal("missing TAIL1 closing fence")
+	}
+	fenceAt := start + closeRel + 1
+	mutated := doc[:fenceAt] + "```hex\n" + doc[fenceAt+len("```\n"):]
+	line := strings.Count(doc[:fenceAt], "\n") + 1
+	expectVectorError(t, mutated, "TAIL1", fmt.Sprintf("line %d", line))
+	unknown := mutatedVectorDoc(t, doc, "```hex\n47 00", "```foo\n47 00")
+	expectVectorError(t, unknown, "TAIL1", fmt.Sprintf("line %d", captionLine(unknown, "TAIL1")+2))
+}

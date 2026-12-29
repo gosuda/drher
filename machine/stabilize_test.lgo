@@ -68,33 +68,80 @@ func TestAwaitSupervisorFailedWaitReleasesHandleAndReaps(t *testing.T) {
 
 	cmd := exec.Command(exe, "-test.run=^TestNonexistentSupervisorNoop$")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	pidfdsBefore := pidfdFds(t)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	pid := cmd.Process.Pid
+	_, _, group, start, err := procStat(pid)
+	if err != nil {
+		t.Fatalf("procStat(%d): %v", pid, err)
+	}
+	mark := procMark{pid: pid, group: group, start: start}
+	var childPidfds []string
+	for name := range pidfdFds(t) {
+		if _, open := pidfdsBefore[name]; !open {
+			childPidfds = append(childPidfds, name)
+		}
+	}
+	if len(childPidfds) == 0 {
+		t.Fatalf("no new pidfd after Start for child %d", pid)
+	}
 
 	end := awaitSupervisor(t.Context(), cmd, func() {})
 	if !errors.Is(end.failure, unix.EPERM) {
 		t.Fatalf("awaitSupervisor failure = %v, want EPERM", end.failure)
 	}
-	var status unix.WaitStatus
-	if _, err := unix.Wait4(pid, &status, unix.WNOHANG, nil); !errors.Is(err, unix.ECHILD) {
-		t.Fatalf("Wait4(%d) = %v, want ECHILD", pid, err)
+	remaining := pidfdFds(t)
+	assertReaped(t, mark)
+	for _, name := range childPidfds {
+		if _, open := remaining[name]; open {
+			t.Fatalf("open pidfd %s for pid %d", name, pid)
+		}
 	}
-	assertNoOpenPidfd(t)
 	runtime.KeepAlive(cmd)
 }
 
-func assertNoOpenPidfd(t *testing.T) {
+func pidfdFds(t *testing.T) map[string]bool {
 	t.Helper()
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		t.Fatal(err)
 	}
+	fds := make(map[string]bool)
 	for _, entry := range entries {
-		link, lerr := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
-		if lerr == nil && strings.Contains(link, "pidfd") {
-			t.Fatalf("open pidfd %s -> %s", entry.Name(), link)
+		link, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err == nil && strings.Contains(link, "pidfd") {
+			fds[entry.Name()] = true
+		}
+	}
+	return fds
+}
+
+func assertNoOpenPidfd(t *testing.T) {
+	t.Helper()
+	for name := range pidfdFds(t) {
+		t.Fatalf("open pidfd %s", name)
+	}
+}
+
+func assertReaped(t *testing.T, mark procMark) {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		alive, err := mark.alive()
+		if err != nil {
+			t.Fatalf("checking whether pid %d is alive: %v", mark.pid, err)
+		}
+		if !alive {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C: t.Fatalf("pid %d still present after 5s", mark.pid)
 		}
 	}
 }

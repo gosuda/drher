@@ -58,31 +58,26 @@ func TestPageArithmeticMatchesGhostty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	counts := map[string]int{}
+	checker := newPageLineChecker(queries)
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	for scanner.Scan() {
-		kind, numbers, err := probeLine(scanner.Text())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := checkPageLine(kind, numbers, queries, counts[kind] ?? 0); err != nil {
+		if err := checker.add(scanner.Text()); err != nil {
 			t.Error(err)
 		}
-		counts[kind]++
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]int{"m": 1, "x": 1, "r": screen.MaxColumns, "a": 16 * screen.MaxColumns, "f": 4097, "q": len(queries)}
-	for kind, n := range want {
-		if (counts[kind] ?? 0) != n {
-			t.Errorf("probe printed %d %q lines, want %d", counts[kind] ?? 0, kind, n)
-		}
+	if err := checker.finish(); err != nil {
+		t.Error(err)
 	}
 }
 
 func probeLine(text string) (string, []int, error) {
 	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return "", nil, fmt.Errorf("empty probe line %q", text)
+	}
 	numbers := make([]int, len(fields)-1)
 	for i, f := range fields[1:] {
 		n, err := strconv.Atoi(f)
@@ -90,6 +85,13 @@ func probeLine(text string) (string, []int, error) {
 			return "", nil, fmt.Errorf("probe line %q: %w", text, err)
 		}
 		numbers[i] = n
+	}
+	want, ok := pageArity[fields[0]]
+	if !ok {
+		return "", nil, fmt.Errorf("unknown probe line kind %q", fields[0])
+	}
+	if len(numbers) != want {
+		return "", nil, fmt.Errorf("probe line %q: got %d numbers, want %d numbers", text, len(numbers), want)
 	}
 	return fields[0], numbers, nil
 }
@@ -110,9 +112,154 @@ func checkPageLine(kind string, n []int, queries []capacity, i int) error {
 	case "f":
 		return expect(fmt.Sprintf("count %d", n[0]), []int{n[0], countCapacity(n[0]), linkBytesFor(n[0])}, n)
 	case "q":
+		if i < 0 || i >= len(queries) {
+			return fmt.Errorf("q line %d has no query", i+1)
+		}
 		return checkLayout(queries[i], n)
 	}
 	return fmt.Errorf("unknown probe line kind %q", kind)
+}
+
+// Producer constants from pageTable in tools/ghostty-probe/src/main.zig.
+const (
+	probeMaxColumns = 1024
+	probeMaxCount   = 4096
+)
+
+var probeCloneSources = [...]int{1, 2, 3, 4, 5, 7, 12, 80, 132, 215, 333, 512, 533, 700, 1019, 1024}
+
+var pageArity = map[string]int{"m": 2, "x": 5, "r": 3, "a": 3, "f": 3, "q": 13}
+
+type pageLineChecker struct {
+	queries []capacity
+	q       int
+	single  map[string]bool
+	widths  []bool
+	counts  []bool
+	clones  map[[2]int]bool
+}
+
+func newPageLineChecker(queries []capacity) *pageLineChecker {
+	return &pageLineChecker{
+		queries: queries,
+		single:  map[string]bool{},
+		widths:  make([]bool, probeMaxColumns+1),
+		counts:  make([]bool, probeMaxCount+1),
+		clones:  map[[2]int]bool{},
+	}
+}
+
+func (c *pageLineChecker) claimSingle(kind string) error {
+	if c.single[kind] ?? false {
+		return fmt.Errorf("duplicate %q probe line", kind)
+	}
+	c.single[kind] = true
+	return nil
+}
+
+func (c *pageLineChecker) claimWidth(cols int) error {
+	if cols < 1 || cols > probeMaxColumns {
+		return fmt.Errorf("width %d out of range 1..%d", cols, probeMaxColumns)
+	}
+	if c.widths[cols] {
+		return fmt.Errorf("duplicate width %d", cols)
+	}
+	c.widths[cols] = true
+	return nil
+}
+
+func (c *pageLineChecker) claimCount(n int) error {
+	if n < 0 || n > probeMaxCount {
+		return fmt.Errorf("count %d out of range 0..%d", n, probeMaxCount)
+	}
+	if c.counts[n] {
+		return fmt.Errorf("duplicate count %d", n)
+	}
+	c.counts[n] = true
+	return nil
+}
+
+func (c *pageLineChecker) claimClone(from, to int) error {
+	source := false
+	for _, want := range probeCloneSources {
+		source = source || from == want
+	}
+	if !source {
+		return fmt.Errorf("clone source %d not produced", from)
+	}
+	if to < 1 || to > probeMaxColumns {
+		return fmt.Errorf("clone target %d out of range 1..%d", to, probeMaxColumns)
+	}
+	key := [2]int{from, to}
+	if c.clones[key] ?? false {
+		return fmt.Errorf("duplicate clone %d to %d", from, to)
+	}
+	c.clones[key] = true
+	return nil
+}
+
+func (c *pageLineChecker) add(text string) error {
+	kind, n, err := probeLine(text)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case "m", "x":
+		err = c.claimSingle(kind)
+	case "r":
+		err = c.claimWidth(n[0])
+	case "a":
+		err = c.claimClone(n[0], n[1])
+	case "f":
+		err = c.claimCount(n[0])
+	case "q":
+		if c.q >= len(c.queries) {
+			return fmt.Errorf("unexpected q probe line %d", c.q+1)
+		}
+		i := c.q
+		c.q++
+		return checkPageLine(kind, n, c.queries, i)
+	}
+	if err != nil {
+		return err
+	}
+	return checkPageLine(kind, n, c.queries, 0)
+}
+
+func (c *pageLineChecker) checkCloneCoverage() error {
+	for _, from := range probeCloneSources {
+		for to := 1; to <= probeMaxColumns; to++ {
+			if c.clones[[2]int{from, to}] ?? false {
+				continue
+			}
+			return fmt.Errorf("probe missing clone from %d to %d", from, to)
+		}
+	}
+	return nil
+}
+
+func (c *pageLineChecker) finish() error {
+	for _, kind := range []string{"m", "x"} {
+		if c.single[kind] ?? false {
+			continue
+		}
+		return fmt.Errorf("probe missing %q line", kind)
+	}
+	for cols := 1; cols <= probeMaxColumns; cols++ {
+		if !c.widths[cols] {
+			return fmt.Errorf("probe missing width %d", cols)
+		}
+	}
+	c.checkCloneCoverage()?
+	for n := 0; n <= probeMaxCount; n++ {
+		if !c.counts[n] {
+			return fmt.Errorf("probe missing count %d", n)
+		}
+	}
+	if c.q != len(c.queries) {
+		return fmt.Errorf("probe printed %d q lines, want %d", c.q, len(c.queries))
+	}
+	return nil
 }
 
 func expect(what string, vt, ghostty []int) error {
@@ -122,7 +269,7 @@ func expect(what string, vt, ghostty []int) error {
 	return nil
 }
 
-func checkLayout(c capacity, n []int) error {
+func layoutNumbers(c capacity) []int {
 	styles, styleItems := setLayout(c.styles, styleItem, styleAlign)
 	graphemes, _ := bitmapLayout(c.graphemeBytes, graphemeChunk)
 	strs, _ := bitmapLayout(c.stringBytes, stringChunk)
@@ -136,10 +283,184 @@ func checkLayout(c capacity, n []int) error {
 		mapSize(graphemeSlots(c.graphemeBytes), 16, 8), graphemeSlots(c.graphemeBytes), strs, links, linkItems,
 		mapSize(linkSlots(c.linkCells), 2, 2), linkSlots(c.linkCells), fit.rows,
 	}
+	return got
+}
+
+func checkLayout(c capacity, n []int) error {
+	got := layoutNumbers(c)
 	if fmt.Sprint(got) != fmt.Sprint(n) {
 		return fmt.Errorf("capacity %+v: Ghostty layout %v, vt %v", c, n, got)
 	}
 	return nil
+}
+
+func TestPageLineCheckerExactKeySets(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func([]string) []string
+		wantErr string
+	}{
+		{name: "complete", mutate: func(lines []string) []string { return lines }},
+		{name: "reordered complete", mutate: func(lines []string) []string {
+			for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+				lines[i], lines[j] = lines[j], lines[i]
+			}
+			return lines
+		}},
+		{name: "duplicate width replaces missing width", mutate: func(lines []string) []string {
+			return replacePageLine(lines, "r 81 ", lines[pageLineIndex(lines, "r 80 ")])
+		}, wantErr: "duplicate width 80"},
+		{name: "missing clone pair", mutate: func(lines []string) []string {
+			return deletePageLine(lines, "a 80 81 ")
+		}, wantErr: "missing clone from 80 to 81"},
+		{name: "duplicate clone pair replaces missing pair", mutate: func(lines []string) []string {
+			return replacePageLine(lines, "a 80 81 ", lines[pageLineIndex(lines, "a 80 80 ")])
+		}, wantErr: "duplicate clone 80 to 80"},
+		{name: "missing count", mutate: func(lines []string) []string {
+			return deletePageLine(lines, "f 4096 ")
+		}, wantErr: "missing count 4096"},
+		{name: "duplicate count replaces missing count", mutate: func(lines []string) []string {
+			return replacePageLine(lines, "f 4096 ", lines[pageLineIndex(lines, "f 4095 ")])
+		}, wantErr: "duplicate count 4095"},
+		{name: "width out of range", mutate: func(lines []string) []string {
+			return replacePageLine(lines, "r 1024 ", "r 1025 0 0")
+		}, wantErr: "out of range"},
+		{name: "clone source not produced", mutate: func(lines []string) []string {
+			return replacePageLine(lines, "a 1 1 ", "a 6 1 0")
+		}, wantErr: "clone source 6"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertPageChecker(t, tc.mutate(syntheticPageLines(nil)), nil, tc.wantErr)
+		})
+	}
+}
+
+func TestPageLineCheckerRejectsMalformedLines(t *testing.T) {
+	queries := []capacity{{cols: 80, rows: 24}}
+	tests := []struct {
+		name    string
+		mutate  func([]string) []string
+		wantErr string
+	}{
+		{name: "truncated width line", mutate: func(lines []string) []string {
+			return replacePageLine(lines, "r 80 ", "r 80 12")
+		}, wantErr: "want 3 numbers"},
+		{name: "blank line", mutate: func(lines []string) []string {
+			return append([]string{""}, lines...)
+		}, wantErr: "empty probe line"},
+		{name: "truncated query line", mutate: func(lines []string) []string {
+			i := pageLineIndex(lines, "q ")
+			lines[i] = strings.Join(strings.Fields(lines[i])[:13], " ")
+			return lines
+		}, wantErr: "want 13 numbers"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertPageChecker(t, tc.mutate(syntheticPageLines(queries)), queries, tc.wantErr)
+		})
+	}
+}
+
+func TestPageLineCheckerBindsQueriesPositionally(t *testing.T) {
+	queries := []capacity{{cols: 80, rows: 24}, {cols: 200, rows: 24}}
+	tests := []struct {
+		name    string
+		mutate  func([]string) []string
+		wantErr string
+	}{
+		{name: "complete queries", mutate: func(lines []string) []string { return lines }},
+		{name: "extra query line", mutate: func(lines []string) []string {
+			return append(lines, lines[pageLineIndex(lines, "q ")])
+		}, wantErr: "unexpected q"},
+		{name: "swapped query lines", mutate: func(lines []string) []string {
+			i := pageLineIndex(lines, "q ")
+			j := i + 1 + pageLineIndex(lines[i+1:], "q ")
+			lines[i], lines[j] = lines[j], lines[i]
+			return lines
+		}, wantErr: "capacity"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertPageChecker(t, tc.mutate(syntheticPageLines(queries)), queries, tc.wantErr)
+		})
+	}
+}
+
+func checkPageLines(lines []string, queries []capacity) error {
+	checker := newPageLineChecker(queries)
+	for _, line := range lines {
+		if err := checker.add(line); err != nil {
+			return err
+		}
+	}
+	return checker.finish()
+}
+
+func assertPageChecker(t *testing.T, lines []string, queries []capacity, wantErr string) {
+	t.Helper()
+	err := checkPageLines(lines, queries)
+	if wantErr == "" {
+		if err != nil {
+			t.Fatalf("got %v, want complete keyed set accepted", err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("got no error, want %q", wantErr)
+	}
+	if !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("got %v, want substring %q", err, wantErr)
+	}
+}
+
+func pageLineIndex(lines []string, prefix string) int {
+	for i, line := range lines {
+		if strings.HasPrefix(line, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+func deletePageLine(lines []string, prefix string) []string {
+	i := pageLineIndex(lines, prefix)
+	return append(lines[:i], lines[i+1:]...)
+}
+
+func replacePageLine(lines []string, prefix, text string) []string {
+	lines[pageLineIndex(lines, prefix)] = text
+	return lines
+}
+
+func syntheticPageLines(queries []capacity) []string {
+	lines := make([]string, 0, 2+probeMaxColumns+len(probeCloneSources)*probeMaxColumns+probeMaxCount+1+len(queries))
+	lines = append(lines, fmt.Sprintf("m %d %d", standardTables.meta(), metaAlign))
+	lines = append(lines, fmt.Sprintf("x %d %d %d %d %d", maxCount, maxBytes, maxBytes, maxCount, maxBytes))
+	for cols := 1; cols <= probeMaxColumns; cols++ {
+		c := initialCapacity(cols)
+		lines = append(lines, fmt.Sprintf("r %d %d %d", cols, c.rows, c.bytes()))
+	}
+	for _, from := range probeCloneSources {
+		src := initialCapacity(from)
+		for cols := 1; cols <= probeMaxColumns; cols++ {
+			clone, _ := src.adjust(cols)
+			lines = append(lines, fmt.Sprintf("a %d %d %d", from, cols, clone.rows))
+		}
+	}
+	for n := 0; n <= probeMaxCount; n++ {
+		lines = append(lines, fmt.Sprintf("f %d %d %d", n, countCapacity(n), linkBytesFor(n)))
+	}
+	for _, q := range queries {
+		nums := layoutNumbers(q)
+		fields := make([]string, len(nums)+1)
+		fields[0] = "q"
+		for i, v := range nums {
+			fields[i+1] = strconv.Itoa(v)
+		}
+		lines = append(lines, strings.Join(fields, " "))
+	}
+	return lines
 }
 
 // pageProbe runs scripts through the probe and returns the page records.

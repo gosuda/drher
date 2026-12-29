@@ -68,9 +68,7 @@ func AppendOpen(dst []byte, s Selected, req uint64, o OpenReq) ([]byte, error) {
 	}
 	keep := len(dst)
 	dst, n := reserveHeader(dst)
-	dst = appendFixed[uint64](dst, o.Layout)
-	dst = appendText(dst, o.Folder, 4096)?
-	dst = appendStart(dst, o.Program, o.Size, s.Limits)?
+	dst = appendOpenFields(dst, o)?
 	out, err := finishHeader(dst, n, s, Header{Op: 10, Request: req})
 	if err != nil {
 		return dst[:keep], err
@@ -83,13 +81,7 @@ func DecodeOpen(frame const []byte, s Selected) (OpenReq, uint64, error) {
 	if err != nil {
 		return OpenReq{}, 0, err
 	}
-	var o OpenReq
-	readFixed[uint64](&f, &o.Layout)?
-	if o.Layout != 0 && !validHandle(o.Layout) {
-		return OpenReq{}, 0, Invalid
-	}
-	o.Folder = f.text(4096)?
-	o.Program, o.Size = readStart(&f)?
+	o := readOpenFields(&f)?
 	f.skipOptions()?
 	return o, requestNo(frame), nil
 }

@@ -1,0 +1,265 @@
+//go:build linux
+
+package runtime
+
+import (
+	"bytes"
+	"errors"
+	"net"
+	"sync"
+	"testing"
+
+	"github.com/gosuda/drher/session"
+	"github.com/gosuda/drher/wire"
+)
+
+func newWindowTestConn(t *testing.T, dir string) *connEpoch {
+	t.Helper()
+	host, err := NewHost(Config{RuntimeDir: dir, DefaultShell: "/bin/sh"})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	})
+	peer, err := net.DialUnix("unix", nil, listener.Addr().(*net.UnixAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := peer.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	})
+	uconn, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := uconn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	})
+	outMu := &sync.Mutex{}
+	return &connEpoch{
+		host:      host,
+		conn:      uconn,
+		selected:  wire.Selected{Version: 1, Limits: wire.MaxLimits, Epoch: 1},
+		leaseBusy: make(map[session.ID]bool),
+		outMu:     outMu,
+		outCond:   sync.NewCond(outMu),
+	}
+}
+
+func windowTestSlots(c *connEpoch) (int, uint64) {
+	c.host.mu.Lock()
+	defer c.host.mu.Unlock()
+	return c.occupiedSlots, c.lastReq
+}
+
+func admitWindowTestCommands(t *testing.T, c *connEpoch, count uint64) {
+	t.Helper()
+	sel := c.selected
+	var stream []byte
+	for req := uint64(1); req <= count; req++ {
+		frame, err := wire.AppendBounds(nil, sel, req, 3)
+		if err != nil {
+			t.Fatalf("AppendBounds %d: %v", req, err)
+		}
+		stream = append(stream, frame...)
+	}
+	reader := wire.NewReader(bytes.NewReader(stream))
+	for req := uint64(1); req <= count; req++ {
+		if _, _, err := reader.NextChecked(sel, wire.Client, c.checkSessionHeader); err != nil {
+			t.Fatalf("admit request %d: %v", req, err)
+		}
+	}
+}
+
+func TestWindowHostSlotReleasedAtResultStartBeforeWrite(t *testing.T) {
+	t.Run("Failure", func(t *testing.T) {
+		c := newWindowTestConn(t, t.TempDir())
+		admitWindowTestCommands(t, c, MaxHostWindow)
+		c.host.mu.Lock()
+		c.sendFailureLocked(1, wire.Denied)
+		c.host.mu.Unlock()
+		if slots, _ := windowTestSlots(c); slots != MaxHostWindow {
+			t.Fatalf("slots after enqueue = %d, want %d before result starts", slots, MaxHostWindow)
+		}
+		item, ok := c.popOutItem()
+		if !ok {
+			t.Fatal("no queued failure result")
+		}
+		data, send := c.materializeOutItem(item)
+		if !send || len(data) == 0 {
+			t.Fatalf("materialize failure result: send=%v len=%d", send, len(data))
+		}
+		if slots, _ := windowTestSlots(c); slots != MaxHostWindow-1 {
+			t.Fatalf("slots after result start = %d, want %d before any write", slots, MaxHostWindow-1)
+		}
+		req, code, err := wire.DecodeFailure(data, c.selected, wire.Host)
+		if err != nil {
+			t.Fatalf("failure frame decode: %v", err)
+		}
+		if req != 1 || code != wire.Denied {
+			t.Fatalf("failure frame decode = (%d, %v, nil), want (1, Denied, nil)", req, code)
+		}
+	})
+	t.Run("OK", func(t *testing.T) {
+		c := newWindowTestConn(t, t.TempDir())
+		admitWindowTestCommands(t, c, MaxHostWindow)
+		c.host.mu.Lock()
+		c.sendOKLocked(1, 7)
+		c.host.mu.Unlock()
+		item, ok := c.popOutItem()
+		if !ok {
+			t.Fatal("no queued OK result")
+		}
+		data, send := c.materializeOutItem(item)
+		if !send || len(data) == 0 {
+			t.Fatalf("materialize OK result: send=%v len=%d", send, len(data))
+		}
+		if slots, _ := windowTestSlots(c); slots != MaxHostWindow-1 {
+			t.Fatalf("slots after result start = %d, want %d before any write", slots, MaxHostWindow-1)
+		}
+		id, req, err := wire.DecodeOK(data, c.selected)
+		if err != nil {
+			t.Fatalf("OK frame decode: %v", err)
+		}
+		if req != 1 || id != 7 {
+			t.Fatalf("OK frame decode = (%d, %d, nil), want (7, 1, nil)", id, req)
+		}
+	})
+}
+
+func TestWindowHostFullWindowRejectsNextCommandWithFatalLimitAndNoEffect(t *testing.T) {
+	dir := t.TempDir()
+	c := newWindowTestConn(t, dir)
+	sel := c.selected
+	var stream []byte
+	for req := uint64(1); req <= MaxHostWindow; req++ {
+		frame, err := wire.AppendBounds(nil, sel, req, 3)
+		if err != nil {
+			t.Fatalf("AppendBounds %d: %v", req, err)
+		}
+		stream = append(stream, frame...)
+	}
+	ackFrame, err := wire.AppendAck(nil, sel, wire.AckReq{Pane: 3, Watch: 1, Target: 1})
+	if err != nil {
+		t.Fatalf("AppendAck: %v", err)
+	}
+	stream = append(stream, ackFrame...)
+	openFrame, err := wire.AppendOpen(nil, sel, MaxHostWindow+1, wire.OpenReq{
+		Folder: const []byte(dir),
+		Size:   wire.Size{Columns: 80, Rows: 24},
+	})
+	if err != nil {
+		t.Fatalf("AppendOpen: %v", err)
+	}
+	stream = append(stream, openFrame...)
+	c.runSessionReader(wire.NewReader(bytes.NewReader(stream)))
+	slots, last := windowTestSlots(c)
+	if slots != MaxHostWindow || last != MaxHostWindow {
+		t.Fatalf("slots/last after fatal Limit = (%d, %d), want (%d, %d)", slots, last, MaxHostWindow, MaxHostWindow)
+	}
+	c.outMu.Lock()
+	queueLen := len(c.outQ)
+	var fatal outItem
+	if queueLen == 1 {
+		fatal = c.outQ[0]
+	}
+	c.outMu.Unlock()
+	if queueLen != 1 || !fatal.closeAfter {
+		t.Fatalf("queued frames after fatal Limit = %d closeAfter=%v, want one closing frame", queueLen, fatal.closeAfter)
+	}
+	req, code, err := wire.DecodeFailure(fatal.data, sel, wire.Host)
+	if err != nil {
+		t.Fatalf("fatal frame decode: %v", err)
+	}
+	if req != 0 || code != wire.Limit {
+		t.Fatalf("fatal frame decode = (%d, %v, nil), want (0, Limit, nil)", req, code)
+	}
+	c.host.mu.Lock()
+	paneCount := len(c.host.panes)
+	c.host.mu.Unlock()
+	if paneCount != 0 {
+		t.Fatalf("panes after rejected Open = %d, want 0 (rejected command has no effect)", paneCount)
+	}
+}
+
+func TestWindowHostTerminalControlFramesDoNotConsumeWindowSlots(t *testing.T) {
+	c := newWindowTestConn(t, t.TempDir())
+	admitWindowTestCommands(t, c, MaxHostWindow)
+	sel := c.selected
+	for range 3 {
+		ackFrame, err := wire.AppendAck(nil, sel, wire.AckReq{Pane: 3, Watch: 1, Target: 1})
+		if err != nil {
+			t.Fatalf("AppendAck: %v", err)
+		}
+		rejectFrame, err := wire.AppendReject(nil, sel, wire.RejectReq{Pane: 3, Watch: 1, Target: 1})
+		if err != nil {
+			t.Fatalf("AppendReject: %v", err)
+		}
+		var stream []byte
+		stream = append(stream, ackFrame...)
+		stream = append(stream, rejectFrame...)
+		reader := wire.NewReader(bytes.NewReader(stream))
+		for _, name := range []string{"ack", "reject"} {
+			if _, _, err := reader.NextChecked(sel, wire.Client, c.checkSessionHeader); err != nil {
+				t.Fatalf("terminal %s at full window: %v", name, err)
+			}
+			slots, last := windowTestSlots(c)
+			if slots != MaxHostWindow || last != MaxHostWindow {
+				t.Fatalf("slots/last after terminal %s = (%d, %d), want (%d, %d)", name, slots, last, MaxHostWindow, MaxHostWindow)
+			}
+		}
+	}
+}
+
+func TestWindowHostOutOfOrderRequestLeavesSlotAndLastNumberUnchanged(t *testing.T) {
+	c := newWindowTestConn(t, t.TempDir())
+	sel := c.selected
+	frame, err := wire.AppendBounds(nil, sel, 2, 3)
+	if err != nil {
+		t.Fatalf("AppendBounds request 2: %v", err)
+	}
+	if _, _, err := wire.NewReader(bytes.NewReader(frame)).NextChecked(sel, wire.Client, c.checkSessionHeader); !errors.Is(err, wire.Invalid) {
+		t.Fatalf("first request 2 error = %v, want Invalid", err)
+	}
+	if slots, last := windowTestSlots(c); slots != 0 || last != 0 {
+		t.Fatalf("slots/last after order error = (%d, %d), want (0, 0)", slots, last)
+	}
+	frame, err = wire.AppendBounds(nil, sel, 1, 3)
+	if err != nil {
+		t.Fatalf("AppendBounds request 1: %v", err)
+	}
+	if _, _, err := wire.NewReader(bytes.NewReader(frame)).NextChecked(sel, wire.Client, c.checkSessionHeader); err != nil {
+		t.Fatalf("request 1 after order error: %v", err)
+	}
+	frame, err = wire.AppendBounds(nil, sel, 1, 3)
+	if err != nil {
+		t.Fatalf("AppendBounds repeated request 1: %v", err)
+	}
+	if _, _, err := wire.NewReader(bytes.NewReader(frame)).NextChecked(sel, wire.Client, c.checkSessionHeader); !errors.Is(err, wire.Invalid) {
+		t.Fatalf("repeated request 1 error = %v, want Invalid", err)
+	}
+	if slots, last := windowTestSlots(c); slots != 1 || last != 1 {
+		t.Fatalf("slots/last after repeated request = (%d, %d), want (1, 1)", slots, last)
+	}
+	frame, err = wire.AppendBounds(nil, sel, 2, 3)
+	if err != nil {
+		t.Fatalf("AppendBounds request 2: %v", err)
+	}
+	if _, _, err := wire.NewReader(bytes.NewReader(frame)).NextChecked(sel, wire.Client, c.checkSessionHeader); err != nil {
+		t.Fatalf("request 2 after repeated request: %v", err)
+	}
+	if slots, last := windowTestSlots(c); slots != 2 || last != 2 {
+		t.Fatalf("slots/last = (%d, %d), want (2, 2)", slots, last)
+	}
+}
