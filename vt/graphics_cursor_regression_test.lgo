@@ -1,0 +1,118 @@
+package vt_test
+
+import (
+	"encoding/base64"
+	"testing"
+
+	"github.com/gosuda/drher/screen"
+)
+
+func cursorTravelPixels() []string {
+	return []string{
+		"\x00\x00\x00\xff",
+		"\xff\x00\x00\xff",
+		"\x00\xff\x00\xff",
+		"\x00\x00\xff\xff",
+		"\xff\xff\x00\xff",
+		"\x00\xff\xff\xff",
+		"\xff\x00\xff\xff",
+	}
+}
+
+func cursorTravelData(pixels []string, count int) string {
+	raw := ""
+	for _, pixel := range pixels[:count] {
+		raw += pixel
+	}
+	return base64.StdEncoding.EncodeToString([]byte(raw))
+}
+
+func TestGraphicsCursorTravelAboveTopMarginScrollsOnceExactExample(t *testing.T) {
+	term := newTerm(t, 5, 5)
+	term.Feed([]byte("\x1b[2;5r\x1b[5;4HX\x1b[H\x1b_Ga=T,i=33,s=1,v=1,c=1,r=7;/wAA/w==\x1b\\"))
+	state := picture(t, term)
+	expectRow(t, state, 3, "   X ")
+	expectRow(t, state, 4, "     ")
+	if cursor := state.Metadata().Cursor; cursor.Column != 1 || cursor.Row != 4 {
+		t.Fatalf("cursor = %+v, want column 1 row 4", cursor)
+	}
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Column != 0 || pics[0].Row != 1 || pics[0].Columns != 1 || pics[0].Rows != 4 ||
+		pics[0].Image.Width != 1 || pics[0].Image.Height != 1 || pics[0].Image.RGBA != "\xff\x00\x00\xff" ||
+		pics[0].SampleX != (screen.SampleAxis{}) || pics[0].SampleY != (screen.SampleAxis{Cells: 7, Pixels: 1, Offset: 2}) {
+		t.Fatalf("placement = %+v, want one red pixel at column 0 row 1 spanning 1x4 cells with sample offset 2", pics)
+	}
+}
+
+func TestGraphicsCursorTravelAboveTopMarginCropsSourceRowsTwoToFive(t *testing.T) {
+	rows := cursorTravelPixels()
+	term := newTerm(t, 5, 5)
+	term.Feed([]byte("\x1b[2;5r\x1b[5;4HX\x1b[H\x1b_Ga=T,i=33,s=1,v=7,c=1,r=7;" + cursorTravelData(rows, 7) + "\x1b\\"))
+	state := picture(t, term)
+	expectRow(t, state, 3, "   X ")
+	expectRow(t, state, 4, "     ")
+	if cursor := state.Metadata().Cursor; cursor.Column != 1 || cursor.Row != 4 {
+		t.Fatalf("cursor = %+v, want column 1 row 4", cursor)
+	}
+	want := rows[2] + rows[3] + rows[4] + rows[5]
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Column != 0 || pics[0].Row != 1 || pics[0].Columns != 1 || pics[0].Rows != 4 ||
+		pics[0].Image.Width != 1 || pics[0].Image.Height != 4 || pics[0].Image.RGBA != want ||
+		pics[0].SampleY != (screen.SampleAxis{Cells: 7, Pixels: 7, Offset: 2}) {
+		t.Fatalf("placement = %+v, want source rows two through five at column 0 row 1 spanning 1x4 cells", pics)
+	}
+}
+
+func TestGraphicsCursorTravelInsideTopMarginKeepsExtraAllowance(t *testing.T) {
+	rows := cursorTravelPixels()
+	term := newTerm(t, 5, 5)
+	term.Feed([]byte("\x1b[2;5r\x1b[5;4HX\x1b[2;1H\x1b_Ga=T,i=33,s=1,v=7,c=1,r=7;" + cursorTravelData(rows, 7) + "\x1b\\"))
+	state := picture(t, term)
+	expectRow(t, state, 1, "   X ")
+	expectRow(t, state, 4, "     ")
+	if cursor := state.Metadata().Cursor; cursor.Column != 1 || cursor.Row != 4 {
+		t.Fatalf("cursor = %+v, want column 1 row 4", cursor)
+	}
+	want := rows[3] + rows[4] + rows[5] + rows[6]
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Column != 0 || pics[0].Row != 1 || pics[0].Columns != 1 || pics[0].Rows != 4 ||
+		pics[0].Image.Width != 1 || pics[0].Image.Height != 4 || pics[0].Image.RGBA != want ||
+		pics[0].SampleY != (screen.SampleAxis{Cells: 7, Pixels: 7, Offset: 3}) {
+		t.Fatalf("placement = %+v, want source rows three through six at column 0 row 1 spanning 1x4 cells", pics)
+	}
+}
+
+func TestGraphicsKeepCursorAboveTopMarginDoesNotScroll(t *testing.T) {
+	term := newTerm(t, 5, 5)
+	term.Feed([]byte("\x1b[2;5r\x1b[5;4HX\x1b[H\x1b_Ga=T,i=33,s=1,v=1,c=1,r=7,C=1;/wAA/w==\x1b\\"))
+	state := picture(t, term)
+	expectRow(t, state, 4, "   X ")
+	if cursor := state.Metadata().Cursor; cursor.Column != 0 || cursor.Row != 0 {
+		t.Fatalf("cursor = %+v, want column 0 row 0", cursor)
+	}
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Column != 0 || pics[0].Row != 0 || pics[0].Columns != 1 || pics[0].Rows != 5 ||
+		pics[0].Image.Width != 1 || pics[0].Image.Height != 1 || pics[0].Image.RGBA != "\xff\x00\x00\xff" ||
+		pics[0].SampleX != (screen.SampleAxis{}) || pics[0].SampleY != (screen.SampleAxis{Cells: 7, Pixels: 1, Offset: 0}) {
+		t.Fatalf("placement = %+v, want one red pixel at column 0 row 0 spanning 1x5 cells with sample offset 0", pics)
+	}
+}
+
+func TestGraphicsDefaultOversizeAtHomeKeepsLastRows(t *testing.T) {
+	rows := cursorTravelPixels()
+	term := newTerm(t, 5, 3)
+	term.Feed([]byte("\x1b[3;4HX\x1b[H\x1b_Ga=T,i=34,s=1,v=5,c=1,r=5;" + cursorTravelData(rows, 5) + "\x1b\\"))
+	state := picture(t, term)
+	expectRow(t, state, 0, "   X ")
+	expectRow(t, state, 2, "     ")
+	if cursor := state.Metadata().Cursor; cursor.Column != 1 || cursor.Row != 2 {
+		t.Fatalf("cursor = %+v, want column 1 row 2", cursor)
+	}
+	want := rows[2] + rows[3] + rows[4]
+	pics := term.Placements()
+	if len(pics) != 1 || pics[0].Column != 0 || pics[0].Row != 0 || pics[0].Columns != 1 || pics[0].Rows != 3 ||
+		pics[0].Image.Width != 1 || pics[0].Image.Height != 3 || pics[0].Image.RGBA != want ||
+		pics[0].SampleY != (screen.SampleAxis{Cells: 5, Pixels: 5, Offset: 2}) {
+		t.Fatalf("placement = %+v, want source rows two through four at column 0 row 0 spanning 1x3 cells", pics)
+	}
+}

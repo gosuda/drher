@@ -250,9 +250,6 @@ func (e *emulator) planImage(c imageCommand, img screen.Image) imagePlan {
 	if !c.KeepCursor {
 		e.planImageCursor(&plan, cols, rows)
 	}
-	// The incoming image needs at most one terminal of displacement, shared
-	// by the placement, budget projection and commit.
-	plan.scroll.rows = min(plan.scroll.rows, e.height)
 	ref := imageRef{name: imageName{c.ImageID, c.PlacementID}, grid: image.Pt(cols, rows), size: image.Pt(img.Width, img.Height)}
 	plan.view = plan.scroll.place(img, ref, image.Rect(e.x, e.y, e.x+cols, e.y+rows))
 	return plan
@@ -265,6 +262,11 @@ func (e *emulator) planImageCursor(plan *imagePlan, cols, rows int) {
 	if plan.x >= e.cols {
 		plan.x, steps = 0, steps+1
 	}
+	allowance := e.height
+	if e.y >= e.top && e.y <= e.bottom && e.x >= e.left && e.x <= e.right {
+		allowance += e.bottom - e.y
+	}
+	steps = min(steps, allowance)
 	limit := e.bottom
 	if e.y > e.bottom {
 		limit = e.height-1
