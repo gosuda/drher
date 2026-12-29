@@ -118,6 +118,13 @@ func pidfdFds(t *testing.T) map[string]bool {
 	return fds
 }
 
+func assertNoOpenPidfd(t *testing.T) {
+	t.Helper()
+	for name := range pidfdFds(t) {
+		t.Fatalf("open pidfd %s", name)
+	}
+}
+
 func assertReaped(t *testing.T, mark procMark) {
 	t.Helper()
 	deadline := time.NewTimer(5 * time.Second)
